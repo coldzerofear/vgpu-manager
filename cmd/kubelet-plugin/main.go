@@ -244,13 +244,6 @@ func newApp() *cli.App {
 			Destination: &flags.RemoteNodeSelector,
 			EnvVars:     []string{"REMOTE_NODE_SELECTOR"},
 		},
-		&cli.BoolFlag{
-			Name:        "ignore-client-shim-etag",
-			Usage:       "Do not inject LUPINE_CLIENT_ETAG and LUPINE_CLIENT_PLATFORM, so lupine-server cannot check that the client shim is the build it embeds. A mismatch then surfaces later, as a runtime failure instead of a refused session.",
-			Value:       false,
-			Destination: &flags.IgnoreClientShimEtag,
-			EnvVars:     []string{"IGNORE_CLIENT_SHIM_ETAG"},
-		},
 	}
 	cliFlags = append(cliFlags, flags.KubeClientConfig.Flags()...)
 	cliFlags = append(cliFlags, featureGateConfig.Flags()...)
@@ -490,7 +483,6 @@ func RunInjectPlugin(ctx context.Context, config *pkgkubeletplugin.Config) error
 		NRIRoot:                       config.Flags.NRIRoot,
 		NRISocket:                     config.Flags.NRISocket,
 		NRIPluginIdx:                  config.Flags.NRIPluginIdx,
-		IgnoreClientShimEtag:          config.Flags.IgnoreClientShimEtag,
 	}, config.ClientSets)
 	if err != nil {
 		return fmt.Errorf("error creating inject driver: %w", err)

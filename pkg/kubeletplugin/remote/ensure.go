@@ -41,11 +41,10 @@ const ensureSessionTimeout = 5 * time.Second
 // endpoint is what the agent reports now, falling back to the published
 // attribute; an agent that knows neither fails the prepare. Any failure
 // fails the whole prepare (design D2: all servers must confirm before the
-// pod starts). The second result maps each agent endpoint to the etag of
-// the client bundle its server embeds ("" when the agent does not know).
+// pod starts).
 func EnsureSessions(
 	ctx context.Context, endpointInfos []endpointInfo, claim *resourceapi.ResourceClaim, token, partitionKey string, requests []string,
-) ([]string, map[string]string, error) {
+) ([]string, error) {
 
 	var (
 		mu              sync.Mutex
@@ -53,14 +52,13 @@ func EnsureSessions(
 		firstErr        error
 		errOnce         sync.Once
 		serverEndpoints = make([]string, len(endpointInfos))
-		etagOf          = make(map[string]string, len(endpointInfos))
 	)
 
 	for i, info := range endpointInfos {
 		wg.Add(1)
 		go func(index int, epInfo endpointInfo) {
 			defer wg.Done()
-			reported, etag, err := ensureOne(ctx, epInfo.agentEndpoint, claim, token, partitionKey, requests)
+			reported, err := ensureOne(ctx, epInfo.agentEndpoint, claim, token, partitionKey, requests)
 			if err != nil {
 				errOnce.Do(func() {
 					firstErr = fmt.Errorf("EnsureSession on %s: %w", epInfo.agentEndpoint, err)
@@ -82,7 +80,6 @@ func EnsureSessions(
 					epInfo.agentEndpoint, klog.KObj(claim), reported, epInfo.serverEndpoint)
 			}
 			mu.Lock()
-			etagOf[epInfo.agentEndpoint] = etag
 			serverEndpoints[index] = serverEndpoint
 			mu.Unlock()
 		}(i, info)
@@ -91,10 +88,10 @@ func EnsureSessions(
 	wg.Wait()
 
 	if firstErr != nil {
-		return nil, nil, firstErr
+		return nil, firstErr
 	}
 
-	return serverEndpoints, etagOf, nil
+	return serverEndpoints, nil
 }
 
 // ReleaseSessions asks the agent at agentEndpoint to remove the named
@@ -123,15 +120,14 @@ func ReleaseSessions(ctx context.Context, agentEndpoint, claimUID string, tokens
 }
 
 // ensureOne materialises the session on one agent and returns the
-// lupine-server endpoint that agent reports ("" if it has none yet) and
-// the etag of the client bundle its server embeds.
-func ensureOne(ctx context.Context, agentEndpoint string, claim *resourceapi.ResourceClaim, token, partitionKey string, requests []string) (string, string, error) {
+// lupine-server endpoint that agent reports ("" if it has none yet).
+func ensureOne(ctx context.Context, agentEndpoint string, claim *resourceapi.ResourceClaim, token, partitionKey string, requests []string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, ensureSessionTimeout)
 	defer cancel()
 
 	conn, err := remotegpu.DialAgent(agentEndpoint)
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	defer func() { _ = conn.Close() }()
 
@@ -149,13 +145,13 @@ func ensureOne(ctx context.Context, agentEndpoint string, claim *resourceapi.Res
 		Owner:                remoteagent.SessionOwner_SESSION_OWNER_CLAIM,
 	})
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	if !resp.Ready {
-		return "", "", fmt.Errorf("agent reports session not ready: %s", resp.Message)
+		return "", fmt.Errorf("agent reports session not ready: %s", resp.Message)
 	}
 	if resp.Message != "" {
 		klog.Warningf("EnsureSession %s for claim %s partition %s: %s", agentEndpoint, klog.KObj(claim), partitionKey, resp.Message)
 	}
-	return resp.ServerEndpoint, resp.ClientBundleEtag, nil
+	return resp.ServerEndpoint, nil
 }

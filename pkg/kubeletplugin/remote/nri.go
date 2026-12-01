@@ -210,7 +210,7 @@ func (d *InjectDriver) nriInjection(ctx context.Context, claimUID, podName, podN
 		return nil, err
 	}
 	d.updatePreparedClaim(claim)
-	endpoints, _, err := EnsureSessions(ctx, p.endpoints, claim, p.token, p.key, p.requests)
+	endpoints, err := EnsureSessions(ctx, p.endpoints, claim, p.token, p.key, p.requests)
 	if err != nil {
 		return nil, err
 	}

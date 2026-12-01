@@ -101,8 +101,8 @@ func allocatingPod(t *testing.T, containers ...string) *corev1.Pod {
 	}
 }
 
-// stagedArtifacts is a client shim directory as an operator (or a bundle
-// download) leaves it: one directory per CUDA version.
+// stagedArtifacts is a client shim directory as the init container leaves
+// it: one directory per CUDA version.
 func stagedArtifacts(t *testing.T, versions ...string) string {
 	t.Helper()
 	artifactsDir := t.TempDir()

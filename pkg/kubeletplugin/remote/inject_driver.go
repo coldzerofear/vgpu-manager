@@ -69,11 +69,10 @@ type InjectConfig struct {
 	// HostArtifactsDir is the same directory as seen by the kubelet/runtime;
 	// it is what the emitted CDI mount names as its host path. Equal to
 	// ArtifactsDir when the plugin mounts the manager dir at the host path.
-	HostArtifactsDir     string
-	NRIRoot              string
-	NRISocket            string
-	NRIPluginIdx         string
-	IgnoreClientShimEtag bool
+	HostArtifactsDir string
+	NRIRoot          string
+	NRISocket        string
+	NRIPluginIdx     string
 }
 
 // InjectDriver is the `--plugin-mode=inject` DRA driver: no GPU, no NVML — it
@@ -428,19 +427,15 @@ func (d *InjectDriver) prepareClaim(ctx context.Context, claim *resourceapi.Reso
 	// 2. Sessions. Partition mode: one session per connected component of
 	// the container<->request graph over the reserved pods, resolved here
 	// the same way the local path does (design D8 v2.2), ensured on every
-	// server the partition spans before any container starts (D2). Their
-	// answers also say which client build each server embeds, which step 3
-	// checks the artifact against. NRI mode: sessions come later, at
-	// CreateContainer (see nri.go); CDI only carries the claim correlation
-	// env, and the artifact check asks the agent directly.
+	// server the partition spans before any container starts (D2). NRI
+	// mode: sessions come later, at CreateContainer (see nri.go); CDI only
+	// carries the claim correlation env.
 	type partitionSession struct {
 		env     []string
 		results []resultDevice
 	}
 	var sessions []partitionSession
-	etagOf := make(map[string]string)
 	nriMode := featuregates.Enabled(featuregates.NRISupport)
-	token := func() (string, error) { return d.claimPrepareToken(ctx, claim) }
 	if !nriMode {
 		allocatedRequests := sets.New[string]()
 		for _, rd := range devices {
@@ -459,21 +454,14 @@ func (d *InjectDriver) prepareClaim(ctx context.Context, claim *resourceapi.Reso
 			return fail(err)
 		}
 		d.updatePreparedClaim(claim) // the release path reads the tokens from this copy
-		if len(partitions) > 0 {
-			// Any session token of the claim authorizes a bundle download.
-			token = func() (string, error) { return partitions[0].token, nil }
-		}
 
 		// D2 barrier per partition: every server it spans must have the
 		// session quota on disk before any container of the pod starts. A
 		// failure makes the kubelet retry NodePrepare with backoff.
 		for _, p := range partitions {
-			endpoints, etags, err := EnsureSessions(ctx, p.endpoints, claim, p.token, p.key, p.requests)
+			endpoints, err := EnsureSessions(ctx, p.endpoints, claim, p.token, p.key, p.requests)
 			if err != nil {
 				return fail(err)
-			}
-			for agent, etag := range etags {
-				etagOf[agent] = etag
 			}
 			klog.V(2).Infof("Remote claim %s partition %s: requests=%v agents=%v servers=%v, session ensured",
 				klog.KObj(claim), p.key, p.requests, p.endpoints, endpoints)
@@ -487,8 +475,10 @@ func (d *InjectDriver) prepareClaim(ctx context.Context, claim *resourceapi.Reso
 	}
 
 	// 3. Client artifact: one mount for the claim, chosen against the CUDA
-	// floor across every server it touches (§4.3) and verified against (or
-	// fetched as) the build those servers embed.
+	// floor across every server it touches (§4.3). The shims must already be
+	// on this node (seeded by the init container): lupine-server no longer
+	// serves them, so a missing version fails the prepare and the kubelet
+	// retries it.
 	for _, rd := range devices {
 		if rd.info.ServerCUDAVersion == nil {
 			// Selection then only knows the driver ceiling; a server built for
@@ -497,10 +487,6 @@ func (d *InjectDriver) prepareClaim(ctx context.Context, claim *resourceapi.Reso
 			klog.Warningf("Claim %s: device %s (agent %s) has no %s yet, choosing the client artifact by the driver ceiling %s only",
 				klog.KObj(claim), rd.result.Device, rd.info.AgentEndpoint, AttrServerCUDAVersion, rd.info.CUDAVersion)
 		}
-	}
-	artifact, err := d.ensureArtifact(ctx, claim, devices, etagOf, token)
-	if err != nil {
-		return fail(err)
 	}
 
 	// How the container finds the shims (why /etc/ld.so.preload):
@@ -514,7 +500,7 @@ func (d *InjectDriver) prepareClaim(ctx context.Context, claim *resourceapi.Reso
 	// SONAME. Same single-file mount the local path uses. Boundaries: an
 	// ld.so.preload the image ships is shadowed, and setuid binaries skip
 	// preload entries containing "/" (harmless — they need no CUDA).
-	ldPreloadHost, err := ensureLdPreloadFile(d.config.ArtifactsDir, artifact)
+	artifact, err := StageClientArtifact(d.config.ArtifactsDir, d.config.HostArtifactsDir, cudaFloor(devices))
 	if err != nil {
 		return fail(err)
 	}
@@ -526,21 +512,13 @@ func (d *InjectDriver) prepareClaim(ctx context.Context, claim *resourceapi.Reso
 		// TODO In the future, this failed environment variable will be removed
 		fmt.Sprintf("%s=1", EnvLupineDisableLocal),
 	}
-	if artifact.ETag != "" && !d.config.IgnoreClientShimEtag {
-		// Known build: let the server refuse the pod (426) rather than fail
-		// on an unknown RPC if the two ever diverge.
-		baseEnv = append(baseEnv,
-			fmt.Sprintf("%s=%s", EnvLupineClientETag, artifact.ETag),
-			fmt.Sprintf("%s=%s", EnvLupineClientPlatform, LocalClientBundlePlatform()),
-		)
-	}
 
 	mounts := []*cdispec.Mount{{ // the client shim libraries
 		HostPath:      artifact.HostDir,
 		ContainerPath: artifact.ContainerDir,
 		Options:       []string{"ro", "nosuid", "nodev", "bind"},
 	}, { // the preload list that makes them loadable, env untouched
-		HostPath:      ldPreloadHost,
+		HostPath:      artifact.LdPreloadHost,
 		ContainerPath: vgpu.ContPreLoadFilePath,
 		Options:       []string{"ro", "nosuid", "nodev", "bind"},
 	}}

@@ -167,15 +167,15 @@ func TestResolveAgentDial(t *testing.T) {
 // fakeAgent answers ServerInfo with whatever the test sets.
 type fakeAgent struct {
 	remoteagent.UnimplementedRemoteAgentServer
-	mu                           sync.Mutex
-	listening                    bool
-	server, agent, version, etag string
+	mu                     sync.Mutex
+	listening              bool
+	server, agent, version string
 }
 
-func (f *fakeAgent) set(listening bool, server, agent, version, etag string) {
+func (f *fakeAgent) set(listening bool, server, agent, version string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.listening, f.server, f.agent, f.version, f.etag = listening, server, agent, version, etag
+	f.listening, f.server, f.agent, f.version = listening, server, agent, version
 }
 
 func (f *fakeAgent) ServerInfo(context.Context, *remoteagent.ServerInfoRequest) (*remoteagent.ServerInfoResponse, error) {
@@ -183,7 +183,7 @@ func (f *fakeAgent) ServerInfo(context.Context, *remoteagent.ServerInfoRequest) 
 	defer f.mu.Unlock()
 	return &remoteagent.ServerInfoResponse{
 		Listening: f.listening, Endpoint: f.server, AgentEndpoint: f.agent,
-		CudaDriverVersion: f.version, ClientBundleEtag: f.etag, NodeName: "gpu-node",
+		CudaDriverVersion: f.version, NodeName: "gpu-node",
 	}, nil
 }
 
@@ -200,24 +200,24 @@ func TestProbeServer(t *testing.T) {
 	agentDial := "grpc://" + lis.Addr().String()
 	ctx := context.Background()
 
-	agent.set(true, "192.168.1.7", "grpc://192.168.1.7:14834", "13.3.73", `"sha256:abc"`)
+	agent.set(true, "192.168.1.7", "grpc://192.168.1.7:14834", "13.3.73")
 	got, err := ProbeServer(ctx, agentDial)
 	want := ServerEndpointInfo{
 		ServerEndpoint: "http://192.168.1.7:14833", AgentEndpoint: "grpc://192.168.1.7:14834",
-		ServerCUDAVersion: "13.3.73", BundleETag: `"sha256:abc"`,
+		ServerCUDAVersion: "13.3.73",
 	}
 	if err != nil || *got != want {
 		t.Fatalf("ProbeServer = %+v, %v, want %+v", got, err, want)
 	}
 
-	agent.set(false, "192.168.1.7", "grpc://192.168.1.7:14834", "", "")
+	agent.set(false, "192.168.1.7", "grpc://192.168.1.7:14834", "")
 	if _, err := ProbeServer(ctx, agentDial); !errors.Is(err, ErrServerNotListening) {
 		t.Fatalf("a server that is not listening must be ErrServerNotListening, got %v", err)
 	}
 
 	// Without its own routable address the agent's dial address stands in,
 	// and a loopback one must not be published.
-	agent.set(true, "192.168.1.7", "", "", "")
+	agent.set(true, "192.168.1.7", "", "")
 	if got, err := ProbeServer(ctx, agentDial); err == nil {
 		t.Fatalf("a loopback agent address must not be publishable, got %+v", got)
 	}

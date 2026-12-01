@@ -30,7 +30,6 @@ func TestServerEndpointInfoRoundTrip(t *testing.T) {
 		ServerEndpoint:    "10.0.0.1:14833", // no scheme: http is assumed
 		AgentEndpoint:     "grpc://10.0.0.1:14834",
 		ServerCUDAVersion: "13.3.73",
-		BundleETag:        `"sha256:abc"`,
 	}
 	value, err := in.Encode()
 	if err != nil {
@@ -44,10 +43,16 @@ func TestServerEndpointInfoRoundTrip(t *testing.T) {
 		ServerEndpoint:    "http://10.0.0.1:14833",
 		AgentEndpoint:     "grpc://10.0.0.1:14834",
 		ServerCUDAVersion: "13.3.73",
-		BundleETag:        `"sha256:abc"`,
 	}
 	if *out != want {
 		t.Fatalf("got %+v, want %+v", *out, want)
+	}
+
+	// Annotations written before the client bundle was removed still carry
+	// "bundleEtag"; the key must simply be ignored.
+	legacy, err := DecodeServerEndpointInfo(`{"serverEndpoint":"10.0.0.1:14833","agentEndpoint":"grpc://10.0.0.1:14834","serverCudaVersion":"13.3.73","bundleEtag":"\"sha256:abc\""}`)
+	if err != nil || *legacy != want {
+		t.Fatalf("legacy annotation: got %+v, %v, want %+v", legacy, err, want)
 	}
 }
 

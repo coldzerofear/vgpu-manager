@@ -53,9 +53,8 @@ type ConsumerOptions struct {
 	// ArtifactsDir holds the client shims, one directory per CUDA version, as
 	// this process sees them; HostArtifactsDir is the same directory as the
 	// host sees it, which is what a mount must refer to.
-	ArtifactsDir         string
-	HostArtifactsDir     string
-	IgnoreClientShimEtag bool
+	ArtifactsDir     string
+	HostArtifactsDir string
 }
 
 // consumerRole answers Allocate for the remote pods this node runs.
@@ -141,7 +140,7 @@ func (m *consumerRole) containerResponse(
 	contClaim *device.ContainerDeviceClaim,
 	server *remotegpu.ServerEndpointInfo,
 ) (*pluginapi.ContainerAllocateResponse, error) {
-	artifact, err := m.stageClientShim(ctx, pod, contClaim.Name, server)
+	artifact, err := m.stageClientShim(server)
 	if err != nil {
 		return nil, err
 	}
@@ -181,11 +180,6 @@ func (m *consumerRole) containerResponse(
 		kubeletremote.EnvLupineSession:    session.Token,
 		kubeletremote.EnvLupineWorkloadID: session.Token,
 	}}
-	if artifact.ETag != "" && !m.opts.IgnoreClientShimEtag {
-		// Lets the server check that this client is the build it embeds.
-		response.Envs[kubeletremote.EnvLupineClientETag] = artifact.ETag
-		response.Envs[kubeletremote.EnvLupineClientPlatform] = kubeletremote.LocalClientBundlePlatform()
-	}
 	response.Mounts = []*pluginapi.Mount{{
 		// The client shim libraries.
 		ContainerPath: artifact.ContainerDir,
