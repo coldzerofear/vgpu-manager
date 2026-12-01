@@ -359,6 +359,19 @@ func TestSessionHelpers(t *testing.T) {
 	}
 }
 
+func TestSessionEnv(t *testing.T) {
+	// Old client shims read LUPINE_SESSION, lupine v2.2+ reads
+	// LUPINE_WORKLOAD_ID; both must carry the same token.
+	got := sessionEnv("0123456789abcdef0123456789abcdef")
+	want := []string{
+		"LUPINE_SESSION=0123456789abcdef0123456789abcdef",
+		"LUPINE_WORKLOAD_ID=0123456789abcdef0123456789abcdef",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("sessionEnv = %q, want %q", got, want)
+	}
+}
+
 func TestSelectArtifact(t *testing.T) {
 	dir := t.TempDir()
 	for _, v := range []string{"11.8", "12.4.1", "12.9.1", "13.1.0", "not-a-version"} {

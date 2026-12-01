@@ -2804,10 +2804,15 @@ void load_controller_configuration() {
      * into a session directory, so anything else means we cannot tell whose
      * limits these are. Both refusals matter:
      *
-     *   no session   -- the connection carried no LUPINE_SESSION, or the
+     *   no session   -- the connection carried no session token
+     *                   (LUPINE_WORKLOAD_ID / LUPINE_SESSION), or the
      *                   provider never ran. Falling through would pick up the
      *                   node-global config, i.e. one tenant's limits applied
      *                   to every connection.
+     *                   (A lupine v2.2+ shim without LUPINE_WORKLOAD_ID sends
+     *                   its host boot_id instead. That names no issued
+     *                   session, so the provider's restore() already refuses
+     *                   the connection for having no readable quota.)
      *   no quota     -- the session directory has no readable region. The env
      *                   fallback below would build a config from whatever env
      *                   the server happens to have, with every device

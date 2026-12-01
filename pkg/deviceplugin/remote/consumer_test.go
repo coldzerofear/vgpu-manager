@@ -206,6 +206,8 @@ func TestConsumerAllocate(t *testing.T) {
 	// It is told where its GPUs are and which session they run in.
 	assert.Equal(t, "http://10.0.0.7:14833", container.Envs[kubeletremote.EnvLupineServer])
 	assert.Equal(t, remotegpu.SessionToken("pod-uid", "cont1"), container.Envs[kubeletremote.EnvLupineSession])
+	assert.Equal(t, remotegpu.SessionToken("pod-uid", "cont1"), container.Envs[kubeletremote.EnvLupineWorkloadID],
+		"the token must also be injected under the name lupine v2.2+ shims read")
 	assert.Equal(t, "1", container.Envs[kubeletremote.EnvLupineDisableLocal])
 	assert.Equal(t, "void", container.Envs["NVIDIA_VISIBLE_DEVICES"])
 	assert.Equal(t, "cont1", container.Envs[util.ContNameEnv])
@@ -253,6 +255,8 @@ func TestConsumerAllocateEveryContainer(t *testing.T) {
 	}, sessions.tokens())
 	assert.Equal(t, remotegpu.SessionToken("pod-uid", "init"), resp.ContainerResponses[0].Envs[kubeletremote.EnvLupineSession])
 	assert.Equal(t, remotegpu.SessionToken("pod-uid", "app"), resp.ContainerResponses[1].Envs[kubeletremote.EnvLupineSession])
+	assert.Equal(t, remotegpu.SessionToken("pod-uid", "init"), resp.ContainerResponses[0].Envs[kubeletremote.EnvLupineWorkloadID])
+	assert.Equal(t, remotegpu.SessionToken("pod-uid", "app"), resp.ContainerResponses[1].Envs[kubeletremote.EnvLupineWorkloadID])
 }
 
 func TestConsumerAllocateFailures(t *testing.T) {

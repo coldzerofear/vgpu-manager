@@ -46,7 +46,8 @@ static resource_data_t config;
 static void usage(const char *argv0) {
   fprintf(stderr,
       "usage: %s --session <id> [options]\n"
-      "  --session <id>       session id (the pod's LUPINE_SESSION)\n"
+      "  --session <id>       session id (the pod's LUPINE_WORKLOAD_ID,\n"
+      "                       equal to its LUPINE_SESSION)\n"
       "  --base <dir>         session base dir (default %s,\n"
       "                       or $%s)\n"
       "  --device <spec>      repeatable, max %d. spec is\n"

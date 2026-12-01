@@ -132,6 +132,16 @@ func NewSessionToken() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
+// sessionEnv is the "KEY=value" env that hands a container its session token,
+// under every name a lupine client shim may read it from (see
+// EnvLupineSession).
+func sessionEnv(token string) []string {
+	return []string{
+		fmt.Sprintf("%s=%s", EnvLupineSession, token),
+		fmt.Sprintf("%s=%s", EnvLupineWorkloadID, token),
+	}
+}
+
 // MainRequestName maps an allocation result's request name (which may be
 // "<request>/<subrequest>" for firstAvailable requests) back to the claim's
 // main request name; "" when the claim spec has no such request.

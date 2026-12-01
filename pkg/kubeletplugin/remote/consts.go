@@ -82,8 +82,17 @@ const (
 	// The lupine client injection triplet (docs/lupine_env_reference.md §5).
 	// LUPINE_DISABLE_LOCAL is mandatory: without it a client with a local GPU
 	// routes device 0 locally and never reaches the server.
-	EnvLupineServer  = "LUPINE_SERVER"
-	EnvLupineSession = "LUPINE_SESSION"
+	EnvLupineServer = "LUPINE_SERVER"
+	// EnvLupineSession and EnvLupineWorkloadID both carry the session token,
+	// always with the same value. The token travels to the server as the
+	// connection id and the provider in library/ names the session directory
+	// after it. Client shims up to lupine v2.1 read LUPINE_SESSION; since
+	// v2.2 (upstream #1182) they read LUPINE_WORKLOAD_ID instead and, when it
+	// is unset, fall back to the host boot_id, which the provider refuses
+	// (fail-closed). Injecting both keeps either shim generation working, so
+	// neither variable may be dropped while old shims can still be mounted.
+	EnvLupineSession    = "LUPINE_SESSION"
+	EnvLupineWorkloadID = "LUPINE_WORKLOAD_ID"
 	// Deprecated: Lupine has removed environment variables and temporarily retained them for compatibility reasons
 	EnvLupineDisableLocal = "LUPINE_DISABLE_LOCAL"
 	// EnvLupineClientETag / EnvLupineClientPlatform let lupine-server verify

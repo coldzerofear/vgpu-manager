@@ -176,7 +176,10 @@ func (m *consumerRole) containerResponse(
 		"NVIDIA_VISIBLE_DEVICES":            "void",
 		kubeletremote.EnvLupineDisableLocal: "1",
 		kubeletremote.EnvLupineServer:       serverEndpoint,
-		kubeletremote.EnvLupineSession:      session.Token,
+		// The same token under both names: older client shims read
+		// LUPINE_SESSION, lupine v2.2+ reads LUPINE_WORKLOAD_ID.
+		kubeletremote.EnvLupineSession:    session.Token,
+		kubeletremote.EnvLupineWorkloadID: session.Token,
 	}}
 	if artifact.ETag != "" && !m.opts.IgnoreClientShimEtag {
 		// Lets the server check that this client is the build it embeds.

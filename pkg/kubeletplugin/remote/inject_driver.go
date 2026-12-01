@@ -478,10 +478,9 @@ func (d *InjectDriver) prepareClaim(ctx context.Context, claim *resourceapi.Reso
 			klog.V(2).Infof("Remote claim %s partition %s: requests=%v agents=%v servers=%v, session ensured",
 				klog.KObj(claim), p.key, p.requests, p.endpoints, endpoints)
 			sessions = append(sessions, partitionSession{
-				env: []string{
+				env: append([]string{
 					fmt.Sprintf("%s=%s", EnvLupineServer, strings.Join(endpoints, ",")),
-					fmt.Sprintf("%s=%s", EnvLupineSession, p.token),
-				},
+				}, sessionEnv(p.token)...),
 				results: p.results,
 			})
 		}

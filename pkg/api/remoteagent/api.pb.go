@@ -78,8 +78,8 @@ type EnsureSessionRequest struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	// Session token: the value the consumer pod receives as LUPINE_SESSION and
-	// the name of the session directory on this node.
+	// Session token: the value the consumer pod receives as both LUPINE_SESSION
+	// and LUPINE_WORKLOAD_ID, and the name of the session directory on this node.
 	Session        string `protobuf:"bytes,1,opt,name=session,proto3" json:"session,omitempty"`
 	ClaimUid       string `protobuf:"bytes,2,opt,name=claim_uid,json=claimUid,proto3" json:"claim_uid,omitempty"`
 	ClaimNamespace string `protobuf:"bytes,3,opt,name=claim_namespace,json=claimNamespace,proto3" json:"claim_namespace,omitempty"`
