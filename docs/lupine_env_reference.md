@@ -37,7 +37,7 @@
 | 默认 | `14833` |
 | 语义 | server 监听端口。值须为 1–65535（非法直接退出，防 atoi 回退到 0）。绑定 `INADDR_ANY`。 |
 
-### `LUPINE_SESSION`
+### `LUPINE_SESSION`（lupine ≤ v2.1 的客户端读取）
 | | |
 |---|---|
 | 作用域 | client（`h2.cpp:711`）→ server（`h2.cpp:525, 850-857`） |
@@ -45,9 +45,29 @@
 | 语义 | 稳定的连接标识。客户端作为 HTTP/2 请求头 `x-lupine-session` 发送；server 每连接解析进各自 transport 的
   `session_id`，子进程经 `rpc_http2_session_id(&conn)` 读取。**目前 lupine 仅用于 checkpoint 恢复**
   （`server.cpp:421-429`），不参与任何记账/过滤。 |
+| 版本 | lupine v2.2 起（上游 #1182）客户端**不再读取**本变量，改读 `LUPINE_WORKLOAD_ID`（见下）。 |
 
-**对设计的意义（核心）**：这是方案 C 的**容器判别基础**——注入层给容器所有进程设同一 `LUPINE_SESSION`，
+**对设计的意义（核心）**：这是方案 C 的**容器判别基础**——注入层给容器所有进程设同一会话令牌，
 server 子进程据此派生 `VGPU_CONFIG_PATH`（设计 §6.2.1）。**session id 客户端可控，必须消毒 + 控制面签发令牌 + fail-closed。**
+
+**vgpu-manager 的做法**：同一个会话令牌**同时注入 `LUPINE_SESSION` 和 `LUPINE_WORKLOAD_ID`**（device-plugin
+Allocate、DRA CDI、DRA NRI 三条路径一致），两个变量都长期保留：旧 shim 读前者，新 shim 读后者。会话目录仍以令牌命名，
+agent SessionStore、监控采集、library 的 C 逻辑都不变。
+
+### `LUPINE_WORKLOAD_ID`（lupine ≥ v2.2 的客户端读取）
+| | |
+|---|---|
+| 作用域 | client（`transport.cpp:798-804`）→ server（请求头 `x-lupine-workload-id`，`h2.cpp:548`）；另被监控读取（`monitor_client.cpp:114`） |
+| 默认 | 未设置时回退为本机 `/proc/sys/kernel/random/boot_id`（同机所有进程、所有容器共用同一个值） |
+| 语义 | 连接的工作负载标识。客户端作为请求头 `x-lupine-workload-id` 发送；server 把它作为 checkpoint provider 的
+  `restore(connection_id)` 参数（即 `library/src/checkpoint_provider.c` 收到的会话 id）；**同时**作为 `/metrics` 的
+  `client_id` 标签值（未设置时 `client_id` 是进程号）。经隧道连接时也写进 CONNECT 请求头（`transport.cpp:350-352`）。
+  须为合法 UTF-8、≤ 256 字节、无控制字符和首尾空格，非法值被忽略。 |
+
+**对设计的意义**：远程 pod 若**只有** `LUPINE_SESSION`（例如 v2.2 之前创建的 pod 换上了新 shim），新 shim 会发出 boot_id。
+provider 的 `restore()` 先幂等建出以 boot_id 命名的会话目录，再因目录里没有配额（`apply_visible_devices()` 读不到
+`vgpu.config`）拒绝连接（fail-closed）。这个空目录没有 owner 标记，agent 的周期 GC 会把它当作不完整会话删掉，但客户端
+每次重连都会再建出来。因此必须注入本变量；取值与 `LUPINE_SESSION` 相同（见上）。
 
 ### `LUPINE_CHECKPOINT_LIBRARY`
 | | |
@@ -145,8 +165,8 @@ server 子进程据此派生 `VGPU_CONFIG_PATH`（设计 §6.2.1）。**session 
 
 | 设计环节 | 需要设置/依赖的变量 | 说明 |
 |---|---|---|
-| 客户端注入（DRA/device-plugin Allocate） | `LUPINE_SERVER`、`LUPINE_SESSION`、`LUPINE_DISABLE_LOCAL=1` | 三者缺一不可：连哪、是谁、强制远程 |
-| 容器判别（方案 C §6.2.1） | `LUPINE_SESSION` | server 子进程据其派生 `VGPU_CONFIG_PATH`；消毒+令牌+fail-closed |
+| 客户端注入（DRA/device-plugin Allocate） | `LUPINE_SERVER`、`LUPINE_SESSION` + `LUPINE_WORKLOAD_ID`（同值）、`LUPINE_DISABLE_LOCAL=1` | 缺一不可：连哪、是谁（新旧 shim 各读一个）、强制远程 |
+| 容器判别（方案 C §6.2.1） | `LUPINE_WORKLOAD_ID`（v2.2+）/ `LUPINE_SESSION`（≤ v2.1） | server 子进程据其派生 `VGPU_CONFIG_PATH`；消毒+令牌+fail-closed |
 | server 部署（GPU 节点） | `LUPINE_PORT` | 默认 14833，节点网络放行 |
 | 验收测试（§4.3.2） | `LUPINE_DISABLE_LOCAL=1` | 无 GPU 客户端或强制远程，否则远程路径不执行 |
 | cudart 版本校验兜底 | `LUPINE_DRIVER_VERSION_OVERRIDE`（慎用） | 一般依赖 server 驱动版本 ≥ pod cudart（§7.2） |
@@ -154,5 +174,83 @@ server 子进程据此派生 `VGPU_CONFIG_PATH`（设计 §6.2.1）。**session 
 | 混合本地+远程 | `LUPINE_REAL_LIBCUDA`、不设 `LUPINE_DISABLE_LOCAL` | 设备表本地在前、远程在后 |
 | checkpoint（不用） | `LUPINE_CHECKPOINT_LIBRARY` | vgpu-manager 不依赖 checkpoint |
 
-> 注：`LUPINE_SESSION` 的取值在我们设计中应由**控制面签发不可预测令牌**（设计 §6.2.1），而非裸 pod UID，
-> 因为 lupine 对 session id 完全不做校验。
+> 注：会话令牌（`LUPINE_SESSION`/`LUPINE_WORKLOAD_ID` 的值）在我们设计中应由**控制面签发不可预测令牌**（设计 §6.2.1），
+> 而非裸 pod UID，因为 lupine 对 session id 完全不做校验。v2.2 起令牌会出现在 `/metrics` 上，见 §6.4。
+
+---
+
+## 6. lupine v2.2 适配与运维须知
+
+lupine v2.2.1 有两处上游变更影响 vgpu-manager：#1182（客户端改读 `LUPINE_WORKLOAD_ID`，见 §1）与 #1187
+（lupine-server 不再内嵌、下发客户端 bundle，`/.well-known/lupine/client/v1/<platform>` 与
+`LUPINE_CLIENT_ETAG`/`LUPINE_CLIENT_PLATFORM` 的 426 构建校验一并删除）。vgpu-manager 已删除整条 bundle 链路
+（agent 的 `FetchClientBundle`、插件侧下载/安装/etag 比对、`--ignore-client-shim-etag` 参数）。
+
+### 6.1 client 制品：init 容器预置是必需的
+
+- client shim 只能由消费节点（DRA 模式下 GPU 节点本机消费也算）上的 **init 容器预置**到
+  `<manager-dir>/driver/<CUDA 版本>/`；插件不再下载。没有满足条件的版本目录时，NodePrepare / Allocate 失败并由 kubelet 重试。
+- 选版规则不变：取 **≤ min(节点驱动 CUDA 上限, server 构建 CUDA 版本)** 的最高版本目录（`StageClientArtifact`）。
+- **client 与 server 镜像必须来自同一个 lupine release。** 426 校验已经没有了，版本不一致不会在建连时被拒绝，
+  只会表现为运行时错误（未知 RPC、协议解析失败等）。升级时两边一起换 tag。
+
+### 6.2 遗留文件的手动清理
+
+旧版本的 bundle 下载会在节点 artifacts 目录（默认 `/etc/vgpu-manager/driver/`）留下以下内容，现在没有任何程序会清理：
+
+| 遗留物 | 来源 | 是否影响选版 | 处理 |
+|---|---|---|---|
+| `.stale-<版本>-<时间戳>/` | bundle 替换旧版本目录时挪开保留（给仍在使用的 pod） | 否（名字不是版本号） | 确认没有 pod 再挂载后删除 |
+| `.install-<版本>-*/` | 安装中途进程退出留下的临时目录 | 否 | 直接删除 |
+| `.bundle-*.zip` | 下载中途进程退出留下的临时文件 | 否 | 直接删除 |
+| 版本目录里的 `.etag` 文件 | 标记该目录是 bundle 安装的 | 文件本身否 | **见下方警告，不能只删文件** |
+
+> **警告：带 `.etag` 的版本目录必须整个删除。** 这类目录是旧版自动下载装的，以 server 的完整 CUDA 版本命名
+> （例如 `13.3.73/`），内容是**旧 server 内嵌的 client**。它的版本号通常高于 init 容器预置的目录（例如 `13.3.1/`），
+> 选版会优先选中它；server 升到 v2.2.x 后这份 client 与新 server 协议不兼容。init 容器只覆盖自己的目录，不会替换它。
+
+检查与清理：在每个消费节点上执行（DRA 模式下也包括 GPU 节点）。前提是本节点已经没有远程 pod，按 §6.3 的升级顺序
+执行时自然满足。
+
+```bash
+DIR=/etc/vgpu-manager/driver           # 以部署里 manager 目录下的 driver/ 为准
+# 列出遗留物
+ls -d "$DIR"/.stale-* "$DIR"/.install-* "$DIR"/.bundle-*.zip 2>/dev/null
+ls "$DIR"/*/.etag 2>/dev/null          # 每一行对应一个由 bundle 安装的版本目录
+# 清理
+rm -rf "$DIR"/.stale-* "$DIR"/.install-* "$DIR"/.bundle-*.zip
+for f in "$DIR"/*/.etag; do [ -e "$f" ] && rm -rf "$(dirname "$f")"; done
+```
+
+删除 bundle 安装的版本目录后，确保 init 容器预置了覆盖所需 CUDA 上限的版本（必要时重启 DaemonSet 让 init 容器重跑）。
+
+### 6.3 升级须知：server 升到 v2.2.x 时所有远程 pod 必须重建
+
+- 新旧 lupine 协议不兼容；且升级前创建的 pod 只注入了 `LUPINE_SESSION`，换上新 shim 后读不到 `LUPINE_WORKLOAD_ID`，
+  会发 boot_id 而被 fail-closed 拒绝（见 §1）。
+- 顺序：停掉/删除所有远程 pod → 同 release 升级 server 镜像与 client 制品镜像、升级 vgpu-manager → 按 §6.2 清理节点 →
+  重建远程 pod。
+- `--ignore-client-shim-etag` 参数（两个插件）与 `IGNORE_CLIENT_SHIM_ETAG` 环境变量已直接删除，没有弃用期：命令行里仍传
+  该参数会让插件因未知参数启动失败（有意为之，升级前从 DaemonSet 的 args 里删掉）；环境变量则只是不再被读取。
+- 旧版 NRI 模式留在 claim 上的 `claim-prepare` 令牌注解不需要处理：它只用于下载授权，从未物化会话，随 NodeUnprepare
+  与其他会话注解一起清理。旧节点注解里的 `bundleEtag` 字段会被忽略。
+
+### 6.4 已知安全风险（有意接受）
+
+- lupine 把 `LUPINE_WORKLOAD_ID` 同时作为 `/metrics`（与数据面同在 14833 端口，**无鉴权**）的 `client_id` 标签。
+  vgpu-manager 注入的值就是会话令牌，因此**令牌会被公开**：能访问该端口的人都能读到同一台 server 上所有会话的令牌。
+- 后果：同一台 server 上的租户可以冒用别人的会话——白用对方的 GPU 和配额、污染对方的记账；但**读不到**对方的数据
+  （每条连接是独立子进程、独立 CUDA 上下文）。
+- 这是权衡后**有意接受**的风险，代码中不做缓解。
+- 待办：收紧 14833 端口的 NetworkPolicy（目前对消费方放行整个端口，`/metrics` 与数据面无法按路径区分）。
+
+### 6.5 每次同步上游 lupine 的检查项
+
+`workload_id` 在我们的部署里就是会话令牌。每次同步 lupine，都要检查它有没有被暴露到新的地方，至少包括：
+
+- 日志（server/client 的 `LUPINE_LOG_*`、`LUPINE_TRACE` 输出）；
+- CONNECT 隧道请求头（v2.2.1 已经会写入 `x-lupine-workload-id`，`transport.cpp:350-352`，经代理时代理可见）；
+- tracing / 新增的监控指标或标签、状态接口；
+- 其他新增的 HTTP 端点或响应头。
+
+发现新的暴露面时，更新本节与 §6.4 的风险描述。

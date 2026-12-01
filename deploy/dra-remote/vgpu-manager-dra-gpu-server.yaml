@@ -278,7 +278,7 @@ spec:
             - name: http
               containerPort: 14833
           # 端口开着就算就绪：每次探测 server 只 fork 一个子进程，读完前导字节就退出。
-          # 不用 httpGet：14833 也答 HTTP/1.x，但 bundle 路径会整包下载，其他路径是 404。
+          # 不用 httpGet：14833 也答 HTTP/1.x，但就绪只需确认端口在监听，TCP 探测足够。
           readinessProbe:
             failureThreshold: 3
             tcpSocket:

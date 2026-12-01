@@ -5,9 +5,10 @@
 #      （数量 = --remote-consumer-number，纯 CPU 节点上就是"本节点同时能跑多少个远程 vGPU"）；
 #   2. Allocate 时按 predicate-node 找到服务器节点，读它的 nvidia.com/remote-endpoints 拿到
 #      agent 地址，为每个容器建会话（EnsureSession），并把 lupine-server 地址、会话 token
-#      注入容器环境（LUPINE_SERVER / LUPINE_SESSION / LUPINE_DISABLE_LOCAL / NVIDIA_VISIBLE_DEVICES=void）；
-#   3. 准备客户端 shim：选出不高于服务器 CUDA 版本的版本目录，写好 ld.so.preload，
-#      节点上没有可用版本（或 etag 与服务器当前内嵌的不一致）时从 agent 的 FetchClientBundle 下载。
+#      注入容器环境（LUPINE_SERVER / LUPINE_SESSION + LUPINE_WORKLOAD_ID（同一个 token，新旧 shim
+#      各读一个）/ LUPINE_DISABLE_LOCAL / NVIDIA_VISIBLE_DEVICES=void）；
+#   3. 准备客户端 shim：从 init 容器预置的版本目录里选出不高于服务器 CUDA 版本的一个，写好
+#      ld.so.preload。插件不下载 shim，节点上没有可用版本时 Allocate 失败。
 #
 # 注意：一个节点不能同时是"本地 vGPU 节点"和"远程消费节点"——两者都要注册 vgpu-number，
 # kubelet 对同名资源只保留最后注册的那个插件。GPU 节点想同时消费自己的卡，用同一个进程加上
@@ -89,11 +90,10 @@ spec:
       terminationGracePeriodSeconds: 30
       restartPolicy: Always
       initContainers:
-        # 【可选】预铺 lupine-client 静态制品：每个 CUDA 版本一个 init 容器，目录名必须是
+        # 【必需】预置 lupine-client 静态制品：每个 CUDA 版本一个 init 容器，目录名必须是
         # 可解析的版本号（选择规则 = 取 ≤ 服务器 CUDA 版本的最高版本）。
-        # 不预铺也能用：Allocate 时插件会经 agent 从 lupine-server 拉取同构建的 client bundle
-        # （校验 etag / content-digest / manifest sha256 后落盘，并记录 .etag）。
-        # 预铺只省掉"本节点第一个远程 Pod"的下载等待；预铺目录没有 .etag，必须与服务器同一 release。
+        # 这是 client shim 的唯一来源（lupine v2.2 起 server 不再下发 client bundle）。
+        # 镜像必须与服务器的 lupine-server 镜像同一 release：没有构建校验了，不一致只会表现为运行时错误。
         - name: client-shim-cuda-13-3
           image: ghcr.io/coldzerofear/lupine-client-static:cuda-13.3.1
           imagePullPolicy: IfNotPresent
@@ -148,10 +148,6 @@ spec:
             # 注入容器的挂载用的是宿主路径，所以这个值必须与 manager-root 卷的 hostPath 一致。
             - name: HOST_MANAGER_DIR
               value: /etc/vgpu-manager
-            # 可选：不向容器注入 LUPINE_CLIENT_ETAG / LUPINE_CLIENT_PLATFORM，
-            # 服务端于是无法校验 client shim 是不是它内嵌的那个构建（不匹配会延后成运行时错误）。
-#            - name: IGNORE_CLIENT_SHIM_ETAG
-#              value: "true"
           securityContext:
             privileged: true
             allowPrivilegeEscalation: true

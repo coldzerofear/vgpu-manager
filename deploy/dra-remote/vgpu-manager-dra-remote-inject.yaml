@@ -1,9 +1,9 @@
 # dra-inject: 消费节点上的 kubelet-plugin（--plugin-mode=inject）。
 # 是本驱动名在节点上唯一注册的 DRA 插件：解析 accessMode=remote 分配 → 生成会话令牌
-# → EnsureSession 屏障 → 注入 LUPINE_SERVER/LUPINE_SESSION/LUPINE_DISABLE_LOCAL 与
-# lupine-client 制品挂载。GPU 节点本机消费也走本组件（环回），因此 GPU 节点需要
+# → EnsureSession 屏障 → 注入 LUPINE_SERVER/LUPINE_SESSION/LUPINE_WORKLOAD_ID/LUPINE_DISABLE_LOCAL
+# 与 lupine-client 制品挂载（同一个令牌注入 LUPINE_SESSION 与 LUPINE_WORKLOAD_ID，新旧 shim 各读一个）。GPU 节点本机消费也走本组件（环回），因此 GPU 节点需要
 # 同时打 remote-server 与 remote-inject 两个标签。
-# init 容器把各 CUDA 版本的 lupine-client 静态制品铺到节点 /etc/vgpu-manager/driver/<版本>/。
+# init 容器把各 CUDA 版本的 lupine-client 静态制品铺到节点 /etc/vgpu-manager/driver/<版本>/（必需）。
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -95,11 +95,11 @@ spec:
         vgpu-manager.io/remote-inject: "true"
       serviceAccountName: vgpu-manager-dra-remote-inject
       initContainers:
-        # 【可选】lupine-client 静态制品预铺：每个 CUDA 版本一个 init 容器，目录名必须是
+        # 【必需】lupine-client 静态制品预置：每个 CUDA 版本一个 init 容器，目录名必须是
         # 可解析的版本号（制品选择规则 = 取 <= server CUDA 版本上限的最高版本）。
-        # 不预铺也能用：节点上没有可用版本时，inject 会在 NodePrepare 内通过 remote-agent 从
-        # lupine-server 拉取其内嵌的同构建 client bundle（校验 sha256 后落盘，见 README）。
-        # 预铺只是省掉首个远程 pod 的下载等待；预铺目录没有 .etag，须与 server 同一 release。
+        # 这是 client shim 的唯一来源（lupine v2.2 起 server 不再下发 client bundle）：
+        # 节点上没有可用版本时 NodePrepare 失败并重试。镜像须与 server 同一 release，
+        # 没有构建校验了，不一致只会表现为运行时错误。
         - name: client-shim-cuda-13-3
           image: ghcr.io/coldzerofear/lupine-client-static:cuda-13.3.1   # ← 必须与 vgpu-manager-dra-gpu-server.yaml 的 server 镜像同一 release
           imagePullPolicy: IfNotPresent

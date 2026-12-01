@@ -12,7 +12,7 @@ CUDA 调用经 lupine 数据面落到 GPU 服务器节点的卡上。集群**不
 | 文件 | 组件 | 部署位置 | 作用 |
 |---|---|---|---|
 | `vgpu-manager-scheduler.yaml` | kube-scheduler + device-scheduler 扩展器 | 控制面 | 远程 Pod 在**服务器节点**上完成筛选/分配，`predicate-node` = 服务器节点，再把结果映射回消费节点 |
-| `vgpu-manager-remote-gpu-server.yaml` | remote-agent + lupine-server + device-monitor（一个 DaemonSet 三容器） | GPU 节点（`vgpu-manager=remote-server`） | 会话物化/回收 + EnsureSession/FetchClientBundle gRPC(:14834)、远程 GPU 数据面(:14833)、指标(:3456，远程容器按会话 PID 归账) |
+| `vgpu-manager-remote-gpu-server.yaml` | remote-agent + lupine-server + device-monitor（一个 DaemonSet 三容器） | GPU 节点（`vgpu-manager=remote-server`） | 会话物化/回收 + EnsureSession gRPC(:14834)、远程 GPU 数据面(:14833)、指标(:3456，远程容器按会话 PID 归账) |
 | `vgpu-manager-deviceplugin-server.yaml` | device-plugin `--remote-server` | GPU 节点（同上标签） | 发布节点设备注册、`remote-server` 角色标签与 `remote-endpoints` 注解、注册 `vgpu-number`；**拒绝一切 Allocate**（本地 Pod 不该来这里） |
 | `vgpu-manager-deviceplugin-consumer.yaml` | device-plugin `--remote-consumer` | 消费节点（`vgpu-manager=remote-consumer`） | 注册 `vgpu-number` 槽位、发布 `remote-consumer` 标签；Allocate 时建会话、备客户端 shim、注入环境与挂载 |
 | `vgpu-manager-remote-gpu-server-networkpolicy.yaml` | NetworkPolicy（可选） | GPU 节点的服务端 Pod | 只在 `hostNetwork: false` **且**命名空间有 default-deny 时才需要，见"按域名寻址"末尾 |
@@ -89,7 +89,8 @@ spec:
 ```
 
 容器里 `nvidia-smi` 看到的是远程会话视图（新版 client 制品自带 `nvidia-smi`，插件会只读挂到
-`/usr/bin/nvidia-smi`）；`LUPINE_SERVER` / `LUPINE_SESSION` 由插件注入，不要自己写。
+`/usr/bin/nvidia-smi`）；`LUPINE_SERVER` 与会话令牌由插件注入，不要自己写。令牌同值注入两个变量：
+`LUPINE_SESSION`（lupine ≤ v2.1 的 shim 读）和 `LUPINE_WORKLOAD_ID`（lupine v2.2+ 的 shim 读）。
 
 ## 按域名寻址（集群禁止 hostNetwork 时）
 
@@ -149,7 +150,7 @@ webhook 在准入时按目标节点名生成——依次从 `spec.nodeName`、`s
 | 端口 | 来源 | 说明 |
 |---|---|---|
 | 14833 | **所有命名空间的 Pod** | 远程 Pod 里的 client shim 直连数据面；远程负载是任意命名空间的业务 Pod，只在固定几个命名空间跑时可收紧 |
-| 14834 | 消费者插件（按 app 标签，跨命名空间） | EnsureSession / ReleaseSessions / FetchClientBundle |
+| 14834 | 消费者插件（按 app 标签，跨命名空间） | EnsureSession / ReleaseSessions |
 | 3456 | 监控组件 | 注释掉的，按你的监控所在命名空间打开 |
 
 注意三点：
@@ -170,7 +171,7 @@ webhook 在准入时按目标节点名生成——依次从 `spec.nodeName`、`s
 |---|---|---|---|
 | **vgpu-manager 镜像** | 四个文件所有 `coldzerofear/vgpu-manager:latest` | latest | 换成内网 registry / 钉版本；GPU 服务器那份要求镜像内含 `remote-agent` 二进制 |
 | **lupine-server 镜像** | `vgpu-manager-remote-gpu-server.yaml` → 容器 `lupine-server` | `ghcr.io/coldzerofear/lupine-server:cuda-13.3.1-ubuntu24.04` | 静态镜像只依赖 glibc：**镜像 CUDA 版本必须 ≤ 节点驱动支持的 CUDA**（13.3 需驱动 ≥ 580，老驱动换 12.9.1 / 11.8.0）；正式环境用 release tag 或 `@sha256` |
-| **客户端 shim 制品** | 自动：消费插件在 `Allocate` 里经 agent 的 `FetchClientBundle` 拉取 lupine-server 内嵌的同构建 bundle（校验 etag/digest 后落盘 `<CUDA 版本>/` 并记 `.etag`），server 换构建后自动重拉。可选预铺：`vgpu-manager-deviceplugin-consumer.yaml` 的 initContainers 注释块 | `ghcr.io/coldzerofear/lupine-client-static:cuda-13.3.1` | 预铺目录必须与 server 同一 release（没有 `.etag`，插件按运维背书原样使用）；目录名必须是版本号（选择规则 = 取 ≤ 服务器 CUDA 版本的最高版本） |
+| **客户端 shim 制品** | **必需**：`vgpu-manager-deviceplugin-consumer.yaml` 的 initContainers 预置到节点 `<manager-dir>/driver/<CUDA 版本>/`；插件不再下载（lupine v2.2 起 server 不再内嵌/下发 client bundle），没有可用版本时 `Allocate` 失败（Pod 准入失败） | `ghcr.io/coldzerofear/lupine-client-static:cuda-13.3.1` | **必须与 server 镜像同一 release**：426 构建校验已随上游删除，版本不一致只会表现为运行时错误；目录名必须是版本号（选择规则 = 取 ≤ 服务器 CUDA 版本的最高版本）；旧版自动下载留下的目录须手动清理，见 `docs/lupine_env_reference.md` §6.2 |
 | **消费槽位数** | `vgpu-manager-deviceplugin-consumer.yaml` `--remote-consumer-number` | `1000` | 本节点同时能跑多少个远程 vGPU（上报为 `vgpu-number`）。纯 CPU 节点给足够大的虚数即可，真正的容量约束在服务器侧 |
 | **切分参数** | `vgpu-manager-deviceplugin-server.yaml` `--device-split-count` / `--device-memory-scaling` / `--device-cores-scaling` + ConfigMap `nodeConfig.json` | 10 / 1 / 1 | 与本地路径含义相同，作用在服务器节点的卡上；ConfigMap 按节点名覆盖（示例里的 `gpu-node-a` 要改成真节点名） |
 | **cgroup driver** | 两个设备插件的 `CGROUP_DRIVER` | `auto` | 探测顺序：kubelet 配置 → kubeadm flags → kubelet 进程 → cgroup 布局；探测失败会退出，此时显式写 `systemd` / `cgroupfs`（消费者 DaemonSet 也因此挂了 `kubelet-root` 与 `cgroup-root`，显式指定后可去掉） |
@@ -179,7 +180,6 @@ webhook 在准入时按目标节点名生成——依次从 `spec.nodeName`、`s
 | **会话归属** | `remote-gpu-server.yaml` `SESSION_OWNER` | `pod` | 经典路径 = `pod`；DRA 路径 = `claim`；`auto` = 两种都服务（DRA 与设备插件混布时用，集群没有 DRA API 时只打日志跳过 claim，并需要放开该文件 RBAC 里注释的 `resource.k8s.io` 权限） |
 | **SM watcher** | `deviceplugin-server.yaml` 与 `remote-gpu-server.yaml`（agent、monitor）三处 `FEATURE_GATES` / `--feature-gates` | 均开启 | 联动开关：**设备插件是写方**（节点级 SM 采样写到 `/etc/vgpu-manager/watcher/sm_util.config`），agent 把会话标记为使用它，monitor 读它。关就三处一起关 |
 | **monitor 端口** | `remote-gpu-server.yaml` `--server-bind-port` | `3456` | hostNetwork，与节点上其他进程冲突时改（Service targetPort 联动） |
-| **客户端 etag 校验** | `deviceplugin-consumer.yaml` `IGNORE_CLIENT_SHIM_ETAG` 注释块 | 关闭（即校验） | 打开后不注入 `LUPINE_CLIENT_ETAG`/`LUPINE_CLIENT_PLATFORM`，服务端无法校验 client 构建，不匹配会延后成运行时错误 |
 | **稳定域名** | `vgpu-manager-remote-gpu-server.yaml` 的 node-hostname 标签 / `subdomain` / `ADVERTISE_*`（默认注释） | 关闭（用 hostNetwork） | 见上一节"按域名寻址"；`CLUSTER_DOMAIN` 按集群的 `--cluster-domain` 改 |
 | **命名空间** | 全部文件 | `kube-system` | 整体替换时注意 webhook 证书 dnsNames 联动 |
 | **资源域名** | 各组件 `--domain`（未设 = `nvidia.com`） | `nvidia.com` | 改它会同时改掉资源名与所有注解/标签前缀，所有组件必须一起改 |
@@ -188,8 +188,8 @@ webhook 在准入时按目标节点名生成——依次从 `spec.nodeName`、`s
 
 | 端口 | 进程 | 用途 |
 |---|---|---|
-| 14833 | lupine-server | 远程 GPU 数据面（消费 Pod 的 `LUPINE_SERVER` 直连）；同端口也答 HTTP/1.x（版本探测、client bundle 下载） |
-| 14834 | remote-agent | EnsureSession / ReleaseSessions / FetchClientBundle gRPC（消费节点的设备插件在 `Allocate` 内同步调用） |
+| 14833 | lupine-server | 远程 GPU 数据面（消费 Pod 的 `LUPINE_SERVER` 直连）；同端口也答 HTTP/1.x（版本探测、无鉴权的 `/metrics`，见"已知边界"） |
+| 14834 | remote-agent | EnsureSession / ReleaseSessions gRPC（消费节点的设备插件在 `Allocate` 内同步调用） |
 | 3456 | device-monitor | Prometheus 指标（`/metrics`，含 `container_vgpu_*` 远程归账；`/healthz`、`/readyz`） |
 
 ## 已知边界
@@ -210,9 +210,10 @@ webhook 在准入时按目标节点名生成——依次从 `spec.nodeName`、`s
 - **`vgpu-cores` / `vgpu-memory` 在消费节点不上报**：`RemoteGPUSupport` 与
   `GPUCoreResourcePlugin`/`GPUMemoryResourcePlugin` 互斥。Pod 照常可以写这两项：kube-scheduler 侧
   `ignoredByScheduler: true`，扩展器按它们在服务器侧分配，kubelet 准入时会把节点未上报的扩展资源丢掉。
-- **首个远程 Pod 的冷启动**：节点上没有可用 client 制品（或 etag 过期）时，`Allocate` 内会先下载
-  bundle（上限 40s）再建会话（5s）。kubelet 准入是串行的，这段时间同节点其他 Pod 的准入排队；
-  想避免就用 initContainers 预铺制品。
+- **client 制品只能预置**：节点上没有可用版本时 `Allocate` 直接失败，不会去下载；client 与 server 必须同一 release，
+  见上方"客户端 shim 制品"一行。
+- **升级到 lupine v2.2.x**：所有远程 Pod 必须重建（新旧协议不兼容，且旧 Pod 只有 `LUPINE_SESSION`），并手动清理节点上
+  旧版自动下载留下的 `.stale-*`/`.install-*` 目录和带 `.etag` 的版本目录。步骤见 `docs/lupine_env_reference.md` §6.2/§6.3。
 - **会话随 lupine-server 重启作废**：连接态不可恢复，应用层需自行重试/重启。因此设备插件与
   数据面刻意分成两个 DaemonSet——滚动升级设备插件不会打断在跑的会话。
 - **消费镜像约束**：glibc-only（musl/alpine 不支持）；镜像不得自带真 `libcuda.so.1`。
@@ -225,7 +226,10 @@ webhook 在准入时按目标节点名生成——依次从 `spec.nodeName`、`s
   agent 会回查 Pod（仍在用本节点的卡、容器名在预分配里）才放行；它挡的是网络访问者，不是集群内
   有 Pod 读权限的人。更强的边界：让 agent 只监听 unix 套接字（则消费节点无法远程建会话，只适合
   自产自销的单节点形态），或等 TLS 方案。
-- **明文传输**：`LUPINE_SESSION` 与数据面都是明文，多租户/跨信任域前需要先落 TLS。
+- **明文传输**：会话令牌（`LUPINE_SESSION`/`LUPINE_WORKLOAD_ID`）与数据面都是明文，多租户/跨信任域前需要先落 TLS。
+- **令牌出现在 lupine `/metrics`（有意接受的风险）**：lupine v2.2 把 `LUPINE_WORKLOAD_ID` 作为 14833 端口上无鉴权
+  `/metrics` 的 `client_id` 标签，能访问该端口者可读到同一台服务器上所有会话的令牌，进而冒用别人的会话（白用 GPU
+  和配额、污染记账），但读不到别人的数据。待办：收紧 14833 的 NetworkPolicy。详见 `docs/lupine_env_reference.md` §6.4。
 - **会话目录固定在 `/etc/vgpu-manager/remote-sessions`**（agent / lupine-server / monitor 经
   manager-root hostPath 共享）；SM watcher 共享缓存靠 agent 启动时把 `<会话根>/watcher` 软链到
   `../watcher` 桥接，所以会话根必须直接位于 manager 目录下（默认布局即满足）。

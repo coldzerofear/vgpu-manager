@@ -25,7 +25,7 @@
 |---|---|---|---|
 | 服务端隔离单元 | **per-allocation worker 进程**：agent 为每份分配拉起一个 `tensor-fusion-worker -p <port>`，quota（`TF_CUDA_SM_PERCENT_LIMIT`/`TF_GPU_MEMORY_LIMIT`）、可见性（`CUDA_VISIBLE_DEVICES`）、鉴权文件路径全部 env 注入 | **单 lupine-server per node，每连接 fork 子进程**，session 目录 + checkpoint provider 注入 quota；`CUDA_VISIBLE_DEVICES` 由 provider setenv | 两种合法拓扑，见 §3.1 |
 | 设备可见性 | `buildGPUVisibilityEnv` → `CUDA_VISIBLE_DEVICES`（AMD 用 `HIP_/ROCR_VISIBLE_DEVICES`） | provider `restore()` setenv `CUDA_VISIBLE_DEVICES` + NVML hook 族 | **同一手法**，我们已实现；他们的 NVML 侧怎么处理未开源 |
-| 鉴权 | share code 拼在连接串尾（`url+code`），worker 读 `TF_AUTHORIZED_KEY_PATH` 文件校验（`TF_ENABLE_URL_AUTH=1`）；share 有过期/最大使用次数 | `LUPINE_SESSION` 令牌 = 会话目录名，fail-closed | 同构；他们的**过期/次数**是我们没有的运营维度 |
+| 鉴权 | share code 拼在连接串尾（`url+code`），worker 读 `TF_AUTHORIZED_KEY_PATH` 文件校验（`TF_ENABLE_URL_AUTH=1`）；share 有过期/最大使用次数 | 会话令牌（同值注入 `LUPINE_SESSION`/`LUPINE_WORKLOAD_ID`）= 会话目录名，fail-closed | 同构；他们的**过期/次数**是我们没有的运营维度 |
 | 容器级记账 | 未开源（在 worker 里）；单 worker 单分配，天然一致 | SESSION 模式 + `pids.config` 聚合多子进程 | — |
 | 连接可观测 | worker 把 `clientIP,clientPort,clientPID` 逐行写 `TF_CONNECTION_INFO_PATH`，agent tail 后上报 | `pids.config`（服务端子进程 PID）；无客户端侧信息 | 可借鉴，见 §3.3 |
 | 客户端注入 | `LD_PRELOAD` **只放 stub**（`libcuda.so`/`libnvidia-ml.so`），支撑库（`libteleport`/`libaccelerator`）走 `LD_LIBRARY_PATH` | 静态自包含 shim（D11），仅 glibc 依赖，`LD_LIBRARY_PATH` 指向只含两个 .so 的目录 | 他们暴露在与我们踩过的**同一依赖污染风险**下（§3.2） |
@@ -101,7 +101,7 @@ API 子集 + 运行时按名转发，与我们 `library/` 的 `cuda-subset.h`+dl
 gpu-go 的核心体验是 `ggo use <code>` 一条命令让本机/dev 容器用上远程 GPU。我们的服务端形态与之
 完全对得上：`vgpu-session-config` 落会话 + `lupine_driver_server`（带库）+ static client 制品，
 **今天就是一个可用的非 k8s 远程 GPU**，缺的只是客户端糖：
-- 一个 `vgpu use <session-token>`：写 `LUPINE_SERVER`/`LUPINE_SESSION`/`LUPINE_DISABLE_LOCAL=1`/
+- 一个 `vgpu use <session-token>`：写 `LUPINE_SERVER`/`LUPINE_SESSION`+`LUPINE_WORKLOAD_ID`（同值）/`LUPINE_DISABLE_LOCAL=1`/
   `LD_LIBRARY_PATH=<static 制品目录>` 到当前 shell 或 `~/.bashrc`；
 - 会话签发从"agent watch claim"变成"CLI/控制面 mint"，`vgpu-session-config` 已能落盘。
 这条路径服务的是**开发者本机 → 集群 GPU** 的场景（他们的主战场），与 k8s pod 路径共用全部服务端。

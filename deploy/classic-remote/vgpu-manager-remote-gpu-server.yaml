@@ -1,5 +1,5 @@
 # remote-gpu-server: GPU 节点上的远程 GPU 服务端 Pod（一个 DaemonSet 三个容器）
-#   [remote-agent]   会话物化/回收 + EnsureSession gRPC(:14834) + client bundle 下发 + 就绪文件
+#   [remote-agent]   会话物化/回收 + EnsureSession gRPC(:14834) + 就绪文件
 #   [lupine-server]  远程 GPU 数据面(:14833)，等 agent 就绪文件后再启动（不依赖 init/sidecar 容器，兼容旧集群）
 #   [device-monitor] 指标采集（远程容器按会话 pids.config 归账，需 RemoteGPUSupport gate）
 #
@@ -166,7 +166,7 @@ spec:
 #            - name: ADVERTISE_AGENT_ENDPOINT
 #              value: "grpc://$(HOSTNAME).$(HEADLESS_SERVICE_NAME).$(POD_NAMESPACE).svc.$(CLUSTER_DOMAIN):$(LISTEN_PORT)"
             # gRPC 监听，逗号分隔可多个：grpc://:14834 供消费节点的设备插件调 EnsureSession /
-            # FetchClientBundle；追加 unix 套接字供同节点的设备插件（server 角色）探测 ServerInfo。
+            # ReleaseSessions；追加 unix 套接字供同节点的设备插件（server 角色）探测 ServerInfo。
             - name: LISTEN_SERVER_ENDPOINT
               value: "grpc://:$(LISTEN_PORT),unix:///etc/vgpu-manager/agent.sock"
             - name: CONTAINER_MANAGER_DIR
@@ -271,7 +271,7 @@ spec:
           ports:
             - name: http
               containerPort: 14833
-          # 端口开着就算就绪。不用 httpGet：14833 也答 HTTP/1.x，但 bundle 路径会整包下载。
+          # 端口开着就算就绪。不用 httpGet：探测只需确认端口在监听，TCP 足够。
           readinessProbe:
             failureThreshold: 3
             tcpSocket:

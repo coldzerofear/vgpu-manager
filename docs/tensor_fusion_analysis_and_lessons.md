@@ -52,7 +52,7 @@ TensorFusionConnection{Spec:{WorkloadName,ClientPod}, Status:{Phase,ConnectionUR
 > **约束更正（2026-08-21，见 k8s 设计 v1.6.1 §5.1）**：下面是 tensor-fusion 的做法与其价值分析，但**它需要
 > 改 lupine client**（让 shim 主动拿 pod SA token HTTP 调控制面），违反我们"不改 lupine 源码"约束。**我们采用
 > 的是约束内等价方案**：端点走**域名注入 + 控制面 DNS**（被动可解析，不需 client 回调），鉴权走**签发时绑定 pod
-> + provider `restore()` 服务端校验**（`LUPINE_SESSION` 是唯一不改 lupine 的通道，provider 是我们的代码）。
+> + provider `restore()` 服务端校验**（会话令牌 env 是唯一不改 lupine 的通道——lupine ≤ v2.1 读 `LUPINE_SESSION`、v2.2+ 读 `LUPINE_WORKLOAD_ID`，我们同值双注入；provider 是我们的代码）。
 > 就绪屏障回到 D2。本节保留原始分析作对照。
 
 tensor-fusion **不把 endpoint 塞进 env / claim status 让消费者被动读**，而是：
