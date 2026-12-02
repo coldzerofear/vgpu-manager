@@ -640,6 +640,99 @@ func TestEnsureLdPreloadFile(t *testing.T) {
 	})
 }
 
+func TestRefreshLdPreloadFiles(t *testing.T) {
+	artifacts := t.TempDir()
+	mkVer := func(t *testing.T, name string, files ...string) {
+		t.Helper()
+		dir := filepath.Join(artifacts, name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range files {
+			if err := os.WriteFile(filepath.Join(dir, f), []byte("x"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	preloadOf := func(name string) string { return filepath.Join(artifacts, name, RemoteLdPreload) }
+	readPreload := func(t *testing.T, name string) string {
+		t.Helper()
+		b, err := os.ReadFile(preloadOf(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	const (
+		cuda   = "/etc/vgpu-manager/driver/libcuda.so.1\n"
+		cublas = "/etc/vgpu-manager/driver/libcublas.so.12\n"
+		nvml   = "/etc/vgpu-manager/driver/libnvidia-ml.so.1\n"
+	)
+
+	mkVer(t, "13.3.1", "libcuda.so.1", "libnvidia-ml.so.1", "libcublas.so.12")
+	mkVer(t, "12.9.1", "libcuda.so.1", "libnvidia-ml.so.1")
+	mkVer(t, "12.4.1", "libcuda.so.1") // no libnvidia-ml.so.1: unusable
+	mkVer(t, "13.3.73", "libcuda.so.1", "libnvidia-ml.so.1", legacyBundleEtagFile)
+	mkVer(t, "not-a-version", "libcuda.so.1", "libnvidia-ml.so.1")
+	if err := os.WriteFile(filepath.Join(artifacts, "libvgpu-control.so"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	RefreshLdPreloadFiles(artifacts, "/host"+artifacts)
+
+	t.Run("every usable version dir gets its preload list", func(t *testing.T) {
+		if got := readPreload(t, "13.3.1"); got != cublas+cuda+nvml {
+			t.Fatalf("13.3.1 preload: %q", got)
+		}
+		if got := readPreload(t, "12.9.1"); got != cuda+nvml {
+			t.Fatalf("12.9.1 preload: %q", got)
+		}
+	})
+
+	t.Run("legacy, non-version and broken dirs are left without one", func(t *testing.T) {
+		for _, name := range []string{"13.3.73", "not-a-version", "12.4.1"} {
+			if _, err := os.Lstat(preloadOf(name)); !os.IsNotExist(err) {
+				t.Fatalf("%s must not get a preload list (err=%v)", name, err)
+			}
+		}
+	})
+
+	t.Run("unchanged lists are not rewritten", func(t *testing.T) {
+		before, err := os.Stat(preloadOf("12.9.1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		RefreshLdPreloadFiles(artifacts, "/host"+artifacts)
+		after, err := os.Stat(preloadOf("12.9.1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !os.SameFile(before, after) || !after.ModTime().Equal(before.ModTime()) {
+			t.Fatal("an unchanged preload list must keep its inode and mtime")
+		}
+	})
+
+	t.Run("a dir replaced by the init container gets a list for its new content", func(t *testing.T) {
+		stale := filepath.Join(artifacts, ".stale-13.3.1-1700000000")
+		if err := os.Rename(filepath.Join(artifacts, "13.3.1"), stale); err != nil {
+			t.Fatal(err)
+		}
+		mkVer(t, "13.3.1", "libcuda.so.1", "libnvidia-ml.so.1") // new release: no cublas shim, no preload
+		RefreshLdPreloadFiles(artifacts, "/host"+artifacts)
+		if got := readPreload(t, "13.3.1"); got != cuda+nvml {
+			t.Fatalf("replaced 13.3.1 preload: %q", got)
+		}
+		b, err := os.ReadFile(filepath.Join(stale, RemoteLdPreload))
+		if err != nil || string(b) != cublas+cuda+nvml {
+			t.Fatalf("the moved-away dir keeps its old list for running pods: %q %v", b, err)
+		}
+	})
+
+	t.Run("an unreadable artifacts dir only warns", func(t *testing.T) {
+		RefreshLdPreloadFiles(filepath.Join(artifacts, "missing"), "/host/missing")
+	})
+}
+
 func TestDecorateUnreachable(t *testing.T) {
 	newDevices := func() []resourceapi.Device {
 		return []resourceapi.Device{{Name: "vgpu-0", Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{

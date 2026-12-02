@@ -43,6 +43,7 @@ import (
 	"github.com/coldzerofear/vgpu-manager/pkg/device/manager"
 	"github.com/coldzerofear/vgpu-manager/pkg/deviceplugin/base"
 	"github.com/coldzerofear/vgpu-manager/pkg/deviceplugin/nodedevice"
+	kubeletremote "github.com/coldzerofear/vgpu-manager/pkg/kubeletplugin/remote"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -165,6 +166,11 @@ func WithServerRole(ctx context.Context, nodeGetter client2.NodeGetter, agentEnd
 // in Allocate.
 func WithConsumerRole(kubeClient kubernetes.Interface, opts ConsumerOptions) Option {
 	return func(p *Plugin) error {
+		// Options run while the plugin is built, before Start registers it
+		// with the kubelet: Allocate responses the kubelet cached before an
+		// artifact dir was replaced mount its preload list by path (see
+		// RefreshLdPreloadFiles).
+		kubeletremote.RefreshLdPreloadFiles(opts.ArtifactsDir, opts.HostArtifactsDir)
 		p.consumer = newConsumerRole(p.cfg.NodeName, kubeClient, opts)
 		setupConsumerRole(p.reg)
 		return nil

@@ -183,6 +183,21 @@ func TestConsumerDevices(t *testing.T) {
 	assert.False(t, options.PreStartRequired, "everything is prepared in Allocate")
 }
 
+// Building the consumer role (before Start registers the plugin) writes the
+// preload list of every artifact dir, so containers of pods admitted before
+// an init container replaced a dir can still mount it when they restart.
+func TestConsumerRefreshesPreloadListsOnBuild(t *testing.T) {
+	artifactsDir := stagedArtifacts(t, "12.9", "13.3.1")
+
+	newConsumerPlugin(t, fake.NewClientset(), artifactsDir)
+
+	for _, version := range []string{"12.9", "13.3.1"} {
+		content, err := os.ReadFile(filepath.Join(artifactsDir, version, kubeletremote.RemoteLdPreload))
+		require.NoError(t, err, "version %s", version)
+		assert.Equal(t, "/etc/vgpu-manager/driver/libcuda.so.1\n/etc/vgpu-manager/driver/libnvidia-ml.so.1\n", string(content))
+	}
+}
+
 func TestConsumerAllocate(t *testing.T) {
 	pod := allocatingPod(t)
 	kubeClient := fake.NewClientset(pod, serverNode(t))

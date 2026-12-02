@@ -39,6 +39,10 @@ import (
 // an old, protocol-incompatible client.
 const legacyBundleEtagFile = ".etag"
 
+// artifactContainerDir is where the selected version dir is mounted in the
+// container.
+var artifactContainerDir = filepath.Join(util.ManagerRootPath, util.Driver)
+
 // legacyBundleDirWarned records the legacy dirs already warned about, so a
 // leftover dir logs once per process instead of on every prepare.
 var legacyBundleDirWarned sync.Map
@@ -82,25 +86,14 @@ func selectArtifact(artifactsDir, hostArtifactsDir string, serverCeiling *semver
 
 	var bestName string
 	var bestVer *semver.Version
-	var legacyDirs []string
-	for _, e := range entries {
-		if !e.IsDir() {
+	dirs, legacyDirs := versionDirs(entries, artifactsDir, hostArtifactsDir)
+	for _, d := range dirs {
+		if d.version.Compare(serverCeiling) > 0 {
 			continue
 		}
-		v, err := semver.NewVersion(e.Name())
-		if err != nil {
-			continue
-		}
-		if isLegacyBundleDir(filepath.Join(artifactsDir, e.Name()), filepath.Join(hostArtifactsDir, e.Name())) {
-			legacyDirs = append(legacyDirs, e.Name())
-			continue
-		}
-		if v.Compare(serverCeiling) > 0 {
-			continue
-		}
-		if bestVer == nil || v.Compare(bestVer) > 0 {
-			bestVer = v
-			bestName = e.Name()
+		if bestVer == nil || d.version.Compare(bestVer) > 0 {
+			bestVer = d.version
+			bestName = d.name
 		}
 	}
 	if bestVer == nil {
@@ -108,11 +101,10 @@ func selectArtifact(artifactsDir, hostArtifactsDir string, serverCeiling *semver
 			serverCeiling, artifactsDir, dirNames(entries), legacyDirs)
 	}
 
-	containerDir := filepath.Join(util.ManagerRootPath, util.Driver)
 	selection := &artifactSelection{
 		Name:         bestName,
 		HostDir:      filepath.Join(hostArtifactsDir, bestName),
-		ContainerDir: containerDir,
+		ContainerDir: artifactContainerDir,
 	}
 	// Newer artifact images ship nvidia-smi next to the shims. Optional:
 	// older artifacts simply do not have it and nothing extra is mounted.
@@ -123,6 +115,33 @@ func selectArtifact(artifactsDir, hostArtifactsDir string, serverCeiling *semver
 	//	selection.NvidiaSMIHost, _ = nvidia.RootPath("/").GetNvidiaSMIPath()
 	//}
 	return selection, nil
+}
+
+// versionDir is a client artifact dir that may be selected.
+type versionDir struct {
+	name    string
+	version *semver.Version
+}
+
+// versionDirs filters the entries of artifactsDir down to the dirs artifact
+// selection considers: directories whose name parses as a version, minus the
+// ones left by the removed bundle download (returned separately by name).
+func versionDirs(entries []os.DirEntry, artifactsDir, hostArtifactsDir string) (dirs []versionDir, legacy []string) {
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		v, err := semver.NewVersion(e.Name())
+		if err != nil {
+			continue
+		}
+		if isLegacyBundleDir(filepath.Join(artifactsDir, e.Name()), filepath.Join(hostArtifactsDir, e.Name())) {
+			legacy = append(legacy, e.Name())
+			continue
+		}
+		dirs = append(dirs, versionDir{name: e.Name(), version: v})
+	}
+	return dirs, legacy
 }
 
 // isLegacyBundleDir reports whether dir was installed by the removed client
@@ -260,6 +279,44 @@ func ensureLdPreloadFile(artifactsDir string, sel *artifactSelection) (string, e
 		return "", fmt.Errorf("rename %s: %w", tmp, err)
 	}
 	return filepath.Join(sel.HostDir, RemoteLdPreload), nil
+}
+
+// RefreshLdPreloadFiles rewrites the preload list of every selectable
+// version dir under artifactsDir (same filter as selectArtifact), keeping the
+// files whose content is already right. Call it once at startup, before the
+// plugin serves any prepare or Allocate.
+//
+// Why: when a client-shim init container replaces a version dir (new client
+// release), the new dir has no RemoteLdPreload. Yet the CDI specs of claims
+// prepared earlier, and the Allocate responses the kubelet caches, still
+// bind-mount that file by path, so a restarting container of such a pod
+// would fail with CreateContainerError until its pod is recreated. The init
+// containers run before this plugin starts, so regenerating here covers
+// every replacement.
+//
+// Failures only warn: a dir missing a required shim is a fixed property of
+// that artifact, and prepare reports it when the dir is actually selected.
+func RefreshLdPreloadFiles(artifactsDir, hostArtifactsDir string) {
+	entries, err := os.ReadDir(artifactsDir)
+	if err != nil {
+		klog.Warningf("Cannot refresh client artifact preload lists: read %q: %v", artifactsDir, err)
+		return
+	}
+	dirs, _ := versionDirs(entries, artifactsDir, hostArtifactsDir)
+	refreshed := 0
+	for _, d := range dirs {
+		sel := &artifactSelection{
+			Name:         d.name,
+			HostDir:      filepath.Join(hostArtifactsDir, d.name),
+			ContainerDir: artifactContainerDir,
+		}
+		if _, err := ensureLdPreloadFile(artifactsDir, sel); err != nil {
+			klog.Warningf("Cannot refresh the preload list of client artifact %s: %v", filepath.Join(artifactsDir, d.name), err)
+			continue
+		}
+		refreshed++
+	}
+	klog.V(2).Infof("Refreshed preload lists of %d/%d client artifact dir(s) under %s", refreshed, len(dirs), artifactsDir)
 }
 
 // ClientArtifact is a client shim directory staged for one server, ready to be

@@ -137,6 +137,11 @@ func NewInjectDriver(ctx context.Context, config InjectConfig, clients pkgflags.
 		prepared: map[string]*preparedClaim{},
 	}
 
+	// Before kubeletplugin.Start registers the driver: containers of claims
+	// prepared before an artifact dir was replaced mount its preload list
+	// by path (see RefreshLdPreloadFiles).
+	RefreshLdPreloadFiles(config.ArtifactsDir, config.HostArtifactsDir)
+
 	helper, err := kubeletplugin.Start(ctx, d,
 		kubeletplugin.KubeClient(clients.Core),
 		kubeletplugin.NodeName(config.NodeName),
