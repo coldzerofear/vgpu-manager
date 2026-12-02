@@ -24,6 +24,30 @@ CUDA 调用经 lupine 数据面落到 GPU 服务器节点的卡上。集群**不
 插件，所以服务者进程探测到本节点有活着的消费者进程时会把 `vgpu-number` 让给它，只继续发布设备与角色信息；
 两个进程各自只维护自己的标签与注解，互不清理。推荐的仍然是一个进程两个开关。
 
+**合并部署（同一个 DaemonSet 开 `--remote-consumer`）必须手动加 client-shim init 容器。** lupine v2.2 起 server 不再下发
+client bundle，init 容器是 client shim 的唯一来源，而 `vgpu-manager-deviceplugin-server.yaml` 里没有它们。不加的话，
+consumer 角色启动时会因为 artifacts 目录（`/etc/vgpu-manager/driver/`）不存在而失败；目录碰巧已存在（例如
+`vgpu-manager-remote-gpu-server.yaml` 的 `init-install` 先建好了）时，启动能过，但每次 Allocate 都选不到 shim 而失败。
+在 `vgpu-manager-deviceplugin-server.yaml` 的 DaemonSet 里补上（本仓库的 yaml 没有改，需要部署时自己加）：
+
+1. **`initContainers`**：从 `vgpu-manager-deviceplugin-consumer.yaml` 原样复制所有 `client-shim-*` init 容器，以及它们上面的
+   说明注释。**脚本必须与 consumer yaml 里的逐字相同**（本仓库四份脚本逐字相同，`docs/lupine_env_reference.md` §6.1.1 的测试测的就是这一份）；
+   每个 init 容器只改 env `ARTIFACT_VERSION` 和镜像 tag，两者要对应（`lupine-client-static:cuda-13.3.1` ↔ `ARTIFACT_VERSION=13.3.1`），
+   镜像与 server 镜像同一个 lupine release。
+2. **`volumes`**：加上 init 容器用的 `client-artifacts` 卷（`hostPath: /etc/vgpu-manager/driver`，`type: DirectoryOrCreate`）。
+   kubelet 会在 init 容器运行前建好这个目录，也就不会出现上面"目录不存在"的启动失败。init 容器把它挂在 `/target`，
+   `mountPropagation: Bidirectional`（需要 privileged，照抄 consumer yaml 里 init 容器的 `securityContext` 即可）。
+3. **主容器参数**：加 `--remote-consumer`；`--remote-consumer-number` 可选（不写用默认值，`vgpu-number` 取
+   `max(本地槽位, --remote-consumer-number)`）。
+
+已经满足、不用改的：主容器的 `manager-root` 卷（`/etc/vgpu-manager`，`DirectoryOrCreate`）及其挂载、
+`HOST_MANAGER_DIR=/etc/vgpu-manager`（必须与 `manager-root` 的 hostPath 一致）、`RemoteGPUSupport` 门控、privileged；
+ClusterRole 里已有 consumer 角色 Allocate 需要的权限（nodes get/patch、pods list/patch）。
+只有再开 `AllocationFailureReschedule` 门控时，才需要把 consumer yaml ClusterRole 里多出的权限一起并进来
+（pods create/delete、pods/status update/patch、pods/eviction create、events create/patch/update，供 reschedule 控制器使用）。
+`vgpu-manager-remote-gpu-server.yaml` 的 `init-install` 也往 `/etc/vgpu-manager/driver/` 写 `libvgpu-control.so` 等文件，
+它只增量复制自己的文件，不会碰版本目录，两者可以共存。
+
 ### 节点标签：运维打的 vs 插件发布的
 
 | 标签 | 谁写 | 用途 |
