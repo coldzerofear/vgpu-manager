@@ -1030,7 +1030,7 @@ inject 侧开启 `NRISupport` 时，会话不再在 NodePrepare 按分区分配�
 
 | 阶段 | 注入内容 |
 |---|---|
-| NodePrepare（CDI，每 result 一设备，env 全同） | `LUPINE_DISABLE_LOCAL=1`、`LD_LIBRARY_PATH`、制品挂载、`MANAGER_VGPU_CLAIM_UID=<claimUID>`（与本地路径相同的关联 env） |
+| NodePrepare（CDI，每 result 一设备，env 全同） | `NVIDIA_VISIBLE_DEVICES=void`、`LUPINE_DISABLE_LOCAL=1`、制品挂载及其 preload 列表（挂到 `/etc/ld.so.preload`，不用 `LD_LIBRARY_PATH`）、`MANAGER_VGPU_CLAIM_UID=<claimUID>`（与本地路径相同的关联 env） |
 | CreateContainer（NRI，`pkg/kubeletplugin/remote/nri.go`） | 读 pod spec 求该容器引用的 request 集合 → 分区键 `<podUID>_<containerName>` → 令牌（claim annotation 复用/铸造）→ **EnsureSession 屏障**（先于容器进程启动，D2 成立）→ 注入 `LUPINE_SERVER` + `LUPINE_SESSION`/`LUPINE_WORKLOAD_ID`（同值） |
 
 - `IsClaimPrepared` 校验沿用本地做法（NodePrepare 登记的 claim 集合），防伪造 `MANAGER_VGPU_CLAIM_UID`。

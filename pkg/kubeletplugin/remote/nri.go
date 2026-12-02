@@ -42,9 +42,10 @@ import (
 // per-container partition directories.
 //
 // Division of labour:
-//   - NodePrepare (CDI): LUPINE_DISABLE_LOCAL, LD_LIBRARY_PATH, the artifact
-//     mount, and MANAGER_VGPU_CLAIM_UID (the correlation env the NRI plugin
-//     keys on, exactly like the local path). No session, no server list.
+//   - NodePrepare (CDI): NVIDIA_VISIBLE_DEVICES=void, LUPINE_DISABLE_LOCAL,
+//     the artifact mount plus its preload list at /etc/ld.so.preload, and
+//     MANAGER_VGPU_CLAIM_UID (the correlation env the NRI plugin keys on,
+//     exactly like the local path). No session, no server list.
 //   - CreateContainer (NRI): resolve the requests this container references,
 //     mint/reuse the token for partition key <podUID>_<containerName>, run
 //     the EnsureSession barrier, and inject LUPINE_SERVER plus the token as

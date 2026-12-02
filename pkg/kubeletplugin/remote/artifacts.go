@@ -32,10 +32,13 @@ import (
 	"k8s.io/klog/v2"
 )
 
-// TODO: remove legacyBundleEtagFile, legacyBundleDirWarned and the check in
-// selectArtifact once no node carries a bundle-installed version dir any
-// more. They exist only for upgrades from lupine <= v2.1, where the server
-// shipped a client bundle that the plugin unpacked into a version dir named
+// TODO: remove legacyBundleEtagFile, legacyBundleDirWarned, isLegacyBundleDir
+// and its use in versionDirs (which both selectArtifact and
+// RefreshLdPreloadFiles filter through), plus the "skipped legacy bundle
+// dirs" part of selectArtifact's error, once no node carries a
+// bundle-installed version dir any more. They exist only for upgrades from
+// lupine <= v2.1, where the server shipped a client bundle that the plugin
+// unpacked into a version dir named
 // after the server's full CUDA version (e.g. 13.3.73) and marked with this
 // file. Such a dir outranks the init-seeded one (e.g. 13.3.1) and would mount
 // an old, protocol-incompatible client.
@@ -73,9 +76,9 @@ type artifactSelection struct {
 // (design §4.3: client must not be newer than the server). Directory entries
 // that do not parse as versions are ignored (so the control library files
 // living in the same driver dir are harmless), and so are version dirs left
-// by the removed bundle download (see legacyBundleEtagFile). A miss returns an error the
-// kubelet treats as retryable — on a fresh node the artifacts may still be
-// materializing (design §4.4).
+// by the removed bundle download (see legacyBundleEtagFile). A miss is an
+// error: the init containers have finished before the plugin starts, so the
+// set of version dirs only changes when the DaemonSet's init containers do.
 //
 // artifactsDir is the directory as visible to this process (for listing);
 // hostArtifactsDir is the same directory as visible to the runtime (for the
@@ -293,8 +296,9 @@ func ensureLdPreloadFile(artifactsDir string, sel *artifactSelection) (string, e
 				lines = append(lines, filepath.Join(sel.ContainerDir, filepath.Base(match)))
 			}
 		} else if shimLibRequired[libPrefix] {
-			// Without the Client shim the artifact is unusable; fail the
-			// prepare (retryable — the artifact may still be materializing).
+			// Without the client shim the artifact is unusable; fail. This
+			// is a fixed property of the artifact: the init container
+			// renames a dir into place only once it is complete.
 			return "", &missingShimError{artifact: sel.Name, shim: libPrefix}
 		}
 	}
@@ -377,8 +381,9 @@ type ClientArtifact struct {
 // StageClientArtifact picks the newest client shim that is not newer than the
 // server (a client must never be ahead of it) and writes its preload list.
 // The artifacts must already be on the node -- the init container seeds them
-// and nothing fetches a missing one -- so this only selects and prepares; a
-// miss is an error the caller's retry covers.
+// and nothing fetches a missing one -- so this only selects and prepares. A
+// miss is an error: DRA NodePrepare is retried by the kubelet, a classic
+// Allocate fails the pod's admission.
 func StageClientArtifact(artifactsDir, hostArtifactsDir string, serverCUDAVersion *semver.Version) (*ClientArtifact, error) {
 	selection, err := selectArtifact(artifactsDir, hostArtifactsDir, serverCUDAVersion)
 	if err != nil {

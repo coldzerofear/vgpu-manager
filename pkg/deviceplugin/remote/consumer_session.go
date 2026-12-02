@@ -32,8 +32,9 @@ import (
 // preload list. A client must never be newer than the server it talks to, so
 // the server's own build version is the ceiling. The shims must already be on
 // this node (seeded by the init container); a node without a fitting one, or a
-// server that has not reported its version yet, is an error the pod can be
-// retried on.
+// server that has not reported its version yet, fails Allocate and with it
+// the pod's admission (the kubelet does not retry it; only the
+// AllocationFailureReschedule controller, when enabled, recreates the pod).
 func (m *consumerRole) stageClientShim(server *remotegpu.ServerEndpointInfo) (*kubeletremote.ClientArtifact, error) {
 	version, err := semver.NewVersion(server.ServerCUDAVersion)
 	if err != nil {

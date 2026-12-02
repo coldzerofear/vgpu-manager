@@ -192,7 +192,9 @@ lupine v2.2.1 有两处上游变更影响 vgpu-manager：#1182（客户端改读
   `<manager-dir>/driver/<CUDA 版本>/`；插件不再下载。没有满足条件的版本目录时，NodePrepare / Allocate 失败并由 kubelet 重试。
 - classic 模式的合并部署（GPU 节点的 server 设备插件同时开 `--remote-consumer`）也一样需要这些 init 容器，但
   `vgpu-manager-deviceplugin-server.yaml` 里没有，必须手动加：见 `deploy/classic-remote/README.md` 的"合并部署"一段。
-- 选版规则不变：取 **≤ min(节点驱动 CUDA 上限, server 构建 CUDA 版本)** 的最高版本目录（`StageClientArtifact`）。
+- 选版规则不变（`StageClientArtifact`，取不超过上限的最高版本目录），两种模式的上限来源不同：
+  - DRA：**≤ min(节点驱动 CUDA 上限, server 构建 CUDA 版本)**，两者都取自 ResourceSlice 的设备属性；
+  - classic consumer：**≤ agent 报告的 server CUDA 版本**（节点 endpoints 注解里的 `serverCudaVersion`），不另看驱动上限。
 - **client 与 server 镜像必须来自同一个 lupine release。** 426 校验已经没有了，版本不一致不会在建连时被拒绝，
   只会表现为运行时错误（未知 RPC、协议解析失败等）。升级时两边一起换 tag。
 - **init 容器的行为（2026-12 起）**：每个 `client-shim-*` init 容器的脚本逐字相同，只有 env `ARTIFACT_VERSION`

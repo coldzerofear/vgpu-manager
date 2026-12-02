@@ -79,7 +79,9 @@ const (
 	// this, and the client artifact must stay below the lower of the two.
 	AttrServerCUDAVersion = "serverCudaVersion"
 
-	// The lupine client injection triplet (docs/lupine_env_reference.md §5).
+	// The lupine client env injected into remote containers
+	// (docs/lupine_env_reference.md §5): LUPINE_SERVER, LUPINE_SESSION,
+	// LUPINE_WORKLOAD_ID and LUPINE_DISABLE_LOCAL.
 	// LUPINE_DISABLE_LOCAL is mandatory: without it a client with a local GPU
 	// routes device 0 locally and never reaches the server.
 	EnvLupineServer = "LUPINE_SERVER"

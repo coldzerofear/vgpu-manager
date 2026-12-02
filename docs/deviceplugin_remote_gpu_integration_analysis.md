@@ -1146,7 +1146,8 @@ init/sidecar 沿用 `CollectableContainerNames`（读 API 中的容器状态，�
 6. **S6 部署与文档**（直铺部署集已完成）：`deploy/classic-remote/`——
    `vgpu-manager-remote-gpu-server.yaml`（agent + lupine-server + monitor，hostNetwork/hostPID，`SESSION_OWNER=pod`）、
    `vgpu-manager-deviceplugin-server.yaml`（`--remote-server`：节点设备注册 + 角色标签/endpoints + vgpu-number）、
-   `vgpu-manager-deviceplugin-consumer.yaml`（`--remote-consumer`：槽位 + 会话 + 客户端 shim，可选预铺 init 容器）、
+   `vgpu-manager-deviceplugin-consumer.yaml`（`--remote-consumer`：槽位 + 会话 + 客户端 shim，~~可选预铺 init 容器~~
+   **2026-12 起 init 容器必需**，是 shim 的唯一来源）、
    调度器与 webhook（与 classic-local 相同，集群已有则跳过），外加一份 README（组件拓扑、标签分工、
    参数表、端口表、已知边界）。刻意把设备插件与数据面拆成两个 DaemonSet：滚动升级插件不该打断在跑的会话。
    剩余：chart 增补（`charts/vgpu-manager` 的远程角色开关）与主 README 的远程小节细化。
