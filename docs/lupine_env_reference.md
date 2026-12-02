@@ -221,6 +221,9 @@ lupine v2.2.1 有两处上游变更影响 vgpu-manager：#1182（客户端改读
   - 新 release 如果不再带 `nvidia-smi`，老 pod 里重启的容器会因为 `nvidia-smi` 的挂载源不存在而起不来
     （CreateContainerError），只能删掉 pod 重建。
   - 清单比对不包括文件权限：新 release 只改了权限、内容不变时，节点上的文件不会更新。这是有意的取舍。
+  - **一个节点只能部署一种模式**：classic consumer（`vgpu-manager-deviceplugin-consumer.yaml`）与 DRA inject
+    （`vgpu-manager-dra-remote-inject.yaml`）共用节点上同一个 artifacts 目录（`<manager-dir>/driver/`）。如果同一节点两种都部署，
+    一边的 init 容器替换了版本目录后，另一边正在运行的插件不会重新刷新 preload 列表（只在自己启动时刷新），那一边已有 pod 的容器重启后会因为挂载的 `remote-ld.so.preload` 不存在而起不来（CreateContainerError）。两个 DaemonSet 的 nodeSelector 不要同时命中同一个节点。
 
 #### 6.1.1 init 容器脚本测试记录（2026-12-02）
 

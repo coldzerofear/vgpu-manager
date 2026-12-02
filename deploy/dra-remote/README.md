@@ -109,6 +109,10 @@ device-webhook 在准入时按目标节点名生成（本目录的 webhook 清�
 
 ## 已知边界
 
+- **一个节点只能部署一种远程注入模式**：classic consumer（`classic-remote/vgpu-manager-deviceplugin-consumer.yaml`）与
+  DRA inject（`dra-remote/vgpu-manager-dra-remote-inject.yaml`）共用节点上同一个 artifacts 目录（`/etc/vgpu-manager/driver/`），
+  两个 DaemonSet 的 nodeSelector 不要同时命中同一个节点。原因：一边的 init 容器替换了版本目录后，另一边正在运行的插件不会重新刷新 preload 列表（只在自己启动时刷新），那一边已有 pod 的容器重启后会因为挂载的 `remote-ld.so.preload` 不存在而起不来，只能删 pod 重建。
+  详见 `docs/lupine_env_reference.md` §6.1。
 - **K1 明文传输**：会话令牌（同值注入 `LUPINE_SESSION` 与 `LUPINE_WORKLOAD_ID`，旧 shim 读前者、lupine v2.2+ 读后者）
   以 HTTP/2 头明文传输，多租户/跨信任域前必须先落 TLS 方案（设计 D5/§6.1）。
 - **令牌出现在 lupine `/metrics`（有意接受的风险）**：lupine v2.2 把 `LUPINE_WORKLOAD_ID` 作为 14833 端口上无鉴权

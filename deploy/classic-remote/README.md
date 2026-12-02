@@ -194,6 +194,10 @@ webhook 在准入时按目标节点名生成——依次从 `spec.nodeName`、`s
 
 ## 已知边界
 
+- **一个节点只能部署一种远程注入模式**：classic consumer（`classic-remote/vgpu-manager-deviceplugin-consumer.yaml`）与
+  DRA inject（`dra-remote/vgpu-manager-dra-remote-inject.yaml`）共用节点上同一个 artifacts 目录（`/etc/vgpu-manager/driver/`），
+  两个 DaemonSet 的 nodeSelector 不要同时命中同一个节点。原因：一边的 init 容器替换了版本目录后，另一边正在运行的插件不会重新刷新 preload 列表（只在自己启动时刷新），那一边已有 pod 的容器重启后会因为挂载的 `remote-ld.so.preload` 不存在而起不来，只能删 pod 重建。
+  详见 `docs/lupine_env_reference.md` §6.1。
 - **本地插件与远程插件不能同节点共存**：两者都注册 `vgpu-number`。本地插件启动后会主动清掉节点上残留的
   `nvidia.com/remote-server`、`nvidia.com/remote-consumer` 标签与 `nvidia.com/remote-endpoints` 注解，所以把一台远程节点
   改回本地节点不需要手工清理。远程的两个角色之间则各管各的：同节点既服务又消费推荐一个进程两个开关，
