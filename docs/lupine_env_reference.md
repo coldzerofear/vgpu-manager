@@ -204,8 +204,14 @@ lupine v2.2.1 有两处上游变更影响 vgpu-manager：#1182（客户端改读
 - **部署用固定 release tag**：`lupine-{client,server}-static:v<release>-cuda-<版本>`（当前 `v2.2.2`），由 fork 发布
   GitHub Release 时生成，之后不再变。不带 release 前缀的 `cuda-<版本>` 是浮动 tag，fork 的 main 每推送一次就被覆盖
   （例如 fork 同步上游后，旧部署一重启就会拉到不兼容的新协议），不要用于正式环境。
-- **init 容器的行为（2026-12 起）**：每个 `client-shim-*` init 容器的脚本逐字相同，只有 env `ARTIFACT_VERSION`
-  （= 版本目录名）和镜像 tag 不同。脚本对镜像里的 `/artifacts` 与节点上的 `<manager-dir>/driver/<ARTIFACT_VERSION>/`
+- **init 容器的配置**：仓库里的 yaml 默认只有一个 init 容器 `shim-install`，装 13.3.1，与默认的 server 镜像一致。
+  - 换版本：同时改镜像 tag 和 env `ARTIFACT_VERSION`（= 版本目录名，与镜像 tag 里的 CUDA 版本一致）。
+  - 追加版本：复制整个 init 容器，改成唯一的容器名（k8s 要求，如 `shim-install-12-9`）、镜像 tag 和 `ARTIFACT_VERSION`；
+    脚本保持逐字相同。删掉某个版本的 init 容器时按 §6.3 手动删掉节点上对应的目录。
+  - env `ARTIFACT_SRC` 是制品在镜像里的目录（默认 `/artifacts`）。制品镜像换了目录布局时只改它，不用改脚本。
+  - **server 用 12.9.1 / 11.8.0 镜像（老驱动）时，必须有不高于它的 client 版本**：只装 13.3.1 时选不到任何版本，
+    Allocate / NodePrepare 失败。做法是把 client 换成同版本，或追加对应版本。
+- **init 容器的行为（2026-12 起）**：脚本对镜像里的 `$ARTIFACT_SRC` 与节点上的 `<manager-dir>/driver/<ARTIFACT_VERSION>/`
   各算一份清单（所有文件的相对路径 + sha256，符号链接记 `readlink` 目标，按 `LC_ALL=C` 排序；只用 sha256，
   不比较权限；排除插件自己写的 `remote-ld.so.preload` 与 `remote-ld.so.preload.tmp`，这个文件名必须与
   `consts.go` 的 `RemoteLdPreload` 同步），再比较两份清单的 sha256：
@@ -215,7 +221,7 @@ lupine v2.2.1 有两处上游变更影响 vgpu-manager：#1182（客户端改读
     `.stale-<版本>-<时间戳>/`（**不删除、不原地覆盖**：运行中 pod 的 bind mount 跟随 inode，改名后仍挂着原内容）→
     把新目录改名为目标目录。新 release 已经不带的旧 shim 因此不会留在版本目录里（插件按前缀 glob 生成 preload
     列表，留下就会被一起预加载）。
-  - `set -eu`，任何一步失败（源不可读、复制失败、校验不一致、`.stale` 名字已被占用、`ARTIFACT_VERSION` 未设）
+  - `set -eu`，任何一步失败（源不可读、复制失败、校验不一致、`.stale` 名字已被占用、`ARTIFACT_VERSION` 或 `ARTIFACT_SRC` 未设或为空）
     都以非 0 退出，目标目录保持原样，残留的 `.install-*` 由 EXIT trap 删除；init 容器失败后由 kubelet 重启重试。
   - 脚本里的 `$(...)` 都是 shell 命令替换。k8s 只会把 `$(合法环境变量名)` 当作变量引用替换，这些括号里都含空格或
     引号，不会被改写，所以没有用 `$$(` 转义（验证见 §6.1.1）。
@@ -291,6 +297,27 @@ lupine v2.2.1 有两处上游变更影响 vgpu-manager：#1182（客户端改读
 - **YAML 校验**：两个 yaml 用 `k8s.io/apimachinery` 的 YAML 解码器按 `apps/v1 DaemonSet` 解析通过；4 个 init 容器的
   脚本逐字相同，且与测试的脚本文件逐字相同；`ARTIFACT_VERSION` 与镜像 tag 一致。
 
+**复测（2026-12-02，`ARTIFACT_SRC` 改造后）**：脚本只改了一行，`src=/artifacts` 改为 `src="${ARTIFACT_SRC:?ARTIFACT_SRC must be set}"`；
+init 容器只留一个 `shim-install`（13.3.1），并新增 env `ARTIFACT_SRC=/artifacts`。
+
+- **环境与方法**：这次没能下载 `busybox:stable-glibc`（环境策略禁止拉取外部镜像），改用本机 `dash`。
+  `${VAR:?msg}` 是 POSIX 语法，busybox ash 与 dash 行为相同；其余逻辑未改，上一轮的 busybox 结论仍然有效。
+  - 从 yaml 里提取出的两份脚本逐字相同。测试时只把 `root=/target` 一行改成指向沙箱目录（diff 恰好这一行）。
+  - 用 `env -i PATH=/usr/bin:/bin ARTIFACT_VERSION=… ARTIFACT_SRC=… dash run.sh` 运行。
+  - fork v2.2.2 的 Dockerfile 里，`client-static` 阶段把制品放在 `/artifacts/`，与默认值一致。
+- **结果**：
+  - a 首次安装、b 内容相同重跑（目录 inode 不变）、c 只多 preload 文件、d 文件内容变化（旧目录改名为 `.stale-*`，新目录是新内容）、
+    i 未设 `ARTIFACT_VERSION`（rc=2）、g1 源目录不存在（rc=1，目标不变）：都与上一轮一致。
+  - 新增 k：未设 `ARTIFACT_SRC`，或设为空字符串，rc=2，报 `ARTIFACT_SRC must be set`，不写任何文件。
+  - 新增 l：`ARTIFACT_SRC` 指向另一个目录（模拟换了目录布局的制品镜像）时按该目录安装。第一次运行与 d 落在同一秒，
+    触发了 h 的保护（rc=1，`already exists, retry later`，目标不变）；把上次的 `.stale-*` 挪开后重跑，rc=0，内容来自新目录。
+- **k8s 展开**：没有重跑 kubelet 的 `ExpandContainerCommandAndArgs`（本机模块缓存没有 k8s v1.37.2）。改为按同一规则静态检查：
+  - 脚本里没有 `$$`，所以不会被折叠；
+  - 9 处 `$(...)` 都含空格或引号，没有一处是合法的变量名；
+  - 新加的 `${ARTIFACT_SRC:?…}` 是 `${` 形式，k8s 只展开 `$(…)`，不会碰它。
+- **YAML**：用 js-yaml 解析两个文件，DaemonSet 都只有一个 init 容器 `shim-install`；镜像都是 `v2.2.2-cuda-13.3.1`；
+  env 都是 `ARTIFACT_VERSION=13.3.1`、`ARTIFACT_SRC=/artifacts`。
+
 ### 6.2 遗留文件的手动清理
 
 旧版本的 bundle 下载，以及 init 容器替换版本目录（§6.1），会在节点 artifacts 目录（默认 `/etc/vgpu-manager/driver/`）
@@ -330,7 +357,7 @@ for f in "$DIR"/*/.etag; do [ -e "$f" ] && rm -rf "$(dirname "$f")"; done
 删除 bundle 安装的版本目录后，确保 init 容器预置了覆盖所需 CUDA 上限的版本（必要时重启 DaemonSet 让 init 容器重跑）。
 
 **孤儿版本目录与 `.stale-*` 的核对**（在节点上以 root 执行，root 才能读到所有进程的 `mountinfo`）。`WANT` 填该节点上
-DaemonSet 的 init 容器配置的版本，用下面的 kubectl 命令取。`<ds>` 是该节点上带 client-shim init 容器的那个 DaemonSet：
+DaemonSet 的 init 容器配置的版本，用下面的 kubectl 命令取。`<ds>` 是该节点上带 client shim init 容器（`shim-install`）的那个 DaemonSet：
 classic 消费节点为 `vgpu-manager-remote-consumer-plugin`，DRA 为 `vgpu-manager-dra-remote-inject`；classic 合并部署
 （server 设备插件同时开 `--remote-consumer`，init 容器手动加在 server 设备插件里，见 `deploy/classic-remote/README.md`）
 为 `vgpu-manager-remote-server-plugin`（以 `vgpu-manager-deviceplugin-server.yaml` 里的实际名字为准）：
