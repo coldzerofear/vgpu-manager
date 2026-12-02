@@ -194,8 +194,8 @@ make -C library test-probes     # 需 GPU：表回收、fork、限流等长时�
 **SM 限流**
 - `sm_delta_validation.md` — delta 控制器 v13～v16 的仿真与真机验证报告
 - `sm_multiproc_shared_bucket_design.md` — 容器内多进程共享令牌桶
-- `sm_core_limit_gap_throttle_design.md` — 防大 kernel 绕过令牌桶的 GAP 路径节流（已在 `cuda_hook.c` 实现，见 `gap_begin`；
-  文首状态行仍写"设计稿"）
+- `sm_core_limit_gap_throttle_design.md` — 防大 kernel 绕过令牌桶的 GAP 路径节流（已实现，`gap_begin`；配了核心限额即生效，
+  无环境变量开关）
 
 **显存与记账**
 - `library_graph_memory_accounting.md` — CUDA Graph 显存的限额检查与记账（含真机实测）
@@ -203,7 +203,7 @@ make -C library test-probes     # 需 GPU：表回收、fork、限流等长时�
 - `library_pid_identity_cache_design.md` — 容器 PID 归属判定的审计与缓存方案
 - `library_cgroup_ownership_boundaries.md` — 以 k8s 容器为准的 cgroup 归属判据边界
 - `resource_data_seqlock_versioning_design.md` — resource_data_t 冻结区版本化 + 每设备 seqlock（已落地：`CONFIG_LAYOUT_VERSION`、
-  `device_t.seq`；运行时改写接口 `ModifyDevice` 目前只有测试调用；文首状态行仍写"未实施"）
+  `device_t.seq`、`get_device_snapshot()`；运行时改写接口 `ModifyDevice` 已就绪，目前没有调用方）
 - `how_to_develop_vulkan_implicit_layer.md` — 用 Vulkan 隐式层把 Vulkan 显存纳入限额（未开发）
 
 **拓扑调度**

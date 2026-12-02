@@ -2,7 +2,10 @@
 
 > 作用范围：`library/`（LD_PRELOAD 运行时库）。
 > 目标：修复"大 kernel 绕过令牌桶导致算力切分失效"的问题，并与现有 `soft_core` 弹性模式协同工作。
-> 状态：设计稿（默认关闭，环境变量灰度开启）。
+> 状态：**已实现**（2026-12 按代码更正；原状态行"设计稿（默认关闭，环境变量灰度开启）"已过时）。实现在
+> `library/src/cuda_hook.c` 的 `gap_begin` / `gap_end`（graph launch 走 `graph_gap_begin`）。**没有环境变量开关**：
+> 设备配了核心限额（`device_t.core_limit`）且有效占空比 `gap_effective_dc()` 在 (0, 100) 之间时生效，距上一次 launch
+> 超过 `GAP_THRESHOLD_NS`（200 ms）的那次 launch 走 GAP 路径，其余仍走令牌桶。§11 的后续路线仍未做。
 > **2026-10-31：AIMD / auto 控制器已彻底移除，delta 是唯一的核心限流算法**（`CUDA_SM_CONTROLLER`、`CUDA_SM_AIMD_*` 不再读取；共享区 `md_cooldown` 删除；sm_node 最终布局 v5 = main 的 v4 + 1）。下文涉及 AIMD/auto 的内容为历史记录。
 
 ---
