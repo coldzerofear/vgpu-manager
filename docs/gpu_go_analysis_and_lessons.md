@@ -112,7 +112,7 @@ gpu-go 的核心体验是 `ggo use <code>` 一条命令让本机/dev 容器用�
 - **reconciler 模式**（`hypervisor/reconciler.go`）：desired/actual 对账，GPU 集/端口变化才重启，
   仅 env 变化延迟到下次重启生效——若走 §3.1 拓扑，这是现成范式。
 - **`cmd/mock-worker`**：无 GPU 测 agent 的假 worker。与我们 `vgpu-session-config` 同一精神；
-  可考虑给 kubelet-plugin `--mode=server` 配一个 mock lupine endpoint 做 CI。
+  可考虑给 kubelet-plugin `--plugin-mode=server` 配一个 mock lupine endpoint 做 CI。
 - 多厂商（AMD/Hygon `libamdhip64` preload）：备忘，非当前范围。
 
 ## 4. 不借鉴 / 不适用

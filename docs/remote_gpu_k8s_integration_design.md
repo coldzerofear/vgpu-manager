@@ -70,8 +70,8 @@
 | D14 | 平台制品（v1.6） | **Windows/macOS 客户端打包进 GHCR 载体镜像**（内网 registry 作统一制品通道）：tag 按**平台家族**分 `cuda-<ver>-windows` / `cuda-<ver>-darwin`，**绝不按 distro 版本分**（D11 已把 Linux 制品做成 distro 无关，os-version 维度是倒退）。编译必须留在原生 runner（MSVC/Apple 工具链），Linux job 只做打包（§4.6） |
 | D20 | EnsureSession 协议（v1.7，用户拍板） | **gRPC**（消费侧 plugin → GPU 节点 agent 的跨节点调用）：proto 放 `pkg/api/`（与 registry 服务同惯例），强类型、响应顺带携带 `cudaVersion` 供 §4.2 版本比对。监听 endpoint 同网卡的独立 TCP 端口；K1 明文，多租户前叠加 TLS/凭证（随 D5 节奏） |
 | D21 | 角色开关形态（v1.7，用户拍板） | **`--mode` 标志 + `RemoteGPUSupport` feature gate 两层正交**：`--plugin-mode=server`（GPU 节点，本地 DRA 原职责 + gate 开启时叠加远程池职责）/ `--plugin-mode=inject`（消费节点，剥离 NVML/健康检查/NRI 等 GPU 依赖的初始化分支，仅注入面）；`RemoteGPUSupport` gate 控制远程功能开闸并按仓库惯例做启动期组合校验（要求 `VGPUSupport`；inject 模式隐含要求该 gate） |
-| D22 | 实施顺序（v1.7，用户拍板） | **spike 先行，验证后再工程化**：S0 = 纯 YAML 手工 ResourceSlice 验证跨节点调度链路（零代码）；S1 = 最小 `--mode=inject` 注入链路 + GPU 节点 `vgpu-session-config` 工具手工落盘（跳过 server watch/EnsureSession）；S2 起进入 K1 工程化（server 模式、gRPC、chart）。详见 §8.1 |
-| D23 | 统一设备模型（v2.0，用户提出） | **远程不是新池，是既有设备的一个发布属性**。每台 GPU 节点仍只有一个 pool（= 节点名），gate 开时：设备属性叠加 `accessMode=remote`、`endpoint`、`netZone`（驱动默认域非限定名），pool 用 nodeSelector（= **运维自定义的 `--remote-node-selector` label selector 表达式**，标准语法：`k=v,k2 in (a,b),!k3`，单 term 内 AND；**GPU 节点自身不再隐含加入**——v2.1 后本节点也走远程，是否允许 pod 落在 GPU 节点由运维在 selector 里决定；无 net-zone 约定、无 netZone 属性），helper 传 `ReconcilePoolWithName(节点名)`（上游为"节点拥有、集群可见"专设的选项）。gate 关 → `accessMode=local` + `nodeName`，与今天全等。**v2.1 修订（用户提出）：gate 开的节点只发布、不做分配**——server 模式插件以 helper 的 `DRAService(false)`+`RegistrationService(false)` 运行：只跑 ResourceSlice 发布，**不向 kubelet 注册 DRA 服务**；同一 GPU 节点上另起 `--mode=inject` 进程作为该驱动名的唯一注册插件承担全部 NodePrepare，pod 即使落在 GPU 节点也经 lupine（loopback）消费。（驱动名在 kubelet 侧是节点单例，server 若仍注册则 inject 无法注册，"返回错误"只会让节点永远 prepare 失败——因此必须是"不注册"而非"拒绝"。）理由：一个 claim/pod 可能同时含本节点与其他节点的设备，本地路径（LD_PRELOAD 真驱动）与远程路径（lupine shim + `LUPINE_DISABLE_LOCAL`，2026-12 更正：该变量自上游 #721 起不再生效，远程路径靠 `NVIDIA_VISIBLE_DEVICES=void` 让容器拿不到真驱动）在一个容器内互斥，无法按设备拆分注入。代价：同节点消费多一跳 TCP 环回；收益：路径唯一、无混合冲突。**GPU 节点因此也必须铺 client 制品目录**（chart 注意）。**一台设备只有一个 accessMode 值**：class 只能选"未放开节点的设备"或"已放开节点的设备"，表达不了"同一设备但只本地"——只本地靠节点不开 gate 或 pod nodeAffinity。本地优先打分为后续专项（DRA 插件当前不打分） |
+| D22 | 实施顺序（v1.7，用户拍板） | **spike 先行，验证后再工程化**：S0 = 纯 YAML 手工 ResourceSlice 验证跨节点调度链路（零代码）；S1 = 最小 `--plugin-mode=inject` 注入链路 + GPU 节点 `vgpu-session-config` 工具手工落盘（跳过 server watch/EnsureSession）；S2 起进入 K1 工程化（server 模式、gRPC、chart）。详见 §8.1 |
+| D23 | 统一设备模型（v2.0，用户提出） | **远程不是新池，是既有设备的一个发布属性**。每台 GPU 节点仍只有一个 pool（= 节点名），gate 开时：设备属性叠加 `accessMode=remote`、`endpoint`、`netZone`（驱动默认域非限定名），pool 用 nodeSelector（= **运维自定义的 `--remote-node-selector` label selector 表达式**，标准语法：`k=v,k2 in (a,b),!k3`，单 term 内 AND；**GPU 节点自身不再隐含加入**——v2.1 后本节点也走远程，是否允许 pod 落在 GPU 节点由运维在 selector 里决定；无 net-zone 约定、无 netZone 属性），helper 传 `ReconcilePoolWithName(节点名)`（上游为"节点拥有、集群可见"专设的选项）。gate 关 → `accessMode=local` + `nodeName`，与今天全等。**v2.1 修订（用户提出）：gate 开的节点只发布、不做分配**——server 模式插件以 helper 的 `DRAService(false)`+`RegistrationService(false)` 运行：只跑 ResourceSlice 发布，**不向 kubelet 注册 DRA 服务**；同一 GPU 节点上另起 `--plugin-mode=inject` 进程作为该驱动名的唯一注册插件承担全部 NodePrepare，pod 即使落在 GPU 节点也经 lupine（loopback）消费。（驱动名在 kubelet 侧是节点单例，server 若仍注册则 inject 无法注册，"返回错误"只会让节点永远 prepare 失败——因此必须是"不注册"而非"拒绝"。）理由：一个 claim/pod 可能同时含本节点与其他节点的设备，本地路径（LD_PRELOAD 真驱动）与远程路径（lupine shim + `LUPINE_DISABLE_LOCAL`，2026-12 更正：该变量自上游 #721 起不再生效，远程路径靠 `NVIDIA_VISIBLE_DEVICES=void` 让容器拿不到真驱动）在一个容器内互斥，无法按设备拆分注入。代价：同节点消费多一跳 TCP 环回；收益：路径唯一、无混合冲突。**GPU 节点因此也必须铺 client 制品目录**（chart 注意）。**一台设备只有一个 accessMode 值**：class 只能选"未放开节点的设备"或"已放开节点的设备"，表达不了"同一设备但只本地"——只本地靠节点不开 gate 或 pod nodeAffinity。本地优先打分为后续专项（DRA 插件当前不打分） |
 | D24 | 服务端组件形态（v2.0，用户提出） | **独立 `cmd/remote-agent` 二进制**，与 lupine-server **同 pod 两容器**：agent 起 → preflight 完成后向共享 emptyDir 写 ready 文件 → server 容器 bash 循环等到该文件再 exec `lupine_driver_server`（**不用 init/sidecar 容器，兼容旧 k8s**；server 崩溃重启时文件仍在、直接起）。agent 职责：claim watch 落盘/回收会话目录、EnsureSession gRPC（D20）、探测 server 端口就绪、维护本 server 的 DNS 记录（D25）。**kubelet-plugin 独立部署**（升级 DRA 插件不掐会话）；三者合一 pod 留作可选形态。VGPUSupport 关（type=gpu）时远程仍需库侧会话裁剪可见性（server 容器永远带 `libvgpu-control.so`；会话可"不限额只裁可见"） |
 | D25 | DNS 组件（v2.0，用户提出） | **独立组件、pod 网络部署**，agent 主动维护 name→IP；接入代价 = 集群 CoreDNS 对 zone `forward` 到它（或它本身是带 hosts/file 插件的 CoreDNS 实例）。**K1 先节点 IP 直注（endpoint 缺省 = 节点 InternalIP:14833），DNS 作独立阶段接**（硬理由 = multus 次网卡 IP / IP 漂移 / TLS 主机名） |
 | D26 | lupine-server 状态的唯一来源（v2.3，用户提出） | **remote-agent 是 lupine-server 状态的唯一来源，dra-server 只需知道本机 agent 怎么连**（`--remote-agent-endpoint`，grpc:// 或 unix://；`--remote-server-endpoint` 已删除）。agent 每 5s 探测 server（HTTP GET 读 `x-lupine-cuda-version`），`ServerInfo` 暴露 `listening` / `cuda_driver_version` / `endpoint`（server 对外地址）/ `agent_endpoint`（agent 自身对外地址），`EnsureSession` 回包也带 `server_endpoint`。对外 host 的来源：探测地址 host 可路由则原样；是回环时在本机地址中发现（候选序 = 节点 InternalIP > 物理网卡 > 虚拟网卡，逐个用同一 GET 验证，命中后粘住直到失效；lupine 绑 `INADDR_ANY`，监听表反查不出 IP）；`--advertise-server-endpoint` 可钉死 server 对外地址（DNS/网关）。**agent 未应答或无可路由地址时，设备照常发布但不带 serverEndpoint/agentEndpoint/serverCudaVersion 属性，并打 NoSchedule 污点 `<driver>/remote-unavailable`**（需 DRADeviceTaints 生效才拦调度）；inject 侧兜底：serverEndpoint 属性缺失时以 EnsureSession 回包的 `server_endpoint` 为准，两者都没有则 prepare 失败。agent `--listen-server-endpoint` 支持逗号分隔的 grpc:// + unix:// 多监听（unix 只服务同节点、不发布）。为 D25（DNS）预留：agent 已持有对外 endpoint |
@@ -84,8 +84,8 @@
 | 既有表述 | v2.0 结论 |
 |---|---|
 | §1 "远程是新增 DeviceClass/资源池，现有本地分配不动" | **不新增池**。本地分配确实不动，但同一设备承担两种消费；远程只是属性 + nodeSelector 放宽（D23） |
-| §1.5.1 "agent 合并进 kubelet-plugin `--mode=server`" | **agent 独立二进制 `cmd/remote-agent`**（D24）。kubelet-plugin 的 `--mode=server` 仅剩"发布时叠属性 + 放宽 nodeSelector"（改动量小）；`--mode=inject` 不变 |
-| §1.5.4 "消费侧 DS 集群级归并" | 仍成立（驱动名节点单例），但归并对象是 `--mode=inject` DS 的 nodeAffinity（各 zone 可达标签并集，排除 GPU 节点） |
+| §1.5.1 "agent 合并进 kubelet-plugin `--plugin-mode=server`" | **agent 独立二进制 `cmd/remote-agent`**（D24）。kubelet-plugin 的 `--plugin-mode=server` 仅剩"发布时叠属性 + 放宽 nodeSelector"（改动量小）；`--mode=inject` 不变 |
+| §1.5.4 "消费侧 DS 集群级归并" | 仍成立（驱动名节点单例），但归并对象是 `--plugin-mode=inject` DS 的 nodeAffinity（各 zone 可达标签并集，排除 GPU 节点） |
 | §2.1 属性表（`vgpu-manager.io/type=remote-vgpu`、`cudaVersion` 等） | 改为驱动默认域非限定名：新增 `accessMode`/`endpoint`/`netZone`，`uuid`/`cudaDriverVersion` 复用既有属性；`type` 保持 `vgpu`/`gpu`。D10 的 `vgpu-manager.io` 前缀保留给**标签/注解/CRD group**，不用于设备属性（同驱动域内无撞名风险） |
 | §2.1 "每 GPU 节点一个 pool" | 不变；pool 名 = 节点名，helper `ReconcilePoolWithName` 使其在无 `nodeName` 时仍被正确跟踪（性能注脚：每节点插件将 list/watch 本驱动全部 slice） |
 | §2.4 "GPU 节点 agent = kubelet-plugin server 模式" | = `cmd/remote-agent`（D24），职责表不变，另加"探 server 端口就绪"与 DNS 记录维护 |
@@ -149,11 +149,12 @@
 │  DeviceClass / RBAC / webhook 配置                                   │
 └──────────────────────────────────────────────────────────────────┘
 ┌─ gpu-node DaemonSet (per pool) ─────┐ ┌─ consumer DaemonSet(归并后) ──┐
-│ [c1] kubelet-plugin --mode=server    │ │ [c1] kubelet-plugin           │
-│      发布 slice + watch claim 落盘 + │ │      --mode=inject            │
-│      EnsureSession（原"agent"职责）   │ │   （注入/CDI/EnsureSession）  │
-│ [c2] lupine-server                   │ │ [init×N] 逐版本铺制品到 host  │
-│      （镜像内置 libvgpu-control.so）  │ └───────────────────────────────┘
+│ [c1] kubelet-plugin                  │ │ [c1] kubelet-plugin           │
+│      --plugin-mode=server            │ │      --plugin-mode=inject     │
+│      发布 slice + watch claim 落盘 + │ │   （注入/CDI/EnsureSession）  │
+│      EnsureSession（原"agent"职责）   │ │ [init×N] 逐版本铺制品到 host  │
+│ [c2] lupine-server                   │ └───────────────────────────────┘
+│      （镜像内置 libvgpu-control.so）  │
 │ [c3] tls-proxy（可选, envoy, §6.1）  │
 │ 共享 emptyDir = 会话目录              │
 └──────────────────────────────────────┘
@@ -403,7 +404,7 @@ spec；`network`/`transport` 字段是 D5/D6 的预留接缝——新增网络�
 
 ### 2.1 设备上报（agent → ResourceSlice）
 
-GPU 节点 agent（**v1.2：= kubelet-plugin `--mode=server`，见 §1.5.1，非独立组件**）发布远程池 ResourceSlice：
+GPU 节点 agent（**v1.2：= kubelet-plugin `--plugin-mode=server`，见 §1.5.1，非独立组件**）发布远程池 ResourceSlice：
 
 - `spec.nodeSelector`：**编码网络可达域**——匹配携带本 server 可达域标签的节点（见 §6），
   这是"资源只在 GPU 节点上报、pod 却能调度到别处"的核心机制；调度器原生理解，无需改调度逻辑。
@@ -844,8 +845,8 @@ A 类方案能提升的是**主机内存之间**那一段。但数据面固有�
 
 | 组件 | 改造 | 量级 | 阶段 |
 |---|---|---|---|
-| kubelet-plugin `--mode=server` | 远程池 slice 发布 + claim watch 落盘/回收 + EnsureSession（吸收原 agent，§1.5.1） | **大** | K1 |
-| kubelet-plugin `--mode=inject` | 注入（env/CDI/init 容器）+ 令牌生成写 claim status（D8） | 中 | K1 |
+| kubelet-plugin `--plugin-mode=server` | 远程池 slice 发布 + claim watch 落盘/回收 + EnsureSession（吸收原 agent，§1.5.1） | **大** | K1 |
+| kubelet-plugin `--plugin-mode=inject` | 注入（env/CDI/init 容器）+ 令牌生成写 claim status（D8） | 中 | K1 |
 | **chart（helm 模板）** | 池 DS/消费侧 DS（含集群级归并 §1.5.4 与制品 init 列表 §4.4）/DeviceClass/RBAC；TLS 时 cert-manager 模板 | 中 | K1（先只 hostNetwork profile），随阶段增强 |
 | operator + CRD | **后置**：组件稳定、边界明确且 helm 不够用时；values schema 即 CRD schema | 大 | 待定 |
 | server 容器镜像 | lupine-server + libvgpu-control.so 打包（emptyDir 会话目录，D9） | 小 | K1 |
@@ -873,7 +874,7 @@ A 类方案能提升的是**主机内存之间**那一段。但数据面固有�
   同 pool 名冲突（GPU 节点插件不感知该 pool，天然无冲突）。
 - 附带验证项：`allowMultipleAllocations` 多 claim 份额扣减、CEL 版本匹配（`cudaVersion >= 需求`）。
 
-**S1：注入链路验证（最小 `--mode=inject` + 手工会话落盘）**
+**S1：注入链路验证（最小 `--plugin-mode=inject` + 手工会话落盘）**
 - 代码面（刻意最小）：kubelet-plugin 新增 inject 初始化分支（无 NVML/健康检查/NRI）；NodePrepare 识别远程
   claim（allocation results 命中远程 pool / `type==remote-vgpu` attribute）后仅做：CDI env 注入
   （`LUPINE_SERVER`=slice `serverEndpoint` attribute 确定性排序拼接、`LUPINE_SESSION`=令牌（v2.4 起另注入同值 `LUPINE_WORKLOAD_ID`）、`LUPINE_DISABLE_LOCAL=1`；EnsureSession 走 `agentEndpoint` attribute；制品上限 = min(`cudaDriverVersion`, `serverCudaVersion`)）
