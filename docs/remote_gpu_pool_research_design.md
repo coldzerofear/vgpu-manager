@@ -75,7 +75,7 @@ v0.3.3 的增补（来自实测）：
   （2026-12 更正：后半句已过时，上游 #721 起该变量不再生效，见 §4.3.2 的更正。）
 - **fork 安全补遗（方案 C 阻塞项）**：`load_controller_configuration` 守卫 `if (g_vgpu_config == NULL)`，
   `loader_child_after_fork` 不重置 `g_vgpu_config` → 子进程继承父配置，per-session 配置不生效 →
-  必须在 atfork 中置 NULL 或改守卫（§4.3.2 关键修正 1）。
+  必须在 atfork 中置 NULL 或改守卫（§4.3.2 关键修正 1）。（历史：最终实现走的是"改守卫"，按配置来源判断是否重读，见 §4.3.2 的 2026-12 更正。）
 - **HOST 模式记账口径不适用**：子进程记账须用 SESSION 模式（会话进程表过滤），不能用 HOST 全机求和
   （§4.3.2 关键修正 2）。
 
@@ -85,7 +85,7 @@ v0.3.4 的增补（来自评审）：
   `LUPINE_SESSION`），自研 provider 在此 `setenv VGPU_CONFIG_SESSION_PATH` + 注册 pid 进 `<session>/pids.config`，
   靠返回值做 fail-closed；`stop()` 清理 pid。
 - 明确：LD_PRELOAD 仍须 server 进程级设置（运行时 setenv 不可行）；库的 fork 安全修正（`g_vgpu_config` 置 NULL）
-  仍必须做。
+  仍必须做。（历史：fork 安全最终按 `config_source_moved()` 实现，见 §4.3.2 的 2026-12 更正。）
 - **实现进展**：provider 已落地 `library/include/checkpoint_provider.h`（vendor）+ `src/checkpoint_provider.c`
   （restore 注册 pid / stop 清理 / `VGPU_CONFIG_SESSION_PATH`），随 `libvgpu-control.so` 构建；
   会话目录布局见 §4.3.3（`config/vgpu.config`、`.vgpu_lock`、`.vmem_node`、`pids.config`、共享 `watcher/sm_util.config`）。
@@ -456,8 +456,9 @@ GPU 节点真实驱动
    → 返回非 0 拒绝连接；库侧在 `VGPU_REMOTE_MODE` 下无有效会话配置同样拒绝（双保险，§6.2.1）。
 5. **fork 安全依赖 atfork handler**：`loader_child_after_fork` 重置 once-guard 是 per-session 配置生效的前提；
    **但只重置 once-guard 不够** —— `load_controller_configuration` 守卫 `if (g_vgpu_config == NULL)` 会让子进程
-   继承父配置而跳过重读（§4.3.2 关键修正 1），**必须同时把 `g_vgpu_config` 置 NULL**。`library-remote` 必须保留
+   继承父配置而跳过重读（§4.3.2 关键修正 1），~~**必须同时把 `g_vgpu_config` 置 NULL**~~。`library-remote` 必须保留
    该 handler（含 vmem ledger 清理、mutex 重建），不能因"裁剪"而删掉。
+   **2026-12 更正（以代码为准，下面的旧说法保留为历史）**：`loader_child_after_fork` **不**丢弃 `g_vgpu_config`（函数注释明写 deliberately NOT dropped），只重置 once-guard、会话路径缓存（`session_paths_reset()`）、mutex 等。是否重读配置由 `load_controller_configuration` 决定：`config_source_moved()`（`library/src/config_io.c`）比较配置路径现在指向哪里与上次加载自哪里（`config_source_record()` 记录），不同才把 `g_vgpu_config` 置 NULL 重读。会话子进程里 provider 在 fork **之后**才设置 `VGPU_CONFIG_SESSION_PATH`，路径必然改变而重读；普通本地 fork 路径不变，不必白做一次 mmap。远程模式下没有会话或会话配额缺失仍 fail-closed。
 6. **env 注入时机**：必须在 `client_handler` 内、**首个 RPC dispatch 之前**（`server.cpp:421-429` 之后、`459` 之前）。
    客户端首个 RPC 恒为 `cuInit`，库在 `cuInit` hook 里首次 `load_necessary_data`，顺序成立。
 7. **无 session 的客户端**：若容器未被 vgpu-manager 注入（无 `LUPINE_SESSION`）→ 子进程无配置 → fail-closed 拒绝。
@@ -510,9 +511,10 @@ lupine 客户端跑 `mem_occupy_tool 0 3000`：分配 3000MB **成功**（无 OO
   `VGPU_CONFIG_SESSION_PATH`，会回退 `init_g_vgpu_config_by_env()` —— 那条路径把**所有设备 `activate = 1`**
   并写盘，于是所有子进程继承一份 permissive 配置 → **静默 fail-open**。这依赖的是 lupine 的实现细节，不是我们能
   控制的契约。
-- **已实现**：`loader_child_after_fork` 置 `g_vgpu_config = NULL` + `session_paths_reset()`；并且 **§4.3.2 的
+- ~~**已实现**：`loader_child_after_fork` 置 `g_vgpu_config = NULL` + `session_paths_reset()`~~（历史，后来改了实现）；并且 **§4.3.2 的
   fail-closed 不只校验"配置存在"，而是校验"配置确实来自会话目录"**（`session_remote_mode() && !session_enabled()`
   即拒绝），这样即使上面那行漏掉也不会 fail-open。
+- **2026-12 更正（以代码为准，下面的旧说法保留为历史）**：`loader_child_after_fork` **不**丢弃 `g_vgpu_config`（函数注释明写 deliberately NOT dropped），只重置 once-guard、会话路径缓存（`session_paths_reset()`）、mutex 等。是否重读配置由 `load_controller_configuration` 决定：`config_source_moved()`（`library/src/config_io.c`）比较配置路径现在指向哪里与上次加载自哪里（`config_source_record()` 记录），不同才把 `g_vgpu_config` 置 NULL 重读。会话子进程里 provider 在 fork **之后**才设置 `VGPU_CONFIG_SESSION_PATH`，路径必然改变而重读；普通本地 fork 路径不变，不必白做一次 mmap。远程模式下没有会话或会话配额缺失仍 fail-closed。
 
 **关键修正 2（HOST 模式记账口径）**：实测是 `compatibility_mode=0`（HOST），`accumulate_used_memory` 求全机
 进程总和（`cuda_hook.c:2398-2403`）。方案 C 的子进程记账必须用 **SESSION 模式**（按会话进程表过滤，§6.5），
@@ -543,8 +545,8 @@ per-session 的 env 注入 + 会话进程注册钩子**——派生 `VGPU_CONFIG
   只要 checkpoint provider ABI 稳定，lupine 升级无需改我们的 provider。
 - **LD_PRELOAD 仍必须在 server 启动时进程级设置**（库最先入全局符号表，§4.0.1）。**运行时 setenv LD_PRELOAD
   不可行也不必要**——库已 preload，provider 只负责 setenv `VGPU_CONFIG_SESSION_PATH` + 注册 pid。
-- **库的 fork 安全修正仍必须做**（§4.3.2 关键修正 1：`loader_child_after_fork` 把 `g_vgpu_config` 置 NULL），
-  否则子进程继承父配置、`VGPU_CONFIG_SESSION_PATH` 不生效。
+- **库的 fork 安全修正仍必须做**（§4.3.2 关键修正 1：~~`loader_child_after_fork` 把 `g_vgpu_config` 置 NULL~~，
+  现按 `config_source_moved()` 判断重读，见 §4.3.2 的 2026-12 更正），否则子进程继承父配置、`VGPU_CONFIG_SESSION_PATH` 不生效。
 - `VGPU_REMOTE_MODE=1` 建议 **server 进程级 env**（所有子进程继承）；库在远程模式下无有效会话配置即 fail-closed。
 
 **liblupinecr.so 开发（兼容 ABI 的做法）**：
@@ -649,9 +651,11 @@ const lupine_checkpoint_provider_v1 *lupinecr_get_lupine_provider_v1(void) {
 - `start()/restore()/checkpoint()/stop()` 只在子进程主线程跑 `setenv`/`access`/`flock`/`pids.config` 读写，
   **不触 CUDA、不碰 hook 路径**。✓
 - 库的 no-constructor 规则（`hack/check_no_constructors.sh`）：provider 只有静态 struct + 导出函数，无构造器。✓
-- 时序：fork → atfork（`loader_child_after_fork` 重置 once-guard/`g_vgpu_config`）→ `load_provider()`（dlopen 去重 +
+- 时序：fork → atfork（`loader_child_after_fork` 重置 once-guard/~~`g_vgpu_config`~~ 与会话路径缓存）→ `load_provider()`（dlopen 去重 +
   `start()`）→ http2 init → `restore(session)` setenv `VGPU_CONFIG_SESSION_PATH` + 注册 pid 进 `pids.config` →
-  首个 RPC → 库 `load_necessary_data` 按 `VGPU_CONFIG_SESSION_PATH` 读配置、按 `pids.config` 做 SESSION 记账。✓
+  首个 RPC → 库 `load_necessary_data` → `load_controller_configuration` 发现配置来源已变（`config_source_moved()`）
+  才丢弃继承的配置，按 `VGPU_CONFIG_SESSION_PATH` 重读、按 `pids.config` 做 SESSION 记账。✓
+  （2026-12 更正：atfork 时不再重置 `g_vgpu_config`，见 §4.3.2 的更正。）
 - 裁剪后的 `library-remote` 导出面 = 内存 hook 族 + `cuCtxGetDevice` + nvml 内存/进程表/设备可见性 hook +
   `dlsym` + **`lupinecr_get_lupine_provider_v1`**。
 
@@ -1071,6 +1075,7 @@ B 阶段积累的 lupine 补丁经验（session/RPC 接入点）与 Go 侧配额
       env 只读一次；`sm_util.config` 挂 `<base>/watcher/`（跨会话共享）；未设 env 时逐字回退旧路径。
       实现手法是把 `hook.h` 的路径宏重定向为 `session_path()` 调用，68 处调用点零改动。
 - [x] `loader_child_after_fork` 置 `g_vgpu_config=NULL` + `session_paths_reset()`（§4.3.2 关键修正 1）。
+      （2026-12 更正：现实现为 `session_paths_reset()` + `load_controller_configuration` 里按 `config_source_moved()` 重读，见 §4.3.2。）
 - [x] `SESSION_COMPATIBILITY_MODE = 300`：记账（`accumulate_used_memory`）与利用率过滤两处按
       `<session>/pids.config` 归属，复用现成的 `check_device_pid_in_ordered_container_pids`。
 - [x] fail-closed：远程模式下"无会话目录"或"无可读配额"直接拒绝服务，**不回退 env 构造配置**（那条路径会把所有
