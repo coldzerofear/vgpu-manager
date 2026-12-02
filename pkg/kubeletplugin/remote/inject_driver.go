@@ -424,7 +424,29 @@ func (d *InjectDriver) prepareClaim(ctx context.Context, claim *resourceapi.Reso
 
 	d.recordPrepared(claim, devices)
 
-	// 2. Sessions. Partition mode: one session per connected component of
+	// 2. Client artifact: one mount for the claim, chosen against the CUDA
+	// floor across every server it touches (§4.3). The shims must already be
+	// on this node (seeded by the init container): lupine-server no longer
+	// serves them, so a missing version fails the prepare and the kubelet
+	// retries it. Staged before any session exists, so a node without the
+	// artifact fails fast instead of ensuring sessions on every server on
+	// each retry. Depends only on the resolved devices, never on sessions.
+	for _, rd := range devices {
+		if rd.info.ServerCUDAVersion == nil {
+			// Selection then only knows the driver ceiling; a server built for
+			// an older CUDA would get a client that is too new. dra-server
+			// republishes with serverCudaVersion as soon as the server answers.
+			klog.Warningf("Claim %s: device %s (agent %s) has no %s yet, choosing the client artifact by the driver ceiling %s only",
+				klog.KObj(claim), rd.result.Device, rd.info.AgentEndpoint, AttrServerCUDAVersion, rd.info.CUDAVersion)
+		}
+	}
+
+	artifact, err := StageClientArtifact(d.config.ArtifactsDir, d.config.HostArtifactsDir, cudaFloor(devices))
+	if err != nil {
+		return fail(err)
+	}
+
+	// 3. Sessions. Partition mode: one session per connected component of
 	// the container<->request graph over the reserved pods, resolved here
 	// the same way the local path does (design D8 v2.2), ensured on every
 	// server the partition spans before any container starts (D2). NRI
@@ -474,19 +496,12 @@ func (d *InjectDriver) prepareClaim(ctx context.Context, claim *resourceapi.Reso
 		}
 	}
 
-	// 3. Client artifact: one mount for the claim, chosen against the CUDA
-	// floor across every server it touches (§4.3). The shims must already be
-	// on this node (seeded by the init container): lupine-server no longer
-	// serves them, so a missing version fails the prepare and the kubelet
-	// retries it.
-	for _, rd := range devices {
-		if rd.info.ServerCUDAVersion == nil {
-			// Selection then only knows the driver ceiling; a server built for
-			// an older CUDA would get a client that is too new. dra-server
-			// republishes with serverCudaVersion as soon as the server answers.
-			klog.Warningf("Claim %s: device %s (agent %s) has no %s yet, choosing the client artifact by the driver ceiling %s only",
-				klog.KObj(claim), rd.result.Device, rd.info.AgentEndpoint, AttrServerCUDAVersion, rd.info.CUDAVersion)
-		}
+	// Mandatory: prevents client-local routing (§4.3.2 lesson).
+	baseEnv := []string{
+		// Remote GPU without injecting any real Nvidia devices or drivers
+		"NVIDIA_VISIBLE_DEVICES=void",
+		// TODO In the future, this failed environment variable will be removed
+		fmt.Sprintf("%s=1", EnvLupineDisableLocal),
 	}
 
 	// How the container finds the shims (why /etc/ld.so.preload):
@@ -500,19 +515,6 @@ func (d *InjectDriver) prepareClaim(ctx context.Context, claim *resourceapi.Reso
 	// SONAME. Same single-file mount the local path uses. Boundaries: an
 	// ld.so.preload the image ships is shadowed, and setuid binaries skip
 	// preload entries containing "/" (harmless — they need no CUDA).
-	artifact, err := StageClientArtifact(d.config.ArtifactsDir, d.config.HostArtifactsDir, cudaFloor(devices))
-	if err != nil {
-		return fail(err)
-	}
-
-	// Mandatory: prevents client-local routing (§4.3.2 lesson).
-	baseEnv := []string{
-		// Remote GPU without injecting any real Nvidia devices or drivers
-		"NVIDIA_VISIBLE_DEVICES=void",
-		// TODO In the future, this failed environment variable will be removed
-		fmt.Sprintf("%s=1", EnvLupineDisableLocal),
-	}
-
 	mounts := []*cdispec.Mount{{ // the client shim libraries
 		HostPath:      artifact.HostDir,
 		ContainerPath: artifact.ContainerDir,
