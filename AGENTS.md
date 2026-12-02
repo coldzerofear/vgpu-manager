@@ -86,6 +86,7 @@
   （原 `library-remote/` 已删除），由会话 env 门控，本地模式行为不变。
 - **可行性逐环确认**：
   - 客户端会话传递（`LUPINE_SESSION` env）+ server 判别连接（`rpc_http2_session_id`，`h2.cpp:850-857`）现成。
+    （lupine v2.2 起客户端改读 `LUPINE_WORKLOAD_ID`，请求头为 `x-lupine-workload-id`）
   - 设备隔离：CUDA 侧靠 provider setenv `CUDA_VISIBLE_DEVICES`（驱动自己裁剪重排），NVML 侧靠 hook 枚举族。
   - nvml 路径经 `nvml_symbol<>()` dlsym 句柄查询（`nvml_server.cpp:46-56`）→ **库必须保留 dlsym 拦截器**。
   - per-session 配置 fork 安全依赖 `loader_child_after_fork`（`loader.c:2994`）重置 once-guard，**不能裁剪**。
@@ -110,7 +111,7 @@
   两侧共用 `config_allowed_devices()` 排序，保证 "cuda:i 就是 nvml i"。详见设计 §6.6。
 - 边界见设计 §4.3.1 的 10 条（令牌签发、agent 落盘通道、fail-closed、env 时机、无 session 客户端等）。
 - **C-2 注入方式（v0.3.4，推荐）**：不改 lupine 源码——provider 内置于 `libvgpu-control.so`（§4.3.3.1），在其
-  `restore(connection_id)`（lupine 在每个连接子进程首个 RPC 前调用，`connection_id`=`LUPINE_SESSION`）里
+  `restore(connection_id)`（lupine 在每个连接子进程首个 RPC 前调用，`connection_id`=`LUPINE_SESSION`；lupine v2.2 起客户端改读 `LUPINE_WORKLOAD_ID`，请求头为 `x-lupine-workload-id`）里
   消毒 session → 校验 `<session>/config/vgpu.config` 存在 → `setenv(VGPU_CONFIG_SESSION_PATH)` + **注册 pid 进
   `<session>/pids.config`** → 不存在返回非 0（fail-closed）；`stop()`（子进程退出）**从 `pids.config` 移除 pid**。
   LD_PRELOAD 仍须 server 进程级设置；库的 fork 安全修正（`g_vgpu_config` 置 NULL）仍必须做。详见设计 §4.3.3。
@@ -154,7 +155,7 @@
 - 子进程内可取到 session：`server.cpp:172`（`checkpoint_connection_ready`，仍在首个 RPC 前）
 - 进程表透传：`nvml_server.cpp:58-97`
 - NVML 真函数获取（dlsym 句柄查询，会被库遮蔽）：`nvml_server.cpp:36-56`（`nvml_symbol`）
-- 会话头 `x-lupine-session`：`h2.cpp:422, 710-724, 850-857`（客户端 env `LUPINE_SESSION`）
+- 会话头 `x-lupine-session`：`h2.cpp:422, 710-724, 850-857`（客户端 env `LUPINE_SESSION`；lupine v2.2 起客户端改读 `LUPINE_WORKLOAD_ID`，请求头为 `x-lupine-workload-id`）
 - 虚拟设备序号直接作 CUdevice：`routing.cpp:292-307`
 - 客户端导出：`client.exports`（`cu*`/`dlsym`/`lupine_checkpoint_*`）、`nvml.exports`
 - lupine 客户端 libcuda 也导出 `dlsym`：`client.cpp:8461`
@@ -162,7 +163,7 @@
   `torch.device("cuda")`，**不注册新 torch backend**；`sidecar` 是为 macOS/CPU-only 宿主设计的容器化 PyTorch worker，
   **k8s Linux pod 不适用**。k8s 集成 = 注入层设 env/libs，应用零改动（设计 §2.4/§8.2）。
 - **lupine 环境变量全量参考**（语义/默认/位置/使用矩阵）：`docs/lupine_env_reference.md`。要点：
-  `LUPINE_SERVER`（端点，逗号列表≤16）、`LUPINE_SESSION`（会话头=容器判别基础，§6.2.1）、`LUPINE_DISABLE_LOCAL`
+  `LUPINE_SERVER`（端点，逗号列表≤16）、`LUPINE_SESSION` 与 `LUPINE_WORKLOAD_ID`（会话头=容器判别基础，§6.2.1；vgpu-manager 把同一个会话令牌同值双注入这两个变量，v2.2 起客户端只读后者）、`LUPINE_DISABLE_LOCAL`
   （**远程测试必设 1**，否则本地路由，§4.3.2）、`LUPINE_PORT`（默认14833）、`LUPINE_TRACE/LOG_LEVEL/DEBUG/RPC_STATS`
   （排查）、`LUPINE_DRIVER_VERSION_OVERRIDE`（伪造驱动版本，慎用）。
 
@@ -205,7 +206,8 @@ make test-probes                           # 需 GPU：表回收、fork、限流
 ```bash
 cmake -B build && cmake --build build      # 产出 client 的 libcuda.so.1 / libnvidia-ml.so.1 与 lupine_driver_server
 ```
-lupine 环境变量：`LUPINE_SERVER=host:14833`（客户端）、`LUPINE_PORT=14833`（服务端）、`LUPINE_SESSION`（会话）、
+lupine 环境变量：`LUPINE_SERVER=host:14833`（客户端）、`LUPINE_PORT=14833`（服务端）、`LUPINE_SESSION` / `LUPINE_WORKLOAD_ID`
+（会话；同值双注入，v2.2 起客户端只读 `LUPINE_WORKLOAD_ID`）、
 `LUPINE_DISABLE_LOCAL`、`LUPINE_REAL_LIBCUDA`、`LUPINE_TRACE`。
 
 ## 5. 代码约定
