@@ -321,8 +321,10 @@ for f in "$DIR"/*/.etag; do [ -e "$f" ] && rm -rf "$(dirname "$f")"; done
 删除 bundle 安装的版本目录后，确保 init 容器预置了覆盖所需 CUDA 上限的版本（必要时重启 DaemonSet 让 init 容器重跑）。
 
 **孤儿版本目录与 `.stale-*` 的核对**（在节点上以 root 执行，root 才能读到所有进程的 `mountinfo`）。`WANT` 填该节点上
-DaemonSet 的 init 容器配置的版本，用下面的 kubectl 命令取（`<ds>` 为 `vgpu-manager-remote-consumer-plugin` 或
-`vgpu-manager-dra-remote-inject`）：
+DaemonSet 的 init 容器配置的版本，用下面的 kubectl 命令取。`<ds>` 是该节点上带 client-shim init 容器的那个 DaemonSet：
+classic 消费节点为 `vgpu-manager-remote-consumer-plugin`，DRA 为 `vgpu-manager-dra-remote-inject`；classic 合并部署
+（server 设备插件同时开 `--remote-consumer`，init 容器手动加在 server 设备插件里，见 `deploy/classic-remote/README.md`）
+为 `vgpu-manager-remote-server-plugin`（以 `vgpu-manager-deviceplugin-server.yaml` 里的实际名字为准）：
 
 ```bash
 kubectl -n kube-system get ds <ds> -o jsonpath='{range .spec.template.spec.initContainers[*]}{.env[?(@.name=="ARTIFACT_VERSION")].value}{"\n"}{end}'
