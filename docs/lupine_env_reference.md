@@ -176,7 +176,7 @@ provider 的 `restore()` 先幂等建出以 boot_id 命名的会话目录，再�
 | cudart 版本校验兜底 | ~~`LUPINE_DRIVER_VERSION_OVERRIDE`~~（v2.0.0 起已不生效） | 依赖 server 驱动版本 ≥ pod cudart（§7.2） |
 | 排查/性能 | `LUPINE_TRACE=2`、`LUPINE_LOG_LEVEL=debug`、`LUPINE_RPC_STATS=<file>` | 追踪链路、RPC 耗时 |
 | 混合本地+远程 | `LUPINE_REAL_LIBCUDA`（客户端能加载到真 libcuda 即启用本地） | 设备表本地在前、远程在后 |
-| checkpoint（不用） | `LUPINE_CHECKPOINT_LIBRARY` | vgpu-manager 不依赖 checkpoint |
+| server 侧会话校验（**必需**） | `LUPINE_CHECKPOINT_LIBRARY` | vgpu-manager 通过它加载内置在 `libvgpu-control.so` 里的 checkpoint provider：`restore()` 校验会话并为连接设置会话配置，会话配额不存在就拒绝连接（fail-closed）。两份 server yaml 都设为 `$(CONTAINER_MANAGER_DIR)/driver/libvgpu-control.so`（`CONTAINER_MANAGER_DIR=/etc/vgpu-manager`），并用同一个路径做 `LD_PRELOAD`。不设的话 provider 不会运行，连接拿不到会话配置；server 设了 `VGPU_REMOTE_MODE=1`，库在远程模式下没有会话即 fail-closed，远程 GPU 不可用（原写法"checkpoint 不用、vgpu-manager 不依赖 checkpoint"已过时） |
 
 > 注：会话令牌（`LUPINE_SESSION`/`LUPINE_WORKLOAD_ID` 的值）在我们设计中应由**控制面签发不可预测令牌**（设计 §6.2.1），
 > 而非裸 pod UID，因为 lupine 对 session id 完全不做校验。v2.2 起令牌会出现在 `/metrics` 上，见 §6.4。
