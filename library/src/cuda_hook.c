@@ -833,7 +833,7 @@ dynamic_config_t g_dynamic_config = {
   .excl_external_util_threshold = 1,
   .delta_increment_divisor      = DELTA_INCREMENT_DIVISOR_DEFAULT,
   .delta_ramp_floor_divisor     = 64,
-  .sm_shared_bucket             = 0,     /* per-process bucket (historical) */
+  .sm_shared_bucket             = 0,     /* placeholder: sm_controller_init() sets the real default, ON */
 };
 
 /* Adds delta to the bucket, clamped to [floor, ceiling] (the watcher's refill

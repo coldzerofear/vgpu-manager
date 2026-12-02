@@ -1107,7 +1107,8 @@ B 阶段积累的 lupine 补丁经验（session/RPC 接入点）与 Go 侧配额
 
 #### 关键修正：共享令牌桶不是可选项
 
-`CUDA_SM_SHARED_BUCKET` 在本地库是**默认关闭的 opt-in**。远程模式下必须**强制开启**，否则有两个问题：
+`CUDA_SM_SHARED_BUCKET` 在本地库是**默认关闭的 opt-in**（2026-12 标注：现已默认开启，`CUDA_SM_SHARED_BUCKET=0` 才关闭，
+远程会话里关闭请求会被忽略并告警，见 `cuda_hook.c` 的 `sm_controller_init()`）。远程模式下必须**强制开启**，否则有两个问题：
 
 1. **容器级配额被突破**：一个远程容器 = 每条客户端连接一个 lupine-server 子进程。每个子进程有自己的
    `g_dev_hot[].cur_cuda_cores`，各自按完整 `hard_core` 限速 → 容器内 2 个 CUDA 进程拿到 **2×** 配额。
