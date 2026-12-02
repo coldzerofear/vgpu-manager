@@ -111,7 +111,7 @@ Helm chart 在 `charts/vgpu-manager`（classic）与 `charts/vgpu-manager-dra-dr
   它用 `valid_session_id` 校验会话 id，设置 `VGPU_CONFIG_SESSION_PATH`，会话配额读不到就返回失败、拒绝连接
   （fail-closed），并把子进程 pid 登记进会话的 `pids.config`；`stop()` 移除 pid。server 侧通过
   `LUPINE_CHECKPOINT_LIBRARY` 指向 `libvgpu-control.so` 并 `LD_PRELOAD` 它（见两份 gpu-server yaml）。
-- **lupine fork**：我们用自己的 fork（`../lupine`，GitHub `coldzerofear/lupine`，上游 `lupinemachines/lupine`）。fork 独有
+- **lupine fork**：我们用自己的 fork（GitHub 仓库 `coldzerofear/lupine`，上游 `lupinemachines/lupine`）。fork 独有
   静态构建：`lupine-client-static` / `lupine-server-static` 镜像以 rockylinux8 为构建底座、glibc 2.28 为上限
   （fork 的 `Dockerfile` 里 `MAX_GLIBC=2.28` 与 `io.lupine.min-glibc` 标签），上游没有 static 构建。部署用的镜像见
   `deploy/classic-remote/` 与 `deploy/dra-remote/` 的 yaml；制品形态见 `docs/remote_gpu_k8s_integration_design.md` §4.5（D11）。
@@ -125,7 +125,7 @@ Helm chart 在 `charts/vgpu-manager`（classic）与 `charts/vgpu-manager-dra-dr
   Go 侧（`pkg/config/watcher`、`pkg/metrics`）按墙钟读。不能改成 `CLOCK_MONOTONIC`；`CLOCK_MONOTONIC` 只用于本地时长。
 - **CUDA 类型子集**：库不 include 真 `<cuda.h>` / `<nvml.h>`，用手维护的 `include/cuda-subset.h` / `nvml-subset.h`；
   布局由 `make -C library check-struct-layout`（`library/hack/check_struct_layout.py`）对照真实 `<cuda.h>` 校验，基准工具链见
-  `library/Makefile` 的 `CUDA_BASE_IMAGE`。本机工具链头文件比子集旧时检查失败属预期，这类机器用
+  `library/Makefile` 的 `CUDA_BASE_IMAGE`。工具链头文件比子集旧时检查失败属预期，这种情况用
   `make -C library build CMAKE_EXTRA_ARGS=-DVGPU_RUN_HOOK_CHECKS=OFF`（只关 CMake 构建期的检查，不影响 `make -C library check`）。
 - **SM 算力限流只有 delta 一种算法**（纯函数在 `include/sm_delta.h`），AIMD/auto 已删除；**共享令牌桶默认开启**，
   `CUDA_SM_SHARED_BUCKET=0` 可关，但远程会话里会被忽略。依据与真机数据：`docs/sm_delta_validation.md`、
