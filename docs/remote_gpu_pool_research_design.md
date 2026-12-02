@@ -72,6 +72,7 @@ v0.3.3 的增补（来自实测）：
 - **实测暴露"客户端本地路由"陷阱**：client/server 同机时 lupine-client 把设备 0 路由到本地 GPU（`routing.cpp:226-244`
   本地设备优先），`cuMemAlloc` 在客户端进程内执行，服务端 library 从未收到 → 分配 3000MB 成功但 nvidia-smi 显示
   2GB 的"假象"。**测试必须用无 GPU 客户端或 `LUPINE_DISABLE_LOCAL=1`**（§4.3.2）。
+  （2026-12 更正：后半句已过时，上游 #721 起该变量不再生效，见 §4.3.2 的更正。）
 - **fork 安全补遗（方案 C 阻塞项）**：`load_controller_configuration` 守卫 `if (g_vgpu_config == NULL)`，
   `loader_child_after_fork` 不重置 `g_vgpu_config` → 子进程继承父配置，per-session 配置不生效 →
   必须在 atfork 中置 NULL 或改守卫（§4.3.2 关键修正 1）。
@@ -489,7 +490,10 @@ lupine 客户端跑 `mem_occupy_tool 0 3000`：分配 3000MB **成功**（无 OO
 
 **正确验证方法（测试方法论，重要）**：
 1. 客户端放**无 GPU 节点**（真实远程场景）；或
-2. 客户端设 **`LUPINE_DISABLE_LOCAL=1`**（`routing.cpp:651`）强制设备表只有远程设备。
+2. ~~客户端设 **`LUPINE_DISABLE_LOCAL=1`**（`routing.cpp:651`）强制设备表只有远程设备。~~（已过时）
+
+> **2026-12 更正**：从上游 #721（提交 `0895213`，lupine v2.1.0 起）客户端不再读取 `LUPINE_DISABLE_LOCAL`，设置它**不再生效**。真正防止本地路由的是：远程 Pod 注入 `NVIDIA_VISIBLE_DEVICES=void`（容器运行时不注入真驱动），且业务镜像里不能自带真 `libcuda.so.1`——lupine 客户端只按能否 dlopen 到真 libcuda 判断有没有本地 GPU（`lupine_local_cuda_available`）。
+> 上面的实测结论（同机本地路由造成假象）仍然成立，只是第 2 种做法已经不可用。
 这样设备 0 才是远程 → `cuMemAlloc_v2` 作为 RPC 到达 server 子进程 → `_cuMemAlloc` 预算判定 → 3000MB>2GB → OOM。
 **所有远程验收测试必须满足其一，否则远程路径不被执行、结果无意义。**
 
@@ -952,9 +956,11 @@ CUDA 与 NVML 聚合顺序一致，"cuda:i 就是 nvml:i" 不变量在聚合后�
 槽位=物理索引只是为了可读性，非必需。
 
 **边界（必须知道）**：
-1. **`LUPINE_DISABLE_LOCAL=1` 是硬性要求**（第二个理由，比测试方法论更硬）：CUDA 表含本地设备、NVML 表不含。
+1. ~~**`LUPINE_DISABLE_LOCAL=1` 是硬性要求**~~（已过时，见下方更正）（第二个理由，比测试方法论更硬）：CUDA 表含本地设备、NVML 表不含。
    客户端只要有一张本地卡，cuda:0 是本地卡而 nvml:0 是 server1 的卡——**两个 API 指向不同的卡**，且这发生在
-   lupine 聚合层，服务端库无法修正。远程 pod 注入时必须设置。
+   lupine 聚合层，服务端库无法修正。~~远程 pod 注入时必须设置。~~
+   2026-12 更正：这个风险仍然成立，但上游 #721（提交 `0895213`，v2.1.0 起）已删除该变量，设置它不再生效。
+   真正防止本地路由的是：远程 Pod 注入 `NVIDIA_VISIBLE_DEVICES=void`（容器运行时不注入真驱动），且业务镜像里不能自带真 `libcuda.so.1`——lupine 客户端只按能否 dlopen 到真 libcuda 判断有没有本地 GPU（`lupine_local_cuda_available`）。
 2. **连接失败会静默跳过导致下标错位**：CUDA/NVML 两套连接独立建立，解析时坏 token/连不上的 server 被
    `continue`。若一侧成功另一侧失败，两表下标错开一位。排查"设备对不上"先查两侧连接数是否一致。
 3. **同一 `LUPINE_SESSION` 发给所有 server**（`h2.cpp:711-720`）：每台 GPU 节点须有**同名**会话目录、各自只配
@@ -1073,7 +1079,7 @@ B 阶段积累的 lupine 补丁经验（session/RPC 接入点）与 Go 侧配额
 - [x] provider `restore()`/`stop()` 更新 `pids.config` 时顺带 `pid_exist()` 剔除陈旧 PID（SIGKILL 下 `stop()` 不执行）。
 - [x] 工具与回归：`make session-cli`（`vgpu-session-config` 手写会话配额）、`make test-nogpu`（路径派生/回退/
       配置区往返/设备序表）、`make check*`（复用 `library/hack` 的检查器，加 `--root` 参数双树共用）。
-- [ ] 真机验收：GPU 节点起 server，无 GPU 客户端（或 `LUPINE_DISABLE_LOCAL=1`）跑通内存闭环。
+- [ ] 真机验收：GPU 节点起 server，无 GPU 客户端（~~或 `LUPINE_DISABLE_LOCAL=1`~~，该变量 v2.1.0 起不再生效）跑通内存闭环。
 - [ ] Go 侧：GPU 节点 agent 维护 session→配额（复用 `device_t`/`WriteVGPUConfigFile` 落盘
       `<base>/<session>/config/vgpu.config`），scheduler 分配时登记。
 - [ ] 端到端：同 B 的验收标准，且**验证多进程容器容器级记账**（S5），客户端为**普通 lupine client**（无适配层）。

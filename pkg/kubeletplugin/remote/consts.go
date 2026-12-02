@@ -82,8 +82,11 @@ const (
 	// The lupine client env injected into remote containers
 	// (docs/lupine_env_reference.md §5): LUPINE_SERVER, LUPINE_SESSION,
 	// LUPINE_WORKLOAD_ID and LUPINE_DISABLE_LOCAL.
-	// LUPINE_DISABLE_LOCAL is mandatory: without it a client with a local GPU
-	// routes device 0 locally and never reaches the server.
+	// LUPINE_DISABLE_LOCAL has had no effect since upstream lupine #721
+	// (commit 0895213, v2.1.0): the client now treats a GPU as local only if
+	// it can dlopen a real libcuda.so.1. What keeps remote containers off a
+	// local GPU is NVIDIA_VISIBLE_DEVICES=void (the runtime injects no real
+	// driver) plus an image that ships no real libcuda of its own.
 	EnvLupineServer = "LUPINE_SERVER"
 	// EnvLupineSession and EnvLupineWorkloadID both carry the session token,
 	// always with the same value. The token travels to the server as the

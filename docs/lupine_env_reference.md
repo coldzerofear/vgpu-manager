@@ -84,7 +84,10 @@ provider 的 `restore()` 先幂等建出以 boot_id 命名的会话目录，再�
 
 ## 2. 路由与本地 GPU
 
-### `LUPINE_DISABLE_LOCAL`
+> **2026-12 更正**：从上游 #721（提交 `0895213`，lupine v2.1.0 起）客户端不再读取 `LUPINE_DISABLE_LOCAL`，设置它**不再生效**。真正防止本地路由的是：远程 Pod 注入 `NVIDIA_VISIBLE_DEVICES=void`（容器运行时不注入真驱动），且业务镜像里不能自带真 `libcuda.so.1`——lupine 客户端只按能否 dlopen 到真 libcuda 判断有没有本地 GPU（`lupine_local_cuda_available`）。
+> 同样，`LUPINE_DRIVER_VERSION_OVERRIDE` 从上游 #685（提交 `0d343ce`，lupine v2.0.0 起）不再生效。下面两节保留为历史记录。
+
+### `LUPINE_DISABLE_LOCAL`（已过时：v2.1.0 起不再生效）
 | | |
 |---|---|
 | 作用域 | client（`client.cpp:651`） |
@@ -92,8 +95,9 @@ provider 的 `restore()` 先幂等建出以 boot_id 命名的会话目录，再�
 | 语义 | 置为任意非 `0`/`false`/`no` 值即**禁用本地 GPU 探测**，设备表只含远程设备。 |
 | 语义细节 | 由 `lupine_env_enabled` 判定（`client.cpp:641-645`）。 |
 
-**对设计的意义（关键）**：**所有远程验收/生产客户端必须设 `LUPINE_DISABLE_LOCAL=1`**。否则同机/有 GPU 的客户端
-会把设备 0 路由到本地（`routing.cpp:226-244`），CUDA 调用根本不经过 server（设计 §4.3.2 实测教训）。
+**对设计的意义（历史，已过时）**：~~所有远程验收/生产客户端必须设 `LUPINE_DISABLE_LOCAL=1`~~。否则同机/有 GPU 的客户端
+会把设备 0 路由到本地（`routing.cpp:226-244`），CUDA 调用根本不经过 server（设计 §4.3.2 实测教训）。本地路由这个
+风险本身仍然存在，但现在要靠"客户端拿不到真 libcuda"来避免，见本节开头的更正。
 
 ### `LUPINE_REAL_LIBCUDA`
 | | |
@@ -103,7 +107,7 @@ provider 的 `restore()` 先幂等建出以 boot_id 命名的会话目录，再�
   `/usr/lib/wsl/lib/libcuda.so.1` |
 | 语义 | 覆盖"本地真 libcuda"路径，供 lupine-client 探测本地 GPU / 本地路由用。vgpu-manager 纯远程场景通常不设。 |
 
-### `LUPINE_DRIVER_VERSION_OVERRIDE`
+### `LUPINE_DRIVER_VERSION_OVERRIDE`（已过时：v2.0.0 起不再生效）
 | | |
 |---|---|
 | 作用域 | client（codegen `gen_client.cpp:97, 112`） |
@@ -165,13 +169,13 @@ provider 的 `restore()` 先幂等建出以 boot_id 命名的会话目录，再�
 
 | 设计环节 | 需要设置/依赖的变量 | 说明 |
 |---|---|---|
-| 客户端注入（DRA/device-plugin Allocate） | `LUPINE_SERVER`、`LUPINE_SESSION` + `LUPINE_WORKLOAD_ID`（同值）、`LUPINE_DISABLE_LOCAL=1` | 缺一不可：连哪、是谁（新旧 shim 各读一个）、强制远程 |
+| 客户端注入（DRA/device-plugin Allocate） | `LUPINE_SERVER`、`LUPINE_SESSION` + `LUPINE_WORKLOAD_ID`（同值）、`NVIDIA_VISIBLE_DEVICES=void`；另外仍注入 `LUPINE_DISABLE_LOCAL=1`（v2.1.0 起已不生效，代码里带 TODO 待删） | 连哪、是谁（新旧 shim 各读一个）；强制远程靠 `void` 与镜像不带真 libcuda（§2） |
 | 容器判别（方案 C §6.2.1） | `LUPINE_WORKLOAD_ID`（v2.2+）/ `LUPINE_SESSION`（≤ v2.1） | server 子进程据其派生 `VGPU_CONFIG_PATH`；消毒+令牌+fail-closed |
 | server 部署（GPU 节点） | `LUPINE_PORT` | 默认 14833，节点网络放行 |
-| 验收测试（§4.3.2） | `LUPINE_DISABLE_LOCAL=1` | 无 GPU 客户端或强制远程，否则远程路径不执行 |
-| cudart 版本校验兜底 | `LUPINE_DRIVER_VERSION_OVERRIDE`（慎用） | 一般依赖 server 驱动版本 ≥ pod cudart（§7.2） |
+| 验收测试（§4.3.2） | ~~`LUPINE_DISABLE_LOCAL=1`~~（已不生效） | 用拿不到真 libcuda 的客户端（无 GPU，或 `NVIDIA_VISIBLE_DEVICES=void` 且镜像不带真 libcuda），否则远程路径不执行 |
+| cudart 版本校验兜底 | ~~`LUPINE_DRIVER_VERSION_OVERRIDE`~~（v2.0.0 起已不生效） | 依赖 server 驱动版本 ≥ pod cudart（§7.2） |
 | 排查/性能 | `LUPINE_TRACE=2`、`LUPINE_LOG_LEVEL=debug`、`LUPINE_RPC_STATS=<file>` | 追踪链路、RPC 耗时 |
-| 混合本地+远程 | `LUPINE_REAL_LIBCUDA`、不设 `LUPINE_DISABLE_LOCAL` | 设备表本地在前、远程在后 |
+| 混合本地+远程 | `LUPINE_REAL_LIBCUDA`（客户端能加载到真 libcuda 即启用本地） | 设备表本地在前、远程在后 |
 | checkpoint（不用） | `LUPINE_CHECKPOINT_LIBRARY` | vgpu-manager 不依赖 checkpoint |
 
 > 注：会话令牌（`LUPINE_SESSION`/`LUPINE_WORKLOAD_ID` 的值）在我们设计中应由**控制面签发不可预测令牌**（设计 §6.2.1），

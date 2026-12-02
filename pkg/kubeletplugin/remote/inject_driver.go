@@ -503,7 +503,9 @@ func (d *InjectDriver) prepareClaim(ctx context.Context, claim *resourceapi.Reso
 		}
 	}
 
-	// Mandatory: prevents client-local routing (§4.3.2 lesson).
+	// Keeps the client off any local GPU (§4.3.2 lesson): with
+	// NVIDIA_VISIBLE_DEVICES=void the runtime injects no real driver, so the
+	// lupine client finds no real libcuda to route to.
 	baseEnv := []string{
 		// Remote GPU without injecting any real Nvidia devices or drivers
 		"NVIDIA_VISIBLE_DEVICES=void",
