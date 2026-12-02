@@ -421,6 +421,56 @@ func TestSelectArtifact(t *testing.T) {
 		}
 	})
 }
+
+func TestSelectArtifactSkipsLegacyBundleDir(t *testing.T) {
+	server := semver.MustParse("13.3.73")
+	mkdirs := func(t *testing.T, dir string, names ...string) {
+		t.Helper()
+		for _, n := range names {
+			if err := os.Mkdir(filepath.Join(dir, n), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// A bundle-installed dir: named after the server's full CUDA version and
+	// marked with .etag.
+	mkLegacy := func(t *testing.T, dir string) {
+		t.Helper()
+		mkdirs(t, dir, "13.3.73")
+		if err := os.WriteFile(filepath.Join(dir, "13.3.73", ".etag"), []byte("\"abc\""), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("init-seeded dir wins over a higher legacy dir", func(t *testing.T) {
+		dir := t.TempDir()
+		mkLegacy(t, dir)
+		mkdirs(t, dir, "13.3.1")
+		for range 2 { // the second call hits the warn-once path
+			sel, err := selectArtifact(dir, "/host"+dir, server)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sel.Name != "13.3.1" {
+				t.Fatalf("expected 13.3.1, got %s", sel.Name)
+			}
+		}
+	})
+
+	t.Run("only a legacy dir means no usable version", func(t *testing.T) {
+		dir := t.TempDir()
+		mkLegacy(t, dir)
+		_, err := selectArtifact(dir, dir, server)
+		if err == nil {
+			t.Fatal("expected error when the only version dir is a legacy bundle dir")
+		}
+		if !strings.Contains(err.Error(), "no client artifact version") ||
+			!strings.Contains(err.Error(), "skipped legacy bundle dirs: [13.3.73]") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+}
+
 func TestPreparedCheckpointRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	d := &InjectDriver{config: InjectConfig{PluginDataDirectoryPath: dir}, prepared: map[string]*preparedClaim{}}

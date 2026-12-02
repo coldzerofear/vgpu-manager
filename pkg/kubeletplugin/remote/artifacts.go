@@ -23,10 +23,25 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/Masterminds/semver"
 	"github.com/coldzerofear/vgpu-manager/pkg/util"
+	"k8s.io/klog/v2"
 )
+
+// TODO: remove legacyBundleEtagFile, legacyBundleDirWarned and the check in
+// selectArtifact once no node carries a bundle-installed version dir any
+// more. They exist only for upgrades from lupine <= v2.1, where the server
+// shipped a client bundle that the plugin unpacked into a version dir named
+// after the server's full CUDA version (e.g. 13.3.73) and marked with this
+// file. Such a dir outranks the init-seeded one (e.g. 13.3.1) and would mount
+// an old, protocol-incompatible client.
+const legacyBundleEtagFile = ".etag"
+
+// legacyBundleDirWarned records the legacy dirs already warned about, so a
+// leftover dir logs once per process instead of on every prepare.
+var legacyBundleDirWarned sync.Map
 
 // artifactSelection is the outcome of picking a client artifact version for a
 // claim: which host directory to bind-mount and which container path to put
@@ -51,7 +66,8 @@ type artifactSelection struct {
 // selectArtifact picks the highest artifact version that is <= serverCeiling
 // (design §4.3: client must not be newer than the server). Directory entries
 // that do not parse as versions are ignored (so the control library files
-// living in the same driver dir are harmless). A miss returns an error the
+// living in the same driver dir are harmless), and so are version dirs left
+// by the removed bundle download (see legacyBundleEtagFile). A miss returns an error the
 // kubelet treats as retryable — on a fresh node the artifacts may still be
 // materializing (design §4.4).
 //
@@ -66,12 +82,17 @@ func selectArtifact(artifactsDir, hostArtifactsDir string, serverCeiling *semver
 
 	var bestName string
 	var bestVer *semver.Version
+	var legacyDirs []string
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
 		}
 		v, err := semver.NewVersion(e.Name())
 		if err != nil {
+			continue
+		}
+		if isLegacyBundleDir(filepath.Join(artifactsDir, e.Name()), filepath.Join(hostArtifactsDir, e.Name())) {
+			legacyDirs = append(legacyDirs, e.Name())
 			continue
 		}
 		if v.Compare(serverCeiling) > 0 {
@@ -83,8 +104,8 @@ func selectArtifact(artifactsDir, hostArtifactsDir string, serverCeiling *semver
 		}
 	}
 	if bestVer == nil {
-		return nil, fmt.Errorf("no client artifact version <= server CUDA %s found under %q (present: %s)",
-			serverCeiling, artifactsDir, dirNames(entries))
+		return nil, fmt.Errorf("no client artifact version <= server CUDA %s found under %q (present: %s; skipped legacy bundle dirs: %v)",
+			serverCeiling, artifactsDir, dirNames(entries), legacyDirs)
 	}
 
 	containerDir := filepath.Join(util.ManagerRootPath, util.Driver)
@@ -102,6 +123,22 @@ func selectArtifact(artifactsDir, hostArtifactsDir string, serverCeiling *semver
 	//	selection.NvidiaSMIHost, _ = nvidia.RootPath("/").GetNvidiaSMIPath()
 	//}
 	return selection, nil
+}
+
+// isLegacyBundleDir reports whether dir was installed by the removed client
+// bundle download, warning the first time a given dir is seen. dir is the
+// path as seen by this process, hostDir the same dir on the node.
+// TODO: remove together with legacyBundleEtagFile.
+func isLegacyBundleDir(dir, hostDir string) bool {
+	if _, err := os.Lstat(filepath.Join(dir, legacyBundleEtagFile)); err != nil {
+		return false
+	}
+	if _, warned := legacyBundleDirWarned.LoadOrStore(dir, struct{}{}); !warned {
+		klog.Warningf("Skipping client artifact dir %s (node path %s): it was installed by the removed "+
+			"lupine <= v2.1 client bundle download and must be deleted by hand, "+
+			"see docs/lupine_env_reference.md section 6.2", dir, hostDir)
+	}
+	return true
 }
 
 func dirNames(entries []os.DirEntry) string {
