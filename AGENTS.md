@@ -1,255 +1,265 @@
-# AGENTS.md —— vgpu-manager 项目指南（供 AI 与工程师使用）
+# AGENTS.md —— vgpu-manager 项目指南
 
-> 本文件让一位**没有本仓库上下文的新 AI / 新工程师**能够快速上手：理解项目、当前任务、设计决策、
-> 构建/测试方法，以及如何**复查/实施**远程 GPU 虚拟化相关工作。
-> 深度设计见 `docs/remote_gpu_pool_research_design.md`。
-> k8s 接入见 `docs/remote_gpu_k8s_integration_design.md`；同类产品对照分析与借鉴见
-> `docs/gpu_go_analysis_and_lessons.md`（TensorFusion gpu-go 客户端：拓扑备选、注入教训、非 k8s 路径）与
-> `docs/tensor_fusion_analysis_and_lessons.md`（TensorFusion operator/调度器控制面全貌：长轮询端点交付+
-> TokenReview 鉴权、乐观 Assume/Commit 账本、多维配额、单卡隔离锁）。
-
----
+> 给没有上下文的新 AI / 新工程师。读完本文件应能知道：项目做什么、每个组件在哪、哪些约束不能碰、怎么构建测试、
+> 去哪篇文档找细节。本文件只写事实和指针，细节以 docs/ 为准；发现文档与代码冲突时以代码为准，先报告，确认后再修正文档。
+> 工作方式规则（分支、提交、测试纪律）见 `CLAUDE.md`。
 
 ## 1. 项目是什么
 
-`vgpu-manager`：Kubernetes GPU 虚拟化与调度项目。
+vgpu-manager 是 Kubernetes 上的 GPU 虚拟化与调度项目：把一张 GPU 切成多个 vGPU（显存限额 + 算力限额）分给 Pod，
+硬隔离由 `library/` 构建的 `libvgpu-control.so` 在容器内劫持 CUDA Driver API / NVML 实现。两大能力：
 
-- **调度/分配**：Device Plugin 与 DRA 两条路径，把 GPU 切成 vGPU（内存限额 + 核心限额）分配给 Pod。
-- **硬隔离**：核心是 `library/` 构建的 **`libvgpu-control.so`**（C 语言），通过 `LD_PRELOAD`（或 `/etc/ld.so.preload`）
-  劫持 CUDA Driver API（`cu*`）与少量 NVML（`nvml*`），实现：
-  - 内存硬隔离：`cuMemAlloc` 前预算校验，超限返回 `CUDA_ERROR_OUT_OF_MEMORY`；
-    `cuMemGetInfo`/`cuDeviceTotalMem`/`nvmlDeviceGetMemoryInfo` 改写为"限额视图"。
-  - 核心硬隔离：`cuLaunchKernel` 前令牌桶限速（`gridDim*blockDim` 扣减），利用率 watcher 线程本地轮询 NVML
-    驱动令牌补给（delta 控制器，唯一算法）。多进程容器共用一个**容器级令牌桶**（默认开启）。
-  - 可选内存超卖（UVA/managed memory + vmem ledger）。
-- Go 侧：调度器、插件、webhook、monitor、metrics、配置下发（`vgpu.config`，seqlock 版本化）。
+- **本地 vGPU**：Pod 跑在 GPU 节点上，经设备插件 + 调度器扩展（classic）或 DRA 驱动分配 vGPU。
+- **远程 GPU**：Pod 跑在无 GPU 的节点上，通过 lupine（远程 CUDA 转发，C++）经 TCP 使用 GPU 节点的卡；
+  隔离仍由 `libvgpu-control.so` 在 GPU 节点的 lupine-server 子进程里完成（按会话下发配额）。
 
-## 2. 当前任务（重要）
+## 2. 组件地图
 
-**跨节点远程 GPU 资源池**：Pod 在无 GPU 节点通过 TCP 使用远端 GPU（底层用开源 **lupine**，位于
-`D:\WorkSpace\GoCode\src\lupine`，C++）。lupine 只做远程转发（API 劫持 + HTTP/2 TCP），**不做虚拟化**。
+### 2.1 `cmd/` 下的 7 个二进制
 
-我们要在其上叠加本项目的隔离能力。已完成可行性分析，结论摘要：
+| 二进制 | 作用 | 部署位置 |
+|---|---|---|
+| `device-plugin` | classic 设备插件（`vgpu-number` 资源）+ 控制器；可兼任远程角色 `--remote-server` / `--remote-consumer`（需 `RemoteGPUSupport` 门控，见 §2.4） | classic 的 GPU 节点 / 消费节点 |
+| `device-scheduler` | 调度器扩展（HTTP extender：filter / bind / preempt，另有给 Cluster Autoscaler 用的 filter dry-run） | 与 kube-scheduler 同 Pod 的 sidecar（classic） |
+| `device-webhook` | 准入 webhook（pods、resourceclaims、volcano job） | 控制面（四套部署都有） |
+| `device-monitor` | Prometheus 指标；`--enable-dra-monitor` 时走 DRA 采集器 | GPU 节点 |
+| `kubelet-plugin` | DRA kubelet 插件；`--plugin-mode`（env `PLUGIN_MODE`）取 `server`（默认，GPU 节点完整驱动）或 `inject`（消费节点注入远程 GPU，需 `RemoteGPUSupport`） | DRA 的 GPU 节点 / 消费节点 |
+| `remote-agent` | GPU 节点上与 lupine-server 并行的会话代理，gRPC 服务 `RemoteAgent` | 远程 GPU 的 GPU 节点 |
+| `device-client` | 小 gRPC 客户端，由 `libvgpu-control.so` 调用向设备插件登记容器设备（`RegisterContainerDevice`）；不单独部署，随镜像安装 | 由库在容器内调用 |
 
-1. **lupine server 全部透传**：`nvmlDeviceGetComputeRunningProcesses`（`nvml_server.cpp:58-97`）等返回的是
-   GPU 宿主机真实进程表，**无按 client 过滤/记账/虚拟化**。
-2. **远端 PID 生命周期 = 1:1 重叠**：一个本地进程 = 一条连接 = server 一个 fork 子进程（`server.cpp:668-727`）。
-   不是 1:N。断线重连会换远端 PID。
-3. **记账缺陷**：纯 `cuMemAlloc` 记账丢上下文等隐式内存（记录值 < 实际占用）。本地库用 NVML 真实
-   `usedGpuMemory` 口径（含隐式）。任何远程方案不应退化为纯记账。
-4. **核心隔离的关键约束**：利用率 watcher 需**本地高频轮询 NVML**；远程下走网络轮询不可接受。因此
-   "客户端适配层 + 远端 NVML" 无法做核心隔离。
-5. **dlopen 后置无法拦截已解析引用**：lupine-server 生成 handler 直接引用 `cu*`（`gen_server.cpp:1760`），
-   PLT 绑定粘住后 dlopen 的库无法替换。**方案 C 必须进程级 LD_PRELOAD**，不能靠 dlopen 加载 hook（设计 §4.0.1）。
-6. **dlsym 双导出分场景**：客户端（B）adapter 与 lupine-client 都导出 `dlsym`——adapter 保留导出、回退走 glibc
-   真 dlsym（`loader.c:1073-1110`），无递归，需 spike 验证顺序；服务端（C）lupine_driver_server 不导出 dlsym，
-   **无冲突**（设计 §4.0.3）。
-7. **lupine 按 CUDA 版本打多制品**：兼容方向是"客户端 ≤ 服务端"；推荐**单一基准制品 + 跨版本 wire 兼容 spike**，
-   服务端制品绑定 GPU 节点驱动版本（设计 §7）。
+kubelet-plugin 的两种模式见 `cmd/kubelet-plugin/main.go` 的 `RunPlugin` / `RunInjectPlugin` 与
+`pkg/kubeletplugin/config.go` 的 `ModeServer` / `ModeInject`；`validateCLIFlags` 列出了各模式的门控约束。
+NRI 模式由 DRA 门控 `NRISupport` 开启（默认关，依赖 `VGPUSupport`），把按容器的工作从 NodePrepare 挪到 NRI 的
+CreateContainer（`pkg/kubeletplugin/nri`、`pkg/kubeletplugin/remote/nri.go`）。两套门控注册表见 `docs/feature_gates.md`。
 
-**三种方案（详见设计文档第 4 节）：**
-| 方案 | 一句话 | 内存 | 核心 | 推荐 |
-|---|---|---|---|---|
-| A 纯记账适配层 | 客户端 ledger 全量记账 | 丢隐式内存 | 不可行 | 不采用 |
-| B 小改 lupine 暴露远端PID + 适配层 | 按远端 PID 过滤真实 NVML | ✅ 真实口径 | 不可行 | **Phase1 快速验证** |
-| C lupine-server 子进程内加载本库 | 现有库跑在 server 子进程里 | ✅ 真实口径 | ✅ 节点本地轮询 | **最终方案** |
+### 2.2 `pkg/` 主要包
 
-**已定约束**：第一阶段单节点多 GPU；第一阶段禁用内存超卖。
-**注意（v0.5）**：`library-remote/` 子工程**已合并回 `library/` 并删除**——两棵树 94% 代码相同，分叉的双向修复
-成本远超收益。远程能力现在是 `library/` 里按 env 门控的分支：未设 `VGPU_CONFIG_SESSION_PATH` 时逐字回退到
-历史路径与行为，本地部署不受影响。产物仍是单一 `libvgpu-control.so`。
-**待定项**：PID 映射结构 v0.2（按设备组织，见设计 §5）；lupine 制品分发策略（设计 §7）。
+| 包 | 职责 |
+|---|---|
+| `api` | protobuf/gRPC：`registry`（设备登记，device-client 用）、`remoteagent`（RemoteAgent） |
+| `scheduler` | 调度器扩展逻辑：`filter` / `bind` / `preempt` / `predicate` 等；远程 Pod 的筛选在 `filter` |
+| `deviceplugin` | classic 设备插件：`vgpu`、`cdi`、`mig`、`nodedevice`（向调度器发布节点 GPU 信息）、`remote`（远程两角色） |
+| `kubeletplugin` | DRA 驱动（源自 NVIDIA dra-driver 的 fork，版本见 `versions.mk`）：`featuregates`、`nri`、`remote`（inject 驱动） |
+| `remoteagent` | GPU 节点会话代理：会话目录落盘（`SessionStore`）、claim / pod 两类属主、lupine-server 探测 |
+| `device` | 设备模型与分配：`allocator`、`gpuallocator`、`manager`、`nvidia`、`remotegpu`（设备插件路径远程 vGPU 的共享契约） |
+| `config` | 与 C 库共享的盘上/共享内存格式：`vgpu`（vgpu.config）、`vmem`、`watcher`（SM 利用率）；`node`（节点配置） |
+| `claimresolve` | 解析 ResourceClaim 的 vGPU 分区（容器↔request 连通分量） |
+| `controller` | controller-runtime 控制器注册，含 `reschedule`（`AllocationFailureReschedule`） |
+| `metrics` | device-monitor 的采集器 |
+| `webhook` | 准入 webhook 实现 |
+| `client` / `route` / `util` / `version` | k8s 客户端助手 / extender 的 HTTP 路由 / 常量与工具 / 版本信息 |
 
-**推荐路线**：先 B 快速验证内存闭环，随即迁移到 C（内存 Phase1 + 核心 Phase2）。
+### 2.3 `library/`（`libvgpu-control.so`）
 
-## 2.1 关键结论（v0.2 增补）
+纯 C 源码（CMake 工程，`library/CMakeLists.txt`），经 `LD_PRELOAD` 或 `/etc/ld.so.preload` 加载，劫持 `cu*` 与部分
+`nvml*`：显存预算门、限额视图、SM 令牌桶限流、可选虚拟显存（vmem）。同一个 `.so` 在远程 GPU 下还兼任 lupine 的
+checkpoint provider（导出 `lupinecr_get_lupine_provider_v1`，见 §4.2）。远程会话由 env 门控：未设
+`VGPU_CONFIG_SESSION_PATH` 时所有路径回落到本地模式的历史位置（`library/include/session.h`）。
 
-- **PID 映射结构 v0.2（草案）**：按设备组织 `remote_pid_map{ devices[16]{ uuid, entries[1024]{local_pid,remote_pid,conn_index,gen}, entry_count, seq }, seq }`。
-  一个本地进程在多 server 下有多个远端 PID → 按设备 + `conn_index` 区分；过滤 NVML 进程表时按设备取 `remote_pid` 集合。
-  方案 C 不需要该表（用服务端会话进程表）。
-- **方案 C 配置下发（v0.3.4 修正）**：一个容器多个使用 CUDA 的进程 = 多个 server 子进程，**不能每子进程独立
-  setenv 注入**（会导致容器级超配额）。必须用 **GPU 节点上的会话目录** `<base>/<session>/`（provider `restore()`
-  幂等创建 `config/`/`.vgpu_lock`/`.vmem_node`/`.sm_node`，agent 权威落盘 `config/vgpu.config` 的
-  `resource_data_t`，seqlock；含 `pids.config`），所有子进程共享、容器级记账（`SESSION` 兼容模式按 `pids.config`
-  过滤 NVML，列表保持有序可用二分）。provider `restore()` 设 `VGPU_CONFIG_SESSION_PATH`、`stop()` 清理 pid；
-  更新经 seqlock 热更新。详见设计 §6/§4.3.3。
-- **单 lupine-server 多容器并发（v0.3.1）**：判别单位是**连接**——每个子进程经 `rpc_http2_session_id()` 读自己
-  连接的 `x-lupine-session` 头（`h2.cpp:850-857`）由 provider 推导 `VGPU_CONFIG_SESSION_PATH`，无需全局查表；
-  session id 客户端可控 → 须消毒（防路径穿越）+ 控制面签发令牌（防冒用）+ fail-closed（`config/vgpu.config` 不存在
-  即拒绝 CUDA）（设计 §6.2.1）。
-- **设备访问控制必须做**：客户端经 lupine 可见 server 全部设备，须服务端 allowlist + 序号重映射（C）或 adapter 裁剪（B），
-  否则可绕过配额用未分配 GPU（设计 §6.6）。
+### 2.4 远程 GPU 的两条接入路径
 
-## 2.2 C 方案落地形态（v0.3.2 确认）
+- **classic（设备插件 + 调度器扩展）**：调度器把远程 Pod 的筛选落在 GPU server 节点上（`pkg/scheduler/filter`），
+  Pod 绑定到消费节点；消费节点的 `device-plugin --remote-consumer` 在 Allocate 时为每个容器建会话
+  （`pkg/deviceplugin/remote/consumer.go`）。令牌由 pod UID + 容器名派生（`remotegpu.SessionToken`）。
+- **DRA**：消费节点的 `kubelet-plugin --plugin-mode=inject` 处理远程 claim。CDI 模式在 NodePrepare 时按分区建会话
+  （`InjectDriver.prepareClaim`），NRI 模式在 CreateContainer 时按容器建会话（`InjectDriver.nriInjection`）；
+  NodeUnprepare 时释放。令牌随机生成并记在 claim 注解上。
+- **remote-agent**：gRPC 服务 `RemoteAgent` 只有 `EnsureSession`、`ServerInfo`、`ReleaseSessions` 三个 RPC
+  （`pkg/api/remoteagent/api.proto`）。会话目录以令牌命名：`<session-base>/<token>`（默认
+  `/etc/vgpu-manager/remote-sessions`，`util.RemoteSessionBasePath`）。会话属主 `--session-owner`（env `SESSION_OWNER`）
+  取 `pod` / `claim` / `auto`（`pkg/remoteagent/session.go` 的 `OwnerPod` / `OwnerClaim` / `OwnerAuto`；proto 枚举只有
+  CLAIM / POD，`auto` 是 agent 的配置值，表示两者都服务）。classic 部署用 `pod`，DRA 部署用 `claim`。
 
-- **改造集中在 lupine-server**（fork 后、处理请求前识别 session 并注入 env）。远程能力已合入 `library/`
-  （原 `library-remote/` 已删除），由会话 env 门控，本地模式行为不变。
-- **可行性逐环确认**：
-  - 客户端会话传递（`LUPINE_SESSION` env）+ server 判别连接（`rpc_http2_session_id`，`h2.cpp:850-857`）现成。
-    （lupine v2.2 起客户端改读 `LUPINE_WORKLOAD_ID`，请求头为 `x-lupine-workload-id`）
-  - 设备隔离：CUDA 侧靠 provider setenv `CUDA_VISIBLE_DEVICES`（驱动自己裁剪重排），NVML 侧靠 hook 枚举族。
-  - nvml 路径经 `nvml_symbol<>()` dlsym 句柄查询（`nvml_server.cpp:46-56`）→ **库必须保留 dlsym 拦截器**。
-  - per-session 配置 fork 安全依赖 `loader_child_after_fork`（`loader.c:2994`）重置 once-guard，**不能裁剪**。
-- **delta 是唯一的核心限流算法**：AIMD/auto 控制器（2026-08-14 曾为规避旧 delta 的 sm² 缺陷恢复）已于 2026-10-31
-  彻底移除——delta 重构后在全部卡型/负载上优于它们，且真机全面领先上游 HAMi-core（docs/sm_delta_validation.md 12.14）；
-  `CUDA_SM_CONTROLLER`、`CUDA_SM_AIMD_*` 不再读取。旧 delta 增量按 sm² 缩放，大 SM 卡限不住核心
-  （HAMi-core #274 同源）。新 delta = 粒度种子（pool·5/1310720，2026-10 由 81920 细化，见 docs/sm_delta_validation.md 代际战役）+ share 比例项（误差/6 阻尼）+ 涨侧 pool/10 封顶
-  + 爆冲门控应急 floor（`include/sm_delta.h`，纯函数可测）。**v16（2026-10）**：launch 按 grid×block 线程数计费、FACTOR 256、
-  share 可按实测需求超过一个池（桶随之 2×share）、限额 91～95 饱和即可下调（docs/sm_delta_validation.md 第 11 节）。闭环仿真 60 格全胜旧公式（MAE 0.3-12 vs 钉死），
-  卡型无关，扛 4-tick 反馈延迟与负载突变。**v16.1（2026-10，RTX 2080 Ti 真机验证）**：NVML 进程样本在部分卡上 1 s 才刷新，
-  控制器改为「新样本到来时按 窗口令牌消耗×目标/读数 一步估计 share、样本之间保持」（`sm_delta_est_control`，按样本时间戳
-  对齐消耗环形记录、≥500 ms 窗口）、透支结转（长 kernel 不再有 ~17% 下限）、桶上限 2×share；估计状态在 sm_node 共享区
-  （布局 v5）。另有降载保护（消耗骤降到估计依据的 1/4 以下连续 2 拍即按消耗×目标/100 下调，治几秒级阶段交替冲限额）。真机硬路径 L≤80 吞吐误差 5.5→1.8、1 s 波动 13→0.7、≥90 可限住（docs/sm_delta_validation.md 第 12 节）。
-  另修：没有有效 NVML 样本或样本静默 2 s 而 launch 在等令牌时照跑控制器（死锁，12.13）。
-- **共享令牌桶默认开启**（`CUDA_SM_SHARED_BUCKET=0` 可关；会话模式下拒绝关闭）：一个远程容器 = 每条连接一个子进程，进程内桶会让每个子进程各自按完整
-  `hard_core` 限速 → 容器拿到 N× 配额；且 N 个 watcher 各自轮询 NVML。共享桶（`<session>/.sm_node`）的 CAS 补给
-  选举 + 采样所有权同时解决两者（standby 完全跳过 NVML）。显式 `CUDA_SM_SHARED_BUCKET=0` 在会话模式下被拒绝；
-  映射失败且该会话配了核心限额则 fail-closed。详见设计 Phase 2。
-- **设备隔离不 hook `cuDeviceGetCount/Get`**（v0.4 定案）：CUDA 侧由 provider `setenv CUDA_VISIBLE_DEVICES=<会话
-  设备 UUID 列表>`，驱动自己裁剪并重排为 0..n-1；NVML **不受该 env 约束**，另 hook `nvmlDeviceGetCount(_v2)`/
-  `GetHandleByIndex(_v2)`/`GetHandleByUUID`/`GetHandleByPciBusId(_v2)`/`GetHandleBySerial`/`GetIndex`。
-  两侧共用 `config_allowed_devices()` 排序，保证 "cuda:i 就是 nvml i"。详见设计 §6.6。
-- 边界见设计 §4.3.1 的 10 条（令牌签发、agent 落盘通道、fail-closed、env 时机、无 session 客户端等）。
-- **C-2 注入方式（v0.3.4，推荐）**：不改 lupine 源码——provider 内置于 `libvgpu-control.so`（§4.3.3.1），在其
-  `restore(connection_id)`（lupine 在每个连接子进程首个 RPC 前调用，`connection_id`=`LUPINE_SESSION`；lupine v2.2 起客户端改读 `LUPINE_WORKLOAD_ID`，请求头为 `x-lupine-workload-id`）里
-  消毒 session → 校验 `<session>/config/vgpu.config` 存在 → `setenv(VGPU_CONFIG_SESSION_PATH)` + **注册 pid 进
-  `<session>/pids.config`** → 不存在返回非 0（fail-closed）；`stop()`（子进程退出）**从 `pids.config` 移除 pid**。
-  LD_PRELOAD 仍须 server 进程级设置；库的 fork 安全修正（`g_vgpu_config` 置 NULL）仍必须做。详见设计 §4.3.3。
-- **单制品（§4.3.3.1）**：provider 内置于 `libvgpu-control.so`（同一 .so 既做 hook 库又被 lupine dlopen
-  当 provider；glibc 按 realpath 去重返回已加载句柄）。`lupinecr_get_lupine_provider_v1` 已加进导出脚本
-  `global:`（否则 `local: *` 藏掉），`checkpoint_provider.h` 已 vendor；server 部署设
-  `LUPINE_CHECKPOINT_LIBRARY=/opt/vgpu/lib/libvgpu-control.so`（制品不叫 liblupinecr.so，默认路径找不到）。
+设计与决策：`docs/remote_gpu_k8s_integration_design.md`（DRA 主线）、`docs/deviceplugin_remote_gpu_integration_analysis.md`
+（classic 路径）、`docs/remote_gpu_pool_research_design.md`（库侧方案 C 与会话模型）。
 
-## 2.3 实测结论（v0.3.3，重要）
+## 3. 部署形态（`deploy/`）
 
-- **客户端本地路由陷阱**：client/server 同机测试时 lupine-client 把设备 0 路由到本地 GPU（`routing.cpp:226-244`
-  本地设备优先），`cuMemAlloc` 在客户端进程内用真实驱动执行，服务端 library 收不到调用 → 分配不受限，但
-  nvidia-smi（nvml 总是走 server）显示限额 → 假象。**远程验收测试必须用无 GPU 客户端或 `LUPINE_DISABLE_LOCAL=1`。**
-- **fork 安全（v0.4 更正：不是阻塞项，但已修）**：`load_controller_configuration` 守卫 `if (g_vgpu_config == NULL)`，
-  atfork 原先不重置它。lupine 父进程不碰 CUDA 是**设计约束**而非碰巧（父进程只 accept+fork；CUDA 上下文不可跨
-  fork 继承，父进程若先初始化 CUDA 子进程再用会报错），所以 fork 时该指针恒为 NULL，当前不会失效。仍已在 atfork 置 NULL —— 它守的是"父进程一旦解析过 `cu*`
-  就回退 env 构造出 `activate=1` 的 permissive 配置"这条**静默 fail-open**路径（设计 §4.3.2）。
-- **记账口径**：子进程必须用 SESSION 模式（会话进程表过滤，§6.5），不能是 HOST 全机求和（`cuda_hook.c:2398`）。
-- **SESSION 记账要求 server pod `hostPID: true`**（k8s 设计 §1.6.6，评审发现的既有缺口）：`pids.config` 记子进程 `getpid()`，
-  NVML 返回宿主 PID，PID 命名空间不同即对不上、used 恒 0、限额形同虚设。1:N 的 gpu-node DS 与 1:1 的 SESSION 模式
-  server pod 都要开；替代是 CGROUP 模式 + 挂宿主 `/proc` 到 `.host_proc`（不需 hostPID，无 session 目录/provider）。
-  `VGPU_CONFIG_SESSION_PATH` 只搬路径、与记账模式独立；`pids.config` 只被 SESSION 模式读；1:1 env 配置下 `VGPU_REMOTE_MODE`
-  不能设（fail-closed 会拒服务）。
-- **服务端拓扑 D13**：1:N 主线 + 1:1 第二拓扑。CR 层次：`RemoteGPUServer` 是节点级原语（`publish` 开关：true 发布给集群内 DRA，
-  false 仅供集群外连接），`RemoteGPUPool` 是它的多节点编排层（helm 阶段 values 直接渲染 DS，升 operator 时 Pool spec 原样、
-  Server 原语新增）。**外部 SM watcher 是 1:N 独有优势**（跨会话共享 NVML 采样 O(1)/节点；1:1 每 pod 各自 O(server 数)），
-  会话越多 1:N 越占优（k8s 设计 §1.6.7/§1.6.8）；k8s 落地受"同 IP/高性能网卡/
-  pod 隔离三选二"约束（同 IP+高性能网卡 → hostNetwork；高性能网卡+pod 隔离 → 每 pod VF/IP；同 IP+pod 隔离 → hostPort
-  但走主 CNI）。gpu-go 是裸机 agent，同 IP 多端口对它零成本，不能直接类比 k8s。详见 k8s 设计 §1.6.4。
-- **多 server 聚合已核实兼容**（设计 §6.8）：lupine 客户端按 `LUPINE_SERVER` 从左到右拼接各 server 的致密设备表，
-  我们的裁剪在每台 server 自己的编号空间内完成，两层正交。四条边界：远程 pod **必须** `LUPINE_DISABLE_LOCAL=1`
-  （CUDA 表含本地卡而 NVML 表不含，序号会错位）；连接失败静默跳过会致两表错位；同一 `LUPINE_SESSION` 发给所有
-  server（每节点同名会话目录、各配本节点设备）；任一 server 拒连则客户端看到 0 张卡（全有全无）。
+| 目录 | 内容 | 说明文档 |
+|---|---|---|
+| `deploy/classic-local/` | 本地 vGPU（classic）：device-plugin + device-monitor DaemonSet、kube-scheduler + device-scheduler、webhook | 无 README |
+| `deploy/classic-remote/` | 远程 GPU（classic，不需要 DRA）：GPU 节点的 remote-gpu-server（agent + lupine-server + monitor）与 `--remote-server` 设备插件，消费节点的 `--remote-consumer` 设备插件，调度器、webhook、可选 NetworkPolicy | `deploy/classic-remote/README.md` |
+| `deploy/dra-local/` | 本地 DRA 驱动：DeviceClass、kubelet-plugin + device-monitor DaemonSet、DRA webhook | 无 README；用法见 `docs/how_to_use_DRA_driver.md` |
+| `deploy/dra-remote/` | 远程 GPU（DRA）：GPU 节点的 dra-gpu-server（agent + lupine-server + monitor）与只发布设备的 server 模式插件，消费节点的 inject 模式插件，DeviceClass、webhook、NetworkPolicy | `deploy/dra-remote/README.md` |
 
-## 3. 关键决策与事实速查（含文件:行号）
+Helm chart 在 `charts/vgpu-manager`（classic）与 `charts/vgpu-manager-dra-driver`（DRA）。
 
-### lupine 侧
-> 注意：2026-08 同步上游重构（RPC/CUDA 解耦、server registry 分发、client.cpp→cuda_client.cpp、
-> gen_server.cpp→gen_cuda_server.cpp）后行号已变，机制均核实未变。下面为新锚点。
-- 每连接 fork 子进程：`server.cpp:443`（child_start `:466`）
-- 子进程内可取到 session：`server.cpp:172`（`checkpoint_connection_ready`，仍在首个 RPC 前）
-- 进程表透传：`nvml_server.cpp:58-97`
-- NVML 真函数获取（dlsym 句柄查询，会被库遮蔽）：`nvml_server.cpp:36-56`（`nvml_symbol`）
-- 会话头 `x-lupine-session`：`h2.cpp:422, 710-724, 850-857`（客户端 env `LUPINE_SESSION`；lupine v2.2 起客户端改读 `LUPINE_WORKLOAD_ID`，请求头为 `x-lupine-workload-id`）
-- 虚拟设备序号直接作 CUdevice：`routing.cpp:292-307`
-- 客户端导出：`client.exports`（`cu*`/`dlsym`/`lupine_checkpoint_*`）、`nvml.exports`
-- lupine 客户端 libcuda 也导出 `dlsym`：`client.cpp:8461`
-- Python 客户端 `python/lupine`：`connect()` 只做"设 `LUPINE_SERVER` + ctypes 提前加载 shim"，返回普通
-  `torch.device("cuda")`，**不注册新 torch backend**；`sidecar` 是为 macOS/CPU-only 宿主设计的容器化 PyTorch worker，
-  **k8s Linux pod 不适用**。k8s 集成 = 注入层设 env/libs，应用零改动（设计 §2.4/§8.2）。
-- **lupine 环境变量全量参考**（语义/默认/位置/使用矩阵）：`docs/lupine_env_reference.md`。要点：
-  `LUPINE_SERVER`（端点，逗号列表≤16）、`LUPINE_SESSION` 与 `LUPINE_WORKLOAD_ID`（会话头=容器判别基础，§6.2.1；vgpu-manager 把同一个会话令牌同值双注入这两个变量，v2.2 起客户端只读后者）、`LUPINE_DISABLE_LOCAL`
-  （**远程测试必设 1**，否则本地路由，§4.3.2）、`LUPINE_PORT`（默认14833）、`LUPINE_TRACE/LOG_LEVEL/DEBUG/RPC_STATS`
-  （排查）、`LUPINE_DRIVER_VERSION_OVERRIDE`（伪造驱动版本，慎用）。
+## 4. 关键不变量与约定
 
-### library 侧
-- 真函数解析枢纽（远程化改造关键）：`loader.c:1116-1203`（dlopen 版本化 `libcuda.so.<ver>`），
-  `load_necessary_data:3040-3055`
-- glibc 真 dlsym 自发现（dlsym 拦截器无递归的关键）：`loader.c:1073-1110`；dlsym 拦截：`loader.c:2167-2210`
-- 内存预算门：`cuda_hook.c:321-379`
-- NVML 进程表 → used（容器 PID 过滤）：`cuda_hook.c:2342-2530`
-- UVA ledger（按设备+本地PID，共享 mmap）：`loader.c:2504-2720`
-- 令牌桶 + 利用率 watcher：`cuda_hook.c:642-673` / `1459-1742`
-- NVML hook 表：`nvml_hook.c:36-44`；`nvmlDeviceGetMemoryInfo` 虚拟化：`nvml_hook.c:63-132`
-- 设备索引/UUID 映射：`loader.c:2376-2492`
-- 配置加载（文件优先→env 回退）：`loader.c:2856-2867` / `2723-2854` / `1478-1537`
-- 配置 ABI：`include/hook.h:219-269`（device_t）、`529-609`（sm_node_region_t）、`406-421`（memory_node_t）
+### 4.1 工程约定
 
-## 4. 构建 / 测试 / 检查命令
+- **语言**：代码、注释、日志、status、生成的内容、提交信息一律英文；只有 `docs/`（以及本文件和 `CLAUDE.md`）用中文。
+  源文件带 Apache-2.0 头（模板 `hack/boilerplate.txt`）；`hack/verify-license.sh` 只检查 Go 文件（跳过生成的 `*.pb.go`，
+  接受上游沿用的版权头），`library/` 的 C 文件要自己留意。
+- **兼容性以 k8s 容器为准**：只有裸容器、特权容器才会碰到的边界，写进文档，不进代码
+  （示例：`docs/library_cgroup_ownership_boundaries.md`）。
+- **新旧驱动行为不同**时沿用旧驱动的做法，旧方式不可用才回退到新方式。
 
-### Go 侧
+### 4.2 远程 GPU / lupine 集成契约（权威：`docs/lupine_env_reference.md` §6）
+
+- 同一个会话令牌同时注入 `LUPINE_SESSION` 与 `LUPINE_WORKLOAD_ID`，两者都长期保留（常量
+  `EnvLupineSession` / `EnvLupineWorkloadID` 在 `pkg/kubeletplugin/remote/consts.go`，DRA 侧由 `partition.go` 的 `sessionEnv` 生成）。lupine v2.2 起客户端只读后者，请求头为
+  `x-lupine-workload-id`。
+- client shim **只能**由 client-shim init 容器预置到 `<manager-dir>/driver/<版本>/`，插件不下载。init 容器按 sha256 清单
+  比对，内容一致就跳过，不一致才把旧目录改名为 `.stale-*` 后整体替换；各 init 脚本逐字相同，只有 `ARTIFACT_VERSION`
+  不同（§6.1、§6.1.1）。插件启动时为每个版本目录重新生成 preload 列表（`RefreshLdPreloadFiles`）。
+- client 与 server 镜像必须来自同一个 lupine release：426 构建校验已随上游删除，不一致只会表现为运行时错误。
+- lupine 把 `LUPINE_WORKLOAD_ID` 当作 `/metrics`（14833 端口，无鉴权）的标签，令牌会暴露：这是有意接受的风险（§6.4）。
+- 每次同步上游 lupine 都要检查 workload_id 是否被暴露到新的地方（§6.5）。
+- 一个节点只能部署一种远程注入模式：classic consumer 与 DRA inject 共用同一个 artifacts 目录（§6.1）。
+- **checkpoint provider**（`library/src/checkpoint_provider.c`）：lupine 在每条连接的子进程首个 RPC 前调用 `restore()`；
+  它用 `valid_session_id` 校验会话 id，设置 `VGPU_CONFIG_SESSION_PATH`，会话配额读不到就返回失败、拒绝连接
+  （fail-closed），并把子进程 pid 登记进会话的 `pids.config`；`stop()` 移除 pid。server 侧通过
+  `LUPINE_CHECKPOINT_LIBRARY` 指向 `libvgpu-control.so` 并 `LD_PRELOAD` 它（见两份 gpu-server yaml）。
+- **lupine fork**：我们用自己的 fork（`../lupine`，GitHub `coldzerofear/lupine`，上游 `lupinemachines/lupine`）。fork 独有
+  静态构建：`lupine-client-static` / `lupine-server-static` 镜像以 rockylinux8 为构建底座、glibc 2.28 为上限
+  （fork 的 `Dockerfile` 里 `MAX_GLIBC=2.28` 与 `io.lupine.min-glibc` 标签），上游没有 static 构建。部署用的镜像见
+  `deploy/classic-remote/` 与 `deploy/dra-remote/` 的 yaml；制品形态见 `docs/remote_gpu_k8s_integration_design.md` §4.5（D11）。
+
+### 4.3 library 硬约束
+
+- **vgpu.config（`resource_data_t`，`library/include/hook.h`）由 Go 侧写、库只读映射**（`library/src/config_io.c` 的
+  `mmap_file_to_config_path` 用 `PROT_READ`）。跨进程的动态状态放共享区（`sm_node` 等），不要放进 vgpu.config。
+  版本化与 seqlock 见 `docs/resource_data_seqlock_versioning_design.md`。
+- **`lastSeenTimeStamp` 是跨进程、与 NVML 对齐的墙钟（µs）**：库用 `gettimeofday` 生成并和 NVML 的样本时间比较，
+  Go 侧（`pkg/config/watcher`、`pkg/metrics`）按墙钟读。不能改成 `CLOCK_MONOTONIC`；`CLOCK_MONOTONIC` 只用于本地时长。
+- **CUDA 类型子集**：库不 include 真 `<cuda.h>` / `<nvml.h>`，用手维护的 `include/cuda-subset.h` / `nvml-subset.h`；
+  布局由 `make -C library check-struct-layout`（`library/hack/check_struct_layout.py`）对照真实 `<cuda.h>` 校验，基准工具链见
+  `library/Makefile` 的 `CUDA_BASE_IMAGE`。本机工具链头文件比子集旧时检查失败属预期，这类机器用
+  `make -C library build CMAKE_EXTRA_ARGS=-DVGPU_RUN_HOOK_CHECKS=OFF`（只关 CMake 构建期的检查，不影响 `make -C library check`）。
+- **SM 算力限流只有 delta 一种算法**（纯函数在 `include/sm_delta.h`），AIMD/auto 已删除；**共享令牌桶默认开启**，
+  `CUDA_SM_SHARED_BUCKET=0` 可关，但远程会话里会被忽略。依据与真机数据：`docs/sm_delta_validation.md`、
+  `docs/sm_multiproc_shared_bucket_design.md`。
+- **新增 hook 要同步的地方**（`library/hack/check_cuda_hook_consistency.py` 校验 CUDA 侧的 1、2、4，对 3 只检查 ABI 冲突
+  家族的基名不能出现在覆盖表里，`make -C library check-hook-consistency`）：
+  1. 真符号表 `cuda_library_entry[]` / `nvml_library_entry[]`（`src/loader.c`）；
+  2. 枚举 `cuda_entry_enum_t`（`include/cuda-helper.h`）/ `nvml_entry_enum_t`（`include/nvml-helper.h`），顺序与真符号表一致；
+  3. 覆盖表 `cuda_hooks_entry[]`（`src/cuda_hook.c`）/ `nvml_hooks_entry[]`（`src/nvml_hook.c`）：**没有脚本检查新 hook 是否登记进
+     覆盖表**，漏登记时 `cuGetProcAddress` 拿到的是直通实现，限额被绕过，必须手工确认；
+  4. 直通实现 `src/cuda_originals.c` / `src/nvml_originals.c`；ABI 冲突家族还要维护 `is_abi_conflict_base()` 与脚本里的家族表；
+  5. 导出脚本 `library/deploy/libvgpu-control.exports.ld`：按 `cu[A-Z]*` / `nvml[A-Z]*` 通配，普通 hook 不用改，
+     新增不匹配的公开符号才要改（`make -C library check-exports` 校验）；
+  6. 版本化家族的 wrapper 派发目标：`make -C library check-abi-signatures`（`library/hack/check_abi_signatures.py --check-wrappers`）。
+
+  NVML 侧的表与枚举一致性没有脚本校验，要手工对。
+- **fork 安全**：lupine-server 每条连接 fork 一个子进程；`loader_child_after_fork` 重置 once-guard 等状态，配置是否需要
+  重读由 `load_controller_configuration` 按配置来源判断。改动这两处前先读它们的注释。
+
+## 5. 构建、测试、检查
+
+### 5.1 Go 侧（根 `Makefile`，`make help` 列出全部目标）
+
 ```bash
-make build            # 编译 bin/device-* 等（含 fmt+vet）
-make test             # go vet + go test ./...
-make docker-build     # 构建镜像（Dockerfile.base 里先构建 library）
+make build      # fmt + vet 后编译 cmd/ 下 7 个二进制到 bin/
+make test       # fmt + vet + go test ./...（带覆盖率）
+make lint       # golangci-lint（版本 GOLANGCI_LINT_VERSION，缺了会自动 go install）
+make verify     # CI 跑的全部非 GPU 检查：license、lint、lint-actions、test，以及 library 的 check / test-nogpu / test-sanitize
+make generate   # 重新生成 pkg/api/registry 与 pkg/api/remoteagent 的 protobuf 代码
+make docker-build / docker-build-dra / docker-build-all
 ```
 
-### library（libvgpu-control.so）
+- **proto 生成**：`make generate` 直接调用 PATH 上的 `protoc`、`protoc-gen-go`、`protoc-gen-go-grpc`，版本没有在
+  Makefile 里锁定，只记录在生成文件头里（`pkg/api/remoteagent/api.pb.go`、`api_grpc.pb.go`，registry 同）。
+  重新生成前装同版本的工具，生成后确认文件头不变。
+- Go 版本取自 `go.mod` 的 `toolchain`；DRA 驱动的上游版本在 `versions.mk`。
+
+### 5.2 library 侧（`library/Makefile`，`make -C library help`）
+
 ```bash
-cd library
-./build.sh                                  # 产出 build/libvgpu-control.so（cmake Release）
-make check                                 # 静态检查（无需 GPU）：hook 一致性、结构体布局
-make check-exports                         # 校验导出符号（ABI 冲突族）
-make test-nogpu                            # 共享区无 GPU 测试（sm_node / vmem 并发）
-make test                                  # 需 GPU：LD_PRELOAD 冒烟测试
-make test-sanitize                         # 无 GPU 测试，库和测试都插桩 ASan+UBSan
-make test-gpu-sanitize                     # 需 GPU：直接调驱动 API 的测试，跑在插桩的库上
-make test-probes                           # 需 GPU：表回收、fork、限流等长时间探针（test/probes/README.md）
+make -C library build           # 编译 libvgpu-control.so（CMake）
+make -C library check           # 全部静态检查：hook-consistency、struct-layout、abi-signatures、session-paths、cppcheck
+make -C library check-exports   # 校验导出符号（ABI 冲突家族两个版本都导出）
+make -C library test-nogpu      # 无 GPU 测试
+make -C library test-sanitize   # 无 GPU 测试，ASan + UBSan
+make -C library test            # 需 GPU：LD_PRELOAD 冒烟测试
+make -C library test-gpu-sanitize   # 需 GPU：直接调驱动 API 的测试，跑在插桩的库上
+make -C library test-probes     # 需 GPU：表回收、fork、限流等长时间探针（library/test/probes/README.md）
 ```
 
-### lupine（`../lupine`）
-```bash
-cmake -B build && cmake --build build      # 产出 client 的 libcuda.so.1 / libnvidia-ml.so.1 与 lupine_driver_server
-```
-lupine 环境变量：`LUPINE_SERVER=host:14833`（客户端）、`LUPINE_PORT=14833`（服务端）、`LUPINE_SESSION` / `LUPINE_WORKLOAD_ID`
-（会话；同值双注入，v2.2 起客户端只读 `LUPINE_WORKLOAD_ID`）、
-`LUPINE_DISABLE_LOCAL`、`LUPINE_REAL_LIBCUDA`、`LUPINE_TRACE`。
+`library/build.sh` 是 Docker 构建用的一键脚本（在 `library/` 下运行，产物 `library/build/libvgpu-control.so`）。
 
-## 5. 代码约定
+## 6. 文档索引（`docs/`）
 
-- **library/ 是纯 C（glibc/GCC），不引入 C++/STL**（`include/hook.h:49-57` 强制）。手维护 CUDA/NVML 类型子集
-  （`include/cuda-subset.h`/`nvml-subset.h`），**不要**直接 include 真 `<cuda.h>/<nvml.h>`。
-- 所有 hook 通过 `cuda_library_entry[]`/`nvml_library_entry[]` + `CUDA_ENTRY_CHECK`/`NVML_ENTRY_CHECK` 宏调用真函数。
-- 新增 hook 时同步维护：`cuda_hooks_entry[]`/`nvml_hooks_entry[]`、`*_originals.c` 的直通实现、
-  `deploy/*.exports.ld` 导出符号、`hack/check_cuda_hook_consistency.py` 一致性表。
-- Go 侧配置写入与 C 读取共用 seqlock ABI（`docs/resource_data_seqlock_versioning_design.md`），改结构体要跑
-  `make check`（结构体布局校验）。
-- 提交前跑 `make check`（library）与 `make fmt vet`（Go）。
+**远程 GPU**
+- `remote_gpu_pool_research_design.md` — 远程 GPU 池的库侧隔离方案（方案 C、会话模型、设备访问控制）
+- `remote_gpu_k8s_integration_design.md` — 远程 GPU 接入 k8s 控制面：上报、调度、分配、注入（DRA 主线，决策表）
+- `deviceplugin_remote_gpu_integration_analysis.md` — 设备插件 + 调度器路径接入远程 GPU 的分析与实施记录
+- `lupine_env_reference.md` — lupine 环境变量参考，§6 是 v2.2 适配与运维须知（升级、清理、风险）
 
-## 6. 复查/实施指引（给下一位 AI）
+**DRA**
+- `dra_nri_integration_design.md` — DRA 与 NRI 协同架构（NRI 模式已实现）
+- `dra_vgpu_multicontainer_claim_design.md` — 多个容器共享同一 ResourceClaim 的改造
+- `dra_vgpu_dynamic_mig_coexistence_analysis.md` — DRA 本地模式下 vGPU 与动态 MIG 按卡互斥协作
 
-1. **先读** `docs/remote_gpu_pool_research_design.md`（完整方案分析）再动手。
-2. **不要改 lupine 之外假设已存在的东西**：以下均为现状，需先核实再引用：
-   - lupine 无任何进程注册/记账；远端 PID 只有打补丁才能拿到（设计 §3.1）。
-   - 远端 `nvmlDeviceGetMemoryInfo`/`cuMemGetInfo` 返回宿主机聚合值（透传）。
-   - lupine-server 生成 handler 直接引用 `cu*`（`gen_server.cpp:1760`），dlopen 后置无法拦截（设计 §4.0.1）。
-3. **涉及 lupine 的改动要极小且机制化**：优先只读 RPC / 握手头；保持 `client.exports` 兼容。
-4. **验证路径**：
-   - 远程连通性：无 GPU 节点 `LUPINE_SERVER=gpu-node:14833` 起 lupine client，GPU 节点起 `lupine_driver_server`。
-   - 内存隔离验收：`cuMemGetInfo`/nvidia-smi 显示限额视图；分配超限返回 OOM；多 Pod 互不干扰；
-     `usedGpuMemory` 含上下文隐式内存（对比显式分配）。
-   - 核心隔离（仅方案 C）：多客户端同卡竞争时各自 SM 限速正确。
-   - 版本兼容（S5）：`client-12.9 ↔ server-12.4/12.6/12.8` 冒烟，确认跨版本 wire 兼容后收敛单制品（设计 §7）。
-5. **安全**：配额下发必须是服务端权威（GPU 节点 session→配额），不信任客户端自报；并做**设备级访问控制**
-   （服务端 allowlist / adapter 裁剪），防止用未分配 GPU（设计 §6）。
-6. **性能**：拦截只加一层本地函数指针跳转；TCP 转发是 lupine 固有成本。核心隔离的利用率采样必须在 GPU 节点本地。
+**SM 限流**
+- `sm_delta_validation.md` — delta 控制器 v13～v16 的仿真与真机验证报告
+- `sm_multiproc_shared_bucket_design.md` — 容器内多进程共享令牌桶
+- `sm_core_limit_gap_throttle_design.md` — 防大 kernel 绕过令牌桶的 GAP 路径节流（已在 `cuda_hook.c` 实现，见 `gap_begin`；
+  文首状态行仍写"设计稿"）
 
-## 7. 常见坑
+**显存与记账**
+- `library_graph_memory_accounting.md` — CUDA Graph 显存的限额检查与记账（含真机实测）
+- `cuda_array_size_measurements.md` — CUDA array 各 format 分配尺寸的实测规则
+- `library_pid_identity_cache_design.md` — 容器 PID 归属判定的审计与缓存方案
+- `library_cgroup_ownership_boundaries.md` — 以 k8s 容器为准的 cgroup 归属判据边界
+- `resource_data_seqlock_versioning_design.md` — resource_data_t 冻结区版本化 + 每设备 seqlock（已落地：`CONFIG_LAYOUT_VERSION`、
+  `device_t.seq`；运行时改写接口 `ModifyDevice` 目前只有测试调用；文首状态行仍写"未实施"）
+- `how_to_develop_vulkan_implicit_layer.md` — 用 Vulkan 隐式层把 Vulkan 显存纳入限额（未开发）
 
-- lupine 客户端 libcuda.so.1 也导出 `dlsym`：与 library 的 dlsym 拦截器共存需 spike 验证（设计 §4.0.3）。
-- 方案 C 中 dlopen 后置无法拦截已解析引用 → 必须**进程级 LD_PRELOAD**（库最先入全局符号表），父进程不碰 CUDA。
-- 方案 C 里库的 dlsym 会遮蔽 lupine-server 的 `nvml_symbol<>()` 句柄 dlsym（`nvml_server.cpp:36-56`）：
-  spike 验证已 hook/未 hook 的 nvml 函数均按预期拦截或直通。
-- 配置加载"文件优先"（`loader.c:2856`）：方案 C 靠 `VGPU_CONFIG_SESSION_PATH` 定位 `<session>/config/vgpu.config`，
-  远程节点不放全局 config；配合 `loader_child_after_fork` 置 `g_vgpu_config=NULL`（设计 §4.3.2 关键修正 1）。
-- 设备访问控制不可省略：客户端经 lupine 可见 server 全部设备，需服务端 allowlist 或 adapter 裁剪（设计 §6.3）。
-- lupine 按 CUDA 版本打多制品（client/server × cuda-ver × os）：兼容方向 **client ≤ server**；推荐单基准制品 +
-  跨版本 wire 兼容 spike；server 制品绑定节点驱动（设计 §7）。
-- `/tmp/.sm_node` / `/tmp/.vmem_node` 在子进程模型下需 per-session 作用域，避免跨租户串扰。
-- 远程 Pod 节点无 `/proc/driver/nvidia/version`：library 版本化 dlopen 逻辑在远程模式必须走 lupine 解析分支。
-- 中文注释/文档为主，代码注释遵循仓库既有风格（Apache-2.0 头）。
+**拓扑调度**
+- `scheduler_strategy_topology_refactor_design.md` — binpack/spread 策略与 NUMA/NVLink 分配重构（已落地）
+- `link_topology_tiered_allocation_design.md` — 用分档选择器取代划分枚举的 link 拓扑分配
+- `cross_pod_nvlink_topology_design.md` — 同节点跨 Pod 保持 NVLink 连通的亲和设计（历史稿）
+- `multinode_topology_aware_scheduling_analysis.md` — 用节点 label + podAffinity 做多机拓扑聚拢
+- `kueue_tas_integration.md` — 用 Kueue TAS 补齐跨节点拓扑亲和
+
+**调度器扩展与容器生命周期**
+- `ca_extender_dryrun_filter_design.md` — 给 Cluster Autoscaler 仿真用的只读 filter dry-run
+- `init_container_vgpu_support_design.md` — init 容器的 vGPU 调度与分配（按峰值而非累加）
+
+**使用指南**
+- `how_to_use_DRA_driver.md` — DRA 驱动的前提、安装与使用（英文）
+- `how_to_use_dra_dynamic_mig.md` — DRA 动态 MIG 的启用、申请及与 vGPU 同开
+- `how_to_use_cdi_device_injection.md` — 设备插件的 CDI 注入策略
+- `how_to_use_deviceplugin_nodeconfig.md` — 设备插件按节点配置 NodeConfig（英文）
+- `how_to_use_gpu_topology.md` — numa/link/pcie 拓扑注解用法（英文）
+- `how_to_use_gpu_virtual_memory.md` — 显存缩放比实现虚拟显存超卖（英文）
+- `how_to_use_unified_memory_gpu.md` — 统一内存 GPU（如 GB10）手工指定显存（英文）
+- `how_to_use_vgpu_resource_quota.md` — 用 ResourceQuota 限制命名空间的 vGPU 用量（英文）
+- `feature_gates.md` — 两套特性门注册表、默认值与开启方式（英文）
+
+**对照分析**
+- `gpu_go_analysis_and_lessons.md` — gpu-go（TensorFusion 客户端）分析与借鉴
+- `tensor_fusion_analysis_and_lessons.md` — tensor-fusion 控制面分析与借鉴
+
+## 7. 当前状态与待办
+
+只列文档里明确标为未完成的条目，细节见原文。
+
+- 远程 GPU：
+  - 收紧 14833 端口的 NetworkPolicy（`lupine_env_reference.md` §6.4；`remote_gpu_k8s_integration_design.md` §7）。
+  - 多租户前置能力（多维配额、单卡隔离模式锁）未做（`remote_gpu_k8s_integration_design.md` §10，D17）。
+  - 旧 bundle 版本目录的兼容判断带 TODO，所有节点清理完后删除（`lupine_env_reference.md` §6.2）。
+  - operator + CRD 后置（`remote_gpu_k8s_integration_design.md` §8）。
+- SM 限流：下一代研究方向（kernel 切换卡顿、跨容器精度等）见 `sm_delta_validation.md` §12.17；GAP 节流的后续路线
+  （BATCH 路径、多进程协同、反馈融合）见 `sm_core_limit_gap_throttle_design.md` §11。
+- 显存：Vulkan 隐式层未开发（`how_to_develop_vulkan_implicit_layer.md`）。
+- DRA：NRI 模式剩 Phase 2 清理与集群实测（`dra_nri_integration_design.md` §12.6）；DRA 动态 MIG 未做真机验证
+  （`how_to_use_dra_dynamic_mig.md`、`dra_vgpu_dynamic_mig_coexistence_analysis.md` §6）。
+- 调度器扩展：CA dry-run 的真机端到端验证未做（`ca_extender_dryrun_filter_design.md`）。
+
+## 8. 常见坑
+
+- **同机测试的本地路由假象**：lupine 客户端能加载到真 `libcuda.so.1` 时会把设备路由到本地 GPU，服务端库收不到调用，
+  测出来的"限额生效 / 不生效"都可能是假象。远程验收必须用拿不到真驱动的客户端（远程 Pod 注入
+  `NVIDIA_VISIBLE_DEVICES=void`）。背景见 `remote_gpu_pool_research_design.md` §4.3.2。
+- **SESSION 记账模式要求 server Pod `hostPID: true`**：`pids.config` 记的是子进程 pid，PID 命名空间不同就对不上，
+  显存用量恒为 0（`remote_gpu_k8s_integration_design.md` §1.6.6）。
+- **服务端必须进程级 `LD_PRELOAD` 库**：lupine-server 的 handler 直接引用 `cu*`，dlopen 后置拦不住
+  （`remote_gpu_pool_research_design.md` §4.0.1）。
+- **会话内的共享区路径要走 `session_path()`**：`.sm_node`、`.vmem_node` 等不能用编译期固定路径，否则跨租户串扰；
+  `make -C library check-session-paths` 会拦截。
+- **init 容器脚本写在 yaml 的 args 里**：k8s 会把 `$(合法变量名)` 当变量替换、把 `$$` 转义成 `$`；改脚本后按
+  `lupine_env_reference.md` §6.1.1 的方法重测，并保持各份脚本逐字相同。
+- **升级 lupine server 后所有远程 Pod 必须重建**，换 client release 要和 server 一起换；运维步骤以
+  `lupine_env_reference.md` §6.3 为准。
