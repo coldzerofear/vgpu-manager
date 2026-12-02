@@ -17,6 +17,7 @@ limitations under the License.
 package remote
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -241,6 +242,22 @@ var shimLibRequired = map[string]bool{
 	shimLibNvshmemPrefix:    false,
 }
 
+// ErrMissingRequiredShim marks an artifact that lacks a required shim: a
+// fixed property of that artifact, unlike a failure to read or write it.
+var ErrMissingRequiredShim = errors.New("client artifact lacks a required shim")
+
+// missingShimError keeps the message prepare has always reported and
+// matches ErrMissingRequiredShim under errors.Is.
+type missingShimError struct {
+	artifact, shim string
+}
+
+func (e *missingShimError) Error() string {
+	return fmt.Sprintf("client artifact %s has no %s", e.artifact, e.shim)
+}
+
+func (e *missingShimError) Is(target error) bool { return target == ErrMissingRequiredShim }
+
 // ensureLdPreloadFile writes <artifactsDir>/<ver>/RemoteLdPreload listing the
 // artifact's shims by their in-container paths, one per line, and returns the
 // host path of that file for the CDI mount. Idempotent; the content is
@@ -262,7 +279,7 @@ func ensureLdPreloadFile(artifactsDir string, sel *artifactSelection) (string, e
 		} else if shimLibRequired[libPrefix] {
 			// Without the Client shim the artifact is unusable; fail the
 			// prepare (retryable — the artifact may still be materializing).
-			return "", fmt.Errorf("client artifact %s has no %s", sel.Name, libPrefix)
+			return "", &missingShimError{artifact: sel.Name, shim: libPrefix}
 		}
 	}
 	content := strings.Join(lines, "\n") + "\n"
@@ -294,13 +311,17 @@ func ensureLdPreloadFile(artifactsDir string, sel *artifactSelection) (string, e
 // containers run before this plugin starts, so regenerating here covers
 // every replacement.
 //
-// Failures only warn: a dir missing a required shim is a fixed property of
-// that artifact, and prepare reports it when the dir is actually selected.
-func RefreshLdPreloadFiles(artifactsDir, hostArtifactsDir string) {
+// A dir missing a required shim (ErrMissingRequiredShim) only warns: that is
+// a fixed property of the artifact, and prepare reports it when the dir is
+// actually selected. Anything else is an environment fault and is returned
+// so the component fails to start and the kubelet retries it with backoff:
+// artifactsDir that cannot be read -- including one that does not exist,
+// since the init containers always create it first -- or a preload list
+// that cannot be written or renamed into place.
+func RefreshLdPreloadFiles(artifactsDir, hostArtifactsDir string) error {
 	entries, err := os.ReadDir(artifactsDir)
 	if err != nil {
-		klog.Warningf("Cannot refresh client artifact preload lists: read %q: %v", artifactsDir, err)
-		return
+		return fmt.Errorf("refresh client artifact preload lists: read %q: %w", artifactsDir, err)
 	}
 	dirs, _ := versionDirs(entries, artifactsDir, hostArtifactsDir)
 	refreshed := 0
@@ -311,12 +332,16 @@ func RefreshLdPreloadFiles(artifactsDir, hostArtifactsDir string) {
 			ContainerDir: artifactContainerDir,
 		}
 		if _, err := ensureLdPreloadFile(artifactsDir, sel); err != nil {
+			if !errors.Is(err, ErrMissingRequiredShim) {
+				return fmt.Errorf("refresh the preload list of client artifact %s: %w", filepath.Join(artifactsDir, d.name), err)
+			}
 			klog.Warningf("Cannot refresh the preload list of client artifact %s: %v", filepath.Join(artifactsDir, d.name), err)
 			continue
 		}
 		refreshed++
 	}
 	klog.V(2).Infof("Refreshed preload lists of %d/%d client artifact dir(s) under %s", refreshed, len(dirs), artifactsDir)
+	return nil
 }
 
 // ClientArtifact is a client shim directory staged for one server, ready to be

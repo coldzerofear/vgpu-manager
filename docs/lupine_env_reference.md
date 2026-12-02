@@ -213,8 +213,13 @@ lupine v2.2.1 有两处上游变更影响 vgpu-manager：#1182（客户端改读
   - **重启的容器**（包括同一 pod 里后启动的容器）按路径重新挂载，拿到的是**新内容**。已 prepare 的 claim 的 CDI spec、
     kubelet 缓存的 Allocate 结果都写着版本目录下的路径，不会重新选版。新目录里没有 `remote-ld.so.preload`，
     由插件启动时重新生成：DRA inject 驱动在注册到 kubelet 之前、设备插件 consumer 角色在插件构建时（早于注册），
-    对每个可选的版本目录调用一次 `RefreshLdPreloadFiles`，内容没变就不重写；某个目录生成失败只打 Warning，
-    不影响启动（那个版本被选中时 prepare 自然报错）。init 容器总是在插件之前运行，所以每次替换都能补上。
+    对每个可选的版本目录调用一次 `RefreshLdPreloadFiles`，内容没变就不重写。失败分两类：
+    - 某个目录**缺必需的 shim**（`libcuda.so*`/`libnvidia-ml.so*`）：只打 Warning、继续处理其他目录，不影响启动
+      （这是制品本身的固定属性，那个版本被选中时 prepare 自然报错）；
+    - **环境故障**：artifacts 目录读不了或不存在（init 容器一定会先建好它，不存在说明部署有问题），或者 preload 文件
+      写入、改名失败：插件**启动失败**（DRA inject 驱动与 consumer 设备插件都以非 0 退出），由 k8s 退避重试。
+      排查时看插件日志里的 `refresh client artifact preload lists` / `refresh the preload list of client artifact`。
+    init 容器总是在插件之前运行，所以每次替换都能补上。
   - 所以重启后的老 pod 容器会以新 client 连原来的 server：**client release 必须和 server 一起换**，
     这也是 §6.3 要求先删掉所有远程 pod 的原因之一。
 - **已知边界**：

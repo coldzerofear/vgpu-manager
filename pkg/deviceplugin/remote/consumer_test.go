@@ -198,6 +198,24 @@ func TestConsumerRefreshesPreloadListsOnBuild(t *testing.T) {
 	}
 }
 
+// A refresh that fails for an environment reason fails the plugin build, so
+// the process exits and the kubelet restarts it with backoff.
+func TestConsumerBuildFailsWhenRefreshFails(t *testing.T) {
+	nodeConfig, err := node.NewNodeConfig(node.WithNodeNameOption(testConsumerNode))
+	require.NoError(t, err)
+	_, err = New(Config{
+		NodeName:     testConsumerNode,
+		ResourceName: util.VGPUNumberResourceName,
+		Socket:       filepath.Join(t.TempDir(), "remote.sock"),
+	}, manager.NewDevicelessManager(nodeConfig),
+		WithConsumerRole(fake.NewClientset(), ConsumerOptions{
+			VGPUNumber:       4,
+			ArtifactsDir:     filepath.Join(t.TempDir(), "missing"),
+			HostArtifactsDir: "/host/vgpu-manager/driver",
+		}))
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
 func TestConsumerAllocate(t *testing.T) {
 	pod := allocatingPod(t)
 	kubeClient := fake.NewClientset(pod, serverNode(t))

@@ -18,6 +18,7 @@ package remote
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -610,8 +611,13 @@ func TestEnsureLdPreloadFile(t *testing.T) {
 
 	t.Run("libcuda alone is not enough (both shims are mandatory)", func(t *testing.T) {
 		writeShim("libcuda.so.1")
-		if _, err := ensureLdPreloadFile(artifacts, sel); err == nil {
+		_, err := ensureLdPreloadFile(artifacts, sel)
+		if err == nil {
 			t.Fatal("expected error without libnvidia-ml.so.1")
+		}
+		// The message prepare reports is unchanged; refresh tells it apart.
+		if err.Error() != "client artifact 12.9.1 has no libnvidia-ml.so*" || !errors.Is(err, ErrMissingRequiredShim) {
+			t.Fatalf("unexpected error: %q (is ErrMissingRequiredShim: %v)", err, errors.Is(err, ErrMissingRequiredShim))
 		}
 	})
 
@@ -678,7 +684,10 @@ func TestRefreshLdPreloadFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	RefreshLdPreloadFiles(artifacts, "/host"+artifacts)
+	// 12.4.1 lacks a required shim: that only warns, the call still succeeds.
+	if err := RefreshLdPreloadFiles(artifacts, "/host"+artifacts); err != nil {
+		t.Fatal(err)
+	}
 
 	t.Run("every usable version dir gets its preload list", func(t *testing.T) {
 		if got := readPreload(t, "13.3.1"); got != cublas+cuda+nvml {
@@ -702,7 +711,9 @@ func TestRefreshLdPreloadFiles(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		RefreshLdPreloadFiles(artifacts, "/host"+artifacts)
+		if err := RefreshLdPreloadFiles(artifacts, "/host"+artifacts); err != nil {
+			t.Fatal(err)
+		}
 		after, err := os.Stat(preloadOf("12.9.1"))
 		if err != nil {
 			t.Fatal(err)
@@ -718,7 +729,9 @@ func TestRefreshLdPreloadFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 		mkVer(t, "13.3.1", "libcuda.so.1", "libnvidia-ml.so.1") // new release: no cublas shim, no preload
-		RefreshLdPreloadFiles(artifacts, "/host"+artifacts)
+		if err := RefreshLdPreloadFiles(artifacts, "/host"+artifacts); err != nil {
+			t.Fatal(err)
+		}
 		if got := readPreload(t, "13.3.1"); got != cuda+nvml {
 			t.Fatalf("replaced 13.3.1 preload: %q", got)
 		}
@@ -728,8 +741,28 @@ func TestRefreshLdPreloadFiles(t *testing.T) {
 		}
 	})
 
-	t.Run("an unreadable artifacts dir only warns", func(t *testing.T) {
-		RefreshLdPreloadFiles(filepath.Join(artifacts, "missing"), "/host/missing")
+	t.Run("a missing artifacts dir is an error", func(t *testing.T) {
+		err := RefreshLdPreloadFiles(filepath.Join(artifacts, "missing"), "/host/missing")
+		if err == nil || !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected a not-exist error, got %v", err)
+		}
+	})
+
+	t.Run("a preload list that cannot be written is an error", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			// root ignores the directory's mode bits, so the write would succeed.
+			t.Skip("needs a non-root user: root bypasses the read-only dir permission")
+		}
+		mkVer(t, "12.8.1", "libcuda.so.1", "libnvidia-ml.so.1")
+		readOnly := filepath.Join(artifacts, "12.8.1")
+		if err := os.Chmod(readOnly, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(readOnly, 0o755) })
+		err := RefreshLdPreloadFiles(artifacts, "/host"+artifacts)
+		if err == nil || errors.Is(err, ErrMissingRequiredShim) || !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("expected a permission error, got %v", err)
+		}
 	})
 }
 

@@ -170,7 +170,9 @@ func WithConsumerRole(kubeClient kubernetes.Interface, opts ConsumerOptions) Opt
 		// with the kubelet: Allocate responses the kubelet cached before an
 		// artifact dir was replaced mount its preload list by path (see
 		// RefreshLdPreloadFiles).
-		kubeletremote.RefreshLdPreloadFiles(opts.ArtifactsDir, opts.HostArtifactsDir)
+		if err := kubeletremote.RefreshLdPreloadFiles(opts.ArtifactsDir, opts.HostArtifactsDir); err != nil {
+			return err
+		}
 		p.consumer = newConsumerRole(p.cfg.NodeName, kubeClient, opts)
 		setupConsumerRole(p.reg)
 		return nil
