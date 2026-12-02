@@ -208,6 +208,19 @@ lupine v2.2.1 有两处上游变更影响 vgpu-manager：#1182（客户端改读
     都以非 0 退出，目标目录保持原样，残留的 `.install-*` 由 EXIT trap 删除；init 容器失败后由 kubelet 重启重试。
   - 脚本里的 `$(...)` 都是 shell 命令替换。k8s 只会把 `$(合法环境变量名)` 当作变量引用替换，这些括号里都含空格或
     引号，不会被改写，所以没有用 `$$(` 转义（验证见 §6.1.1）。
+- **替换版本目录之后**：
+  - **正在运行的容器**继续用旧内容：它挂载的是旧目录的 inode，旧目录改名成 `.stale-*` 后仍在，内容不变。
+  - **重启的容器**（包括同一 pod 里后启动的容器）按路径重新挂载，拿到的是**新内容**。已 prepare 的 claim 的 CDI spec、
+    kubelet 缓存的 Allocate 结果都写着版本目录下的路径，不会重新选版。新目录里没有 `remote-ld.so.preload`，
+    由插件启动时重新生成：DRA inject 驱动在注册到 kubelet 之前、设备插件 consumer 角色在插件构建时（早于注册），
+    对每个可选的版本目录调用一次 `RefreshLdPreloadFiles`，内容没变就不重写；某个目录生成失败只打 Warning，
+    不影响启动（那个版本被选中时 prepare 自然报错）。init 容器总是在插件之前运行，所以每次替换都能补上。
+  - 所以重启后的老 pod 容器会以新 client 连原来的 server：**client release 必须和 server 一起换**，
+    这也是 §6.3 要求先删掉所有远程 pod 的原因之一。
+- **已知边界**：
+  - 新 release 如果不再带 `nvidia-smi`，老 pod 里重启的容器会因为 `nvidia-smi` 的挂载源不存在而起不来
+    （CreateContainerError），只能删掉 pod 重建。
+  - 清单比对不包括文件权限：新 release 只改了权限、内容不变时，节点上的文件不会更新。这是有意的取舍。
 
 #### 6.1.1 init 容器脚本测试记录（2026-12-02）
 
@@ -297,6 +310,8 @@ for f in "$DIR"/*/.etag; do [ -e "$f" ] && rm -rf "$(dirname "$f")"; done
   会发 boot_id 而被 fail-closed 拒绝（见 §1）。
 - 顺序：停掉/删除所有远程 pod → 同 release 升级 server 镜像与 client 制品镜像、升级 vgpu-manager → 按 §6.2 清理节点 →
   重建远程 pod。
+- 另一个原因：init 容器替换版本目录后，老 pod 里重启的容器会按路径拿到新 release 的 client（见 §6.1"替换版本目录之后"），
+  而它连的可能还是旧 server。先删 pod 再换镜像就不会出现新旧混用。
 - 换 client release（init 容器镜像 tag）后，init 容器发现内容不一致会自动替换对应的版本目录（旧目录改名为
   `.stale-*`），**不需要手动删除 init 预置的目录**。需要手动删除的只有 §6.2 里旧版 bundle 留下的带 `.etag` 的目录，
   以及确认无人使用后的 `.stale-*`。
