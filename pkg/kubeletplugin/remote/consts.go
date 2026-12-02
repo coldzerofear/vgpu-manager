@@ -108,5 +108,11 @@ const (
 	// ld.so.conf.d, which only ldconfig consumes), and later
 	// dlopen("libcuda.so.1") calls resolve to the already-loaded shim by
 	// SONAME — no env and no ldconfig run needed.
+	//
+	// The client-shim init containers in
+	// deploy/classic-remote/vgpu-manager-deviceplugin-consumer.yaml and
+	// deploy/dra-remote/vgpu-manager-dra-remote-inject.yaml leave this file
+	// (and its ".tmp" sibling) out of their artifact manifest; keep their
+	// exclusion in sync when renaming it.
 	RemoteLdPreload = "remote-ld.so.preload"
 )

@@ -193,15 +193,72 @@ lupine v2.2.1 有两处上游变更影响 vgpu-manager：#1182（客户端改读
 - 选版规则不变：取 **≤ min(节点驱动 CUDA 上限, server 构建 CUDA 版本)** 的最高版本目录（`StageClientArtifact`）。
 - **client 与 server 镜像必须来自同一个 lupine release。** 426 校验已经没有了，版本不一致不会在建连时被拒绝，
   只会表现为运行时错误（未知 RPC、协议解析失败等）。升级时两边一起换 tag。
+- **init 容器的行为（2026-12 起）**：每个 `client-shim-*` init 容器的脚本逐字相同，只有 env `ARTIFACT_VERSION`
+  （= 版本目录名）和镜像 tag 不同。脚本对镜像里的 `/artifacts` 与节点上的 `<manager-dir>/driver/<ARTIFACT_VERSION>/`
+  各算一份清单（所有文件的相对路径 + sha256，符号链接记 `readlink` 目标，按 `LC_ALL=C` 排序；只用 sha256，
+  不比较权限；排除插件自己写的 `remote-ld.so.preload` 与 `remote-ld.so.preload.tmp`，这个文件名必须与
+  `consts.go` 的 `RemoteLdPreload` 同步），再比较两份清单的 sha256：
+  - **一致**：什么都不做直接退出。重启 DaemonSet 不再原地重写同名 `.so`（运行中的 pod 已把它们 mmap 进内存，
+    原地重写可能导致 SIGBUS）。
+  - **不一致或目标目录不存在**：复制到 `.install-<版本>-<时间戳>/` 并重新算清单校验 → 目标目录存在则改名为
+    `.stale-<版本>-<时间戳>/`（**不删除、不原地覆盖**：运行中 pod 的 bind mount 跟随 inode，改名后仍挂着原内容）→
+    把新目录改名为目标目录。新 release 已经不带的旧 shim 因此不会留在版本目录里（插件按前缀 glob 生成 preload
+    列表，留下就会被一起预加载）。
+  - `set -eu`，任何一步失败（源不可读、复制失败、校验不一致、`.stale` 名字已被占用、`ARTIFACT_VERSION` 未设）
+    都以非 0 退出，目标目录保持原样，残留的 `.install-*` 由 EXIT trap 删除；init 容器失败后由 kubelet 重启重试。
+  - 脚本里的 `$(...)` 都是 shell 命令替换。k8s 只会把 `$(合法环境变量名)` 当作变量引用替换，这些括号里都含空格或
+    引号，不会被改写，所以没有用 `$$(` 转义（验证见 §6.1.1）。
+
+#### 6.1.1 init 容器脚本测试记录（2026-12-02）
+
+- **环境**：本机没有容器运行时，从 Docker Hub registry 直接下载 `busybox:stable-glibc`（amd64 manifest
+  `sha256:b7f3d86d…e29f`，单层，层 sha256 与 digest 核对一致），解出 BusyBox v1.36.1；与 `lupine-client-static`
+  的基础镜像相同。测试时 `PATH` 只含该镜像 `/bin` 下的 applet，用 `env -i PATH=<rootfs>/bin ARTIFACT_VERSION=13.3.1
+  <rootfs>/bin/sh -c "<脚本>"` 运行，和 init 容器的 `sh -c` 一致。非 root（uid 1000）运行，权限类故障才能复现。
+- **方法**：脚本原文只改 `src=/artifacts`、`root=/target` 两行指向每个场景独立的沙箱目录（测试驱动会断言 diff 恰好
+  这两行）；源目录放 `libcuda.so.1`、`libnvidia-ml.so.1`、`.loadtest-passed` 和符号链接 `libcuda.so -> libcuda.so.1`。
+- **结果**：14 项全部通过。
+
+| 场景 | 操作 | 结果 |
+|---|---|---|
+| a 首次安装 | 目标目录不存在 | rc=0，`installed`；内容与符号链接正确，无 `.stale-*`/`.install-*` 残留 |
+| b 内容相同重跑 | 直接重跑 | rc=0，`unchanged`；目录 inode 不变，无 `.stale-*` |
+| c 只多 preload 文件 | 目标里加 `remote-ld.so.preload` 和 `.tmp` | rc=0，`unchanged`；inode 不变，preload 文件保留 |
+| d 文件内容变化 | 改源 `libcuda.so.1`；先用一个 fd 打开旧文件模拟运行中 pod | rc=0，`installed`；旧目录（原 inode）改名为 `.stale-13.3.1-<ts>`，内容仍是旧版，已打开的 fd 读到旧内容；新目录是新内容且没有 preload 文件 |
+| e 目标多出旧 shim | 目标里加源没有的 `libcublas.so.12` | rc=0，替换；新目录里没有该文件，1 个 `.stale-*` |
+| f 符号链接指向变化 | 源 `libcuda.so` 改指 `libnvidia-ml.so.1` | rc=0，替换；新目录链接指向新目标 |
+| g1 源目录不可读 | `chmod 000` 源目录（同时源内容已变） | rc=1，`cannot read client artifact`；目标 inode/内容不变，无残留 |
+| g2 源里单个文件不可读 | `chmod 000` 一个源文件（`find` 成功、算哈希失败） | rc=1；目标不变，无残留 |
+| g3 源不可读且目标为空目录 | 防"两边都算出空清单"误判一致 | rc=1，没有输出 `unchanged` |
+| g4 目标根目录只读 | `chmod 555` 目标根目录 | rc=1（mkdir `.install-*` 失败）；目标不变 |
+| g5 复制到一半失败 | 注入假 `cp`：只复制一个文件后 exit 1 | rc=1；目标不变，半成品 `.install-*` 被 EXIT trap 删除 |
+| g6 复制"成功"但内容不对 | 注入假 `cp`：复制后篡改一个文件 | rc=1，`does not match the source`；目标不变，无残留 |
+| h 同一秒内第二次替换 | 预先占用 `.stale-13.3.1-<当前秒>` | rc=1，`already exists, retry later`；目标不变，没有被 `mv` 挪进已有目录里 |
+| i 未设 `ARTIFACT_VERSION` | `env -i` 不传该变量 | rc=2；不写任何文件 |
+
+- **`set -e` 下 `[ -e ] && mv` 的行为**（同一 busybox 实测）：`&&` 左边为假时不会触发 `set -e`，脚本继续执行；但如果
+  它是脚本最后一条命令，整个脚本以 1 退出。参考写法里它后面还有命令所以不出错，但容易被后续修改踩到，已改成 `if`。
+- **参考脚本另外改了几处**：
+  - 清单不再放在管道里算。`find`/`sha256sum` 的失败在管道中间会被吞掉，源不可读时可能算出空清单，
+    和空目标目录"一致"（g3）。
+  - 复制后重新算清单校验（g6）。
+  - `.stale-*` 名字已存在时失败（h）：否则 `mv` 会把目录挪进去而不是改名。
+  - 第二个 `mv` 失败时把 `.stale` 挪回原位。
+- **k8s `$(...)` 展开**：用 k8s v1.37.2 kubelet 自己的 `ExpandContainerCommandAndArgs` 展开 4 个 init 容器的
+  args（env 含 `ARTIFACT_VERSION` 和一个 service link 变量），结果与原文逐字相同。另外记录了展开时实际查询的
+  9 个"变量名"（如 `date +%s`、`manifest "$src"`），全部含空格或引号，不可能是合法的环境变量名。
+- **YAML 校验**：两个 yaml 用 `k8s.io/apimachinery` 的 YAML 解码器按 `apps/v1 DaemonSet` 解析通过；4 个 init 容器的
+  脚本逐字相同，且与测试的脚本文件逐字相同；`ARTIFACT_VERSION` 与镜像 tag 一致。
 
 ### 6.2 遗留文件的手动清理
 
-旧版本的 bundle 下载会在节点 artifacts 目录（默认 `/etc/vgpu-manager/driver/`）留下以下内容，现在没有任何程序会清理：
+旧版本的 bundle 下载，以及 init 容器替换版本目录（§6.1），会在节点 artifacts 目录（默认 `/etc/vgpu-manager/driver/`）
+留下以下内容，没有任何程序会自动清理：
 
 | 遗留物 | 来源 | 是否影响选版 | 处理 |
 |---|---|---|---|
-| `.stale-<版本>-<时间戳>/` | bundle 替换旧版本目录时挪开保留（给仍在使用的 pod） | 否（名字不是版本号） | 确认没有 pod 再挂载后删除 |
-| `.install-<版本>-*/` | 安装中途进程退出留下的临时目录 | 否 | 直接删除 |
+| `.stale-<版本>-<时间戳>/` | 旧版 bundle 替换版本目录时挪开保留；**init 容器替换版本目录时产生**（§6.1）。都是给仍在使用的 pod 留的 | 否（名字不是版本号） | 确认没有 pod 再挂载后删除 |
+| `.install-<版本>-*/` | 旧版 bundle 安装中途进程退出留下的临时目录；**init 容器替换版本目录时产生**（正常结束和脚本内失败都会删掉，只有被强杀时才会留下） | 否 | 直接删除 |
 | `.bundle-*.zip` | 下载中途进程退出留下的临时文件 | 否 | 直接删除 |
 | 版本目录里的 `.etag` 文件 | 标记该目录是 bundle 安装的 | 文件本身否 | **见下方警告，不能只删文件** |
 
@@ -234,6 +291,9 @@ for f in "$DIR"/*/.etag; do [ -e "$f" ] && rm -rf "$(dirname "$f")"; done
   会发 boot_id 而被 fail-closed 拒绝（见 §1）。
 - 顺序：停掉/删除所有远程 pod → 同 release 升级 server 镜像与 client 制品镜像、升级 vgpu-manager → 按 §6.2 清理节点 →
   重建远程 pod。
+- 换 client release（init 容器镜像 tag）后，init 容器发现内容不一致会自动替换对应的版本目录（旧目录改名为
+  `.stale-*`），**不需要手动删除 init 预置的目录**。需要手动删除的只有 §6.2 里旧版 bundle 留下的带 `.etag` 的目录，
+  以及确认无人使用后的 `.stale-*`。
 - `--ignore-client-shim-etag` 参数（两个插件）与 `IGNORE_CLIENT_SHIM_ETAG` 环境变量已直接删除，没有弃用期：命令行里仍传
   该参数会让插件因未知参数启动失败（有意为之，升级前从 DaemonSet 的 args 里删掉）；环境变量则只是不再被读取。
 - 旧版 NRI 模式留在 claim 上的 `claim-prepare` 令牌注解不需要处理：它只用于下载授权，从未物化会话，随 NodeUnprepare
