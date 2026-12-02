@@ -209,7 +209,7 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 		// NodePrepare/NodeUnprepare — it neither starts the DRA gRPC service
 		// nor registers with the kubelet. The driver name is a per-node
 		// singleton in the kubelet's plugin registry, so leaving it free lets
-		// a separate `--mode=inject` process on this same node register as
+		// a separate `--plugin-mode=inject` process on this same node register as
 		// the driver and prepare every claim through the remote path (a
 		// claim may mix this node's devices with another node's; the local
 		// and remote injection paths cannot coexist in one container).

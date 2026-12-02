@@ -40,7 +40,7 @@ import (
 // with the lupine-server and remote-agent endpoints published alongside. No
 // second pool exists — but with the gate on this process is publish-only:
 // the DRA service and kubelet registration are disabled and a co-located
-// --mode=inject process prepares every claim through the remote path
+// --plugin-mode=inject process prepares every claim through the remote path
 // (design v2.1 D23), so a pod that mixes this node's devices with another
 // node's never sees two incompatible injection paths.
 //

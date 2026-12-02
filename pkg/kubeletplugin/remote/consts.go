@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 // Package remote implements the k8s control-plane side of the remote GPU
-// (lupine-backed) data path: the `--mode=inject` consumer-node driver, and the
+// (lupine-backed) data path: the `--plugin-mode=inject` consumer-node driver, and the
 // shared vocabulary (device attributes, node labels, env names, artifact
 // layout) that the server-side publisher must agree on. Design reference:
 // docs/remote_gpu_k8s_integration_design.md (v2.0 model: no separate remote

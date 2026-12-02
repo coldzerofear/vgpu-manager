@@ -1,6 +1,6 @@
 # lupine 环境变量参考（供 vgpu-manager 远程 GPU 设计使用）
 
-> 来源：`D:\WorkSpace\GoCode\src\lupine` 源码逐处核对（含 README 已记录与代码内未记录项）。
+> 来源：GitHub 仓库 `coldzerofear/lupine`（我们的 fork，上游 `lupinemachines/lupine`） 源码逐处核对（含 README 已记录与代码内未记录项）。
 > 用途：为 vgpu-manager 的远程 GPU 注入层、lupine-server 部署、测试与排查提供权威配置语义。
 > 关联：设计文档 `docs/remote_gpu_pool_research_design.md`（§2.2 lupine 概览、§6.2.1 会话判别、§7 版本分发）。
 

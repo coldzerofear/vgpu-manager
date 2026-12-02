@@ -953,6 +953,10 @@ claim UID 作会话只适合"一容器一 claim"。会话是服务端的**记账
 
 ### 11.2 D7 修订：远程部署使用独立 chart `charts/vgpu-manager-remote-dra-driver`
 
+> 2026-12 更正：仓库里**没有** `charts/vgpu-manager-remote-dra-driver` 这个 chart（`charts/` 下只有 `vgpu-manager` 与
+> `vgpu-manager-dra-driver`）。DRA 远程部署目前以 `deploy/dra-remote/` 下的 manifest 提供，见 `deploy/dra-remote/README.md`。
+> 下文"由新 chart 承载"是当时的计划，保留为历史。
+
 本分支对 `charts/vgpu-manager-dra-driver` 的改动已全部回滚；远程组件（GPU 节点 pod = remote-agent + lupine-server（+ device-monitor）、
 消费侧 inject DS、DeviceClass、RBAC、制品 init）由新 chart 承载。约束：**只允许 `VGPUSupport` + `RemoteGPUSupport` 同开**
 （feature gate 校验已强制；不做普通 gpu 类型的远程），且 `RemoteGPUSupport` 与 SharedSMUtilizationWatcher /

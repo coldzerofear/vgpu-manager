@@ -2,7 +2,7 @@
 
 > 状态：**Phase 1 + Phase 2 已实现，待真机验收**
 > **2026-10-31：AIMD / auto 控制器已彻底移除，delta 是唯一的核心限流算法**（`CUDA_SM_CONTROLLER`、`CUDA_SM_AIMD_*` 不再读取；共享区 `md_cooldown` 删除；sm_node 最终布局 v5 = main 的 v4 + 1）。下文涉及 AIMD/auto 的内容为历史记录。
-> 关联代码：本仓库 `library/`（vGPU 硬隔离库，本地与远程共用）、`D:\WorkSpace\GoCode\src\lupine`（开源远程 GPU 转发）
+> 关联代码：本仓库 `library/`（vGPU 硬隔离库，本地与远程共用）、GitHub 仓库 `coldzerofear/lupine`（我们的 fork，上游 `lupinemachines/lupine`）（开源远程 GPU 转发）
 > 配套阅读：仓库根目录 `AGENTS.md`（面向后续 AI 的任务与复查指南）
 
 > ## 2026-12-01：lupine v2.2.1 会话变量改名
@@ -171,7 +171,7 @@ GPU 服务器真实驱动
 
 ### 2.4 lupine Python 客户端（`python/lupine`，PyTorch 适配层）
 
-`D:\WorkSpace\GoCode\src\lupine\python\lupine\` 是**可选的 Python/PyTorch 辅助包**，不是远程链路的必需部分。
+lupine 仓库（GitHub 仓库 `coldzerofear/lupine`（我们的 fork，上游 `lupinemachines/lupine`））的 `python/lupine/` 是**可选的 Python/PyTorch 辅助包**，不是远程链路的必需部分。
 分三块：
 
 | 模块 | 作用 |
@@ -1176,7 +1176,7 @@ lupine 的 shim 是**动态链接层**生效的，Python 的 `connect()` 只是"
 
 ## 10. 附录：关键代码位置索引
 
-### lupine（`D:\WorkSpace\GoCode\src\lupine`）
+### lupine（GitHub 仓库 `coldzerofear/lupine`（我们的 fork，上游 `lupinemachines/lupine`））
 | 主题 | 位置 |
 |---|---|
 | 每连接 fork 子进程 | `server.cpp:668-727` |
