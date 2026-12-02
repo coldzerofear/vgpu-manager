@@ -221,6 +221,9 @@ lupine v2.2.1 有两处上游变更影响 vgpu-manager：#1182（客户端改读
     - **环境故障**：artifacts 目录读不了或不存在（init 容器一定会先建好它，不存在说明部署有问题），或者 preload 文件
       写入、改名失败：插件**启动失败**（DRA inject 驱动与 consumer 设备插件都以非 0 退出），由 k8s 退避重试。
       排查时看插件日志里的 `refresh client artifact preload lists` / `refresh the preload list of client artifact`。
+      **任何一个**版本目录写不进 preload，整个插件进程都会启动失败，哪怕这个版本永远不会被选中；classic 合并部署
+      （`--remote-server --remote-consumer` 同一进程）时 server 角色也会一起停。这是有意为之：写入失败是环境故障
+      （权限、只读挂载、磁盘满），启动时暴露出来，比带着隐患注册后让容器在重启时才失败要好。
     init 容器总是在插件之前运行，所以每次替换都能补上。
   - 所以重启后的老 pod 容器会以新 client 连原来的 server：**client release 必须和 server 一起换**，
     这也是 §6.3 要求先删掉所有远程 pod 的原因之一。
@@ -286,7 +289,8 @@ lupine v2.2.1 有两处上游变更影响 vgpu-manager：#1182（客户端改读
 
 | 遗留物 | 来源 | 是否影响选版 | 处理 |
 |---|---|---|---|
-| `.stale-<版本>-<时间戳>/` | 旧版 bundle 替换版本目录时挪开保留；**init 容器替换版本目录时产生**（§6.1）。都是给仍在使用的 pod 留的 | 否（名字不是版本号） | 确认没有 pod 再挂载后删除 |
+| `.stale-<版本>-<时间戳>/` | 旧版 bundle 替换版本目录时挪开保留；**init 容器替换版本目录时产生**（§6.1）。都是给仍在使用的 pod 留的。每换一次 client release，每个版本都会多留一份完整的 shim 拷贝，**磁盘占用会持续增长** | 否（名字不是版本号） | 用下方脚本确认没有进程再挂载后删除 |
+| 没有对应 init 容器的 `<版本>/` 目录 | 删掉了某个版本的 init 容器，但节点上的目录还在（init 容器只管理自己的 `ARTIFACT_VERSION` 目录，不会删别的） | **是**：仍会被选中，旧 release 的 client 会悄悄连上新 server（426 校验已删除，不会在建连时被拒） | 删 init 容器时手动删掉对应目录 |
 | `.install-<版本>-*/` | 旧版 bundle 安装中途进程退出留下的临时目录；**init 容器替换版本目录时产生**（正常结束和脚本内失败都会删掉，只有被强杀时才会留下） | 否 | 直接删除 |
 | `.bundle-*.zip` | 下载中途进程退出留下的临时文件 | 否 | 直接删除 |
 | 版本目录里的 `.etag` 文件 | 标记该目录是 bundle 安装的 | 文件本身否 | **见下方警告，不能只删文件** |
@@ -298,6 +302,8 @@ lupine v2.2.1 有两处上游变更影响 vgpu-manager：#1182（客户端改读
 > （含该目录在插件容器内和节点上的完整路径）；如果节点上只剩这类目录，NodePrepare / Allocate 按"没有可用版本"失败，
 > 错误信息里会列出被跳过的目录。这只是兼容升级用的保护（代码里带 TODO，所有节点清理完后会删除），**仍要求手动删除**。
 > init 容器只管理自己预置的版本目录，不会替换它。
+> 版本目录里的 `.etag` 无法 stat（权限、I/O 错误等，"文件不存在"以外的错误）时，插件同样跳过这个目录并在告警里写明原因：
+> 无法确认来源的目录宁可不选，也不挂进容器。
 
 检查与清理：在每个消费节点上执行（DRA 模式下也包括 GPU 节点）。前提是本节点已经没有远程 pod，按 §6.3 的升级顺序
 执行时自然满足。
@@ -314,6 +320,53 @@ for f in "$DIR"/*/.etag; do [ -e "$f" ] && rm -rf "$(dirname "$f")"; done
 
 删除 bundle 安装的版本目录后，确保 init 容器预置了覆盖所需 CUDA 上限的版本（必要时重启 DaemonSet 让 init 容器重跑）。
 
+**孤儿版本目录与 `.stale-*` 的核对**（在节点上以 root 执行，root 才能读到所有进程的 `mountinfo`）。`WANT` 填该节点上
+DaemonSet 的 init 容器配置的版本，用下面的 kubectl 命令取（`<ds>` 为 `vgpu-manager-remote-consumer-plugin` 或
+`vgpu-manager-dra-remote-inject`）：
+
+```bash
+kubectl -n kube-system get ds <ds> -o jsonpath='{range .spec.template.spec.initContainers[*]}{.env[?(@.name=="ARTIFACT_VERSION")].value}{"\n"}{end}'
+```
+
+```sh
+DIR=/etc/vgpu-manager/driver
+WANT="13.3.1 12.9.1"                   # 上面 kubectl 的输出，空格分隔
+# 1) 每个版本目录都要有对应的 init 容器
+for d in "$DIR"/[0-9]*/; do
+  [ -d "$d" ] || continue
+  v=$(basename "$d")
+  case " $WANT " in
+    *" $v "*) echo "ok:      $d" ;;
+    *)        echo "ORPHAN:  $d (no init container for $v; delete it by hand)" ;;
+  esac
+done
+# 2) .stale-* 的磁盘占用，以及是否还有进程挂着它
+du -sh "$DIR"/.stale-* 2>/dev/null
+for d in "$DIR"/.stale-*/; do
+  [ -d "$d" ] || continue
+  n=$(basename "$d")
+  if grep -qsF -e "/$n " -e "/$n/" /proc/[0-9]*/mountinfo; then
+    echo "in use:  $d"
+  else
+    echo "unused:  $d (safe to delete)"
+  fi
+done
+```
+
+- 判断"是否还被挂载"的依据（2026-12-02 实测）：bind mount 的源目录被 `mv` 改名后，`/proc/<pid>/mountinfo` 第 4 列
+  （mount root）会**跟着变成新名字**，例如 `…/driver/13.3.1` 变成 `…/driver/.stale-13.3.1-1700000000`，单文件挂载的
+  `remote-ld.so.preload` 也一样（`…/.stale-13.3.1-1700000000/remote-ld.so.preload`），透过旧挂载读到的仍是旧内容。
+  所以按 stale 目录名在所有进程的 `mountinfo` 里查即可。mount root 是相对于所在文件系统根的路径，`/etc` 单独挂载时
+  前缀会不同，所以脚本只按目录名匹配；`-e "/$n " -e "/$n/"` 精确匹配目录名，避免 `.stale-13.3.1-1700000000` 误中
+  `.stale-13.3.1-17000000001` 这类前缀相同的名字。
+- 实测方法：在开发容器里用 `unshare -rm`（用户命名空间，不需要 root）构造挂载：把 `13.3.1/` 和它下面的 preload 文件
+  bind mount 到别处，再 `mv` 成 `.stale-13.3.1-1700000000` 并新建 `13.3.1/`；另放一个没人挂载的 `.stale-12.9.1-…` 和一个
+  前缀相同的诱饵目录。结果：命名空间内脚本报 `13.3.1-1700000000` 为 in use、其余 unused；命名空间退出（没有进程持有挂载）
+  后三个都是 unused；`12.4.1/`（不在 `WANT` 里）报 ORPHAN。同一脚本在 busybox v1.36.1 的 `sh` 下输出相同。kubectl 的
+  jsonpath 表达式用 client-go 的 `jsonpath` 包在两个部署 yaml 上验证，输出 `13.3.1`、`12.9.1`；没有在真实集群上执行过。
+- 只看进程：如果某个 pod 的容器正处在重启间隙，它此刻不持有挂载，会被报成 unused。删掉也安全：容器重启时是按路径
+  重新挂载，拿到的是 `<版本>/` 的新内容（见 §6.1），本来就不会再用 `.stale-*`。
+
 ### 6.3 升级须知：server 升到 v2.2.x 时所有远程 pod 必须重建
 
 - 新旧 lupine 协议不兼容；且升级前创建的 pod 只注入了 `LUPINE_SESSION`，换上新 shim 后读不到 `LUPINE_WORKLOAD_ID`，
@@ -325,6 +378,10 @@ for f in "$DIR"/*/.etag; do [ -e "$f" ] && rm -rf "$(dirname "$f")"; done
 - 换 client release（init 容器镜像 tag）后，init 容器发现内容不一致会自动替换对应的版本目录（旧目录改名为
   `.stale-*`），**不需要手动删除 init 预置的目录**。需要手动删除的只有 §6.2 里旧版 bundle 留下的带 `.etag` 的目录，
   以及确认无人使用后的 `.stale-*`。
+- **删掉某个版本的 init 容器时，必须手动删掉节点上对应的 `<版本>/` 目录**。init 容器不会删除别的版本目录，留下的目录
+  仍会被选中，旧 release 的 client 会悄悄连上新 server。
+- **升级后核对**：每个消费节点上，每个 `<版本>/` 目录都要有对应的 init 容器（用 §6.2 的核对脚本，ORPHAN 一行都不能有），
+  顺带看一眼 `.stale-*` 的磁盘占用。
 - `--ignore-client-shim-etag` 参数（两个插件）与 `IGNORE_CLIENT_SHIM_ETAG` 环境变量已直接删除，没有弃用期：命令行里仍传
   该参数会让插件因未知参数启动失败（有意为之，升级前从 DaemonSet 的 args 里删掉）；环境变量则只是不再被读取。
 - 旧版 NRI 模式留在 claim 上的 `claim-prepare` 令牌注解不需要处理：它只用于下载授权，从未物化会话，随 NodeUnprepare
