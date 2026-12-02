@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -417,8 +418,13 @@ func TestSelectArtifact(t *testing.T) {
 	})
 
 	t.Run("no admissible version errors", func(t *testing.T) {
-		if _, err := selectArtifact(dir, dir, mustVer("11.7.0").CUDAVersion); err == nil {
+		_, err := selectArtifact(dir, dir, mustVer("11.7.0").CUDAVersion)
+		if err == nil {
 			t.Fatal("expected error when every artifact is newer than the server")
+		}
+		// No legacy dir here, so the error must not send anyone looking for one.
+		if strings.Contains(err.Error(), "legacy") {
+			t.Fatalf("error mentions legacy dirs although there are none: %v", err)
 		}
 	})
 }
@@ -454,6 +460,32 @@ func TestSelectArtifactSkipsLegacyBundleDir(t *testing.T) {
 			}
 			if sel.Name != "13.3.1" {
 				t.Fatalf("expected 13.3.1, got %s", sel.Name)
+			}
+		}
+	})
+
+	t.Run("a dir whose .etag cannot be stat'ed is skipped", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			// root ignores the dir's mode bits, so the stat would succeed.
+			t.Skip("needs a non-root user: root bypasses the 0000 dir permission")
+		}
+		dir := t.TempDir()
+		mkdirs(t, dir, "13.3.73", "13.3.1")
+		unknown := filepath.Join(dir, "13.3.73")
+		if err := os.Chmod(unknown, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(unknown, 0o755) })
+		if _, err := os.Lstat(filepath.Join(unknown, ".etag")); err == nil || errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("test setup: stat of .etag must fail with something other than not-exist, got %v", err)
+		}
+		for range 2 { // the second call hits the warn-once path
+			sel, err := selectArtifact(dir, "/host"+dir, server)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sel.Name != "13.3.1" {
+				t.Fatalf("a dir of unknown origin must not be selected, got %s", sel.Name)
 			}
 		}
 	})

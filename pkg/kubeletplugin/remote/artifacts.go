@@ -19,6 +19,7 @@ package remote
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -98,8 +99,12 @@ func selectArtifact(artifactsDir, hostArtifactsDir string, serverCeiling *semver
 		}
 	}
 	if bestVer == nil {
-		return nil, fmt.Errorf("no client artifact version <= server CUDA %s found under %q (present: %s; skipped legacy bundle dirs: %v)",
-			serverCeiling, artifactsDir, dirNames(entries), legacyDirs)
+		skipped := ""
+		if len(legacyDirs) > 0 {
+			skipped = fmt.Sprintf("; skipped legacy bundle dirs: %v", legacyDirs)
+		}
+		return nil, fmt.Errorf("no client artifact version <= server CUDA %s found under %q (present: %s%s)",
+			serverCeiling, artifactsDir, dirNames(entries), skipped)
 	}
 
 	selection := &artifactSelection{
@@ -148,15 +153,26 @@ func versionDirs(entries []os.DirEntry, artifactsDir, hostArtifactsDir string) (
 // isLegacyBundleDir reports whether dir was installed by the removed client
 // bundle download, warning the first time a given dir is seen. dir is the
 // path as seen by this process, hostDir the same dir on the node.
+//
+// Only a definite "no .etag" (fs.ErrNotExist) clears a dir. Any other stat
+// error leaves its origin unknown, and the dir is skipped like a legacy one:
+// better to select nothing than to mount a client of unknown origin.
 // TODO: remove together with legacyBundleEtagFile.
 func isLegacyBundleDir(dir, hostDir string) bool {
-	if _, err := os.Lstat(filepath.Join(dir, legacyBundleEtagFile)); err != nil {
+	_, err := os.Lstat(filepath.Join(dir, legacyBundleEtagFile))
+	if errors.Is(err, fs.ErrNotExist) {
 		return false
 	}
 	if _, warned := legacyBundleDirWarned.LoadOrStore(dir, struct{}{}); !warned {
-		klog.Warningf("Skipping client artifact dir %s (node path %s): it was installed by the removed "+
-			"lupine <= v2.1 client bundle download and must be deleted by hand, "+
-			"see docs/lupine_env_reference.md section 6.2", dir, hostDir)
+		if err != nil {
+			klog.Warningf("Skipping client artifact dir %s (node path %s): cannot stat %s: %v; skipping to be safe, "+
+				"since it may have been installed by the removed lupine <= v2.1 client bundle download, "+
+				"see docs/lupine_env_reference.md section 6.2", dir, hostDir, legacyBundleEtagFile, err)
+		} else {
+			klog.Warningf("Skipping client artifact dir %s (node path %s): it was installed by the removed "+
+				"lupine <= v2.1 client bundle download and must be deleted by hand, "+
+				"see docs/lupine_env_reference.md section 6.2", dir, hostDir)
+		}
 	}
 	return true
 }
