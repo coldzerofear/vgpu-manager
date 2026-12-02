@@ -105,7 +105,7 @@ spec:
         # pkg/kubeletplugin/remote/consts.go 的 RemoteLdPreload 保持同步。
         # 脚本里的 $(...) 都是 shell 命令替换，括号里不是合法的环境变量名，k8s 的 $(VAR) 展开不会改写它们。
         - name: client-shim-cuda-13-3
-          image: ghcr.io/coldzerofear/lupine-client-static:cuda-13.3.1
+          image: ghcr.io/coldzerofear/lupine-client-static:v2.2.2-cuda-13.3.1
           imagePullPolicy: IfNotPresent
           env:
             - name: ARTIFACT_VERSION
@@ -188,7 +188,7 @@ spec:
               mountPath: /target
               mountPropagation: Bidirectional
         - name: client-shim-cuda-12-9
-          image: ghcr.io/coldzerofear/lupine-client-static:cuda-12.9.1   # ← 按需增删版本（同样同一 release）
+          image: ghcr.io/coldzerofear/lupine-client-static:v2.2.2-cuda-12.9.1   # ← 按需增删版本（同样同一 release）
           imagePullPolicy: IfNotPresent
           env:
             - name: ARTIFACT_VERSION

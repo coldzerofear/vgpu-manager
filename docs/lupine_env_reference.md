@@ -201,6 +201,9 @@ lupine v2.2.1 有两处上游变更影响 vgpu-manager：#1182（客户端改读
   - classic consumer：**≤ agent 报告的 server CUDA 版本**（节点 endpoints 注解里的 `serverCudaVersion`），不另看驱动上限。
 - **client 与 server 镜像必须来自同一个 lupine release。** 426 校验已经没有了，版本不一致不会在建连时被拒绝，
   只会表现为运行时错误（未知 RPC、协议解析失败等）。升级时两边一起换 tag。
+- **部署用固定 release tag**：`lupine-{client,server}-static:v<release>-cuda-<版本>`（当前 `v2.2.2`），由 fork 发布
+  GitHub Release 时生成，之后不再变。不带 release 前缀的 `cuda-<版本>` 是浮动 tag，fork 的 main 每推送一次就被覆盖
+  （例如 fork 同步上游后，旧部署一重启就会拉到不兼容的新协议），不要用于正式环境。
 - **init 容器的行为（2026-12 起）**：每个 `client-shim-*` init 容器的脚本逐字相同，只有 env `ARTIFACT_VERSION`
   （= 版本目录名）和镜像 tag 不同。脚本对镜像里的 `/artifacts` 与节点上的 `<manager-dir>/driver/<ARTIFACT_VERSION>/`
   各算一份清单（所有文件的相对路径 + sha256，符号链接记 `readlink` 目标，按 `LC_ALL=C` 排序；只用 sha256，

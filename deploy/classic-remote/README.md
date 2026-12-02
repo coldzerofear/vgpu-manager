@@ -32,7 +32,7 @@ consumer 角色启动时会因为 artifacts 目录（`/etc/vgpu-manager/driver/`
 
 1. **`initContainers`**：从 `vgpu-manager-deviceplugin-consumer.yaml` 原样复制所有 `client-shim-*` init 容器，以及它们上面的
    说明注释。**脚本必须与 consumer yaml 里的逐字相同**（本仓库四份脚本逐字相同，`docs/lupine_env_reference.md` §6.1.1 的测试测的就是这一份）；
-   每个 init 容器只改 env `ARTIFACT_VERSION` 和镜像 tag，两者要对应（`lupine-client-static:cuda-13.3.1` ↔ `ARTIFACT_VERSION=13.3.1`），
+   每个 init 容器只改 env `ARTIFACT_VERSION` 和镜像 tag，两者要对应（`lupine-client-static:v2.2.2-cuda-13.3.1` ↔ `ARTIFACT_VERSION=13.3.1`），
    镜像与 server 镜像同一个 lupine release。
 2. **`volumes`**：加上 init 容器用的 `client-artifacts` 卷（`hostPath: /etc/vgpu-manager/driver`，`type: DirectoryOrCreate`）。
    kubelet 会在 init 容器运行前建好这个目录，也就不会出现上面"目录不存在"的启动失败。init 容器把它挂在 `/target`，
@@ -194,8 +194,8 @@ webhook 在准入时按目标节点名生成——依次从 `spec.nodeName`、`s
 | 参数 | 位置 | 默认/占位值 | 说明 |
 |---|---|---|---|
 | **vgpu-manager 镜像** | 四个文件所有 `coldzerofear/vgpu-manager:latest` | latest | 换成内网 registry / 钉版本；GPU 服务器那份要求镜像内含 `remote-agent` 二进制 |
-| **lupine-server 镜像** | `vgpu-manager-remote-gpu-server.yaml` → 容器 `lupine-server` | `ghcr.io/coldzerofear/lupine-server-static:cuda-13.3.1` | 静态镜像只依赖 glibc：**镜像 CUDA 版本必须 ≤ 节点驱动支持的 CUDA**（13.3 需驱动 ≥ 580，老驱动换 12.9.1 / 11.8.0）；正式环境用 release tag 或 `@sha256` |
-| **客户端 shim 制品** | **必需**：`vgpu-manager-deviceplugin-consumer.yaml` 的 initContainers 预置到节点 `<manager-dir>/driver/<CUDA 版本>/`；插件不再下载（lupine v2.2 起 server 不再内嵌/下发 client bundle），没有可用版本时 `Allocate` 失败（Pod 准入失败） | `ghcr.io/coldzerofear/lupine-client-static:cuda-13.3.1` | **必须与 server 镜像同一 release**：426 构建校验已随上游删除，版本不一致只会表现为运行时错误；目录名必须是版本号（选择规则 = 取 ≤ 服务器 CUDA 版本的最高版本），由 init 容器的 env `ARTIFACT_VERSION` 指定，各 init 容器脚本逐字相同，增删版本时复制一个 init 容器并改镜像 tag 与 `ARTIFACT_VERSION`；init 容器内容一致时跳过、不一致时整体替换版本目录（见 `docs/lupine_env_reference.md` §6.1）；旧版自动下载留下的目录须手动清理，见 `docs/lupine_env_reference.md` §6.2 |
+| **lupine-server 镜像** | `vgpu-manager-remote-gpu-server.yaml` → 容器 `lupine-server` | `ghcr.io/coldzerofear/lupine-server-static:v2.2.2-cuda-13.3.1` | 静态镜像只依赖 glibc：**镜像 CUDA 版本必须 ≤ 节点驱动支持的 CUDA**（13.3 需驱动 ≥ 580，老驱动换 12.9.1 / 11.8.0，client 制品跟着换）；tag 固定到 lupine release（`v<release>-cuda-<版本>`），不带 release 前缀的 `cuda-<版本>` 是随 fork main 变化的浮动 tag，不要用于正式环境 |
+| **客户端 shim 制品** | **必需**：`vgpu-manager-deviceplugin-consumer.yaml` 的 initContainers 预置到节点 `<manager-dir>/driver/<CUDA 版本>/`；插件不再下载（lupine v2.2 起 server 不再内嵌/下发 client bundle），没有可用版本时 `Allocate` 失败（Pod 准入失败） | `ghcr.io/coldzerofear/lupine-client-static:v2.2.2-cuda-13.3.1` | **必须与 server 镜像同一 release**：426 构建校验已随上游删除，版本不一致只会表现为运行时错误；目录名必须是版本号（选择规则 = 取 ≤ 服务器 CUDA 版本的最高版本），由 init 容器的 env `ARTIFACT_VERSION` 指定，各 init 容器脚本逐字相同，增删版本时复制一个 init 容器并改镜像 tag 与 `ARTIFACT_VERSION`；init 容器内容一致时跳过、不一致时整体替换版本目录（见 `docs/lupine_env_reference.md` §6.1）；旧版自动下载留下的目录须手动清理，见 `docs/lupine_env_reference.md` §6.2 |
 | **消费槽位数** | `vgpu-manager-deviceplugin-consumer.yaml` `--remote-consumer-number` | `1000` | 本节点同时能跑多少个远程 vGPU（上报为 `vgpu-number`）。纯 CPU 节点给足够大的虚数即可，真正的容量约束在服务器侧 |
 | **切分参数** | `vgpu-manager-deviceplugin-server.yaml` `--device-split-count` / `--device-memory-scaling` / `--device-cores-scaling` + ConfigMap `nodeConfig.json` | 10 / 1 / 1 | 与本地路径含义相同，作用在服务器节点的卡上；ConfigMap 按节点名覆盖（示例里的 `gpu-node-a` 要改成真节点名） |
 | **cgroup driver** | 两个设备插件的 `CGROUP_DRIVER` | `auto` | 探测顺序：kubelet 配置 → kubeadm flags → kubelet 进程 → cgroup 布局；探测失败会退出，此时显式写 `systemd` / `cgroupfs`（消费者 DaemonSet 也因此挂了 `kubelet-root` 与 `cgroup-root`，显式指定后可去掉） |
