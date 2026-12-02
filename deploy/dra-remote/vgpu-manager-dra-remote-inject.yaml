@@ -180,10 +180,10 @@ spec:
                   echo "$stale already exists, retry later" >&2
                   exit 1
                 fi
-                mv "$dst" "$stale"
+                mv -T "$dst" "$stale"
               fi
-              if ! mv "$tmp" "$dst"; then
-                if [ -e "$stale" ]; then mv "$stale" "$dst"; fi
+              if ! mv -T "$tmp" "$dst"; then
+                if [ -e "$stale" ]; then mv -T "$stale" "$dst"; fi
                 exit 1
               fi
               echo "client artifact $dst installed"
@@ -263,10 +263,10 @@ spec:
                   echo "$stale already exists, retry later" >&2
                   exit 1
                 fi
-                mv "$dst" "$stale"
+                mv -T "$dst" "$stale"
               fi
-              if ! mv "$tmp" "$dst"; then
-                if [ -e "$stale" ]; then mv "$stale" "$dst"; fi
+              if ! mv -T "$tmp" "$dst"; then
+                if [ -e "$stale" ]; then mv -T "$stale" "$dst"; fi
                 exit 1
               fi
               echo "client artifact $dst installed"

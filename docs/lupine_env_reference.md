@@ -215,9 +215,13 @@ lupine v2.2.1 有两处上游变更影响 vgpu-manager：#1182（客户端改读
   `sha256:b7f3d86d…e29f`，单层，层 sha256 与 digest 核对一致），解出 BusyBox v1.36.1；与 `lupine-client-static`
   的基础镜像相同。测试时 `PATH` 只含该镜像 `/bin` 下的 applet，用 `env -i PATH=<rootfs>/bin ARTIFACT_VERSION=13.3.1
   <rootfs>/bin/sh -c "<脚本>"` 运行，和 init 容器的 `sh -c` 一致。非 root（uid 1000）运行，权限类故障才能复现。
+- **与实际镜像的对应关系**（2026-12-02 核对）：部署里用的 `ghcr.io/coldzerofear/lupine-client-static:cuda-13.3.1` 与
+  `cuda-12.9.1`（amd64）的第一层都是 `sha256:034d6572…c50e8`，与上面测试用的 `busybox:stable-glibc` 层逐字节相同，
+  里面同样是 BusyBox v1.36.1，`mv --help` 列出 `-T`。所以测试跑的就是这两个镜像里的 busybox。新增的 client 镜像 tag 如果
+  基于更老的 busybox，要先确认 `mv -T` 可用，否则 init 容器第一次替换目录时会因为不认识参数而失败。
 - **方法**：脚本原文只改 `src=/artifacts`、`root=/target` 两行指向每个场景独立的沙箱目录（测试驱动会断言 diff 恰好
   这两行）；源目录放 `libcuda.so.1`、`libnvidia-ml.so.1`、`.loadtest-passed` 和符号链接 `libcuda.so -> libcuda.so.1`。
-- **结果**：14 项全部通过。
+- **结果**：第一轮（2026-12-02，脚本用普通 `mv`）14 项全部通过。同日脚本里的三处 `mv` 改为 `mv -T` 后重跑，并新增场景 j，15 项全部通过；对照组把 `-T` 去掉，只有 j 失败（新目录被挪进了重新出现的目标目录里），说明 j 能测出 `-T` 的作用。
 
 | 场景 | 操作 | 结果 |
 |---|---|---|
@@ -235,6 +239,7 @@ lupine v2.2.1 有两处上游变更影响 vgpu-manager：#1182（客户端改读
 | g6 复制"成功"但内容不对 | 注入假 `cp`：复制后篡改一个文件 | rc=1，`does not match the source`；目标不变，无残留 |
 | h 同一秒内第二次替换 | 预先占用 `.stale-13.3.1-<当前秒>` | rc=1，`already exists, retry later`；目标不变，没有被 `mv` 挪进已有目录里 |
 | i 未设 `ARTIFACT_VERSION` | `env -i` 不传该变量 | rc=2；不写任何文件 |
+| j 最后一次改名前目标目录又出现了 | 注入假 `mv`：旧目录挪成 `.stale` 之后，模拟另一个实例抢先建好目标目录 | rc=1，`mv -T` 拒绝改名（`File exists`）；目标目录里没有嵌套的 `.install-*`，半成品被 EXIT trap 删除 |
 
 - **`set -e` 下 `[ -e ] && mv` 的行为**（同一 busybox 实测）：`&&` 左边为假时不会触发 `set -e`，脚本继续执行；但如果
   它是脚本最后一条命令，整个脚本以 1 退出。参考写法里它后面还有命令所以不出错，但容易被后续修改踩到，已改成 `if`。
@@ -244,6 +249,7 @@ lupine v2.2.1 有两处上游变更影响 vgpu-manager：#1182（客户端改读
   - 复制后重新算清单校验（g6）。
   - `.stale-*` 名字已存在时失败（h）：否则 `mv` 会把目录挪进去而不是改名。
   - 第二个 `mv` 失败时把 `.stale` 挪回原位。
+  - 三处 `mv` 都用 `-T`（busybox 支持，见 `mv --help`）：目标已经是目录时拒绝，而不是把源挪进去（j）。
 - **k8s `$(...)` 展开**：用 k8s v1.37.2 kubelet 自己的 `ExpandContainerCommandAndArgs` 展开 4 个 init 容器的
   args（env 含 `ARTIFACT_VERSION` 和一个 service link 变量），结果与原文逐字相同。另外记录了展开时实际查询的
   9 个"变量名"（如 `date +%s`、`manifest "$src"`），全部含空格或引号，不可能是合法的环境变量名。
