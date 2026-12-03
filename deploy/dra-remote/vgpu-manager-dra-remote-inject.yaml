@@ -95,13 +95,20 @@ spec:
         vgpu-manager.io/remote-inject: "true"
       serviceAccountName: vgpu-manager-dra-remote-inject
       initContainers:
-        # 【必需】lupine-client 静态制品预置：每个 CUDA 版本一个 init 容器，目录名必须是
-        # 可解析的版本号（制品选择规则 = 取 <= server CUDA 版本上限的最高版本）。
+        # 【必需】lupine-client 静态制品预置到节点 <manager-dir>/driver/$ARTIFACT_VERSION/。
         # 这是 client shim 的唯一来源（lupine v2.2 起 server 不再下发 client bundle）：
         # 节点上没有可用版本时 NodePrepare 失败并重试。镜像须与 server 同一 release，
         # 没有构建校验了，不一致只会表现为运行时错误。
-        # 每个 init 容器的脚本逐字相同，只有 env ARTIFACT_VERSION（= 目录名）不同：
-        #   - 按清单（每个文件的相对路径 + sha256，符号链接记 readlink 目标）比对 /artifacts 与
+        # 默认只装一个版本（13.3.1，与默认 server 镜像一致）。选择规则 = 取 ≤ min(节点驱动 CUDA 上限, server CUDA 版本) 的最高版本目录，
+        # 所以 server 换成 12.9.1 / 11.8.0 镜像时，这里必须有不高于它的版本，否则 NodePrepare 选不到 shim：
+        #   - 换版本：同时改镜像 tag 和 env ARTIFACT_VERSION（= 节点上的目录名，必须是可解析的版本号，
+        #     与镜像 tag 里的 CUDA 版本一致）；
+        #   - 追加版本：复制整个 init 容器，改容器名（必须唯一，如 shim-install-12-9）、镜像 tag 和
+        #     ARTIFACT_VERSION，脚本保持逐字相同；删掉某个版本的 init 容器时，要手动删掉节点上对应的目录
+        #     （docs/lupine_env_reference.md §6.3）；
+        #   - env ARTIFACT_SRC 是制品在镜像里的目录：换了制品镜像、目录也变了时只改它，不用改脚本。
+        # 脚本行为：
+        #   - 按清单（每个文件的相对路径 + sha256，符号链接记 readlink 目标）比对 $ARTIFACT_SRC 与
         #     /target/$ARTIFACT_VERSION，一致就直接退出（不重写正在被 pod mmap 的 .so）；
         #   - 不一致或目录不存在：复制到 /target/.install-<版本>-<时间戳> 并校验，把旧目录改名为
         #     /target/.stale-<版本>-<时间戳>（不删除、不原地覆盖：运行中 pod 的 bind mount 跟随 inode），
@@ -110,101 +117,20 @@ spec:
         # 清单排除插件自己写进版本目录的 remote-ld.so.preload(.tmp)：这个文件名必须与
         # pkg/kubeletplugin/remote/consts.go 的 RemoteLdPreload 保持同步。
         # 脚本里的 $(...) 都是 shell 命令替换，括号里不是合法的环境变量名，k8s 的 $(VAR) 展开不会改写它们。
-        - name: client-shim-cuda-13-3
-          image: ghcr.io/coldzerofear/lupine-client-static:cuda-13.3.1   # ← 必须与 vgpu-manager-dra-gpu-server.yaml 的 server 镜像同一 release
+        - name: shim-install
+          image: ghcr.io/coldzerofear/lupine-client-static:v2.2.2-cuda-13.3.1   # ← 必须与 vgpu-manager-dra-gpu-server.yaml 的 server 镜像同一 release
           imagePullPolicy: IfNotPresent
           env:
             - name: ARTIFACT_VERSION
               value: "13.3.1"
+            - name: ARTIFACT_SRC
+              value: /artifacts
           command: [sh, -c]
           args:
             - |
               set -eu
               export LC_ALL=C
-              src=/artifacts
-              root=/target
-              ver="${ARTIFACT_VERSION:?ARTIFACT_VERSION must be set}"
-              dst="$root/$ver"
-
-              # manifest DIR prints the sha256 of a sorted list of every regular file
-              # (path + sha256) and symlink (path + target) under DIR. The preload list
-              # the plugin writes into the version dir is not part of the artifact.
-              # Returns non-zero if anything cannot be listed or read.
-              manifest() {
-                files=$(cd "$1" && find . \( -path ./remote-ld.so.preload -o -path ./remote-ld.so.preload.tmp \) -prune \
-                  -o \( -type f -o -type l \) -print) || return 1
-                files=$(printf '%s\n' "$files" | sort) || return 1
-                m=""
-                while IFS= read -r f; do
-                  [ -n "$f" ] || continue
-                  if [ -L "$1/$f" ]; then
-                    t=$(readlink "$1/$f") || return 1
-                    m="${m}L $f $t
-              "
-                  else
-                    h=$(sha256sum < "$1/$f") || return 1
-                    m="${m}F $f ${h%% *}
-              "
-                  fi
-                done <<EOF
-              $files
-              EOF
-                h=$(printf '%s' "$m" | sha256sum) || return 1
-                printf '%s\n' "${h%% *}"
-              }
-
-              want=$(manifest "$src") || { echo "cannot read client artifact $src" >&2; exit 1; }
-              if [ -d "$dst" ] && [ ! -L "$dst" ]; then
-                have=$(manifest "$dst") || have=""
-                if [ "$want" = "$have" ]; then
-                  echo "client artifact $dst unchanged"
-                  exit 0
-                fi
-              fi
-
-              ts=$(date +%s)
-              tmp="$root/.install-$ver-$ts"
-              stale="$root/.stale-$ver-$ts"
-              trap 'rm -rf "$tmp"' EXIT
-              rm -rf "$tmp"
-              mkdir "$tmp"
-              cp -a "$src/." "$tmp/"
-              if [ "$(manifest "$tmp")" != "$want" ]; then
-                echo "copy of $src in $tmp does not match the source" >&2
-                exit 1
-              fi
-              # Never delete or overwrite the old dir in place: running pods bind-mount
-              # it by inode and keep the old content after the rename.
-              if [ -e "$dst" ] || [ -L "$dst" ]; then
-                if [ -e "$stale" ] || [ -L "$stale" ]; then
-                  echo "$stale already exists, retry later" >&2
-                  exit 1
-                fi
-                mv -T "$dst" "$stale"
-              fi
-              if ! mv -T "$tmp" "$dst"; then
-                if [ -e "$stale" ]; then mv -T "$stale" "$dst"; fi
-                exit 1
-              fi
-              echo "client artifact $dst installed"
-          securityContext:
-            privileged: true
-          volumeMounts:
-            - name: client-artifacts
-              mountPath: /target
-              mountPropagation: Bidirectional
-        - name: client-shim-cuda-12-9
-          image: ghcr.io/coldzerofear/lupine-client-static:cuda-12.9.1   # ← 按需增删版本（同样同一 release）
-          imagePullPolicy: IfNotPresent
-          env:
-            - name: ARTIFACT_VERSION
-              value: "12.9.1"
-          command: [sh, -c]
-          args:
-            - |
-              set -eu
-              export LC_ALL=C
-              src=/artifacts
+              src="${ARTIFACT_SRC:?ARTIFACT_SRC must be set}"
               root=/target
               ver="${ARTIFACT_VERSION:?ARTIFACT_VERSION must be set}"
               dst="$root/$ver"

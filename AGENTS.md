@@ -100,9 +100,9 @@ Helm chart 在 `charts/vgpu-manager`（classic）与 `charts/vgpu-manager-dra-dr
 - 同一个会话令牌同时注入 `LUPINE_SESSION` 与 `LUPINE_WORKLOAD_ID`，两者都长期保留（常量
   `EnvLupineSession` / `EnvLupineWorkloadID` 在 `pkg/kubeletplugin/remote/consts.go`，DRA 侧由 `partition.go` 的 `sessionEnv` 生成）。lupine v2.2 起客户端只读后者，请求头为
   `x-lupine-workload-id`。
-- client shim **只能**由 client-shim init 容器预置到 `<manager-dir>/driver/<版本>/`，插件不下载。init 容器按 sha256 清单
-  比对，内容一致就跳过，不一致才把旧目录改名为 `.stale-*` 后整体替换；各 init 脚本逐字相同，只有 `ARTIFACT_VERSION`
-  不同（§6.1、§6.1.1）。插件启动时为每个版本目录重新生成 preload 列表（`RefreshLdPreloadFiles`）。
+- client shim **只能**由 init 容器（默认一个 `shim-install`）预置到 `<manager-dir>/driver/<版本>/`，插件不下载。init 容器按 sha256 清单
+  比对，内容一致就跳过，不一致才把旧目录改名为 `.stale-*` 后整体替换；默认只装 13.3.1；追加版本就复制 init 容器，
+  各份脚本逐字相同，只有容器名、镜像 tag 与 `ARTIFACT_VERSION` 不同，制品在镜像里的目录由 env `ARTIFACT_SRC` 指定（§6.1、§6.1.1）。插件启动时为每个版本目录重新生成 preload 列表（`RefreshLdPreloadFiles`）。
 - client 与 server 镜像必须来自同一个 lupine release：426 构建校验已随上游删除，不一致只会表现为运行时错误。
 - lupine 把 `LUPINE_WORKLOAD_ID` 当作 `/metrics`（14833 端口，无鉴权）的标签，令牌会暴露：这是有意接受的风险（§6.4）。
 - 每次同步上游 lupine 都要检查 workload_id 是否被暴露到新的地方（§6.5）。

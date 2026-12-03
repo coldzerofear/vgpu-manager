@@ -514,7 +514,7 @@ NodePrepareResources 发现 claim 命中远程池时：
 ```
 RemoteGPUPool.spec.lupine.clientImages:          # cudaVersion → image 映射（建议 digest 固定）
   - {cudaVersion: "12.9", image: ghcr.io/.../lupine-client-static:cuda-12.9.1@sha256:...}
-  - {cudaVersion: "12.4", image: ghcr.io/.../lupine-client-static:cuda-12.4.1@sha256:...}
+  - {cudaVersion: "11.8", image: ghcr.io/.../lupine-client-static:cuda-11.8.0@sha256:...}
         │ helm 模板取所有 pool 的并集，渲染进消费侧 DS 模板
         ▼
 consumer DS: initContainers[i] = 各版本镜像（CMD 即 cp /artifacts → hostPath/<ver>/）
