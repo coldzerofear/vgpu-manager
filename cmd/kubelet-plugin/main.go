@@ -435,7 +435,9 @@ func validateCLIFlags(flags *pkgkubeletplugin.Flags) error {
 // plugin for remote GPU claims (--plugin-mode=inject, design D21/§2.3). It shares
 // the driver name and kubelet plugin directories with server mode, but skips
 // everything that needs a GPU or the NVIDIA driver (NVML enumeration, health
-// checks, nvidia-cdi-hook, NRI).
+// checks, nvidia-cdi-hook). NRI is supported: with the NRISupport gate on,
+// NewInjectDriver starts an in-process NRI plugin and sessions move to
+// CreateContainer.
 func RunInjectPlugin(ctx context.Context, config *pkgkubeletplugin.Config) error {
 	common.StartDebugSignalHandlers()
 

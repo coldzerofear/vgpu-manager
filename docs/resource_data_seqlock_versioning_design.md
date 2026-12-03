@@ -1,6 +1,9 @@
 # resource_data_t 运行时可变改造：冻结区版本化 + 每设备 seqlock 快照
 
-> 状态：设计草案（未实施）
+> 状态：**已实现**（2026-12 按代码更正；原状态行"设计草案（未实施）"已过时）。冻结头与版本：`library/include/hook.h` 的
+> `CONFIG_MAGIC`、`CONFIG_LAYOUT_VERSION`；每设备 seqlock：`device_t.seq`，C 侧读者 `get_device_snapshot()`
+> （`library/src/loader.c`），Go 侧写者 `MmapResourceData.ModifyDevice`（`pkg/config/vgpu/vgpu_config.go`）。
+> 运行时改写目前**没有调用方**：`ModifyDevice` 已就绪，但仓库里还没有代码在运行时修改配额。
 > 目标读者：library（C）+ pkg/config/vgpu（Go）维护者
 > 基线：`main` @ `a2cce3d`
 > 关联：[sm_multiproc_shared_bucket_design.md](sm_multiproc_shared_bucket_design.md)（seq/CAS 与冻结头范式来源）

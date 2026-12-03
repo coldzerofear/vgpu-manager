@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 // Package remote implements the k8s control-plane side of the remote GPU
-// (lupine-backed) data path: the `--mode=inject` consumer-node driver, and the
+// (lupine-backed) data path: the `--plugin-mode=inject` consumer-node driver, and the
 // shared vocabulary (device attributes, node labels, env names, artifact
 // layout) that the server-side publisher must agree on. Design reference:
 // docs/remote_gpu_k8s_integration_design.md (v2.0 model: no separate remote
@@ -82,8 +82,11 @@ const (
 	// The lupine client env injected into remote containers
 	// (docs/lupine_env_reference.md §5): LUPINE_SERVER, LUPINE_SESSION,
 	// LUPINE_WORKLOAD_ID and LUPINE_DISABLE_LOCAL.
-	// LUPINE_DISABLE_LOCAL is mandatory: without it a client with a local GPU
-	// routes device 0 locally and never reaches the server.
+	// LUPINE_DISABLE_LOCAL has had no effect since upstream lupine #721
+	// (commit 0895213, v2.1.0): the client now treats a GPU as local only if
+	// it can dlopen a real libcuda.so.1. What keeps remote containers off a
+	// local GPU is NVIDIA_VISIBLE_DEVICES=void (the runtime injects no real
+	// driver) plus an image that ships no real libcuda of its own.
 	EnvLupineServer = "LUPINE_SERVER"
 	// EnvLupineSession and EnvLupineWorkloadID both carry the session token,
 	// always with the same value. The token travels to the server as the

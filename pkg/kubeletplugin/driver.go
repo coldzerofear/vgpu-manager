@@ -209,7 +209,7 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 		// NodePrepare/NodeUnprepare — it neither starts the DRA gRPC service
 		// nor registers with the kubelet. The driver name is a per-node
 		// singleton in the kubelet's plugin registry, so leaving it free lets
-		// a separate `--mode=inject` process on this same node register as
+		// a separate `--plugin-mode=inject` process on this same node register as
 		// the driver and prepare every claim through the remote path (a
 		// claim may mix this node's devices with another node's; the local
 		// and remote injection paths cannot coexist in one container).
@@ -217,7 +217,7 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 			kubeletplugin.DRAService(false),
 			kubeletplugin.RegistrationService(false),
 		)
-		klog.V(1).Info("RemoteGPUSupport enabled: publish-only mode (devices announced as accessMode=remote; DRA service and kubelet registration disabled — run --mode=inject on this node for allocation)")
+		klog.V(1).Info("RemoteGPUSupport enabled: publish-only mode (devices announced as accessMode=remote; DRA service and kubelet registration disabled — run --plugin-mode=inject on this node for allocation)")
 	}
 	// KEP-5304: Enable Device Metadata support for the kubelet plugin implementation.
 	// See: https://github.com/kubernetes/enhancements/tree/master/keps/sig-node/5304-dra-attributes-downward-api
@@ -534,7 +534,7 @@ func (d *driver) PrepareResourceClaims(ctx context.Context, claims []*resourceap
 		// prepare locally if it ever is (e.g. a direct test call).
 		for _, claim := range claims {
 			results[claim.UID] = kubeletplugin.PrepareResult{
-				Err: fmt.Errorf("claim %s: this node publishes accessMode=remote devices and does not prepare them; allocation is served by --mode=inject", ResourceClaimToString(claim)),
+				Err: fmt.Errorf("claim %s: this node publishes accessMode=remote devices and does not prepare them; allocation is served by --plugin-mode=inject", ResourceClaimToString(claim)),
 			}
 		}
 	} else {
@@ -552,7 +552,7 @@ func (d *driver) UnprepareResourceClaims(ctx context.Context, claimRefs []kubele
 	if d.remote.enabled() {
 		for _, claimRef := range claimRefs {
 			results[claimRef.UID] = fmt.Errorf("claim %s: this node publishes accessMode=remote "+
-				"devices and does not unprepare them; allocation is served by --mode=inject", claimRef.String())
+				"devices and does not unprepare them; allocation is served by --plugin-mode=inject", claimRef.String())
 		}
 	} else {
 		for _, claimRef := range claimRefs {

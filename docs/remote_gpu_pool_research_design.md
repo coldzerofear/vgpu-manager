@@ -2,7 +2,7 @@
 
 > 状态：**Phase 1 + Phase 2 已实现，待真机验收**
 > **2026-10-31：AIMD / auto 控制器已彻底移除，delta 是唯一的核心限流算法**（`CUDA_SM_CONTROLLER`、`CUDA_SM_AIMD_*` 不再读取；共享区 `md_cooldown` 删除；sm_node 最终布局 v5 = main 的 v4 + 1）。下文涉及 AIMD/auto 的内容为历史记录。
-> 关联代码：本仓库 `library/`（vGPU 硬隔离库，本地与远程共用）、`D:\WorkSpace\GoCode\src\lupine`（开源远程 GPU 转发）
+> 关联代码：本仓库 `library/`（vGPU 硬隔离库，本地与远程共用）、GitHub 仓库 `coldzerofear/lupine`（我们的 fork，上游 `lupinemachines/lupine`）（开源远程 GPU 转发）
 > 配套阅读：仓库根目录 `AGENTS.md`（面向后续 AI 的任务与复查指南）
 
 > ## 2026-12-01：lupine v2.2.1 会话变量改名
@@ -72,9 +72,10 @@ v0.3.3 的增补（来自实测）：
 - **实测暴露"客户端本地路由"陷阱**：client/server 同机时 lupine-client 把设备 0 路由到本地 GPU（`routing.cpp:226-244`
   本地设备优先），`cuMemAlloc` 在客户端进程内执行，服务端 library 从未收到 → 分配 3000MB 成功但 nvidia-smi 显示
   2GB 的"假象"。**测试必须用无 GPU 客户端或 `LUPINE_DISABLE_LOCAL=1`**（§4.3.2）。
+  （2026-12 更正：后半句已过时，上游 #721 起该变量不再生效，见 §4.3.2 的更正。）
 - **fork 安全补遗（方案 C 阻塞项）**：`load_controller_configuration` 守卫 `if (g_vgpu_config == NULL)`，
   `loader_child_after_fork` 不重置 `g_vgpu_config` → 子进程继承父配置，per-session 配置不生效 →
-  必须在 atfork 中置 NULL 或改守卫（§4.3.2 关键修正 1）。
+  必须在 atfork 中置 NULL 或改守卫（§4.3.2 关键修正 1）。（历史：最终实现走的是"改守卫"，按配置来源判断是否重读，见 §4.3.2 的 2026-12 更正。）
 - **HOST 模式记账口径不适用**：子进程记账须用 SESSION 模式（会话进程表过滤），不能用 HOST 全机求和
   （§4.3.2 关键修正 2）。
 
@@ -84,7 +85,7 @@ v0.3.4 的增补（来自评审）：
   `LUPINE_SESSION`），自研 provider 在此 `setenv VGPU_CONFIG_SESSION_PATH` + 注册 pid 进 `<session>/pids.config`，
   靠返回值做 fail-closed；`stop()` 清理 pid。
 - 明确：LD_PRELOAD 仍须 server 进程级设置（运行时 setenv 不可行）；库的 fork 安全修正（`g_vgpu_config` 置 NULL）
-  仍必须做。
+  仍必须做。（历史：fork 安全最终按 `config_source_moved()` 实现，见 §4.3.2 的 2026-12 更正。）
 - **实现进展**：provider 已落地 `library/include/checkpoint_provider.h`（vendor）+ `src/checkpoint_provider.c`
   （restore 注册 pid / stop 清理 / `VGPU_CONFIG_SESSION_PATH`），随 `libvgpu-control.so` 构建；
   会话目录布局见 §4.3.3（`config/vgpu.config`、`.vgpu_lock`、`.vmem_node`、`pids.config`、共享 `watcher/sm_util.config`）。
@@ -170,7 +171,7 @@ GPU 服务器真实驱动
 
 ### 2.4 lupine Python 客户端（`python/lupine`，PyTorch 适配层）
 
-`D:\WorkSpace\GoCode\src\lupine\python\lupine\` 是**可选的 Python/PyTorch 辅助包**，不是远程链路的必需部分。
+lupine 仓库（GitHub 仓库 `coldzerofear/lupine`（我们的 fork，上游 `lupinemachines/lupine`））的 `python/lupine/` 是**可选的 Python/PyTorch 辅助包**，不是远程链路的必需部分。
 分三块：
 
 | 模块 | 作用 |
@@ -455,8 +456,9 @@ GPU 节点真实驱动
    → 返回非 0 拒绝连接；库侧在 `VGPU_REMOTE_MODE` 下无有效会话配置同样拒绝（双保险，§6.2.1）。
 5. **fork 安全依赖 atfork handler**：`loader_child_after_fork` 重置 once-guard 是 per-session 配置生效的前提；
    **但只重置 once-guard 不够** —— `load_controller_configuration` 守卫 `if (g_vgpu_config == NULL)` 会让子进程
-   继承父配置而跳过重读（§4.3.2 关键修正 1），**必须同时把 `g_vgpu_config` 置 NULL**。`library-remote` 必须保留
+   继承父配置而跳过重读（§4.3.2 关键修正 1），~~**必须同时把 `g_vgpu_config` 置 NULL**~~。`library-remote` 必须保留
    该 handler（含 vmem ledger 清理、mutex 重建），不能因"裁剪"而删掉。
+   **2026-12 更正（以代码为准，下面的旧说法保留为历史）**：`loader_child_after_fork` **不**丢弃 `g_vgpu_config`（函数注释明写 deliberately NOT dropped），只重置 once-guard、会话路径缓存（`session_paths_reset()`）、mutex 等。是否重读配置由 `load_controller_configuration` 决定：`config_source_moved()`（`library/src/config_io.c`）比较配置路径现在指向哪里与上次加载自哪里（`config_source_record()` 记录），不同才把 `g_vgpu_config` 置 NULL 重读。会话子进程里 provider 在 fork **之后**才设置 `VGPU_CONFIG_SESSION_PATH`，路径必然改变而重读；普通本地 fork 路径不变，不必白做一次 mmap。远程模式下没有会话或会话配额缺失仍 fail-closed。
 6. **env 注入时机**：必须在 `client_handler` 内、**首个 RPC dispatch 之前**（`server.cpp:421-429` 之后、`459` 之前）。
    客户端首个 RPC 恒为 `cuInit`，库在 `cuInit` hook 里首次 `load_necessary_data`，顺序成立。
 7. **无 session 的客户端**：若容器未被 vgpu-manager 注入（无 `LUPINE_SESSION`）→ 子进程无配置 → fail-closed 拒绝。
@@ -489,7 +491,10 @@ lupine 客户端跑 `mem_occupy_tool 0 3000`：分配 3000MB **成功**（无 OO
 
 **正确验证方法（测试方法论，重要）**：
 1. 客户端放**无 GPU 节点**（真实远程场景）；或
-2. 客户端设 **`LUPINE_DISABLE_LOCAL=1`**（`routing.cpp:651`）强制设备表只有远程设备。
+2. ~~客户端设 **`LUPINE_DISABLE_LOCAL=1`**（`routing.cpp:651`）强制设备表只有远程设备。~~（已过时）
+
+> **2026-12 更正**：从上游 #721（提交 `0895213`，lupine v2.1.0 起）客户端不再读取 `LUPINE_DISABLE_LOCAL`，设置它**不再生效**。真正防止本地路由的是：远程 Pod 注入 `NVIDIA_VISIBLE_DEVICES=void`（容器运行时不注入真驱动），且业务镜像里不能自带真 `libcuda.so.1`——lupine 客户端只按能否 dlopen 到真 libcuda 判断有没有本地 GPU（`lupine_local_cuda_available`）。
+> 上面的实测结论（同机本地路由造成假象）仍然成立，只是第 2 种做法已经不可用。
 这样设备 0 才是远程 → `cuMemAlloc_v2` 作为 RPC 到达 server 子进程 → `_cuMemAlloc` 预算判定 → 3000MB>2GB → OOM。
 **所有远程验收测试必须满足其一，否则远程路径不被执行、结果无意义。**
 
@@ -506,9 +511,10 @@ lupine 客户端跑 `mem_occupy_tool 0 3000`：分配 3000MB **成功**（无 OO
   `VGPU_CONFIG_SESSION_PATH`，会回退 `init_g_vgpu_config_by_env()` —— 那条路径把**所有设备 `activate = 1`**
   并写盘，于是所有子进程继承一份 permissive 配置 → **静默 fail-open**。这依赖的是 lupine 的实现细节，不是我们能
   控制的契约。
-- **已实现**：`loader_child_after_fork` 置 `g_vgpu_config = NULL` + `session_paths_reset()`；并且 **§4.3.2 的
+- ~~**已实现**：`loader_child_after_fork` 置 `g_vgpu_config = NULL` + `session_paths_reset()`~~（历史，后来改了实现）；并且 **§4.3.2 的
   fail-closed 不只校验"配置存在"，而是校验"配置确实来自会话目录"**（`session_remote_mode() && !session_enabled()`
   即拒绝），这样即使上面那行漏掉也不会 fail-open。
+- **2026-12 更正（以代码为准，下面的旧说法保留为历史）**：`loader_child_after_fork` **不**丢弃 `g_vgpu_config`（函数注释明写 deliberately NOT dropped），只重置 once-guard、会话路径缓存（`session_paths_reset()`）、mutex 等。是否重读配置由 `load_controller_configuration` 决定：`config_source_moved()`（`library/src/config_io.c`）比较配置路径现在指向哪里与上次加载自哪里（`config_source_record()` 记录），不同才把 `g_vgpu_config` 置 NULL 重读。会话子进程里 provider 在 fork **之后**才设置 `VGPU_CONFIG_SESSION_PATH`，路径必然改变而重读；普通本地 fork 路径不变，不必白做一次 mmap。远程模式下没有会话或会话配额缺失仍 fail-closed。
 
 **关键修正 2（HOST 模式记账口径）**：实测是 `compatibility_mode=0`（HOST），`accumulate_used_memory` 求全机
 进程总和（`cuda_hook.c:2398-2403`）。方案 C 的子进程记账必须用 **SESSION 模式**（按会话进程表过滤，§6.5），
@@ -539,8 +545,8 @@ per-session 的 env 注入 + 会话进程注册钩子**——派生 `VGPU_CONFIG
   只要 checkpoint provider ABI 稳定，lupine 升级无需改我们的 provider。
 - **LD_PRELOAD 仍必须在 server 启动时进程级设置**（库最先入全局符号表，§4.0.1）。**运行时 setenv LD_PRELOAD
   不可行也不必要**——库已 preload，provider 只负责 setenv `VGPU_CONFIG_SESSION_PATH` + 注册 pid。
-- **库的 fork 安全修正仍必须做**（§4.3.2 关键修正 1：`loader_child_after_fork` 把 `g_vgpu_config` 置 NULL），
-  否则子进程继承父配置、`VGPU_CONFIG_SESSION_PATH` 不生效。
+- **库的 fork 安全修正仍必须做**（§4.3.2 关键修正 1：~~`loader_child_after_fork` 把 `g_vgpu_config` 置 NULL~~，
+  现按 `config_source_moved()` 判断重读，见 §4.3.2 的 2026-12 更正），否则子进程继承父配置、`VGPU_CONFIG_SESSION_PATH` 不生效。
 - `VGPU_REMOTE_MODE=1` 建议 **server 进程级 env**（所有子进程继承）；库在远程模式下无有效会话配置即 fail-closed。
 
 **liblupinecr.so 开发（兼容 ABI 的做法）**：
@@ -645,9 +651,11 @@ const lupine_checkpoint_provider_v1 *lupinecr_get_lupine_provider_v1(void) {
 - `start()/restore()/checkpoint()/stop()` 只在子进程主线程跑 `setenv`/`access`/`flock`/`pids.config` 读写，
   **不触 CUDA、不碰 hook 路径**。✓
 - 库的 no-constructor 规则（`hack/check_no_constructors.sh`）：provider 只有静态 struct + 导出函数，无构造器。✓
-- 时序：fork → atfork（`loader_child_after_fork` 重置 once-guard/`g_vgpu_config`）→ `load_provider()`（dlopen 去重 +
+- 时序：fork → atfork（`loader_child_after_fork` 重置 once-guard/~~`g_vgpu_config`~~ 与会话路径缓存）→ `load_provider()`（dlopen 去重 +
   `start()`）→ http2 init → `restore(session)` setenv `VGPU_CONFIG_SESSION_PATH` + 注册 pid 进 `pids.config` →
-  首个 RPC → 库 `load_necessary_data` 按 `VGPU_CONFIG_SESSION_PATH` 读配置、按 `pids.config` 做 SESSION 记账。✓
+  首个 RPC → 库 `load_necessary_data` → `load_controller_configuration` 发现配置来源已变（`config_source_moved()`）
+  才丢弃继承的配置，按 `VGPU_CONFIG_SESSION_PATH` 重读、按 `pids.config` 做 SESSION 记账。✓
+  （2026-12 更正：atfork 时不再重置 `g_vgpu_config`，见 §4.3.2 的更正。）
 - 裁剪后的 `library-remote` 导出面 = 内存 hook 族 + `cuCtxGetDevice` + nvml 内存/进程表/设备可见性 hook +
   `dlsym` + **`lupinecr_get_lupine_provider_v1`**。
 
@@ -952,9 +960,11 @@ CUDA 与 NVML 聚合顺序一致，"cuda:i 就是 nvml:i" 不变量在聚合后�
 槽位=物理索引只是为了可读性，非必需。
 
 **边界（必须知道）**：
-1. **`LUPINE_DISABLE_LOCAL=1` 是硬性要求**（第二个理由，比测试方法论更硬）：CUDA 表含本地设备、NVML 表不含。
+1. ~~**`LUPINE_DISABLE_LOCAL=1` 是硬性要求**~~（已过时，见下方更正）（第二个理由，比测试方法论更硬）：CUDA 表含本地设备、NVML 表不含。
    客户端只要有一张本地卡，cuda:0 是本地卡而 nvml:0 是 server1 的卡——**两个 API 指向不同的卡**，且这发生在
-   lupine 聚合层，服务端库无法修正。远程 pod 注入时必须设置。
+   lupine 聚合层，服务端库无法修正。~~远程 pod 注入时必须设置。~~
+   2026-12 更正：这个风险仍然成立，但上游 #721（提交 `0895213`，v2.1.0 起）已删除该变量，设置它不再生效。
+   真正防止本地路由的是：远程 Pod 注入 `NVIDIA_VISIBLE_DEVICES=void`（容器运行时不注入真驱动），且业务镜像里不能自带真 `libcuda.so.1`——lupine 客户端只按能否 dlopen 到真 libcuda 判断有没有本地 GPU（`lupine_local_cuda_available`）。
 2. **连接失败会静默跳过导致下标错位**：CUDA/NVML 两套连接独立建立，解析时坏 token/连不上的 server 被
    `continue`。若一侧成功另一侧失败，两表下标错开一位。排查"设备对不上"先查两侧连接数是否一致。
 3. **同一 `LUPINE_SESSION` 发给所有 server**（`h2.cpp:711-720`）：每台 GPU 节点须有**同名**会话目录、各自只配
@@ -1065,6 +1075,7 @@ B 阶段积累的 lupine 补丁经验（session/RPC 接入点）与 Go 侧配额
       env 只读一次；`sm_util.config` 挂 `<base>/watcher/`（跨会话共享）；未设 env 时逐字回退旧路径。
       实现手法是把 `hook.h` 的路径宏重定向为 `session_path()` 调用，68 处调用点零改动。
 - [x] `loader_child_after_fork` 置 `g_vgpu_config=NULL` + `session_paths_reset()`（§4.3.2 关键修正 1）。
+      （2026-12 更正：现实现为 `session_paths_reset()` + `load_controller_configuration` 里按 `config_source_moved()` 重读，见 §4.3.2。）
 - [x] `SESSION_COMPATIBILITY_MODE = 300`：记账（`accumulate_used_memory`）与利用率过滤两处按
       `<session>/pids.config` 归属，复用现成的 `check_device_pid_in_ordered_container_pids`。
 - [x] fail-closed：远程模式下"无会话目录"或"无可读配额"直接拒绝服务，**不回退 env 构造配置**（那条路径会把所有
@@ -1073,7 +1084,7 @@ B 阶段积累的 lupine 补丁经验（session/RPC 接入点）与 Go 侧配额
 - [x] provider `restore()`/`stop()` 更新 `pids.config` 时顺带 `pid_exist()` 剔除陈旧 PID（SIGKILL 下 `stop()` 不执行）。
 - [x] 工具与回归：`make session-cli`（`vgpu-session-config` 手写会话配额）、`make test-nogpu`（路径派生/回退/
       配置区往返/设备序表）、`make check*`（复用 `library/hack` 的检查器，加 `--root` 参数双树共用）。
-- [ ] 真机验收：GPU 节点起 server，无 GPU 客户端（或 `LUPINE_DISABLE_LOCAL=1`）跑通内存闭环。
+- [ ] 真机验收：GPU 节点起 server，无 GPU 客户端（~~或 `LUPINE_DISABLE_LOCAL=1`~~，该变量 v2.1.0 起不再生效）跑通内存闭环。
 - [ ] Go 侧：GPU 节点 agent 维护 session→配额（复用 `device_t`/`WriteVGPUConfigFile` 落盘
       `<base>/<session>/config/vgpu.config`），scheduler 分配时登记。
 - [ ] 端到端：同 B 的验收标准，且**验证多进程容器容器级记账**（S5），客户端为**普通 lupine client**（无适配层）。
@@ -1096,7 +1107,8 @@ B 阶段积累的 lupine 补丁经验（session/RPC 接入点）与 Go 侧配额
 
 #### 关键修正：共享令牌桶不是可选项
 
-`CUDA_SM_SHARED_BUCKET` 在本地库是**默认关闭的 opt-in**。远程模式下必须**强制开启**，否则有两个问题：
+`CUDA_SM_SHARED_BUCKET` 在本地库是**默认关闭的 opt-in**（2026-12 标注：现已默认开启，`CUDA_SM_SHARED_BUCKET=0` 才关闭，
+远程会话里关闭请求会被忽略并告警，见 `cuda_hook.c` 的 `sm_controller_init()`）。远程模式下必须**强制开启**，否则有两个问题：
 
 1. **容器级配额被突破**：一个远程容器 = 每条客户端连接一个 lupine-server 子进程。每个子进程有自己的
    `g_dev_hot[].cur_cuda_cores`，各自按完整 `hard_core` 限速 → 容器内 2 个 CUDA 进程拿到 **2×** 配额。
@@ -1164,7 +1176,7 @@ lupine 的 shim 是**动态链接层**生效的，Python 的 `connect()` 只是"
 
 ## 10. 附录：关键代码位置索引
 
-### lupine（`D:\WorkSpace\GoCode\src\lupine`）
+### lupine（GitHub 仓库 `coldzerofear/lupine`（我们的 fork，上游 `lupinemachines/lupine`））
 | 主题 | 位置 |
 |---|---|
 | 每连接 fork 子进程 | `server.cpp:668-727` |

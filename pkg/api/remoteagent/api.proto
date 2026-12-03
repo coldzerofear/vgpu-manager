@@ -6,7 +6,7 @@ package remoteagent;
 
 // RemoteAgent is served by the GPU-node agent that runs alongside
 // lupine-server (design v2.0 D24). It is called cross-node by the consumer
-// side kubelet-plugin (--mode=inject) inside NodePrepareResources (D2/D20).
+// side kubelet-plugin (--plugin-mode=inject) inside NodePrepareResources (D2/D20).
 service RemoteAgent {
   // EnsureSession materializes the session quota directory for a claim
   // allocation on this node (idempotent) and reports readiness.

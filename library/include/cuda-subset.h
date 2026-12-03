@@ -57,8 +57,12 @@
  * the library - it is a documentation tag only. hack/check_struct_layout.py
  * validates at build time that struct layouts still match the real cuda.h
  * on the build host, which is the authoritative compat check.
+ *
+ * The subset's declarations and layouts are validated against the cuda.h of
+ * CUDA 13.4.2, the toolkit in the build image
+ * (nvidia/cuda:13.4.2-devel-rockylinux8); 13040 is that release's value.
  */
-#define CUDA_VERSION 13020
+#define CUDA_VERSION 13040
 
 #ifdef __cplusplus
 extern "C" {

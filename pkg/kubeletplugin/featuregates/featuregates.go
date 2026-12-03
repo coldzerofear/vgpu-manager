@@ -121,10 +121,10 @@ const (
 	NRISupport featuregate.Feature = util.NRISupport
 
 	// RemoteGPUSupport enables the remote GPU (lupine-backed) code paths: the
-	// remote-pool duties of `--mode=server` (ResourceSlice publishing with a
+	// remote-pool duties of `--plugin-mode=server` (ResourceSlice publishing with a
 	// reachability NodeSelector, session materialization) and the whole of
-	// `--mode=inject` (env/CDI injection on consumer nodes, which requires this
-	// gate). The gate is orthogonal to --mode: mode selects the role shape,
+	// `--plugin-mode=inject` (env/CDI injection on consumer nodes, which requires this
+	// gate). The gate is orthogonal to --plugin-mode: the mode selects the role shape,
 	// this gate opens the remote feature within it (design D21, v1.7).
 	RemoteGPUSupport featuregate.Feature = util.RemoteGPUSupport
 

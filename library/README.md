@@ -109,9 +109,12 @@ vgpu-session-config --session <session-token> --device GPU-xxxx,mem=8192,core=50
 pod as both `LUPINE_WORKLOAD_ID` (read by lupine v2.2+ clients) and
 `LUPINE_SESSION`.
 
-> Remote testing must use a GPU-less client or `LUPINE_DISABLE_LOCAL=1`.
-> Otherwise lupine-client routes device 0 to a local GPU and the server-side
-> library never sees the allocation.
+> Remote testing must use a client that cannot load a real `libcuda.so.1`:
+> a GPU-less client, or one with `NVIDIA_VISIBLE_DEVICES=void` and an image
+> that ships no real libcuda. Otherwise lupine-client routes device 0 to a
+> local GPU and the server-side library never sees the allocation.
+> `LUPINE_DISABLE_LOCAL=1` no longer helps: upstream lupine stopped reading it
+> in #721 (commit 0895213, v2.1.0).
 
 ## Log level
 
