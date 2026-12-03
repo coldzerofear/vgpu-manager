@@ -5,6 +5,15 @@
 > 关联代码：本仓库 `library/`（vGPU 硬隔离库，本地与远程共用）、`D:\WorkSpace\GoCode\src\lupine`（开源远程 GPU 转发）
 > 配套阅读：仓库根目录 `AGENTS.md`（面向后续 AI 的任务与复查指南）
 
+> ## 2026-12-01：lupine v2.2.1 会话变量改名
+>
+> 本文对 lupine 的源码分析基于 ≤ v2.1：客户端读 `LUPINE_SESSION`、发 `x-lupine-session` 头。lupine v2.2（上游 #1182）
+> 改为读 `LUPINE_WORKLOAD_ID`、发 `x-lupine-workload-id` 头，server 同样把它作为 provider `restore(connection_id)` 的参数，
+> 机制不变；没设时客户端回退为本机 boot_id。vgpu-manager 把**同一个会话令牌同时注入两个变量**并长期保留（旧 shim 读前者、
+> 新 shim 读后者），会话目录仍以令牌命名。下文的 `LUPINE_SESSION` 在 v2.2+ 一律对应 `LUPINE_WORKLOAD_ID`；源码行号仍是
+> 旧版的。v2.2 起令牌还会出现在 lupine 无鉴权 `/metrics` 的 `client_id` 标签上（有意接受的风险），详见
+> `docs/lupine_env_reference.md` §1/§6。
+
 > ## v0.5 重要变更：`library-remote/` 已合并回 `library/` 并删除
 >
 > 本文档 §4 之后多处以 `library-remote` 指代远程适配层，那是 v0.3～v0.4 的形态。**现已不存在该目录**：
@@ -387,7 +396,7 @@ provider 完成（C-2，§4.3.3/§4.3.3.1）；`library-remote` 是 `library/` �
 
 **完整链路**：
 ```
-DRA Allocate 注入 LUPINE_SESSION=<控制面令牌>  (客户端 pod，所有进程共享)
+DRA Allocate 注入 LUPINE_SESSION=LUPINE_WORKLOAD_ID=<控制面令牌>  (客户端 pod，所有进程共享)
    ↓
 Pod 应用 CUDA → lupine-client shim (libcuda.so.1)
    ↓ HTTP/2 (x-lupine-session 头)
@@ -437,7 +446,7 @@ GPU 节点真实驱动
 1. **设备隔离（v0.4 定案，与本条原文不同）**：CUDA 侧**不 hook** `cuDeviceGetCount`/`cuDeviceGet`，改由 provider
    `setenv CUDA_VISIBLE_DEVICES=<会话设备 UUID 列表>` 让驱动裁剪并重排；NVML 侧因不受该 env 约束，必须 hook
    枚举族。两侧共用同一排序函数保证序号一致。详见 §6.6。**这是"每个设备配置匹配"的前提，不能省。**
-2. **session 令牌必须是控制面签发**，DRA Allocate 注入的 `LUPINE_SESSION` 不是裸 pod UID（防容器自改冒用，
+2. **session 令牌必须是控制面签发**，DRA Allocate 注入的 `LUPINE_SESSION`/`LUPINE_WORKLOAD_ID` 不是裸 pod UID（防容器自改冒用，
    §6.2.1）；同时 provider 对 session id **消毒**（`[A-Za-z0-9_.-]`，防路径穿越）。
 3. **agent 落盘 `<session>/config/vgpu.config` 的时机与通道**：DRA 分配在 worker 节点（kubelet 权威），GPU 节点 agent
    需经**控制面通道**（scheduler/controller 或 agent 轮询）拿到 "session → devices+limits" 再落盘。必须在 pod 首个
@@ -451,6 +460,8 @@ GPU 节点真实驱动
 6. **env 注入时机**：必须在 `client_handler` 内、**首个 RPC dispatch 之前**（`server.cpp:421-429` 之后、`459` 之前）。
    客户端首个 RPC 恒为 `cuInit`，库在 `cuInit` hook 里首次 `load_necessary_data`，顺序成立。
 7. **无 session 的客户端**：若容器未被 vgpu-manager 注入（无 `LUPINE_SESSION`）→ 子进程无配置 → fail-closed 拒绝。
+   lupine v2.2+ 的客户端没有 `LUPINE_WORKLOAD_ID` 时会发 boot_id：provider 照样幂等建出以它命名的会话目录，但目录里没有
+   配额 → `restore()` 同样 fail-closed；这个空目录没有 owner 标记，agent 周期 GC 会删，客户端重连时又会建出来。
    这要求"预载 library-remote 的 lupine-server"是**远程 vGPU 专属部署**；纯 lupine 部署不预载库，行为不变。
 8. **`cuCtxGetDevice` 是 alloc 预算判定的前置**：`cuMemAlloc` 不带 device，库需经 `cuCtxGetDevice` 取当前物理设备
    再映射 host_index（现有本地库已如此，远程保留）。
@@ -769,7 +780,7 @@ GPU 节点（lupine-server 所在）
   └─ <base>/watcher/sm_util.config   共享 SM watcher（外部程序写入，所有会话共用）
 ```
 
-- **会话 id = `LUPINE_SESSION`**：客户端握手头 `x-lupine-session`（`h2.cpp:710-724`），子进程在 `client_handler`
+- **会话 id = `LUPINE_SESSION`**（v2.2+ 为 `LUPINE_WORKLOAD_ID` / `x-lupine-workload-id`，见文首说明）：客户端握手头 `x-lupine-session`（`h2.cpp:710-724`），子进程在 `client_handler`
   内 `rpc_http2_session_id()` 读取（`server.cpp:421-429`）。provider 的 `restore()` 据其派生会话目录并
   `setenv(VGPU_CONFIG_SESSION_PATH=<base>/<session>)`（§4.3.3）。
 - **多 server**：session id 全局唯一（如 pod UID）；每 GPU 节点各持该容器**在本节点**的设备切片（本节点会话目录
@@ -1107,7 +1118,7 @@ lupine 的 shim 是**动态链接层**生效的，Python 的 `connect()` 只是"
 **推荐：注入层完成一切，应用零改动（不 import lupine）。**
 - device-plugin / DRA Allocate 对远程 pod 注入（与现有本地 vGPU 注入并列，`pkg/deviceplugin/vgpu/vnum_plugin.go:757-803`）：
   - `LUPINE_SERVER=<gpu-node>:14833`（多 server 用逗号分隔）
-  - `LUPINE_SESSION=<控制面签发的会话令牌>`（§6.2.1）
+  - `LUPINE_SESSION=<控制面签发的会话令牌>`（§6.2.1），以及同值的 `LUPINE_WORKLOAD_ID`（lupine v2.2+ 读它）
   - `LD_LIBRARY_PATH=/opt/lupine/lib` + 适配层/远程模式的 `LD_PRELOAD`（按方案 B/C）
   - `VGPU_REMOTE_MODE=1` + 现有 `CUDA_MEM_LIMIT_*`/`MANAGER_VISIBLE_DEVICES` 等
 - pod 镜像：CUDA 版 PyTorch（`pip install torch --index-url ...cu12x`）+ lupine-client shim（`/opt/lupine/lib`）。

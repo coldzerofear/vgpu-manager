@@ -1,6 +1,12 @@
 # 远程 GPU 的 k8s 控制面接入设计（上报/调度/分配/注入）v2.0
 
 > 状态：**设计定稿（二十五项关键决策已确认），实施中（S1/agent/分区会话代码已落）**
+> v2.4（2026-12-01，lupine v2.2.1 适配）：**会话令牌同值双注入** `LUPINE_SESSION` + `LUPINE_WORKLOAD_ID`（上游 #1182，
+> 新 shim 只读后者，没设时回退 boot_id 被 fail-closed 拒绝），两个都长期保留；**D28 的 client 制品自举整体废止**
+> （上游 #1187 删除了 server 内嵌 bundle 与 426 构建校验）：`FetchClientBundle`、etag 下发、`claim-prepare` 令牌、
+> `LUPINE_CLIENT_ETAG`/`LUPINE_CLIENT_PLATFORM` 注入与 `--ignore-client-shim-etag` 均已删除，init 容器预置恢复为**必需**，
+> client/server 镜像必须同一 release；令牌会出现在 lupine 无鉴权的 `/metrics`（`client_id` 标签），作为已知风险接受（§7）。
+> 升级、遗留清理与同步检查项见 `docs/lupine_env_reference.md` §6。
 > v2.2（2026-08-27）：**D8 修订——会话 = 分区，令牌随机并存于 claim annotation**；**D7 修订——独立 chart `vgpu-manager-remote-dra-driver`**（dra-driver chart 改动已回滚）；只允许 VGPUSupport+RemoteGPUSupport 同开；webhook/monitor 适配方案见 §11。
 > v2.1（2026-08-25，用户提出）：**gate 开的 GPU 节点只发布不本地分配**，本节点消费者也统一走远程路径（D23 修订）；`--remote-node-selector` 取代固定 net-zone 标签（D23）。
 > v2.0（2026-08-25，用户提出、评审采纳的**架构修订**）：**不再有独立的远程资源池**。GPU 节点的既有设备
@@ -57,7 +63,7 @@
 | D11 | 制品形态 | **自包含静态 client**（fork 增加 `LUPINE_STATIC_DEPS`：nghttp2/OpenSSL/libstdc++/libgcc 静态内嵌，运行时依赖仅 glibc；rockylinux8 统一底座 → glibc 2.28 地板全矩阵最低）。已实现并本地验证（§4.5） |
 | D12 | 制品分发 | **镜像列表 → 节点版本目录**：cudaVersion→镜像地址映射在 values 里维护，helm 渲染进消费侧 DS 的 init 容器逐版本落盘 hostPath；增减版本 = 改列表，不重建我们的镜像。**逐 pod 选镜像不可行**（准入先于分配，§4.4） |
 | D13 | 服务端拓扑（v1.5） | **1:N（单 server/节点 + session）为 k8s 池化主线；1:1（per-allocation server）为正式第二拓扑**。CR 层次：`RemoteGPUServer` 为节点级原语（含 `publish` 开关：发布给集群内 DRA / 不发布仅供集群外连接），`RemoteGPUPool` 是它的多节点编排层（§1.6.7）；1:N 的独有优势是外部 SM watcher 跨会话共享 NVML 采样（§1.6.8）。k8s 落地形态受"同 IP/高性能网卡/pod 隔离三选二"约束（§1.6.4）；库侧记账模式待定（SESSION+hostPID vs CGROUP+host /proc，§1.6.6） |
-| D15 | 端点交付与鉴权（v1.6.1 修订：不改 lupine） | tensor-fusion 的**长轮询+TokenReview 需改 lupine client，作废**（`docs/tensor_fusion_analysis_and_lessons.md` §3.1）。改为：**① endpoint 用域名注入 + 控制面维护 DNS**（name→IP，提升 D3/§6 的域名选项为主力，顺带满足 TLS 主机名/multus 次网卡/IP 漂移），就绪屏障回到 D2；**② 鉴权 = 签发时绑定 pod + provider `restore()` 服务端校验**（`LUPINE_SESSION` 是唯一不改 lupine 的 client→server 通道；provider 是我们的代码，可在此二次校验 token 绑定与存活）。详见 §5.1 |
+| D15 | 端点交付与鉴权（v1.6.1 修订：不改 lupine） | tensor-fusion 的**长轮询+TokenReview 需改 lupine client，作废**（`docs/tensor_fusion_analysis_and_lessons.md` §3.1）。改为：**① endpoint 用域名注入 + 控制面维护 DNS**（name→IP，提升 D3/§6 的域名选项为主力，顺带满足 TLS 主机名/multus 次网卡/IP 漂移），就绪屏障回到 D2；**② 鉴权 = 签发时绑定 pod + provider `restore()` 服务端校验**（会话令牌 env 是唯一不改 lupine 的 client→server 通道，v2.4 起同值注入 `LUPINE_SESSION`/`LUPINE_WORKLOAD_ID`；provider 是我们的代码，可在此二次校验 token 绑定与存活）。详见 §5.1 |
 | D16 | extender 记账蓝图（v1.6） | K3 extender 兼容路径的自建全局记账，采用 **内存权威 store + Assume/Commit/Rollback 乐观账本 + TTL 清扫孤儿预留**（照搬 tensor-fusion `gpuallocator`，§3 补注）；DRA 主路径无需，靠原生 allocator |
 | D17 | 多租户前置能力（v1.6，待办） | 多租户上生产前需引入：**多维配额系统**（借 `GPUResourceQuota` 的 Total 命名空间级 + Single 每-workload 双维度 + 默认值 + 告警阈值）与**单卡隔离模式锁**（一张物理卡被多会话切分时锁定 shared/soft/hard、冲突 fail-closed）。记入 §10 |
 | D18 | 代码组织（v1.6.1） | **远程 GPU 控制面不新开仓库，留在 vgpu-manager**：agent=kubelet-plugin `--mode`（D-§1.5.1，复用 DRA 底座 80%）、helm 并入 dra-driver chart（D-§1.4）、刚消灭 library 双树——新仓库会重造双树。DNS 控制器/会话签发校验控制器作为新 `cmd/` 入口 + controller 加入本仓库。仅当需独立发版节奏时，用 monorepo 内独立 Go module，仍不新 repo |
@@ -70,7 +76,7 @@
 | D25 | DNS 组件（v2.0，用户提出） | **独立组件、pod 网络部署**，agent 主动维护 name→IP；接入代价 = 集群 CoreDNS 对 zone `forward` 到它（或它本身是带 hosts/file 插件的 CoreDNS 实例）。**K1 先节点 IP 直注（endpoint 缺省 = 节点 InternalIP:14833），DNS 作独立阶段接**（硬理由 = multus 次网卡 IP / IP 漂移 / TLS 主机名） |
 | D26 | lupine-server 状态的唯一来源（v2.3，用户提出） | **remote-agent 是 lupine-server 状态的唯一来源，dra-server 只需知道本机 agent 怎么连**（`--remote-agent-endpoint`，grpc:// 或 unix://；`--remote-server-endpoint` 已删除）。agent 每 5s 探测 server（HTTP GET 读 `x-lupine-cuda-version`），`ServerInfo` 暴露 `listening` / `cuda_driver_version` / `endpoint`（server 对外地址）/ `agent_endpoint`（agent 自身对外地址），`EnsureSession` 回包也带 `server_endpoint`。对外 host 的来源：探测地址 host 可路由则原样；是回环时在本机地址中发现（候选序 = 节点 InternalIP > 物理网卡 > 虚拟网卡，逐个用同一 GET 验证，命中后粘住直到失效；lupine 绑 `INADDR_ANY`，监听表反查不出 IP）；`--advertise-server-endpoint` 可钉死 server 对外地址（DNS/网关）。**agent 未应答或无可路由地址时，设备照常发布但不带 serverEndpoint/agentEndpoint/serverCudaVersion 属性，并打 NoSchedule 污点 `<driver>/remote-unavailable`**（需 DRADeviceTaints 生效才拦调度）；inject 侧兜底：serverEndpoint 属性缺失时以 EnsureSession 回包的 `server_endpoint` 为准，两者都没有则 prepare 失败。agent `--listen-server-endpoint` 支持逗号分隔的 grpc:// + unix:// 多监听（unix 只服务同节点、不发布）。为 D25（DNS）预留：agent 已持有对外 endpoint |
 | D27 | 会话生命周期与回收（v2.3，用户提出） | **会话合法性的唯一事实来源 = token 出现在 claim 当前的 `session-*` 注解里**（inject 在 EnsureSession 之前先写注解、在 NodeUnprepare 时删注解）。三层回收：(1) **显式释放**：inject 收到 NodeUnprepare 后 GET claim，若 claim 已删或 `ReservedFor` 里没有仍在运行的 Pod（本节点的 Pod 由 kubelet 保证已结束；其他节点的按 phase 判断；非 Pod 消费者视为存活）→ 先删注解、再对每个 agent 调 `ReleaseSessions(claim_uid, tokens)`（best effort）；仍有存活消费者（跨节点共享的独立 claim）则不动。(2) **事件清扫**：agent 的 claim informer 保留 `session-*` 注解，每次 Add/Update 按"注解 token 集合"清扫；allocation 为空或删除中 → 集合为空。(3) **周期兜底**：每分钟按缓存里的 claim 做同样比对。**版本守卫**：会话标记文件记录物化时 claim 的 resourceVersion，只有"事件版本 ≥ 标记版本"的清扫才生效，避免独立 claim 复用时滞后的"已释放"事件误删新 Pod 刚建的会话；EnsureSession 只接受 token 已登记在 claim 上的请求（缓存里没有则直读 apiserver），因此标记版本必然 ≥ 写注解的版本。agent 重启期间发生的复用由 (3) 的注解比对兜住（旧 token 不在注解里即回收），旧 token 不再是有效钥匙。**token 按分配作用域**：inject 在 claim 上记录 `allocation-id`（分配结果的摘要），分配变化（独立 claim 释放后再分配）时旧 token 一律作废并重新签发，agent 的 `ClaimSessions` 也只承认与当前分配匹配的 token，因此 ReservedFor 摘除与 NodeUnprepare 的先后顺序不再影响正确性。**跨节点写注解用乐观锁**：assignTokens / cleanTokens 的 merge patch 带 `metadata.resourceVersion`，冲突则重读 claim 重新决策（client-go RetryOnConflict），避免一个节点按旧快照删掉另一节点刚签发的 token；inject 插件启用 `Serialize(true)` 串行本节点回调，EnsureSession 单次超时 5s |
-| D28 | agent 接口鉴权与 client 制品自举（v2.3，用户提出） | **token 即凭证**：`EnsureSession` / `ReleaseSessions` / `FetchClientBundle` 都要求调用方持有已登记在 claim 当前分配上的 session token；未登记 → `PermissionDenied`，claim 不存在 → `NotFound`，`ReleaseSessions` 不再接受"只给 claim UID 释放全部"（UID 不是秘密；claim 已删的会话由 agent 自己的 claim watch 清扫，inject 用 prepared 缓存里的 token 补一次释放）。边界：token 写在 claim 注解上，集群内有 claim 读权限者可见，因此这层挡的是网络访问者而非集群内读者（EnsureSession 幂等、重放无害），跨信任域仍需 D5。**client 制品自举**：lupine-server 在 RPC 端口以 HTTP/1.x 提供 `/.well-known/lupine/client/v1/<os>/<arch>`（zip：manifest.json + 三个 shim；响应头 `etag`=`"sha256:<hex>"`、`content-digest`），agent 探测时 HEAD 取 etag，随 `ServerInfo` / `EnsureSession` 回包一起下发，并以 `FetchClientBundle` 流式 RPC 代理下载（同一 token 校验；grpc 与 unix 监听都可用，因此 server 只绑高性能网卡、pod 网络不通时消费节点仍能取到 client）。inject 的 prepare 顺序改为 **先 EnsureSession 拿 etag，再定制品**：版本目录由 bundle 安装的记录 `.etag`，与 server 当前 etag 一致直接用，不一致就重新拉取替换（旧目录改名 `.stale-*` 保留给仍在用的 pod，不参与选择）；init 容器铺的目录没有 `.etag`，按运维背书原样使用；没有可用目录时从 floor 设备的 agent 下载，校验 etag/content-digest/manifest 每文件 sha256 后以 floor 版本号落盘。NRI 模式 prepare 时还没有会话 token，用一个 claim 级 `claim-prepare` token（同样写注解、同样随 Unprepare 清理、从不物化会话）作下载凭证。制品 etag 已知时向 pod 注入 `LUPINE_CLIENT_ETAG` / `LUPINE_CLIENT_PLATFORM`，让 server 用自己的 426 校验兜底 client/server 构建不一致。init 容器降级为可选预铺 |
+| D28 | agent 接口鉴权与 client 制品自举（v2.3，用户提出；**制品自举部分已于 v2.4 废止**，见文首 v2.4 说明：lupine v2.2 不再提供 bundle，`FetchClientBundle`/etag/`claim-prepare`/426 相关全部删除，init 容器恢复为必需；token 即凭证部分仍有效，只剩 `EnsureSession` / `ReleaseSessions` 两个接口） | **token 即凭证**：`EnsureSession` / `ReleaseSessions` / `FetchClientBundle` 都要求调用方持有已登记在 claim 当前分配上的 session token；未登记 → `PermissionDenied`，claim 不存在 → `NotFound`，`ReleaseSessions` 不再接受"只给 claim UID 释放全部"（UID 不是秘密；claim 已删的会话由 agent 自己的 claim watch 清扫，inject 用 prepared 缓存里的 token 补一次释放）。边界：token 写在 claim 注解上，集群内有 claim 读权限者可见，因此这层挡的是网络访问者而非集群内读者（EnsureSession 幂等、重放无害），跨信任域仍需 D5。**client 制品自举**：lupine-server 在 RPC 端口以 HTTP/1.x 提供 `/.well-known/lupine/client/v1/<os>/<arch>`（zip：manifest.json + 三个 shim；响应头 `etag`=`"sha256:<hex>"`、`content-digest`），agent 探测时 HEAD 取 etag，随 `ServerInfo` / `EnsureSession` 回包一起下发，并以 `FetchClientBundle` 流式 RPC 代理下载（同一 token 校验；grpc 与 unix 监听都可用，因此 server 只绑高性能网卡、pod 网络不通时消费节点仍能取到 client）。inject 的 prepare 顺序改为 **先 EnsureSession 拿 etag，再定制品**：版本目录由 bundle 安装的记录 `.etag`，与 server 当前 etag 一致直接用，不一致就重新拉取替换（旧目录改名 `.stale-*` 保留给仍在用的 pod，不参与选择）；init 容器铺的目录没有 `.etag`，按运维背书原样使用；没有可用目录时从 floor 设备的 agent 下载，校验 etag/content-digest/manifest 每文件 sha256 后以 floor 版本号落盘。NRI 模式 prepare 时还没有会话 token，用一个 claim 级 `claim-prepare` token（同样写注解、同样随 Unprepare 清理、从不物化会话）作下载凭证。制品 etag 已知时向 pod 注入 `LUPINE_CLIENT_ETAG` / `LUPINE_CLIENT_PLATFORM`，让 server 用自己的 426 校验兜底 client/server 构建不一致。init 容器降级为可选预铺 |
 | D19 | 集群外接入的中继边界（v1.6.2） | **`publish: false` 的集群外消费（开发者本机 `vgpu use`、跨集群）不得直连共享 lupine-server 端口**：集群外主体没有 pod 身份（D15 的"签发时绑定 pod"不成立）、lupine 服务端无 TLS/无逐连接身份（D5），直连等于把多租户共享端口面裸暴露。改为**每会话一个单租户中继 pod**：作为外部连接的唯一落点（`kubectl port-forward` 目标 / 专用 Service），终止外部传输、承载 TLS 终止（补 D5）、校验会话令牌后经集群内网络转发到共享 server。一租户一中继 = 单租户信任/崩溃域隔离，生命周期绑定会话便于回收。集群内 DRA 消费者不经此路（它们有 pod 身份，走 §5.1）（§7.2） |
 
 ## 0.1 v2.0 架构修订：对既有章节的覆盖说明
@@ -430,7 +436,7 @@ kubelet-plugin daemonset **扩展到所有可调度节点**（消费节点上无
 NodePrepareResources 发现 claim 命中远程池时：
 
 1. env：`LUPINE_SERVER`（按分配结果确定顺序拼接 endpoint 列表，**顺序即客户端设备序号**，
-   必须确定性生成——设计 §6.8 边界）、`LUPINE_SESSION=<控制面签发令牌>`、**`LUPINE_DISABLE_LOCAL=1`（硬性）**、
+   必须确定性生成——设计 §6.8 边界）、`LUPINE_SESSION` 与 `LUPINE_WORKLOAD_ID`（同为控制面签发令牌，v2.4）、**`LUPINE_DISABLE_LOCAL=1`（硬性）**、
    `LD_LIBRARY_PATH=/opt/vgpu/lupine/<ver>/lib`。
 2. CDI 挂载：按 server 的 `cudaVersion` 从版本目录选 lupine-client 制品（D4，§4.3）。
 3. **同步 EnsureSession（D2，v1.4）**：在本回调内对每台分配到的 server 调 agent `EnsureSession(token)`，
@@ -585,7 +591,7 @@ consumer DS: initContainers[i] = 各版本镜像（CMD 即 cp /artifacts → hos
 - **v1 范围**：Windows x86_64 + macOS arm64（Apple Silicon）；Windows arm64 / macOS x86_64 结构留位。
 - **server 不做多平台**：隔离库是 glibc/LD_PRELOAD 专属，Windows server 无法承载 libvgpu-control，非产品路径。
   client 与 server 也不合并进一个镜像（可运行镜像 vs 文件载体，角色不同）。
-- **验证边界**：Windows/macOS 客户端与隔离 server 的会话语义共享 h2.cpp 代码（LUPINE_SESSION env 同样生效），
+- **验证边界**：Windows/macOS 客户端与隔离 server 的会话语义共享 h2.cpp 代码（会话令牌 env 同样生效：≤ v2.1 `LUPINE_SESSION`，v2.2+ `LUPINE_WORKLOAD_ID`），
   但不在现有验证矩阵内——wire 兼容、Windows CUdeviceptr 语义等列为集群外接入场景验收项，非默认可用。
 
 ## 5. 配额落盘时序（D2）
@@ -622,7 +628,8 @@ GPU 节点 agent watch claim ────────┤ (主通道，通常 <1s
 
 ### 5.1.1 端点交付 = 域名注入 + 控制面 DNS（提升 D3/§6 的域名选项为主力）
 
-lupine 唯一的 client→server 通道是 `LUPINE_SERVER`（端点）与 `LUPINE_SESSION`（会话头），都是 env，
+lupine 唯一的 client→server 通道是 `LUPINE_SERVER`（端点）与会话令牌（≤ v2.1 读 `LUPINE_SESSION`、v2.2+ 读
+`LUPINE_WORKLOAD_ID`，我们同值双注入），都是 env，
 我们能控制注入值但不能让 client 主动回调控制面。因此端点交付走**被动可解析**而非主动拉取：
 
 - 注入层给 pod 注入**域名** endpoint（如 `gpu-server-<serverID>.<zone>.vgpu.internal:14833`），**不注入裸 IP**；
@@ -640,7 +647,8 @@ Service 覆盖**（§6），自维护 DNS 正是补这个；**③ server IP 漂�
 **为什么 TokenReview-at-connection 做不了**：tensor-fusion 成立是因为它的 client shim 拿 pod SA token 主动
 HTTP 调 operator。我们不改 lupine client，而 **lupine 不转发任何 SA token**——client→server 只有
 `LUPINE_SESSION`（`h2.cpp:737` 读 env → `x-lupine-session` 头 → provider `restore(connection_id)`，
-`checkpoint_provider.c:282` 收到,`connection_id == LUPINE_SESSION`）。所以"连接时用 pod 身份 TokenReview"
+`checkpoint_provider.c:282` 收到,`connection_id == LUPINE_SESSION`；lupine v2.2 起改为 `LUPINE_WORKLOAD_ID` →
+`x-lupine-workload-id` 头，链路相同）。所以"连接时用 pod 身份 TokenReview"
 被物理堵死。约束内可达的最强模型分两层：
 
 1. **签发时绑定（mint-time binding）**：控制面创建会话目录时就知道该 session 发给哪个 pod，把
@@ -705,7 +713,8 @@ LUPINE_SERVER=https://a.example.com,http://b:14833   # 多 server 逐个独立�
    （除非证书签了 IP SAN）。这与"hostNetwork underlay IP 直注先行"直接冲突——§6 表格的推荐形态在 TLS 下不成立。
    落法：`vgpu.io/endpoint` attribute **携带 scheme**（`https://host` / `host:port`），注入层原样拼进
    `LUPINE_SERVER`，是否加密由 agent 发布 slice 时决定，注入层仍然不区分。
-2. **令牌明文传输是当前安全模型的一个前提缺口**：`LUPINE_SESSION` 作为 HTTP/2 头 `x-lupine-session` 发送。
+2. **令牌明文传输是当前安全模型的一个前提缺口**：会话令牌作为 HTTP/2 头发送（≤ v2.1 `x-lupine-session`，
+   v2.2+ `x-lupine-workload-id`）。
    不启用 TLS 时，**同网段抓包即可取得令牌并冒用他人配额**——§7 "泄露面 = pod env" 的表述不完整，明文链路上
    还有一条网络侧泄露面。这是 TLS 从"可选加固"变成"多租户场景必需"的理由。
 3. **客户端制品必须是带 TLS 编译的**：`LUPINE_TLS_OPENSSL` 由 `find_package(OpenSSL QUIET)` 决定
@@ -724,11 +733,15 @@ LUPINE_SERVER=https://a.example.com,http://b:14833   # 多 server 逐个独立�
 
 ## 7. 安全模型
 
-- 会话令牌：消费侧 plugin 生成的随机值（非 pod UID，D8），是 EnsureSession 的能力凭证与 `LUPINE_SESSION` 本体；
+- 会话令牌：消费侧 plugin 生成的随机值（非 pod UID，D8），是 EnsureSession 的能力凭证与 `LUPINE_SESSION`/`LUPINE_WORKLOAD_ID` 本体；
   泄露面 = pod env + claim status 读权限（同租户信任边界），明文链路另有网络侧泄露面（§6.1 影响 2）；
   风险 = 冒用他人配额（需先拿到令牌）。
 - 服务端权威：配额唯一来源是 agent 落盘的会话目录；客户端 env 不参与限额（§2.3 第 4 条）。
 - fail-closed 链条不变：无 session/无配额/空 allowlist → 拒连（库侧已实现并测试）。
+- **令牌出现在 lupine `/metrics`（v2.4，有意接受的风险）**：lupine v2.2 把 `LUPINE_WORKLOAD_ID` 作为 14833 端口上
+  无鉴权 `/metrics` 的 `client_id` 标签，令牌因此公开；同一台 server 上的租户可冒用别人的会话（白用 GPU 与配额、
+  污染记账），但读不到别人的数据。代码不做缓解；待办是收紧 14833 的 NetworkPolicy；每次同步 lupine 检查
+  `workload_id` 是否暴露到新的地方（`docs/lupine_env_reference.md` §6.4/§6.5）。
 
 ## 7.1 高性能网络承载（IB / SR-IOV / RoCE / DPDK）
 
@@ -820,7 +833,7 @@ A 类方案能提升的是**主机内存之间**那一段。但数据面固有�
 
 1. **终止外部传输**：外部只触达中继，永不触达共享 server 端口；
 2. **TLS 终止**：中继作前置终止代理，补上 D5 缺口（server 侧无 TLS），集群内段可保持明文或内网 mTLS；
-3. **令牌校验后转发**：中继持有本会话令牌，校验通过后经集群内网络（同 §5.1 的 `LUPINE_SESSION` 语义）转发到共享 server；
+3. **令牌校验后转发**：中继持有本会话令牌，校验通过后经集群内网络（同 §5.1 的会话令牌语义）转发到共享 server；
 4. **单租户隔离**：一会话一中继 = 信任域/崩溃域按会话隔离，生命周期绑定会话，会话结束即回收。
 
 这样集群外主体的"身份"退化为**"能否建起这条中继"**——中继由控制面按 `publish: false` Server 的授权创建，
@@ -863,7 +876,7 @@ A 类方案能提升的是**主机内存之间**那一段。但数据面固有�
 **S1：注入链路验证（最小 `--mode=inject` + 手工会话落盘）**
 - 代码面（刻意最小）：kubelet-plugin 新增 inject 初始化分支（无 NVML/健康检查/NRI）；NodePrepare 识别远程
   claim（allocation results 命中远程 pool / `type==remote-vgpu` attribute）后仅做：CDI env 注入
-  （`LUPINE_SERVER`=slice `serverEndpoint` attribute 确定性排序拼接、`LUPINE_SESSION`=令牌、`LUPINE_DISABLE_LOCAL=1`；EnsureSession 走 `agentEndpoint` attribute；制品上限 = min(`cudaDriverVersion`, `serverCudaVersion`)）
+  （`LUPINE_SERVER`=slice `serverEndpoint` attribute 确定性排序拼接、`LUPINE_SESSION`=令牌（v2.4 起另注入同值 `LUPINE_WORKLOAD_ID`）、`LUPINE_DISABLE_LOCAL=1`；EnsureSession 走 `agentEndpoint` attribute；制品上限 = min(`cudaDriverVersion`, `serverCudaVersion`)）
   + CDI 挂载**手工铺好的** client 制品目录（版本目录布局同 D12，内容手工 cp）。spike 阶段令牌可取 claim UID
   派生值并**不写 claim status**（D8 的 status 写入与幂等留到 S2）。
 - GPU 节点侧全手工：起 lupine-server（LD_PRELOAD libvgpu-control.so + `LUPINE_CHECKPOINT_LIBRARY` 指向它），
@@ -1017,8 +1030,8 @@ inject 侧开启 `NRISupport` 时，会话不再在 NodePrepare 按分区分配�
 
 | 阶段 | 注入内容 |
 |---|---|
-| NodePrepare（CDI，每 result 一设备，env 全同） | `LUPINE_DISABLE_LOCAL=1`、`LD_LIBRARY_PATH`、制品挂载、`MANAGER_VGPU_CLAIM_UID=<claimUID>`（与本地路径相同的关联 env） |
-| CreateContainer（NRI，`pkg/kubeletplugin/remote/nri.go`） | 读 pod spec 求该容器引用的 request 集合 → 分区键 `<podUID>_<containerName>` → 令牌（claim annotation 复用/铸造）→ **EnsureSession 屏障**（先于容器进程启动，D2 成立）→ 注入 `LUPINE_SERVER` + `LUPINE_SESSION` |
+| NodePrepare（CDI，每 result 一设备，env 全同） | `NVIDIA_VISIBLE_DEVICES=void`、`LUPINE_DISABLE_LOCAL=1`、制品挂载及其 preload 列表（挂到 `/etc/ld.so.preload`，不用 `LD_LIBRARY_PATH`）、`MANAGER_VGPU_CLAIM_UID=<claimUID>`（与本地路径相同的关联 env） |
+| CreateContainer（NRI，`pkg/kubeletplugin/remote/nri.go`） | 读 pod spec 求该容器引用的 request 集合 → 分区键 `<podUID>_<containerName>` → 令牌（claim annotation 复用/铸造）→ **EnsureSession 屏障**（先于容器进程启动，D2 成立）→ 注入 `LUPINE_SERVER` + `LUPINE_SESSION`/`LUPINE_WORKLOAD_ID`（同值） |
 
 - `IsClaimPrepared` 校验沿用本地做法（NodePrepare 登记的 claim 集合），防伪造 `MANAGER_VGPU_CLAIM_UID`。
 - 语义差异：共用同一 request 的两个容器在分区模式下共享一份配额（一个会话），在 NRI 模式下各持一份（两个会话）。

@@ -101,8 +101,8 @@ func allocatingPod(t *testing.T, containers ...string) *corev1.Pod {
 	}
 }
 
-// stagedArtifacts is a client shim directory as an operator (or a bundle
-// download) leaves it: one directory per CUDA version.
+// stagedArtifacts is a client shim directory as the init container leaves
+// it: one directory per CUDA version.
 func stagedArtifacts(t *testing.T, versions ...string) string {
 	t.Helper()
 	artifactsDir := t.TempDir()
@@ -183,6 +183,39 @@ func TestConsumerDevices(t *testing.T) {
 	assert.False(t, options.PreStartRequired, "everything is prepared in Allocate")
 }
 
+// Building the consumer role (before Start registers the plugin) writes the
+// preload list of every artifact dir, so containers of pods admitted before
+// an init container replaced a dir can still mount it when they restart.
+func TestConsumerRefreshesPreloadListsOnBuild(t *testing.T) {
+	artifactsDir := stagedArtifacts(t, "12.9", "13.3.1")
+
+	newConsumerPlugin(t, fake.NewClientset(), artifactsDir)
+
+	for _, version := range []string{"12.9", "13.3.1"} {
+		content, err := os.ReadFile(filepath.Join(artifactsDir, version, kubeletremote.RemoteLdPreload))
+		require.NoError(t, err, "version %s", version)
+		assert.Equal(t, "/etc/vgpu-manager/driver/libcuda.so.1\n/etc/vgpu-manager/driver/libnvidia-ml.so.1\n", string(content))
+	}
+}
+
+// A refresh that fails for an environment reason fails the plugin build, so
+// the process exits and the kubelet restarts it with backoff.
+func TestConsumerBuildFailsWhenRefreshFails(t *testing.T) {
+	nodeConfig, err := node.NewNodeConfig(node.WithNodeNameOption(testConsumerNode))
+	require.NoError(t, err)
+	_, err = New(Config{
+		NodeName:     testConsumerNode,
+		ResourceName: util.VGPUNumberResourceName,
+		Socket:       filepath.Join(t.TempDir(), "remote.sock"),
+	}, manager.NewDevicelessManager(nodeConfig),
+		WithConsumerRole(fake.NewClientset(), ConsumerOptions{
+			VGPUNumber:       4,
+			ArtifactsDir:     filepath.Join(t.TempDir(), "missing"),
+			HostArtifactsDir: "/host/vgpu-manager/driver",
+		}))
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
 func TestConsumerAllocate(t *testing.T) {
 	pod := allocatingPod(t)
 	kubeClient := fake.NewClientset(pod, serverNode(t))
@@ -206,6 +239,8 @@ func TestConsumerAllocate(t *testing.T) {
 	// It is told where its GPUs are and which session they run in.
 	assert.Equal(t, "http://10.0.0.7:14833", container.Envs[kubeletremote.EnvLupineServer])
 	assert.Equal(t, remotegpu.SessionToken("pod-uid", "cont1"), container.Envs[kubeletremote.EnvLupineSession])
+	assert.Equal(t, remotegpu.SessionToken("pod-uid", "cont1"), container.Envs[kubeletremote.EnvLupineWorkloadID],
+		"the token must also be injected under the name lupine v2.2+ shims read")
 	assert.Equal(t, "1", container.Envs[kubeletremote.EnvLupineDisableLocal])
 	assert.Equal(t, "void", container.Envs["NVIDIA_VISIBLE_DEVICES"])
 	assert.Equal(t, "cont1", container.Envs[util.ContNameEnv])
@@ -253,6 +288,8 @@ func TestConsumerAllocateEveryContainer(t *testing.T) {
 	}, sessions.tokens())
 	assert.Equal(t, remotegpu.SessionToken("pod-uid", "init"), resp.ContainerResponses[0].Envs[kubeletremote.EnvLupineSession])
 	assert.Equal(t, remotegpu.SessionToken("pod-uid", "app"), resp.ContainerResponses[1].Envs[kubeletremote.EnvLupineSession])
+	assert.Equal(t, remotegpu.SessionToken("pod-uid", "init"), resp.ContainerResponses[0].Envs[kubeletremote.EnvLupineWorkloadID])
+	assert.Equal(t, remotegpu.SessionToken("pod-uid", "app"), resp.ContainerResponses[1].Envs[kubeletremote.EnvLupineWorkloadID])
 }
 
 func TestConsumerAllocateFailures(t *testing.T) {

@@ -20,14 +20,9 @@ service RemoteAgent {
   // backstop. Tokens are required: knowing a claim's UID alone must not be
   // enough to end its sessions.
   rpc ReleaseSessions(ReleaseSessionsRequest) returns (ReleaseSessionsResponse) {};
-  // FetchClientBundle streams the lupine client bundle (the shims built with
-  // this node's lupine-server, as a zip) for one platform, proxied from the
-  // server. The caller proves it holds a session token recorded on a claim;
-  // that is what authorizes the download, on either the TCP or the unix
-  // listener. The first message carries the bundle metadata, the rest its
-  // bytes; with if_none_match equal to the current etag only the metadata is
-  // sent (not_modified = true).
-  rpc FetchClientBundle(FetchClientBundleRequest) returns (stream FetchClientBundleResponse) {};
+  // FetchClientBundle (and its FetchClientBundleRequest, ClientBundleInfo and
+  // FetchClientBundleResponse messages) was removed together with the client
+  // bundle lupine-server used to embed (lupine v2.2, upstream #1187).
 }
 
 // SessionOwner is what owns a session, and so which object the agent
@@ -43,8 +38,8 @@ enum SessionOwner {
 }
 
 message EnsureSessionRequest {
-  // Session token: the value the consumer pod receives as LUPINE_SESSION and
-  // the name of the session directory on this node.
+  // Session token: the value the consumer pod receives as both LUPINE_SESSION
+  // and LUPINE_WORKLOAD_ID, and the name of the session directory on this node.
   string session         = 1;
   string claim_uid       = 2;
   string claim_namespace = 3;
@@ -73,11 +68,10 @@ message EnsureSessionResponse {
   // (URL form), as the agent currently knows it. Empty when the agent has
   // no routable address for its server yet.
   string server_endpoint     = 4;
-  // client_bundle_etag is the etag of the client bundle lupine-server embeds
-  // for this node's platform (the build identity clients must match; see
-  // FetchClientBundle). Empty when the server exposes no bundle or the agent
-  // has not read it yet.
-  string client_bundle_etag  = 5;
+  // Was client_bundle_etag (the client bundle lupine-server embedded, removed
+  // in lupine v2.2). Never reuse.
+  reserved 5;
+  reserved "client_bundle_etag";
 }
 
 message ReleaseSessionsRequest {
@@ -108,40 +102,7 @@ message ServerInfoResponse {
   // EnsureSession (grpc://host:port). Empty while unknown, or when the
   // agent listens on a unix socket only.
   string agent_endpoint      = 5;
-  // client_bundle_etag: see EnsureSessionResponse.
-  string client_bundle_etag  = 6;
-}
-
-message FetchClientBundleRequest {
-  // Authorization: a session token of the owner named below (as EnsureSession).
-  string session         = 1;
-  string claim_uid       = 2;
-  string claim_namespace = 3;
-  string claim_name      = 4;
-  // Platform of the bundle: os "linux" (default) and arch "amd64"/"arm64"
-  // (default: the agent's own, i.e. the GPU node's).
-  string os   = 5;
-  string arch = 6;
-  // if_none_match: an etag the caller already has; when it is current the
-  // stream carries metadata only.
-  string if_none_match = 7;
-  // owner routes the authorization: the token is recorded on a claim, or
-  // derived from a pod. See EnsureSessionRequest.owner.
-  SessionOwner owner = 8;
-}
-
-message ClientBundleInfo {
-  string etag           = 1;
-  string content_digest = 2;
-  int64  size           = 3;
-  string content_type   = 4;
-  string platform       = 5;
-  bool   not_modified   = 6;
-}
-
-message FetchClientBundleResponse {
-  oneof body {
-    ClientBundleInfo info = 1;
-    bytes chunk           = 2;
-  }
+  // Was client_bundle_etag: see EnsureSessionResponse. Never reuse.
+  reserved 6;
+  reserved "client_bundle_etag";
 }

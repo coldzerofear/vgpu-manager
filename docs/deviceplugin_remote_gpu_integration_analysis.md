@@ -1,5 +1,10 @@
 # 设备插件 + 调度器路径的远程 GPU 集成：可行性与改造面分析 v0.5
 
+> 2026-12-01（lupine v2.2.1 适配）：① 会话令牌**同值双注入** `LUPINE_SESSION` + `LUPINE_WORKLOAD_ID`（上游 #1182，
+> 新 shim 只读后者）；② **client bundle 下载链路整体删除**（上游 #1187 不再内嵌/下发 bundle，426 构建校验也已删除）：
+> `FetchClientBundle`、bundle etag 发布、`LUPINE_CLIENT_ETAG` 注入、`--ignore-client-shim-etag` 均已移除，客户端 shim
+> 只能由 init 容器预置，`Allocate` 只调 `StageClientArtifact` 选版。下文中关于 bundle 下载/etag 的段落是历史记录，
+> 以本条为准；运维须知见 `docs/lupine_env_reference.md` §6。
 > 状态：**以 §16 为准**（v0.5，2026-09-15：S1 调度器已按用户方向落地；init/sidecar、会话模型、监控分析与三项拍板）。
 > §15.2 契约表与 §15.3 的 S1 表已被 §16.1 取代，保留作历史记录。
 > v0.4：实施顺序定稿，见 §15（不做命名改造、不做抽象重构，直接实现 remote-gpu）
@@ -59,12 +64,12 @@
 
 | 资产 | 现状 | 复用方式 |
 |---|---|---|
-| agent 探测/发现/ServerInfo | 5s 探测 lupine-server，得 CUDA 版本 + 可路由 host + agent endpoint + bundle etag | **原样复用，不依赖 DRA** |
+| agent 探测/发现/ServerInfo | 5s 探测 lupine-server，得 CUDA 版本 + 可路由 host + agent endpoint（bundle etag 已于 2026-12 删除） | **原样复用，不依赖 DRA** |
 | `EnsureSession`/`ReleaseSessions`/token 鉴权 | 凭证 = "token 已登记在 claim 当前分配上" | 凭证来源换成 **Pod 注解** |
 | `SessionStore.Materialize` | 入参 `(token, *ResourceClaim, *NodeDevices, requests)`，内部产出 `[]device.DeviceClaim` | 抽出中立入参（owner + `[]DeviceClaim`），claim/pod 两种来源各自适配 |
 | 会话清扫（RV 守卫 + 分配作用域） | claim informer 事件 + 周期 sweep，标记文件记 claim UID + RV | 同构换成 pod informer + pod UID/RV + real-alloc 摘要 |
 | `NodeDevices` 设备快照 | 由本节点 ResourceSlice 构造 | 新增"从 Node 注解 + 版本标签构造"（`DeviceInfo.Id` 即 minor，信息完全够） |
-| client 制品选择 + bundle 下载校验 + `LUPINE_CLIENT_ETAG` | `pkg/kubeletplugin/remote/{artifacts,bundle,artifact_fetch}.go` | 消费侧插件直接调用（只换 claim 相关入参；导入 DRA 类型不发 API 调用，低版本集群无影响） |
+| client 制品选择（bundle 下载校验与 `LUPINE_CLIENT_ETAG` 已于 2026-12 删除） | `pkg/kubeletplugin/remote/artifacts.go` | 消费侧插件直接调用（只换 claim 相关入参；导入 DRA 类型不发 API 调用，低版本集群无影响） |
 | 会话 PID 归账工具 | `GetPidsByFilepath` / `lockPidsConfigShared` / `readPidsConfig`（`dra_remote.go:212-290`） | **纯文件操作，与 DRA 无关**，抽到公共文件后两条路径共用 |
 
 ---
@@ -88,7 +93,7 @@ GPU 节点（标签 vgpu-manager.io/remote-server=true）
      ├─ ListAndWatch：上报 vgpu-number/vgpu-memory/vgpu-cores（原名，见决策②）
      └─ Allocate：读 Pod pre-allocated（含远程节点 + UUID）
                  → 调远程 agent EnsureSession
-                 → 注入 LUPINE_SERVER/LUPINE_SESSION + client shim + ld.so.preload
+                 → 注入 LUPINE_SERVER/LUPINE_SESSION/LUPINE_WORKLOAD_ID + client shim + ld.so.preload
                  （不注入任何 NVIDIA 设备/CDI）
 
 调度器（同一进程，按 accessMode 分流）
@@ -341,7 +346,7 @@ agent 的两个 informer 正是用 `RESTClient()` 建的 → 在情形 C（DRA �
 
 | 依赖 | 引入版本 | 说明 |
 |---|---|---|
-| `Allocate` 返回 Envs + Mounts | device plugin v1beta1，很早 | 远程注入只需要这两样（LUPINE_SERVER/LUPINE_SESSION + shim 挂载） |
+| `Allocate` 返回 Envs + Mounts | device plugin v1beta1，很早 | 远程注入只需要这两样（LUPINE_SERVER/LUPINE_SESSION/LUPINE_WORKLOAD_ID + shim 挂载） |
 | `GetPreferredAllocation` | k8s 1.19 | 本地路径已在用，非新增 |
 | **不需要 CDI** | — | 远程 Pod 没有 NVIDIA 设备要注入，绕过了 CDI 对 containerd 1.7+ / kubelet 1.28+ 的要求 |
 | 调度器 extender | 很早 | 本地路径已在用 |
@@ -351,7 +356,7 @@ agent 的两个 informer 正是用 `RESTClient()` 建的 → 在情形 C（DRA �
 
 其他注意事项：
 
-- `pkg/kubeletplugin/remote` 里的制品/bundle 工具**导入** `k8s.io/api/resource/v1` 类型，
+- `pkg/kubeletplugin/remote` 里的制品工具**导入** `k8s.io/api/resource/v1` 类型，
   但只要不发该组的 API 调用，低版本集群上无任何影响（编译期依赖 ≠ 运行期依赖），可以放心复用。
 - 部署层面：低版本集群不安装 DRA 相关的 CRD/webhook/DeviceClass，chart 需要能整体关闭这一组对象；
   `device-webhook` 的 claim/template/class webhook 注册与 reader 必须确认只在 DRA 转换开关打开时构建。
@@ -419,7 +424,7 @@ agent 的两个 informer 正是用 `RESTClient()` 建的 → 在情形 C（DRA �
 |---|---|---|
 | **P0 契约冻结** | 注解/编码格式定稿（远程节点名编码、Pod 会话注解、real-alloc 摘要、`metrics-node` 语义扩展）；agent `--session-owner` 与 discovery 校验设计（§6） | 本文档升级为设计定稿 |
 | **P1 数据面直通** | agent Pod 模式 + 低版本兼容 → GPU 侧上报 → 调度器远程分配 → 消费侧 Allocate 注入 → 单 Pod 端到端 | 低版本集群上 remote-server pod 正常就绪；Pod 里 `nvidia-smi` 看到远程会话视图 |
-| **P2 正确性加固** | 跨节点用量核算、健康摘除、会话清扫/RV 守卫、制品版本与 bundle 下载 | 并发多 Pod 不超分；杀 lupine-server 后设备被摘除；Pod 删除后会话回收 |
+| **P2 正确性加固** | 跨节点用量核算、健康摘除、会话清扫/RV 守卫、制品版本选择 | 并发多 Pod 不超分；杀 lupine-server 后设备被摘除；Pod 删除后会话回收 |
 | **P3 监控** | §5 的 monitor 远程分支 + `metrics-node` 语义改动回归 | GPU 节点导出远程消费 Pod 的 `container_vgpu_*` 指标，label 指向消费 Pod |
 | **P4（可选）** | 同卡混合供给（决策①的另一半）、决策⑥的重叠互检护栏 | 同一张卡上本地与远程 Pod 共存且账目一致 |
 
@@ -546,7 +551,7 @@ type Realizer interface {
     // Devices 上报给 kubelet 的设备列表（ID 对我们只是计数用的占位符）
     Devices() []*pluginapi.Device
     // Realize 把一个容器已记录的 claim 兑现成 kubelet 应答：
-    // 本地挂驱动/写配置；远程先 EnsureSession 再注入 LUPINE_SERVER/LUPINE_SESSION 与 client shim。
+    // 本地挂驱动/写配置；远程先 EnsureSession 再注入 LUPINE_SERVER/LUPINE_SESSION/LUPINE_WORKLOAD_ID 与 client shim。
     Realize(ctx context.Context, pod *corev1.Pod, claim *device.ContainerDeviceClaim,
         resp *pluginapi.ContainerAllocateResponse) error
 }
@@ -610,7 +615,7 @@ real-alloc 摘要（对应 DRA 的 allocation-id）、`metrics-node` 语义扩�
 ### P3 GPU 侧上报（remote-server 节点）
 | 落点 | 动作 |
 |---|---|
-| `pkg/deviceplugin/`（新增 remote-serve 模式） | 节点带远程标签 → 不向 kubelet 注册，只写注册注解；按 agent `ServerInfo` 置 `DeviceInfo.Healthy`，并写入 server endpoint / agent endpoint / server CUDA 版本 / client bundle etag |
+| `pkg/deviceplugin/`（新增 remote-serve 模式） | 节点带远程标签 → 不向 kubelet 注册，只写注册注解；按 agent `ServerInfo` 置 `DeviceInfo.Healthy`，并写入 server endpoint / agent endpoint / server CUDA 版本 |
 | `cmd/device-plugin/options` | 模式解析：**标签是唯一权威**，配置与标签冲突时报错（借鉴 HAMi `resolveOperatingMode`） |
 | `deploy/` | GPU 节点沿用 `dra-remote/vgpu-manager-dra-gpu-server.yaml` 形态（agent + lupine-server + monitor） |
 
@@ -740,7 +745,7 @@ node.<proj>/devices.nvidia         ← node-device-register
 node.<proj>/config.nvidia          ← node-config-info
 node.<proj>/topology.nvidia        ← node-device-topology
 node.<proj>/domain.nvidia          ← node-gpu-domain
-node.<proj>/remote.nvidia          远程：server/agent endpoint + server CUDA 版本 + bundle etag（新增）
+node.<proj>/remote.nvidia          远程：server/agent endpoint + server CUDA 版本（新增）
 node.<proj>/heartbeat
 
 # ⑤ 内部
@@ -836,7 +841,7 @@ system.<proj>/scheduler-role       (label)
 | agent 地址 | `<domain>/remote-agent-endpoint` | `grpc://host:14834` |
 | 会话令牌（每容器） | `<domain>/remote-session.<hash16(容器名)>` | 随机令牌，镜像 DRA 侧 `session-<hash16(partitionKey)>` 的做法 |
 | 分配作用域摘要 | `<domain>/remote-allocation-id` | 服务器节点 + real-alloc 的摘要，令牌随分配作废（对应 DRA 的 `allocation-id`） |
-| 节点发布的远程信息 | `<domain>/remote-endpoints`（Node 注解） | JSON：`{server, agent, serverCudaVersion, bundleEtag}`，由 GPU 侧插件按 agent `ServerInfo` 写 |
+| 节点发布的远程信息 | `<domain>/remote-endpoints`（Node 注解） | JSON：`{server, agent, serverCudaVersion}`（旧注解里的 `bundleEtag` 会被忽略），由 GPU 侧插件按 agent `ServerInfo` 写 |
 | 角色标签 | GPU 侧沿用 `vgpu-manager.io/remote-server=true`；消费侧 `vgpu-manager.io/remote-consumer=true` | **标签是唯一权威**：插件模式由标签决定，与配置冲突时报错退出（借鉴 HAMi `resolveOperatingMode`） |
 | metrics-node | 远程 Pod 指向**服务器节点** | 且 `PatchPodAllocationSucceed` 不得用 `pod.Spec.NodeName` 覆盖（§5.1） |
 
@@ -878,9 +883,9 @@ system.<proj>/scheduler-role       (label)
 | 落点 | 动作 |
 |---|---|
 | `pkg/deviceplugin/base/plugin_server.go` | `DeviceManager` 变可选（仅 3 处耦合：`GetDeviceManager` / `AddNotifyChannel` / `RemoveNotifyChannel`） |
-| `pkg/deviceplugin/remote/`（新插件） | 只注册 `vgpu-number`（数量 = `--remote-vgpu-count`）；`Allocate`：复用**已经是导出函数**的骨架（`client.GetActivePodsOnNode` → `util.FilterAllocatingPods` → `util.GetCurrentPodByAllocatingPods` → `device.GetCurrentPreAllocateContainerDevice` → `device.UpdatePodRealContainerDeviceClaim` → `client.PatchPodAllocationSucceed`），中间换成：签发/读取会话令牌 → 调 agent `EnsureSession`（5s 超时）→ 注入 `LUPINE_SERVER`/`LUPINE_SESSION` + client shim 挂载 + `/etc/ld.so.preload` |
+| `pkg/deviceplugin/remote/`（新插件） | 只注册 `vgpu-number`（数量 = `--remote-vgpu-count`）；`Allocate`：复用**已经是导出函数**的骨架（`client.GetActivePodsOnNode` → `util.FilterAllocatingPods` → `util.GetCurrentPodByAllocatingPods` → `device.GetCurrentPreAllocateContainerDevice` → `device.UpdatePodRealContainerDeviceClaim` → `client.PatchPodAllocationSucceed`），中间换成：签发/读取会话令牌 → 调 agent `EnsureSession`（5s 超时）→ 注入 `LUPINE_SERVER`/`LUPINE_SESSION`/`LUPINE_WORKLOAD_ID` + client shim 挂载 + `/etc/ld.so.preload` |
 | `cmd/device-plugin/main.go` | 消费模式跳过 NVML 初始化（`NewDeviceManager` 必失败）；启动时若发现本节点有本地 GPU 注册注解则拒绝启动（角色互斥） |
-| `pkg/kubeletplugin/remote/{artifacts,bundle,artifact_fetch}.go` | 复用制品选择与 bundle 下载；**下载不得放在 `Allocate` 里**（kubelet `HandlePodAdditions` 串行准入，会阻塞本节点其他 Pod），改为插件启动时/后台预热 |
+| `pkg/kubeletplugin/remote/artifacts.go` | 复用制品选择（`StageClientArtifact`）；bundle 下载已于 2026-12 随上游删除，shim 只能由 init 容器预置 |
 | 判据 | 远程 Pod 在无 GPU 节点上跑起来，容器内 `nvidia-smi` 看到远程会话视图 |
 
 **S5 · 监控** — 见 §5.3（公共会话工具外提 + `node_remote.go` 远程消费者反查）。
@@ -908,7 +913,7 @@ system.<proj>/scheduler-role       (label)
 | 设备归属 | 远程 Pod 在服务器节点上走原有 `nodeFilter` → `deviceFilter` → allocator，`predicate-node` = **服务器节点** |
 | 用量归属 | `util.PodPlanSchedulingNode`：本地已绑定返回 `Spec.NodeName`；远程 Pod **始终返回 `predicate-node`**。节点 NodeInfo、pod lister 分组、监控 informer 索引都自动归到服务器 |
 | metrics-node | 预分配、bind 时写 `predicate-node`（服务器）；`PatchPodAllocationSucceed` 对远程 Pod 保持服务器（§16.4 D2） |
-| 节点发布物 | 服务器节点注解 `<domain>/remote-endpoints`，JSON `remotegpu.ServerEndpointInfo{serverEndpoint, agentEndpoint, serverCudaVersion, bundleEtag}`；地址须可路由、带端口，server 为 http/https、agent 为 grpc |
+| 节点发布物 | 服务器节点注解 `<domain>/remote-endpoints`，JSON `remotegpu.ServerEndpointInfo{serverEndpoint, agentEndpoint, serverCudaVersion}`；地址须可路由、带端口，server 为 http/https、agent 为 grpc |
 | 角色标签 | `<domain>/remote-server`、`<domain>/remote-consumer`（随 `globalDomainName`） |
 | 服务器判定 | 标签为 `true` **且**存在 `remote-endpoints` 注解（`util.IsRemoteServerNode`）；注解不可解析时 `CheckNode` 报 `NodeBadRemoteEndpoint` |
 | 消费节点判定 | 标签为 `true` **且** `vgpu-number` allocatable > 0（`util.IsRemoteConsumerNode`） |
@@ -990,7 +995,7 @@ token 由会话键确定性派生，带来的约束（S3/S4 实现时遵守）�
 | D2 | `PatchPodAllocationSucceed`（`kube_patch.go:112-115`） | 用 `Spec.NodeName` 覆盖 `metrics-node`，服务器监控随即丢失该 Pod。**远程 Pod 保持服务器**（已拍板，首个实施步骤） |
 | D3 | `GetPreferredAllocation`（`vnum_plugin.go:445`） | 按 GPU UUID 映射本地设备 ID；消费节点只有虚拟 ID，应直接走默认选择 |
 | D4 | `PreStartContainer`（`vnum_plugin.go:1148-1160`） | 重写本地 `vgpu.config` 并删除 `pids.config` 等；远程容器应跳过，绝不触碰服务器会话 |
-| D5 | `Allocate` 返回内容 | 远程注入 `NVIDIA_VISIBLE_DEVICES=void`、`LUPINE_DISABLE_LOCAL=1`、`LUPINE_SERVER`、`LUPINE_SESSION`、远程 `ld.so.preload` 与客户端文件挂载。**客户端文件改为按需下载**（2026-09-16，取代"须预置"）：节点没有匹配 shim、或 etag 与服务器当前内嵌的不一致时，从该服务器的 agent 拉 bundle 装好再用，与 DRA 侧同一套逻辑 |
+| D5 | `Allocate` 返回内容 | 远程注入 `NVIDIA_VISIBLE_DEVICES=void`、`LUPINE_DISABLE_LOCAL=1`、`LUPINE_SERVER`、`LUPINE_SESSION` 与同值的 `LUPINE_WORKLOAD_ID`（2026-12 起）、远程 `ld.so.preload` 与客户端文件挂载。~~客户端文件改为按需下载（2026-09-16，取代"须预置"）~~ **2026-12 废止**：lupine v2.2 不再下发 bundle，客户端文件恢复为 init 容器**必须预置**，`Allocate` 只选版不下载，与 DRA 侧一致 |
 | D6 | reschedule 控制器（`reschedule.go:85`） | 判定分配失败的依据是否适用远程 Pod，S4 核对 |
 
 `Allocate` 的容器游标（`GetCurrentPreAllocateContainerDevice`，取第一个未写入 `real-allocated` 的容器）与 kubelet
@@ -1105,7 +1110,7 @@ init/sidecar 沿用 `CollectableContainerNames`（读 API 中的容器状态，�
    - `EnsureSession` 对 pod 会话的鉴权：Pod 仍在用本节点的 GPU（remote 访问模式、`predicate-node` 是本节点、
      未进入终态），且 token 等于它某个已预分配容器的 `SessionToken`。Pod 身份沿用 `claim_*` 字段携带。
    - **会话接口按请求里的 owner 路由**（2026-09-16）：proto 新增 `SessionOwner` 枚举，
-     `EnsureSession` / `ReleaseSessions` / `FetchClientBundle` 各加一个 `owner` 字段（零值 = claim，
+     `EnsureSession` / `ReleaseSessions` / `FetchClientBundle`（2026-12 已删除）各加一个 `owner` 字段（零值 = claim，
      老的 DRA 调用方语义不变）。agent 不再按进程模式分支，而是按请求的 owner 选鉴权对象、设备快照
      （claim 取 ResourceSlice，pod 取 Node 注册表，auto 模式两份并存互不覆盖）与清扫路径；
      请求的 owner 不在本 agent 服务范围时回 `FailedPrecondition`，绝不落到另一条路上。
@@ -1115,7 +1120,7 @@ init/sidecar 沿用 `CollectableContainerNames`（读 API 中的容器状态，�
 4. **S4 消费角色**（进行中）：`--remote-consumer`、`--remote-consumer-vgpu-number` 与 §16.6 的资源规则。
    - **Allocate 不碰网络**（用户 2026-09-15 拍板，取代 §16.3 的"首次 Allocate 批量建会话"）：kubelet 准入是串行的，
      逐个容器等 gRPC 会拖住整个节点。`Allocate` 只做三件事：写本容器目录与 `devices.json`、注入环境变量
-     （`LUPINE_SERVER`/`LUPINE_SESSION`/`NVIDIA_VISIBLE_DEVICES=void`/`LUPINE_DISABLE_LOCAL`）、声明两个挂载
+     （`LUPINE_SERVER`/`LUPINE_SESSION`/`NVIDIA_VISIBLE_DEVICES=void`/`LUPINE_DISABLE_LOCAL`；2026-12 起另加同值 `LUPINE_WORKLOAD_ID`）、声明两个挂载
      （客户端 shim 目录与 `ld.so.preload`，内容由 PreStart 填）。
    - **PreStartContainer 按当前容器做实事**：建会话（agent gRPC）、准备客户端 shim 与 `ld.so.preload`。
    - **全部在 `Allocate` 里做，不实现 `PreStartContainer`**（用户 2026-09-16 拍板）：`Allocate` 依次为每个容器
@@ -1126,7 +1131,7 @@ init/sidecar 沿用 `CollectableContainerNames`（读 API 中的容器状态，�
    - **客户端 shim**：按服务器 CUDA 版本选出 shim 目录（客户端不能比服务器新），生成 preload 列表，直接把这两个
      宿主路径挂进容器（与 DRA 侧一致）。复用 DRA 的选择与 preload 生成逻辑，经 `remote.StageClientArtifact` 导出。
      服务器还没上报 CUDA 版本时报错等重试。
-   - **shim 缺失时从 agent 下载**（2026-09-16 用户要求，与 DRA 一致）：选择/下载/重选这套流程收敛成
+   - ~~**shim 缺失时从 agent 下载**~~（**2026-12 已删除**，lupine v2.2 不再提供 bundle；以下为历史记录）（2026-09-16 用户要求，与 DRA 一致）：选择/下载/重选这套流程收敛成
      `ensureArtifactSelection`（导出包装 `EnsureClientArtifact`），claim 侧保留"取 CUDA 最低的服务器 + 跨服务器 etag 告警"
      后复用它；pod 侧的下载凭证与会话同源（owner=pod + 由某个容器派生的 token，agent 用同一套鉴权）。
      代价：某节点/某服务器构建的**首个** Pod 会在 `Allocate` 里等下载（上限 40s）+ 建会话（5s），kubelet 准入串行，
@@ -1141,7 +1146,8 @@ init/sidecar 沿用 `CollectableContainerNames`（读 API 中的容器状态，�
 6. **S6 部署与文档**（直铺部署集已完成）：`deploy/classic-remote/`——
    `vgpu-manager-remote-gpu-server.yaml`（agent + lupine-server + monitor，hostNetwork/hostPID，`SESSION_OWNER=pod`）、
    `vgpu-manager-deviceplugin-server.yaml`（`--remote-server`：节点设备注册 + 角色标签/endpoints + vgpu-number）、
-   `vgpu-manager-deviceplugin-consumer.yaml`（`--remote-consumer`：槽位 + 会话 + 客户端 shim，可选预铺 init 容器）、
+   `vgpu-manager-deviceplugin-consumer.yaml`（`--remote-consumer`：槽位 + 会话 + 客户端 shim，~~可选预铺 init 容器~~
+   **2026-12 起 init 容器必需**，是 shim 的唯一来源）、
    调度器与 webhook（与 classic-local 相同，集群已有则跳过），外加一份 README（组件拓扑、标签分工、
    参数表、端口表、已知边界）。刻意把设备插件与数据面拆成两个 DaemonSet：滚动升级插件不该打断在跑的会话。
    剩余：chart 增补（`charts/vgpu-manager` 的远程角色开关）与主 README 的远程小节细化。

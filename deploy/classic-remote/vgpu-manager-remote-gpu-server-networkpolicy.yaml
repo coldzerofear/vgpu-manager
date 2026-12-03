@@ -31,7 +31,9 @@ spec:
       ports:
         - protocol: TCP
           port: 14833      # http（lupine-server 数据面，同端口也答 HTTP/1.x）
-    # 控制面：消费节点的设备插件调 EnsureSession / ReleaseSessions / FetchClientBundle。
+          # 注意：同端口的 lupine /metrics 无鉴权，其 client_id 标签就是会话令牌（有意接受的风险，
+          # 见 docs/lupine_env_reference.md §6.4）。待办：收紧本端口的来源范围。
+    # 控制面：消费节点的设备插件调 EnsureSession / ReleaseSessions。
     # 第二条是给"服务者插件用 grpc:// 而不是 unix:// 连本机 agent"的部署方式留的；默认用
     # unix 套接字时它不产生网络流量，留着无害。
     - from:

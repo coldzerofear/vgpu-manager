@@ -18,7 +18,9 @@ package remote
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -359,6 +361,19 @@ func TestSessionHelpers(t *testing.T) {
 	}
 }
 
+func TestSessionEnv(t *testing.T) {
+	// Old client shims read LUPINE_SESSION, lupine v2.2+ reads
+	// LUPINE_WORKLOAD_ID; both must carry the same token.
+	got := sessionEnv("0123456789abcdef0123456789abcdef")
+	want := []string{
+		"LUPINE_SESSION=0123456789abcdef0123456789abcdef",
+		"LUPINE_WORKLOAD_ID=0123456789abcdef0123456789abcdef",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("sessionEnv = %q, want %q", got, want)
+	}
+}
+
 func TestSelectArtifact(t *testing.T) {
 	dir := t.TempDir()
 	for _, v := range []string{"11.8", "12.4.1", "12.9.1", "13.1.0", "not-a-version"} {
@@ -403,11 +418,92 @@ func TestSelectArtifact(t *testing.T) {
 	})
 
 	t.Run("no admissible version errors", func(t *testing.T) {
-		if _, err := selectArtifact(dir, dir, mustVer("11.7.0").CUDAVersion); err == nil {
+		_, err := selectArtifact(dir, dir, mustVer("11.7.0").CUDAVersion)
+		if err == nil {
 			t.Fatal("expected error when every artifact is newer than the server")
+		}
+		// No legacy dir here, so the error must not send anyone looking for one.
+		if strings.Contains(err.Error(), "legacy") {
+			t.Fatalf("error mentions legacy dirs although there are none: %v", err)
 		}
 	})
 }
+
+func TestSelectArtifactSkipsLegacyBundleDir(t *testing.T) {
+	server := semver.MustParse("13.3.73")
+	mkdirs := func(t *testing.T, dir string, names ...string) {
+		t.Helper()
+		for _, n := range names {
+			if err := os.Mkdir(filepath.Join(dir, n), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// A bundle-installed dir: named after the server's full CUDA version and
+	// marked with .etag.
+	mkLegacy := func(t *testing.T, dir string) {
+		t.Helper()
+		mkdirs(t, dir, "13.3.73")
+		if err := os.WriteFile(filepath.Join(dir, "13.3.73", ".etag"), []byte("\"abc\""), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("init-seeded dir wins over a higher legacy dir", func(t *testing.T) {
+		dir := t.TempDir()
+		mkLegacy(t, dir)
+		mkdirs(t, dir, "13.3.1")
+		for range 2 { // the second call hits the warn-once path
+			sel, err := selectArtifact(dir, "/host"+dir, server)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sel.Name != "13.3.1" {
+				t.Fatalf("expected 13.3.1, got %s", sel.Name)
+			}
+		}
+	})
+
+	t.Run("a dir whose .etag cannot be stat'ed is skipped", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			// root ignores the dir's mode bits, so the stat would succeed.
+			t.Skip("needs a non-root user: root bypasses the 0000 dir permission")
+		}
+		dir := t.TempDir()
+		mkdirs(t, dir, "13.3.73", "13.3.1")
+		unknown := filepath.Join(dir, "13.3.73")
+		if err := os.Chmod(unknown, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(unknown, 0o755) })
+		if _, err := os.Lstat(filepath.Join(unknown, ".etag")); err == nil || errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("test setup: stat of .etag must fail with something other than not-exist, got %v", err)
+		}
+		for range 2 { // the second call hits the warn-once path
+			sel, err := selectArtifact(dir, "/host"+dir, server)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sel.Name != "13.3.1" {
+				t.Fatalf("a dir of unknown origin must not be selected, got %s", sel.Name)
+			}
+		}
+	})
+
+	t.Run("only a legacy dir means no usable version", func(t *testing.T) {
+		dir := t.TempDir()
+		mkLegacy(t, dir)
+		_, err := selectArtifact(dir, dir, server)
+		if err == nil {
+			t.Fatal("expected error when the only version dir is a legacy bundle dir")
+		}
+		if !strings.Contains(err.Error(), "no client artifact version") ||
+			!strings.Contains(err.Error(), "skipped legacy bundle dirs: [13.3.73]") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+}
+
 func TestPreparedCheckpointRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	d := &InjectDriver{config: InjectConfig{PluginDataDirectoryPath: dir}, prepared: map[string]*preparedClaim{}}
@@ -547,8 +643,13 @@ func TestEnsureLdPreloadFile(t *testing.T) {
 
 	t.Run("libcuda alone is not enough (both shims are mandatory)", func(t *testing.T) {
 		writeShim("libcuda.so.1")
-		if _, err := ensureLdPreloadFile(artifacts, sel); err == nil {
+		_, err := ensureLdPreloadFile(artifacts, sel)
+		if err == nil {
 			t.Fatal("expected error without libnvidia-ml.so.1")
+		}
+		// The message prepare reports is unchanged; refresh tells it apart.
+		if err.Error() != "client artifact 12.9.1 has no libnvidia-ml.so*" || !errors.Is(err, ErrMissingRequiredShim) {
+			t.Fatalf("unexpected error: %q (is ErrMissingRequiredShim: %v)", err, errors.Is(err, ErrMissingRequiredShim))
 		}
 	})
 
@@ -573,6 +674,126 @@ func TestEnsureLdPreloadFile(t *testing.T) {
 		after, _ := os.Stat(filepath.Join(verDir, RemoteLdPreload))
 		if !after.ModTime().Equal(before.ModTime()) {
 			t.Fatal("unchanged content must not be rewritten")
+		}
+	})
+}
+
+func TestRefreshLdPreloadFiles(t *testing.T) {
+	artifacts := t.TempDir()
+	mkVer := func(t *testing.T, name string, files ...string) {
+		t.Helper()
+		dir := filepath.Join(artifacts, name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range files {
+			if err := os.WriteFile(filepath.Join(dir, f), []byte("x"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	preloadOf := func(name string) string { return filepath.Join(artifacts, name, RemoteLdPreload) }
+	readPreload := func(t *testing.T, name string) string {
+		t.Helper()
+		b, err := os.ReadFile(preloadOf(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	const (
+		cuda   = "/etc/vgpu-manager/driver/libcuda.so.1\n"
+		cublas = "/etc/vgpu-manager/driver/libcublas.so.12\n"
+		nvml   = "/etc/vgpu-manager/driver/libnvidia-ml.so.1\n"
+	)
+
+	mkVer(t, "13.3.1", "libcuda.so.1", "libnvidia-ml.so.1", "libcublas.so.12")
+	mkVer(t, "12.9.1", "libcuda.so.1", "libnvidia-ml.so.1")
+	mkVer(t, "12.4.1", "libcuda.so.1") // no libnvidia-ml.so.1: unusable
+	mkVer(t, "13.3.73", "libcuda.so.1", "libnvidia-ml.so.1", legacyBundleEtagFile)
+	mkVer(t, "not-a-version", "libcuda.so.1", "libnvidia-ml.so.1")
+	if err := os.WriteFile(filepath.Join(artifacts, "libvgpu-control.so"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 12.4.1 lacks a required shim: that only warns, the call still succeeds.
+	if err := RefreshLdPreloadFiles(artifacts, "/host"+artifacts); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("every usable version dir gets its preload list", func(t *testing.T) {
+		if got := readPreload(t, "13.3.1"); got != cublas+cuda+nvml {
+			t.Fatalf("13.3.1 preload: %q", got)
+		}
+		if got := readPreload(t, "12.9.1"); got != cuda+nvml {
+			t.Fatalf("12.9.1 preload: %q", got)
+		}
+	})
+
+	t.Run("legacy, non-version and broken dirs are left without one", func(t *testing.T) {
+		for _, name := range []string{"13.3.73", "not-a-version", "12.4.1"} {
+			if _, err := os.Lstat(preloadOf(name)); !os.IsNotExist(err) {
+				t.Fatalf("%s must not get a preload list (err=%v)", name, err)
+			}
+		}
+	})
+
+	t.Run("unchanged lists are not rewritten", func(t *testing.T) {
+		before, err := os.Stat(preloadOf("12.9.1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := RefreshLdPreloadFiles(artifacts, "/host"+artifacts); err != nil {
+			t.Fatal(err)
+		}
+		after, err := os.Stat(preloadOf("12.9.1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !os.SameFile(before, after) || !after.ModTime().Equal(before.ModTime()) {
+			t.Fatal("an unchanged preload list must keep its inode and mtime")
+		}
+	})
+
+	t.Run("a dir replaced by the init container gets a list for its new content", func(t *testing.T) {
+		stale := filepath.Join(artifacts, ".stale-13.3.1-1700000000")
+		if err := os.Rename(filepath.Join(artifacts, "13.3.1"), stale); err != nil {
+			t.Fatal(err)
+		}
+		mkVer(t, "13.3.1", "libcuda.so.1", "libnvidia-ml.so.1") // new release: no cublas shim, no preload
+		if err := RefreshLdPreloadFiles(artifacts, "/host"+artifacts); err != nil {
+			t.Fatal(err)
+		}
+		if got := readPreload(t, "13.3.1"); got != cuda+nvml {
+			t.Fatalf("replaced 13.3.1 preload: %q", got)
+		}
+		b, err := os.ReadFile(filepath.Join(stale, RemoteLdPreload))
+		if err != nil || string(b) != cublas+cuda+nvml {
+			t.Fatalf("the moved-away dir keeps its old list for running pods: %q %v", b, err)
+		}
+	})
+
+	t.Run("a missing artifacts dir is an error", func(t *testing.T) {
+		err := RefreshLdPreloadFiles(filepath.Join(artifacts, "missing"), "/host/missing")
+		if err == nil || !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected a not-exist error, got %v", err)
+		}
+	})
+
+	t.Run("a preload list that cannot be written is an error", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			// root ignores the directory's mode bits, so the write would succeed.
+			t.Skip("needs a non-root user: root bypasses the read-only dir permission")
+		}
+		mkVer(t, "12.8.1", "libcuda.so.1", "libnvidia-ml.so.1")
+		readOnly := filepath.Join(artifacts, "12.8.1")
+		if err := os.Chmod(readOnly, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(readOnly, 0o755) })
+		err := RefreshLdPreloadFiles(artifacts, "/host"+artifacts)
+		if err == nil || errors.Is(err, ErrMissingRequiredShim) || !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("expected a permission error, got %v", err)
 		}
 	})
 }

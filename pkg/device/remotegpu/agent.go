@@ -201,8 +201,8 @@ func PublishableEndpoints(server, agent string) (string, string, error) {
 }
 
 // ProbeServer asks the agent at agentDial about its lupine-server and returns
-// what may be published for other nodes: both endpoints in canonical form,
-// the server's CUDA version and its client bundle etag. Any error means the
+// what may be published for other nodes: both endpoints in canonical form
+// and the server's CUDA version. Any error means the
 // server must not be offered to other nodes right now.
 func ProbeServer(ctx context.Context, agentDial string) (*ServerEndpointInfo, error) {
 	info, err := ServerInfo(ctx, agentDial)
@@ -224,6 +224,5 @@ func ProbeServer(ctx context.Context, agentDial string) (*ServerEndpointInfo, er
 		ServerEndpoint:    server,
 		AgentEndpoint:     agent,
 		ServerCUDAVersion: info.CudaDriverVersion,
-		BundleETag:        info.ClientBundleEtag,
 	}, nil
 }

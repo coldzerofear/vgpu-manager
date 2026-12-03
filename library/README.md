@@ -102,8 +102,12 @@ code runs.
 so the paths can be exercised without Kubernetes:
 
 ```
-vgpu-session-config --session <LUPINE_SESSION> --device GPU-xxxx,mem=8192,core=50
+vgpu-session-config --session <session-token> --device GPU-xxxx,mem=8192,core=50
 ```
+
+`<session-token>` is the session token, the value vgpu-manager injects into the
+pod as both `LUPINE_WORKLOAD_ID` (read by lupine v2.2+ clients) and
+`LUPINE_SESSION`.
 
 > Remote testing must use a GPU-less client or `LUPINE_DISABLE_LOCAL=1`.
 > Otherwise lupine-client routes device 0 to a local GPU and the server-side

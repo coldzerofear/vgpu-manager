@@ -255,10 +255,9 @@ func remotePlugin(
 	}
 	if option.RemoteConsumer {
 		opts = append(opts, remote.WithConsumerRole(kubeClient, remote.ConsumerOptions{
-			VGPUNumber:           option.RemoteConsumerNum,
-			ArtifactsDir:         filepath.Join(vgpu.ContManagerDirectoryPath, util.Driver),
-			HostArtifactsDir:     filepath.Join(vgpu.HostManagerDirectoryPath, util.Driver),
-			IgnoreClientShimEtag: option.IgnoreClientShimEtag,
+			VGPUNumber:       option.RemoteConsumerNum,
+			ArtifactsDir:     filepath.Join(vgpu.ContManagerDirectoryPath, util.Driver),
+			HostArtifactsDir: filepath.Join(vgpu.HostManagerDirectoryPath, util.Driver),
 		}))
 	}
 	return remote.New(cfg, devManager, opts...)

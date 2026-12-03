@@ -141,7 +141,7 @@ func TestRoleMatrix(t *testing.T) {
 				})
 			}
 			if test.consumer {
-				opts = append(opts, WithConsumerRole(fake.NewClientset(), ConsumerOptions{VGPUNumber: 4}))
+				opts = append(opts, WithConsumerRole(fake.NewClientset(), ConsumerOptions{VGPUNumber: 4, ArtifactsDir: t.TempDir()}))
 			}
 
 			plugin, err := New(Config{
@@ -207,7 +207,7 @@ func TestStandDownToPeerConsumer(t *testing.T) {
 			return nil
 		}}
 		if consumer {
-			opts = append(opts, WithConsumerRole(fake.NewClientset(), ConsumerOptions{VGPUNumber: 4}))
+			opts = append(opts, WithConsumerRole(fake.NewClientset(), ConsumerOptions{VGPUNumber: 4, ArtifactsDir: t.TempDir()}))
 		}
 		plugin, err := New(Config{
 			NodeName:           testServerNode,

@@ -19,7 +19,10 @@ limitations under the License.
  *
  * lupine-server dlopens the provider per connection child and calls:
  *   start()      - after fork, before the first CUDA call
- *   restore(id)  - before the first CUDA RPC is dispatched (id = LUPINE_SESSION)
+ *   restore(id)  - before the first CUDA RPC is dispatched (id = the client's
+ *                  session token: lupine v2.2+ shims send LUPINE_WORKLOAD_ID,
+ *                  older ones LUPINE_SESSION; vgpu-manager injects the same
+ *                  token under both names)
  *   checkpoint() - after SIGTERM drain
  *   stop()       - on child shutdown (this is the child's exit-cleanup hook)
  *

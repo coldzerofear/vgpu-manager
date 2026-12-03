@@ -47,8 +47,6 @@ type ServerEndpointInfo struct {
 	AgentEndpoint string `json:"agentEndpoint"`
 	// ServerCUDAVersion is the CUDA version lupine-server was built with.
 	ServerCUDAVersion string `json:"serverCudaVersion,omitempty"`
-	// BundleETag identifies the client bundle lupine-server embeds.
-	BundleETag string `json:"bundleEtag,omitempty"`
 }
 
 // Clone lets the scheduler keep the endpoints in its cycle state.

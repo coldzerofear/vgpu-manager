@@ -42,12 +42,14 @@ import (
 // per-container partition directories.
 //
 // Division of labour:
-//   - NodePrepare (CDI): LUPINE_DISABLE_LOCAL, LD_LIBRARY_PATH, the artifact
-//     mount, and MANAGER_VGPU_CLAIM_UID (the correlation env the NRI plugin
-//     keys on, exactly like the local path). No session, no server list.
+//   - NodePrepare (CDI): NVIDIA_VISIBLE_DEVICES=void, LUPINE_DISABLE_LOCAL,
+//     the artifact mount plus its preload list at /etc/ld.so.preload, and
+//     MANAGER_VGPU_CLAIM_UID (the correlation env the NRI plugin keys on,
+//     exactly like the local path). No session, no server list.
 //   - CreateContainer (NRI): resolve the requests this container references,
 //     mint/reuse the token for partition key <podUID>_<containerName>, run
-//     the EnsureSession barrier, and inject LUPINE_SERVER + LUPINE_SESSION.
+//     the EnsureSession barrier, and inject LUPINE_SERVER plus the token as
+//     both LUPINE_SESSION and LUPINE_WORKLOAD_ID.
 //     CreateContainer precedes the container's process start, so the D2
 //     barrier holds.
 
@@ -129,7 +131,7 @@ func (d *InjectDriver) startNRI(ctx context.Context) error {
 		plugin.Run(nriCtx)
 	})
 	// Same startup gate as the local driver: in NRI mode this plugin is what
-	// mints the session and injects LUPINE_SERVER/LUPINE_SESSION, so without it
+	// mints the session and injects LUPINE_SERVER and the token, so without it
 	// a remote container has no server to talk to. Fail visibly rather than
 	// prepare claims nothing will complete.
 	if err := plugin.WaitReady(ctx, nri.StartupReadyTimeout); err != nil {
@@ -209,7 +211,7 @@ func (d *InjectDriver) nriInjection(ctx context.Context, claimUID, podName, podN
 		return nil, err
 	}
 	d.updatePreparedClaim(claim)
-	endpoints, _, err := EnsureSessions(ctx, p.endpoints, claim, p.token, p.key, p.requests)
+	endpoints, err := EnsureSessions(ctx, p.endpoints, claim, p.token, p.key, p.requests)
 	if err != nil {
 		return nil, err
 	}
@@ -217,10 +219,9 @@ func (d *InjectDriver) nriInjection(ctx context.Context, claimUID, podName, podN
 		podNamespace, podName, containerName, p.key, p.endpoints, endpoints, p.requests)
 
 	return &nri.Injection{
-		Env: []string{
+		Env: append([]string{
 			fmt.Sprintf("%s=%s", EnvLupineServer, strings.Join(endpoints, ",")),
-			fmt.Sprintf("%s=%s", EnvLupineSession, p.token),
-		},
+		}, sessionEnv(p.token)...),
 	}, nil
 }
 

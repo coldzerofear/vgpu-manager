@@ -79,18 +79,24 @@ const (
 	// this, and the client artifact must stay below the lower of the two.
 	AttrServerCUDAVersion = "serverCudaVersion"
 
-	// The lupine client injection triplet (docs/lupine_env_reference.md §5).
+	// The lupine client env injected into remote containers
+	// (docs/lupine_env_reference.md §5): LUPINE_SERVER, LUPINE_SESSION,
+	// LUPINE_WORKLOAD_ID and LUPINE_DISABLE_LOCAL.
 	// LUPINE_DISABLE_LOCAL is mandatory: without it a client with a local GPU
 	// routes device 0 locally and never reaches the server.
-	EnvLupineServer  = "LUPINE_SERVER"
-	EnvLupineSession = "LUPINE_SESSION"
+	EnvLupineServer = "LUPINE_SERVER"
+	// EnvLupineSession and EnvLupineWorkloadID both carry the session token,
+	// always with the same value. The token travels to the server as the
+	// connection id and the provider in library/ names the session directory
+	// after it. Client shims up to lupine v2.1 read LUPINE_SESSION; since
+	// v2.2 (upstream #1182) they read LUPINE_WORKLOAD_ID instead and, when it
+	// is unset, fall back to the host boot_id, which the provider refuses
+	// (fail-closed). Injecting both keeps either shim generation working, so
+	// neither variable may be dropped while old shims can still be mounted.
+	EnvLupineSession    = "LUPINE_SESSION"
+	EnvLupineWorkloadID = "LUPINE_WORKLOAD_ID"
 	// Deprecated: Lupine has removed environment variables and temporarily retained them for compatibility reasons
 	EnvLupineDisableLocal = "LUPINE_DISABLE_LOCAL"
-	// EnvLupineClientETag / EnvLupineClientPlatform let lupine-server verify
-	// that the client shims are the build it embeds (426 otherwise). Set only
-	// when the artifact's etag is known (installed from a bundle).
-	EnvLupineClientETag     = "LUPINE_CLIENT_ETAG"
-	EnvLupineClientPlatform = "LUPINE_CLIENT_PLATFORM"
 
 	// CDI vendor/class must match the values used by the local plugin
 	// (pkg/kubeletplugin/cdi.go) so that all claim devices of this driver live
@@ -104,5 +110,11 @@ const (
 	// ld.so.conf.d, which only ldconfig consumes), and later
 	// dlopen("libcuda.so.1") calls resolve to the already-loaded shim by
 	// SONAME — no env and no ldconfig run needed.
+	//
+	// The client-shim init containers in
+	// deploy/classic-remote/vgpu-manager-deviceplugin-consumer.yaml and
+	// deploy/dra-remote/vgpu-manager-dra-remote-inject.yaml leave this file
+	// (and its ".tmp" sibling) out of their artifact manifest; keep their
+	// exclusion in sync when renaming it.
 	RemoteLdPreload = "remote-ld.so.preload"
 )
