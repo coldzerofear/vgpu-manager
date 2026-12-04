@@ -610,7 +610,232 @@ V6 再加一次 lupine 远程冒烟（见 V6）。
 
 > 实施者每阶段把数据追加到这里（不删旧数据，否定结果也写）。格式：日期、阶段、环境、方法、原始数据/摘要、结论。
 
-（暂无）
+#### 2026-12-04　V0　G0 门槛（宿主机）
+
+**结论**：**G0-1、G0-2 通过，按 §7.2 进入 V1。** 但 G0-5 测出一个“不记在任何进程名下”的显存状态（下文发现 A），
+它推翻 §6.5.3 的安全结论，需要在 V4 之前决策。
+
+**环境**
+
+| 项 | 值 |
+|---|---|
+| GPU | NVIDIA GeForce RTX 3080，10240 MiB |
+| 驱动 | 595.84，开源内核模块（NVIDIA UNIX Open Kernel Module）；NVML 13.595.84 |
+| Vulkan | loader 1.3.275（`libvulkan1` 1.3.275.0-1build1），设备 apiVersion 1.4.329，ICD 清单 `/etc/vulkan/icd.d/nvidia_icd.json` |
+| 系统 | Ubuntu 24.04.3，内核 7.0.0-28-generic，QEMU 虚拟机（GPU 直通），**非容器** |
+| 工具链 | gcc 13.3.0，`libvulkan-dev` 1.3.275；CUDA 13.0 头文件（驱动 API 13.2），只用于 G0-4、G0-5 |
+| 背景负载 | 只有 Xorg 一个图形进程（NVML 4677632 字节） |
+
+**方法**：探针在 `library/test/vulkan/probes/`，`./run_g0.sh <输出目录> [libvgpu-control.so]` 编译并跑完整矩阵。
+探针 `dlopen` `libvulkan.so.1` 和 `libnvidia-ml.so.1`（`DT_NEEDED` 只有 libc），headless。NVML 用库优先使用的
+`nvmlDeviceGet{Compute,Graphics}RunningProcesses_v3`。下面的字节数都是原始值。
+
+**首项：ICD 自检**
+
+```
+RESULT ICD manifest_found=1 vkCreateInstance=ok vkCreateDevice=ok icd_library=libEGL_nvidia.so.595.84
+```
+
+**G0-1　纯 Vulkan 进程是否可见：通过**
+
+进程内观察（`vk_probe commit 256`；第一行是创建实例前的基线）：
+
+```
+LIST before_instance graphics ret=0 n=1 [pid=1431 used=4677632]
+LIST before_instance compute ret=0 n=0
+LIST after_instance graphics ret=0 n=2 [pid=1431 used=4677632] [pid=10826 used=3735552]
+LIST after_instance compute ret=0 n=0
+LIST after_device graphics ret=0 n=2 [pid=1431 used=4677632] [pid=10826 used=10584064]
+LIST after_device compute ret=0 n=1 [pid=10826 used=10584064]
+```
+
+`usedGpuMemory` 从未出现 `NVML_VALUE_NOT_AVAILABLE`（全部采样 `na_hits=0`）。
+
+**纯 Vulkan 进程在 `vkCreateDevice` 之后同时出现在 compute 和 graphics 两个列表，数值相同**（只建实例时只在
+graphics 列表）。只申请 compute-only 队列族的设备结果一样。为排除探针自身的影响，用一个**既不加载 NVML 也不加载
+CUDA** 的进程（`vk_probe vkonly`，`libcuda_mapped=0`），由另一个进程观察（`external_observe.sh`）：
+
+```
+=== observer view at stage=allocated (vulkan pid=10898)
+LIST watch graphics ret=0 n=2 [pid=1431 used=4677632] [pid=10898 used=279019520]
+LIST watch compute ret=0 n=1 [pid=10898 used=279019520]
+```
+
+因此 V0 审计要点里“NVML compute 列表里不应出现该 PID”在这个驱动上**不能**作为“没有 CUDA 上下文”的判据，改用上面的
+外部观察和进程映射。另外：进程内查 NVML 的探针会映射 `libcuda.so`，`LD_DEBUG` 显示它是被 `libnvidia-ml.so.1`
+`dlopen` 的（只查了 `cuGetExportTable` 一个符号），与 Vulkan 无关。
+
+**G0-2　是否立即提交：通过**
+
+每种块大小 30 轮。每轮先做对照（同样的采样时刻、什么都不分配），再分配（不绑定、不访问），在 `vkAllocateMemory`
+返回后的 0 / 1 / 10 / 100 ms 采样。通过 = 本进程 graphics 项增量 ≥ `allocationSize`。
+
+| 块大小 | 0 ms | 1 ms | 10 ms | 100 ms | 增量 min = max（字节） | 对照样本有变化 | `vkAllocateMemory` 最长耗时 |
+|---|---|---|---|---|---|---|---|
+| 64 MiB | 30/30 | 30/30 | 30/30 | 30/30 | 67108864 | 0/120 | 8.4 ms |
+| 256 MiB | 30/30 | 30/30 | 30/30 | 30/30 | 268435456 | 0/120 | 10.2 ms |
+| 1 GiB | 30/30 | 30/30 | 30/30 | 30/30 | 1073741824 | 0/120 | 41.5 ms |
+
+“0 ms”样本在返回后 ≤0.8 µs 开始、184～477 µs 结束（一次两列表加设备查询的时间）；1 ms / 10 ms / 100 ms 样本的实际
+开始时刻最晚分别为 1.03 / 10.11 / 100.13 ms。
+
+```
+SAMPLE phase=control iter=0 target=0ms start_us=0.2 end_us=139.1 in_gfx=1 gfx=10584064 gfx_delta=0 ...
+RESULT G0-2 size=67108864 target=0ms pass=30/30 min_delta=67108864 max_delta=67108864
+```
+
+连续分配（强制执行场景：分配之间不停顿，每次返回后立刻查一次；`short_samples` = 查到的增量小于已分配总量的次数）：
+
+```
+RESULT BURST size=67108864 allocated_blocks=100 allocated_bytes=6710886400 last_result=0 nvml_delta=6710886400 short_samples=0 min_excess=0
+RESULT BURST size=1048576 allocated_blocks=500 allocated_bytes=524288000 last_result=0 nvml_delta=524288000 short_samples=0 min_excess=0
+RESULT FILL size=268435456 allocated_blocks=38 allocated_bytes=10200547328 last_result=-2 nvml_delta=10200547328 short_samples=0 min_excess=0
+```
+
+最后一行是一直分配到被拒：第 39 块返回 `VK_ERROR_OUT_OF_DEVICE_MEMORY`，没有静默退到主机内存。
+
+按内存类型（64 MiB 各分配一次）：
+
+| 类型 | flags | 堆（DEVICE_LOCAL） | 本进程增量 | 设备总量增量 |
+|---|---|---|---|---|
+| 0 | 0x0 | 1（否） | 0 | 0 |
+| 1、2 | 0x1 | 0（是，10 GiB） | 67108864 | 67239936 |
+| 3、4 | 0x6、0xe | 1（否） | 0 | 131072 |
+| 5 | 0x7 | 2（是，246 MiB，BAR） | 67108864 | 67239936 |
+
+与 §6.5.1 的显存类型掩码一致：DEVICE_LOCAL 堆（含 BAR 类型）记账，主机内存类型不记账。
+
+**G0-3　释放时延**
+
+`vkFreeMemory` 返回后背靠背轮询，每一轮都在**第一次查询**时已消失（所以下面的数就是一次查询的耗时，时延的上界）：
+
+| 块大小 | min / avg / max（ms） | 3 s 内未消失 |
+|---|---|---|
+| 64 MiB | 0.165 / 0.186 / 0.236 | 0/30 |
+| 256 MiB | 0.177 / 0.205 / 0.269 | 0/30 |
+| 1 GiB | 0.190 / 0.239 / 0.328 | 0/30 |
+
+**G0-4　CUDA 与 Vulkan 同进程：通过（两列表同值）**
+
+进程用量（字节）。两种创建顺序下，只要进程出现在两个列表里，`gfx == comp` 每一步都成立：
+
+| 步骤（vk 先） | graphics | compute | 步骤（CUDA 先） | graphics | compute |
+|---|---|---|---|---|---|
+| vk 设备 | 10584064 | 10584064 | CUDA 上下文 | 不在列表 | 226492416 |
+| vk 分配 256 MiB | 279019520 | 279019520 | CUDA 分配 512 MiB | 不在列表 | 763363328 |
+| CUDA 上下文 | 505511936 | 505511936 | vk 设备 | 773947392 | 773947392 |
+| CUDA 分配 512 MiB | 1042382848 | 1042382848 | vk 分配 256 MiB | 1042382848 | 1042382848 |
+| CUDA 释放 | 505511936 | 505511936 | CUDA 释放 | 505511936 | 505511936 |
+| vk 释放 | 237076480 | 237076480 | vk 释放 | 237076480 | 237076480 |
+
+对照（只有 CUDA）：进程始终不在 graphics 列表。数值是进程级总量，现有按 PID 去重的前提成立；由 G0-1 可知，
+**任何**建了设备的 Vulkan 进程都靠这个去重避免算两遍。
+
+**G0-5　导入内存记在谁头上**
+
+观察进程只用 NVML，不持有任何 GPU 资源；块大小 256 MiB；“A/B 增量”相对双方就绪时的基线。
+
+| 场景 | 导出方分配后 | 导入后 | 导出方释放、导入方仍持有 | 导入释放后 |
+|---|---|---|---|---|
+| Vulkan→Vulkan 同进程 | +256 | +256（不重复计） | +256 | 0 |
+| Vulkan→Vulkan 跨进程 | A +256，B 0 | A +256，B 0 | A 0，**B +256**（A 销毁设备、退出后不变） | B 0 |
+| CUDA→Vulkan（opaque fd，`VkResult=0`）同进程 | +256 | +256 | +256 | 0 |
+| CUDA→Vulkan 跨进程 | CUDA +256，Vulkan 0 | 不变 | CUDA 0，**Vulkan +256** | 0 |
+| Vulkan→CUDA（`CUresult=0`）同进程 | +256 | +256 | +256 | 0 |
+| Vulkan→CUDA 跨进程 | Vulkan +256，CUDA 0 | 不变 | Vulkan 0，**CUDA +256** | 0 |
+
+只要还有一个进程持有内存对象（`VkDeviceMemory` 或 CUDA 映射），这块显存在 NVML 里**恰好记一次**：原分配方持有时记
+在它名下，它释放后转到导入方。导入本身不增加设备总用量。跨进程时若导出方不在本容器（会话）内，它持有期间这块内存
+不计入导入方。
+
+CUDA 经 dma-buf 导出（`cuMemGetHandleForAddressRange`）返回 801（`CUDA_ERROR_NOT_SUPPORTED`），该路径在这张卡上
+没有测到。
+
+**发现 A：只剩导出 fd 时，显存仍被占用但不记在任何进程名下**
+
+分配可导出内存 → 导出 fd → 释放内存对象、保留 fd，重复 4 次：
+
+```
+OBS step=round1_alloc_export_free_keep_fd self[... gfx=10584064 comp=10584064 d_gfx=0 d_comp=0] dev=697303040 d_dev=263192576
+OBS step=round4_alloc_export_free_keep_fd self[... gfx=10584064 comp=10584064 d_gfx=0 d_comp=0] dev=1502609408 d_dev=1068498944
+OBS step=all_orphan_fds_imported self[... gfx=1084325888 comp=1084325888 d_gfx=1073741824 d_comp=1073741824] dev=1503133696 d_dev=1069023232
+OBS step=orphan_fds_closed self[... d_gfx=0 d_comp=0] dev=428867584 d_dev=-5242880
+```
+
+（最后一行来自第二半段：重新制造 4 个只剩 fd 的分配后，直接关 fd。）设备总用量涨了 1 GiB，进程用量一直是基线；
+导入后才重新记到进程名下，关闭 fd 才真正释放。CUDA 的 `cuMemCreate` → `cuMemExportToShareableHandle` →
+`cuMemRelease` 行为完全相同（`46_cuda_orphan.log`）。
+
+后果：按进程用量做检查时，循环“分配、导出、释放”每次都能通过，最后再导入（按 §6.5.3 直通），实际占用可以超过限额。
+§6.5.3 的“导入直通不会成为绕过限额的通道”因此不成立（单看导入这一步仍不新占显存）。
+
+**这在当前的 CUDA 限额路径上就能复现**（本分支构建的 `libvgpu-control.so`，库代码与 main 相同；宿主机预加载，
+`CUDA_MEM_LIMIT=1g`，兼容模式 0）：
+
+```
+# 对照：不释放句柄，第 4 个 256 MiB 被拒
+RESULT CU-ORPHAN keep=1 refused_at_round=4 CUresult=2
+# 导出后释放：8 个共 2 GiB 全部成功，库看到的进程用量一直是 226492416
+OBS step=round8_create_export_release_keep_fd self[... comp=226492416 d_comp=0] dev=231170048 d_dev=0
+```
+
+（预加载下观察进程的 `dev` 是库归属后的用量；设备总量的实际上涨见上面不带库的一组。）本期只记录，不修。
+
+**G0-6　设备基线开销**
+
+| 阶段 | 本进程 `usedGpuMemory` | 设备总用量相对创建实例前 |
+|---|---|---|
+| `vkCreateInstance` 后 | 3735552（3.6 MiB） | +12910592（12.3 MiB） |
+| `vkCreateDevice` 后（graphics 或 compute-only 队列） | 10584064（10.1 MiB） | +34406400（32.8 MiB） |
+| 一次空 submit 后 | 10584064 | — |
+| 对照：同进程只有 CUDA primary context | 226492416（216 MiB） | +234749952（223.9 MiB） |
+
+**NVML 的进程用量不包含全部驱动开销**：每个 Vulkan 设备约有 22.7 MiB 只体现在设备总量里；每次分配还使设备总量比进程
+用量多涨约 `allocationSize/512`（64 MiB → 128 KiB，256 MiB → 512 KiB，1 GiB → 2 MiB，各 30 轮中 29 轮如此，首轮为 0）。§3.2 表中“驱动内部开销自动计入”只对记在进程名下的部分成立。
+
+**G0-7　查询耗时**
+
+宿主机，持有进程是 N 个 `vk_probe hold 16`（各一个 Vulkan 设备 + 16 MiB），另有 Xorg；每组 2000 次、间隔 1 ms，
+单位 µs，P50 / P99。“列表对”是不带库时 compute + graphics 两次枚举；“钩子”是预加载库、配 9 GiB 限额后的
+`nvmlDeviceGetMemoryInfo`，即设备锁 + 原始查询（P50 11～16）+ `get_used_gpu_memory_by_device`。
+
+| N | 列表对（裸） | 钩子，模式 0（host） | 钩子，模式 2（cgroup v2） | 钩子，模式 102（cgroup v2 + open kernel） |
+|---|---|---|---|---|
+| 0 | 54 / 164 | 124 / 207 | 177 / 321 | 251 / 375 |
+| 1 | 124 / 341 | 205 / 312 | 274 / 371 | 418 / 507 |
+| 8 | 625 / 920 | 722 / 865 | 874 / 1024 | 1468 / 2190 |
+| 32 | 2854 / 4010 | 2931 / 3605 | 3372 / 4240 | 5565 / 8318 |
+
+列表枚举约每进程 85 µs，是主要部分。cgroup 模式是在宿主机上模拟的（`/proc` bind 到
+`/etc/vgpu-manager/.host_proc`，持有进程与观察进程在同一个 cgroup），容器内的数字留到 V6。每组都核对了
+`total=9663676416`（限额确实生效），归属结果逐字节吻合，例如：
+
+```
+RESULT G0-7 mode=2 MEMINFO ret=0 total=9663676416 used=0            # N=0，Xorg 在别的 cgroup
+RESULT G0-7 mode=2 MEMINFO ret=0 total=9663676416 used=875560960    # N=32 = 32 × 27361280
+```
+
+模式 102 多算了 Xorg 的 4677632：宿主机上没有 PID 命名空间隔离，open-kernel 回退判据会认它；这是在宿主机模拟的
+局限，不代表容器内行为。第一次跑 G0-7 时脚本把限额变量名写错（应为 `CUDA_MEM_LIMIT`），钩子退化成直通，那组数据
+已作废；`run_g0.sh` 现在在限额没生效时直接失败。
+
+**G0-8　1.0 实例的 deviceUUID：补开后有效**
+
+每种配置单独进程；“预填”指调用前把 `deviceUUID` 填成该字节。UUID 已脱敏，“有效”指与 NVML 的 GPU UUID 一致。
+
+| 实例 | 开启的扩展 | `vkGetPhysicalDeviceProperties2`（GIPA） | `…Properties2KHR`（GIPA） |
+|---|---|---|---|
+| 1.0 | 无 | 非 NULL，**不写** `deviceUUID`（预填 0x00 读到全零，预填 0xAA 读到全 0xAA） | NULL |
+| 1.0 | 只开 properties2 | **有效** | 有效 |
+| 1.0 | 只开 external_memory_capabilities | 写成全零 | NULL |
+| 1.0 | 两个都开 | **有效** | 有效 |
+| 1.1（参照） | 无 | 有效 | NULL |
+
+与 §6.3 第 2 点、P-6 的差异：在这个驱动和 loader 上只开 `VK_KHR_get_physical_device_properties2` 就够了；
+什么都不开时结构体是“没被写”，层里必须先清零再判零。D-3 不需要改。这是应用侧测量，层里经下一层 GIPA 调用的结果
+在 V2 复核。
+
+**未覆盖**：容器内（按本阶段范围挪到 V6）；多卡；MIG；闭源内核模块和其他驱动版本；设备组。
 
 ---
 
