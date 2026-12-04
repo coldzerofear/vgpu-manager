@@ -128,6 +128,7 @@ var (
 		DevicePluginClientMode:      {Default: false, PreRelease: featuregate.Alpha},
 		HonorPreAllocatedDeviceIDs:  {Default: false, PreRelease: featuregate.Alpha},
 		RemoteGPUSupport:            {Default: false, PreRelease: featuregate.Alpha},
+		VulkanMemoryLimit:           {Default: false, PreRelease: featuregate.Alpha},
 	}
 )
 
