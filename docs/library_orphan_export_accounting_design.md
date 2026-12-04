@@ -79,7 +79,11 @@ unattributed(dev)  = NVML 设备已用量（优先 nvmlDeviceGetMemoryInfo_v2 �
 
 ### 3.3 共享登记表（会话路径）
 
-新增一个小文件，经 `session_path()` 新增 `SESSION_ORPHAN_FILE` 派生，格式参照 `vmem_node`（固定头部 + 版本号）：
+新增一个小文件，经 `session_path()` 新增 `SESSION_ORPHAN_FILE` 派生，**放在 `vmem_node` 所在的同一个目录**（`SESSION_VMEM_DIR`），格式参照 `vmem_node`（固定头部 + 版本号）。
+
+**作用域就是记账作用域**：这个目录和 vgpu.config、锁目录一样，按记账单位私有——经典设备插件每个容器一个（`<pod-uid>_<容器名>/vmem_node`），DRA 的 CDI 模式每个分区一个（同一 claim 里共享这份额度的容器），DRA 的 NRI 模式每个容器一个，SESSION 模式每个会话一个。挂到宿主机上只是为了让外部组件（指标采集）能读到，不是跨容器共享。所以登记表里的每个槽天然属于本记账单位，**检查时不需要、也不应该再做 NVML 宿主机 pid 的归属判断**。
+
+**pid 用 `getpid()`（本 PID 命名空间里的号）**，存活判断用 `kill(pid, 0)`，这与 `vmem_node` 现有做法完全一致（`rm_vmem_node_by_non_existent_device_pid` + `pid_exist`）。读 fdinfo 用的也是本命名空间的 `/proc/<pid>`，号码对得上；NVML 的宿主机 pid 在这里完全不参与。SESSION 模式下 lupine-server 带 `hostPID: true`，`getpid()` 本身就是宿主机 pid，同样成立。
 
 ```
 header: magic, layout_version, active_slots
@@ -99,7 +103,7 @@ slot[N]（N = 64，固定大小）:
 
 ```
 if 登记表 active_slots == 0: 返回（零开销）
-对每个槽：pid 已死 → 跳过；pid 不在本容器（会话）进程集合 → 跳过
+对每个槽：kill(pid, 0) 判定已死 → 跳过（槽可回收）
   读 /proc/<pid>/fdinfo/<epfd> → 必须含哨兵，否则跳过并记一次 WARNING
   live = 所有注册中 magic=1 且 host_index 匹配的 (group, pages)
   孤儿 = live 中 group ∈ released[]（overflow 时 = 全部 live），按 group 去重求和
@@ -110,7 +114,8 @@ unattributed = 设备已用量 − 本次已枚举到的全部进程用量之和
 used += min(orphan_bytes, unattributed)
 ```
 
-- 本容器的进程集合复用 `accumulate_used_memory` 的归属判断（cgroup / client / SESSION 三种模式），不另写一套。
+- 不做进程归属判断：槽所在目录已经限定了记账单位（见 §3.3）。哨兵的作用是确认"读到的 epoll 确实是登记进程的那个"，同时兜住 pid 号被别的进程复用、或读到了另一个 PID 命名空间里同号进程的情况：哨兵不匹配就跳过该槽。
+- 已知边界：DRA CDI 模式下，一个分区可能被同一 Pod 内的多个容器共享，而它们默认各有自己的 PID 命名空间。这时 A 容器的进程看不到 B 容器登记的 pid（`kill` 返回 ESRCH，或撞上 A 里同号的无关进程而哨兵不匹配），B 的孤儿在 A 的检查里会漏计；B 自己的检查不受影响。归入残余 R-3。`vmem_node` 现有的按 pid 清理逻辑在这种场景下有同样的前提问题（见 §11）。
 - 枚举全部进程用量在现有函数里已经做了，求和几乎免费；`nvmlDeviceGetMemoryInfo` 原始调用只在有孤儿登记时才发生。
 - fdinfo 读不了（EACCES 等）时：本槽按 overflow 处理会多计，但我们读不到 live 集合也就算不出量。所以策略是**本槽跳过并记 ERROR 一次**，作为残余 R-3 写进文档，S0 实测：同 uid 和 root 可读；其他 uid、或导出方进程被设为不可 dump 时 `Permission denied`。容器内的验证留到 Vulkan V6。
 
@@ -232,3 +237,7 @@ device-monitor 增加每卡指标 `unattributed_memory_bytes`（设备总用量 
 ## 10. 测试数据记录区
 
 （暂无）
+
+## 11. 顺带发现的既有问题（只登记，不在本方案修）
+
+- `vmem_node` 在 DRA CDI 模式下按分区共享，记录的是各进程本命名空间的 pid，`rm_vmem_node_by_non_existent_device_pid` 用 `kill(pid, 0)` 判断存活。分区被同一 Pod 的多个容器共享、且未开 `shareProcessNamespace` 时，A 容器会把 B 容器的记录当成"进程不存在"踢掉，或与本容器同号进程混淆。需要真机确认是否会造成 vmem 记录被误删，确认后单独处理并先报告。
