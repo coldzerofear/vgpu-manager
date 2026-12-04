@@ -511,3 +511,48 @@ L-7（fork）：`test_orphan_registry` 里子进程在父进程已有实例后�
 | 缓存"不存在" | a registry created later is not seen |
 | 检查方不校验头部 | a foreign file was read as a registry |
 | 读锁仍用 `O_RDWR` 打开 | **不变红**：只读检查方拿不到锁时按设计不加锁读，计数相同，区别只在多一条 WARNING |
+
+### O3 Vulkan 钩子（分支 `feat/orphan-export-vulkan`）
+
+**集成基**：从 Vulkan V4 头 `9bcb8f8` 拉出，第一个提交 `7ae9b3b` 以 `--no-ff` 合并 `feat/orphan-export-cuda`（`14f3bb3`）。
+唯一的冲突是两边都往 `vgpu-control` 的源文件列表里追加了文件，属机械冲突，两边都保留。合并后 `check` 通过，Vulkan 单测 9 项全过。
+
+**实现**（复用 O2 的可导出对象表，种类为 `ORPHAN_KIND_VULKAN`）
+
+- `vkAllocateMemory`（V4 已有钩子）：
+  - 驱动分配成功后，满足以下条件时登记：创建设备是本容器的卡（`host_index >= 0`），并且 `VkExportMemoryAllocateInfo.handleTypes` 含 OPAQUE_FD 或 DMA_BUF。
+  - 被拒、驱动失败、主机内存类型、未受管设备、层被关闭时都不登记。
+- `vkGetMemoryFdKHR`（新钩子）：先转发；成功且类型为 OPAQUE_FD 或 DMA_BUF 时，按内存对象注册返回的 fd。
+- `vkFreeMemory`（新钩子）：先转发，再报告释放。
+- 设备登记新增下一层的 `vkFreeMemory`、`vkGetMemoryFdKHR`。
+- 下一层没有 `vkGetMemoryFdKHR` 时（设备没开 `VK_KHR_external_memory_fd`），GDPA 对它返回 NULL，不能让应用以为扩展可用。
+
+**单测**（`test_vk_alloc`，201 项检查）：上述各条都有用例。红测试提交时 11 项失败，修复后全过。
+
+**变异对照**（5 种，全部变红）
+
+| 破坏 | 变红的检查 |
+|---|---|
+| 所有显存分配都登记 | plain allocation tracked |
+| 被拒、驱动失败的分配也登记 | refused allocation tracked |
+| 失败的导出也注册 | failed export watched |
+| 释放不报告 | release not reported |
+| GDPA 总是提供 `vkGetMemoryFdKHR` | vkGetMemoryFdKHR offered on a device without the extension |
+
+**提交前检查**（开发容器）：
+
+| 检查 | 结果 |
+|---|---|
+| `check` | 通过 |
+| `test-nogpu` | 26 通过 |
+| `check-exports` | 开关 ON / OFF 都通过，`NEEDED` 不变 |
+| `check-session-paths` | 通过 |
+| `test-sanitize TEST_TIMEOUT=900` | 34 通过 / 1 跳过，无 sanitizer 报告 |
+
+**真机验收：未执行（测试机不可用，待补跑）。** 脚本 `library/test/vulkan/e2e/run_orphan_vulkan.sh` 已写好，覆盖三项：
+
+1. 1 GiB 限额下，V0 的 Vulkan 孤儿复现与“保留内存”的对照组在同一轮被拒；不设限额时不被拒；
+2. 关闭 fd 后能再次分配；
+3. Vulkan 导出、CUDA 导入不误报 OOM。
+
+**已知边界**：Vulkan 的 `VkDeviceMemory` 是非分发句柄，只保证在同一设备内唯一，这里按句柄值作键、没有带上设备。若同一进程里两个设备返回相同的句柄值，登记会互相覆盖。NVIDIA 驱动的句柄是指针值，实际不会重复，但没有实测验证。
