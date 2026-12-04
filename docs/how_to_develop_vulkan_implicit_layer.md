@@ -934,6 +934,20 @@ executable mappings=1 distinct inodes=1
 
 `test-sanitize` 默认超时在这台容器上没有通过过一次完整运行，通过的是放宽单项超时的那次。
 
+**补证 1：默认超时下的 `test-sanitize` 超时是既有问题。** 在 `main`（`ca5a465`）的独立 worktree 上、容器空载
+（开始时 1 分钟负载 1.20，期间没有其他构建）用默认超时跑 `make test-sanitize`：**20 PASS / 0 SKIP / 2 FAIL**，
+失败的同样是 `test_delta_gen_campaign`、`test_delta_gen_hard`（`rc=124`）。耗时约 9 分半。
+
+**补证 2：`check_session_paths.sh` 确实扫描了 `src/vulkan/`。** 变异：在 `src/vulkan/layer.c` 末尾临时加
+`static const char *const vgpu_vk_mutation = "/tmp" "/vgpu_vk_mutation";`（不提交）。
+
+```
+[FAIL] 1 compile-time path(s) bypass session_path():
+         layer.c: "/tmp" "/vgpu_vk_mutation"
+```
+
+还原后 `PASS`。对照：同一处变异用 `main` 上的旧脚本检查报 `PASS`，说明抓到它的是本阶段扩展的扫描范围。
+
 **SESSION 回归（§9.3）**：`check-session-paths` PASS；`test_session_paths`、`test_session_pids_concurrency` PASS；
 两个 `lupinecr_*` 符号仍导出。
 
