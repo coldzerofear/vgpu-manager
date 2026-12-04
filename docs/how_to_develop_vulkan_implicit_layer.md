@@ -1035,6 +1035,49 @@ external_memory_capabilities / 两个都开 / 1.1）层内都解析出 `host dev
 
 **未覆盖**：双卡 / 多卡、设备组、容器内。
 
+#### 2026-12-04　V2 修正　RTLD_LOCAL 打开的 loader
+
+问题：应用以 `RTLD_LOCAL` 打开 libvulkan（volk、Python ctypes 都这样）时，`dlsym(RTLD_DEFAULT)` 找不到 loader 的
+`vkEnumerateInstanceExtensionProperties`，1.0 实例不会补开 `VK_KHR_external_memory_capabilities`。按 §6.3 第 2 条改为：
+全局找不到时用 `dlopen("libvulkan.so.1", RTLD_NOW | RTLD_NOLOAD)` 取已加载的 loader，经真实 `dlsym` 查，用完 `dlclose`。
+
+**测试方法**
+
+- 单测（`test_vk_physdev` 的 RTLD_LOCAL 场景）：假 loader `fake_vulkan` 带 soname `libvulkan.so.1` 并实现扩展枚举，
+  测试以 `RTLD_LOCAL` 打开它，桩的 `get_real_dlsym` 切到真 `dlsym`。三项断言：没有 loader 时只补 properties2、且之后
+  `RTLD_NOLOAD` 仍找不到 loader（层没有加载任何库）；`RTLD_LOCAL` 的 loader 被问到、capabilities 被补开；测试关闭自己的
+  句柄后 `RTLD_NOLOAD` 找不到它（层没有留引用）。
+- 真机（RTX 3080 / 595.84，单卡）：`run_physdev_map.sh` 的 G0-8 local 场景（探针默认以 `RTLD_LOCAL` 打开 libvulkan）
+  新增"补开 capabilities"的期望；另用 Python ctypes（默认 `RTLD_LOCAL`）建 1.0 实例。
+
+**结果**
+
+| 项目 | 修正前 | 修正后 |
+|---|---|---|
+| 单测 `test_vk_physdev` | 85 项检查 2 项失败（extcaps=0、loader 未被询问） | 85 项全过 |
+| 真机 G0-8 local 场景 | 只补 `properties2`，缺 capabilities | 三种 1.0 实例都补开所需扩展；五种实例都映射到 host 0 |
+| 真机 Python ctypes 1.0 实例 | — | 补开 `properties2` 与 `capabilities`，映射到 host 0 |
+
+修正后的真机 local 场景层内日志：
+
+```
+vulkan layer: 1.0 instance, also enabling VK_KHR_external_memory_capabilities
+vulkan layer: 1.0 instance, also enabling VK_KHR_get_physical_device_properties2
+vulkan layer: 1.0 instance, also enabling VK_KHR_get_physical_device_properties2 VK_KHR_external_memory_capabilities
+vulkan physical device <gpu> => host device 0   (x5)
+```
+
+提交前检查（开发容器）：`check` 通过；`test-nogpu` 22 通过；`check-exports` 在开关 ON 与 OFF 下都通过，`NEEDED` 仍为
+`libc.so.6 ld-linux-x86-64.so.2`；`test-sanitize TEST_TIMEOUT=900` 28 通过 / 1 跳过（插桩库不导出 `dlsym`，`test_vk_dlsym`
+按设计跳过）。测试机上 `test-vulkan` 7 项全过。
+
+**变异对照**
+
+| 破坏 | 变红的检查 | 在哪里能测出 |
+|---|---|---|
+| 去掉 `dlclose` | the layer kept a reference to the loader | 开发容器 |
+| 去掉 `RTLD_NOLOAD`（会真正加载 loader） | no loader loaded: extcaps=1 | 只有装了 libvulkan 的机器：开发容器里没有 `libvulkan.so.1`，`dlopen` 加载不到任何东西，测不出来 |
+
 ---
 
 ## 10. 踩坑与边界经验
