@@ -81,7 +81,7 @@ unattributed(dev)  = NVML 设备已用量（优先 nvmlDeviceGetMemoryInfo_v2 �
 
 新增一个小文件，经 `session_path()` 新增 `SESSION_ORPHAN_FILE` 派生，**放在 `vmem_node` 所在的同一个目录**（`SESSION_VMEM_DIR`），格式参照 `vmem_node`（固定头部 + 版本号）。
 
-**作用域就是记账作用域**：这个目录和 vgpu.config、锁目录一样，按记账单位私有——经典设备插件每个容器一个（`<pod-uid>_<容器名>/vmem_node`），DRA 的 CDI 模式每个分区一个（同一 claim 里共享这份额度的容器），DRA 的 NRI 模式每个容器一个，SESSION 模式每个会话一个。挂到宿主机上只是为了让外部组件（指标采集）能读到，不是跨容器共享。所以登记表里的每个槽天然属于本记账单位，**检查时不需要、也不应该再做 NVML 宿主机 pid 的归属判断**。
+**作用域就是记账作用域**：这个目录和 vgpu.config、锁目录一样，按记账单位私有——经典设备插件每个容器一个（`<pod-uid>_<容器名>/vmem_node`），DRA 的 CDI 模式每个分区一个（webhook 禁止并发容器共享同一 vGPU request，分区里至多是先后运行的一个 init 容器和一个 app 容器），DRA 的 NRI 模式每个容器一个，SESSION 模式每个会话一个。挂到宿主机上只是为了让外部组件（指标采集）能读到，不是跨容器共享。所以登记表里的每个槽天然属于本记账单位，**检查时不需要、也不应该再做 NVML 宿主机 pid 的归属判断**。
 
 **pid 用 `getpid()`（本 PID 命名空间里的号）**，存活判断用 `kill(pid, 0)`，这与 `vmem_node` 现有做法完全一致（`rm_vmem_node_by_non_existent_device_pid` + `pid_exist`）。读 fdinfo 用的也是本命名空间的 `/proc/<pid>`，号码对得上；NVML 的宿主机 pid 在这里完全不参与。SESSION 模式下 lupine-server 带 `hostPID: true`，`getpid()` 本身就是宿主机 pid，同样成立。
 
@@ -115,7 +115,6 @@ used += min(orphan_bytes, unattributed)
 ```
 
 - 不做进程归属判断：槽所在目录已经限定了记账单位（见 §3.3）。哨兵的作用是确认"读到的 epoll 确实是登记进程的那个"，同时兜住 pid 号被别的进程复用、或读到了另一个 PID 命名空间里同号进程的情况：哨兵不匹配就跳过该槽。
-- 已知边界：DRA CDI 模式下，一个分区可能被同一 Pod 内的多个容器共享，而它们默认各有自己的 PID 命名空间。这时 A 容器的进程看不到 B 容器登记的 pid（`kill` 返回 ESRCH，或撞上 A 里同号的无关进程而哨兵不匹配），B 的孤儿在 A 的检查里会漏计；B 自己的检查不受影响。归入残余 R-3。`vmem_node` 现有的按 pid 清理逻辑在这种场景下有同样的前提问题（见 §11）。
 - 枚举全部进程用量在现有函数里已经做了，求和几乎免费；`nvmlDeviceGetMemoryInfo` 原始调用只在有孤儿登记时才发生。
 - fdinfo 读不了（EACCES 等）时：本槽按 overflow 处理会多计，但我们读不到 live 集合也就算不出量。所以策略是**本槽跳过并记 ERROR 一次**，作为残余 R-3 写进文档，S0 实测：同 uid 和 root 可读；其他 uid、或导出方进程被设为不可 dump 时 `Permission denied`。容器内的验证留到 Vulkan V6。
 
@@ -217,7 +216,7 @@ used += min(orphan_bytes, unattributed)
 |---|---|---|
 | R-1 | 原分配进程退出，而某份导出 fd 仍开着（在任何进程里，**不论是否已导入并在使用**） | 分配方的 epoll 随进程消失，这块显存不再计费，直到最后一份 fd 关闭后 NVML 才记到导入方名下。典型触发：生产者进程分配、导出、把 fd 交给消费者后退出，消费者用 `cuMemImportFromShareableHandle` 导入（该调用不关闭 fd）却一直不关 fd。能补救的做法是导入方也注册自己的 fd，但会带来跨租户的多计问题，本期不做；由方案 B 的指标兜底发现，视数据再决定 |
 | R-2 | 导出 fd 注册进 epoll 失败（fd 耗尽等） | 导出照常成功，这块内存不受保护，记 WARNING |
-| R-3 | 检查方读不了导出方的 fdinfo（不同 uid、导出方不可 dump；例如同一 Pod 内以不同 `runAsUser` 运行、共享 DRA 分区的多个容器） | 跳过该进程，记 ERROR 一次 |
+| R-3 | 检查方读不了导出方的 fdinfo（同一记账单位内的进程以不同 uid 运行，或导出方进程被设为不可 dump） | 跳过该进程，记 ERROR 一次 |
 | R-4 | 已释放的内存仍被分配方映射着，同时被标记为孤儿 | `unattributed` 封顶，至多多计设备底噪（v2 约 13～64 MB）加其他 Pod 的孤儿量 |
 | R-5 | fd 被传给其他容器（Pod）的进程 | 仍计在导出方的容器（会话）头上，直到最后一个引用关闭 |
 
@@ -237,7 +236,3 @@ device-monitor 增加每卡指标 `unattributed_memory_bytes`（设备总用量 
 ## 10. 测试数据记录区
 
 （暂无）
-
-## 11. 顺带发现的既有问题（只登记，不在本方案修）
-
-- `vmem_node` 在 DRA CDI 模式下按分区共享，记录的是各进程本命名空间的 pid，`rm_vmem_node_by_non_existent_device_pid` 用 `kill(pid, 0)` 判断存活。分区被同一 Pod 的多个容器共享、且未开 `shareProcessNamespace` 时，A 容器会把 B 容器的记录当成"进程不存在"踢掉，或与本容器同号进程混淆。需要真机确认是否会造成 vmem 记录被误删，确认后单独处理并先报告。
