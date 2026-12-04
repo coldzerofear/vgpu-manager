@@ -930,6 +930,7 @@ executable mappings=1 distinct inodes=1
 | `test-sanitize TEST_TIMEOUT=900` | **27 PASS / 1 SKIP / 0 FAIL**（22 + 6；SKIP 为 `test_vk_dlsym`：插桩库不导出 `dlsym`） |
 | `check-exports` | PASS |
 | `BUILD_VULKAN_LAYER=OFF`：`check`、`check-exports`、`test-nogpu`（`TEST_TIMEOUT=900`） | PASS；`test-nogpu` 22 PASS；`test-vulkan` 打印 SKIP |
+| `BUILD_VULKAN_LAYER=OFF`：`test-sanitize TEST_TIMEOUT=900` | 22 PASS / 0 SKIP / 0 FAIL；`test-vulkan` 打印 SKIP |
 
 `test-sanitize` 默认超时在这台容器上没有通过过一次完整运行，通过的是放宽单项超时的那次。
 
