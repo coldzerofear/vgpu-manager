@@ -69,6 +69,9 @@ if(VGPU_SANITIZE)
     add_link_options(-fsanitize=address,undefined)
 endif()
 
+# Vulkan implicit layer (docs/how_to_develop_vulkan_implicit_layer.md).
+option(BUILD_VULKAN_LAYER "Build the Vulkan implicit layer into libvgpu-control.so" ON)
+
 # controller related
 add_library(vgpu-control SHARED
     include/hook.h
@@ -483,6 +486,10 @@ if(BUILD_SM_NODE_TESTS)
             target_link_options(${tgt} PRIVATE -fno-sanitize=all)
         endforeach()
     endif()
+endif()
+
+if(BUILD_SM_NODE_TESTS AND BUILD_VULKAN_LAYER)
+    add_subdirectory(test/vulkan)
 endif()
 
 # The GPU-less tests compile library sources that call pthread_once and, in

@@ -11,7 +11,8 @@
 #   make cppcheck                just the C static analysis CI gates on
 #   make check-abi-signatures    classify versioned APIs against a real <cuda.h>
 #   make test-nogpu              run the GPU-less tests (no GPU, no CUDA needed)
-#   make test-sanitize           the same tests under ASan+UBSan
+#   make test-vulkan             run the Vulkan layer tests (mocked loader, no GPU)
+#   make test-sanitize           the GPU-less and Vulkan tests under ASan+UBSan
 #   make test-gpu-sanitize       the driver-API GPU tests against an instrumented library
 #   make test-probes             long-running reclaim, fork and throttle probes (GPU)
 #   make check-exports           verify ABI-conflict symbol exports on the built .so
@@ -42,6 +43,9 @@ CMAKE_BUILD_TYPE ?= Release
 WITH_CUDA_TOOLS ?= ON
 # ASan+UBSan for the GPU-less tests. See VGPU_SANITIZE in CMakeLists.txt.
 SANITIZE        ?= OFF
+# The Vulkan implicit layer inside libvgpu-control.so (BUILD_VULKAN_LAYER in
+# CMakeLists.txt).
+BUILD_VULKAN_LAYER ?= ON
 J               ?= $(shell nproc 2>/dev/null | awk '{print int(($$0+1)/2)}')
 IMG             ?= ghcr.io/coldzerofear/vgpu-control:dev
 CUDA_BASE_IMAGE ?= nvidia/cuda:13.4.2-devel-rockylinux8
@@ -55,6 +59,7 @@ TEST_TIMEOUT    ?= 120
 # nothing. Helper sources in test/nogpu/ are not named test_*.c, so they stay
 # out of this on their own.
 NOGPU_TESTS     := $(patsubst %.c,%,$(notdir $(wildcard $(LIBRARY_DIR)test/nogpu/test_*.c)))
+VULKAN_TESTS    := $(patsubst %.c,%,$(notdir $(wildcard $(LIBRARY_DIR)test/vulkan/test_*.c)))
 
 SO_FILE         := $(BUILD_DIR)/libvgpu-control.so
 
@@ -77,6 +82,7 @@ configure: ## Run cmake to (re)configure the build tree.
 	    -DCMAKE_BUILD_TYPE=$(CMAKE_BUILD_TYPE) \
 	    -DVGPU_WITH_CUDA_TOOLS=$(WITH_CUDA_TOOLS) \
 	    -DVGPU_SANITIZE=$(SANITIZE) \
+	    -DBUILD_VULKAN_LAYER=$(BUILD_VULKAN_LAYER) \
 	    $(CMAKE_EXTRA_ARGS) \
 	    $(LIBRARY_DIR)
 
@@ -169,6 +175,7 @@ build-tests: ## Compile smoke tests under test/.
 	    -DCMAKE_BUILD_TYPE=$(CMAKE_BUILD_TYPE) \
 	    -DVGPU_WITH_CUDA_TOOLS=$(WITH_CUDA_TOOLS) \
 	    -DVGPU_SANITIZE=$(SANITIZE) \
+	    -DBUILD_VULKAN_LAYER=$(BUILD_VULKAN_LAYER) \
 	    -DBUILD_TESTS=ON \
 	    -DBUILD_SM_NODE_TESTS=ON \
 	    -DTEST_DEVICE_ID=$(TEST_DEVICE_ID) \
@@ -178,13 +185,14 @@ build-tests: ## Compile smoke tests under test/.
 
 # Same PASS/SKIP/FAIL vocabulary as test/run_all_tests.sh, 77 included: a test
 # whose preconditions were absent must not report success. No LD_PRELOAD here --
-# these need no driver, and test_dlsym_entry installs its own before re-execing.
+# these need no driver, and the tests that want the interceptor install it
+# themselves before re-execing.
 # An empty list is a failure, not a pass: it means the glob stopped matching.
-.PHONY: test-nogpu
-test-nogpu: build-tests ## Run the GPU-less checks (no GPU, no CUDA needed).
+# $(1) = directory of the binaries, $(2) = their names.
+define run_tests
 	@fail=0; ran=0; \
-	for t in $(NOGPU_TESTS); do \
-	  bin=$(BUILD_DIR)/$$t; \
+	for t in $(2); do \
+	  bin=$(1)/$$t; \
 	  printf '=== %-36s ' "$$t"; \
 	  if [[ ! -x $$bin ]]; then echo 'FAIL (not built)'; fail=1; continue; fi; \
 	  ran=$$((ran + 1)); log=$$(mktemp); rc=0; \
@@ -196,8 +204,22 @@ test-nogpu: build-tests ## Run the GPU-less checks (no GPU, no CUDA needed).
 	  esac; \
 	  rm -f $$log; \
 	done; \
-	if [[ $$ran -eq 0 ]]; then echo 'FAIL: no GPU-less tests were run'; fail=1; fi; \
+	if [[ $$ran -eq 0 ]]; then echo 'FAIL: no tests were run'; fail=1; fi; \
+	echo "ran $$ran test(s)"; \
 	exit $$fail
+endef
+
+.PHONY: test-nogpu
+test-nogpu: build-tests ## Run the GPU-less checks (no GPU, no CUDA needed).
+	$(call run_tests,$(BUILD_DIR),$(NOGPU_TESTS))
+
+.PHONY: test-vulkan
+test-vulkan: build-tests ## Run the Vulkan layer tests against a mocked loader chain (no GPU).
+ifeq ($(BUILD_VULKAN_LAYER),ON)
+	$(call run_tests,$(BUILD_DIR)/test/vulkan,$(VULKAN_TESTS))
+else
+	@echo '[SKIP] BUILD_VULKAN_LAYER=$(BUILD_VULKAN_LAYER) - no Vulkan layer to test'
+endif
 
 .PHONY: test
 # Runs the GPU-less checks first, deliberately. They are seconds long, need no
@@ -213,8 +235,8 @@ test-nogpu: build-tests ## Run the GPU-less checks (no GPU, no CUDA needed).
 # Separate build tree: sanitized and plain objects never share one, so CI can
 # cache both and a human can switch back and forth without a full rebuild.
 .PHONY: test-sanitize
-test-sanitize: ## Run the GPU-less checks under ASan+UBSan (no GPU, no CUDA needed).
-	$(MAKE) -f $(lastword $(MAKEFILE_LIST)) test-nogpu \
+test-sanitize: ## Run the GPU-less and Vulkan tests under ASan+UBSan (no GPU, no CUDA needed).
+	$(MAKE) -f $(lastword $(MAKEFILE_LIST)) test-nogpu test-vulkan \
 	    SANITIZE=ON WITH_CUDA_TOOLS=$(WITH_CUDA_TOOLS) BUILD_DIR=$(LIBRARY_DIR)build-asan
 	@# These tests do not load the library, so nothing else here would notice it no
 	@# longer being instrumented, or crashing at load by exporting dlsym, until someone
@@ -237,7 +259,7 @@ test-gpu-sanitize: build-tests ## Run the driver-API GPU tests against an instru
 test-probes: build-tests ## Run the long-running reclaim, fork and throttle probes (GPU).
 	$(BASH) $(BUILD_DIR)/test/probes/run_probes.sh $(BUILD_DIR)/test/probes $(SO_FILE)
 
-test: test-nogpu ## Build then run all tests with LD_PRELOAD of libvgpu-control.so.
+test: test-nogpu test-vulkan ## Build then run all tests with LD_PRELOAD of libvgpu-control.so.
 	TEST_DEVICE_ID=$(TEST_DEVICE_ID) \
 	    $(BASH) $(BUILD_DIR)/test/run_tests_with_env.sh $(BUILD_DIR)/test $(SO_FILE)
 
