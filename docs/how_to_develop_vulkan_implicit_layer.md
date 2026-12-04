@@ -172,7 +172,7 @@ Vulkan 层编进现有 `libvgpu-control.so`，不拆新库：
 | C-3 | 不使用 `-fvisibility=hidden`（会把 `cu*` / `nvml*` 钩子也藏掉，破坏预加载；见 `CMakeLists.txt` 的说明） |
 | C-4 | 配置只经 `get_device_snapshot()` 读；`vgpu.config` 只读，层不写任何配置 |
 | C-5 | 失败策略：限额相关的不确定状态一律**拒绝分配**（fail-closed），不放行；纯报告类路径（属性查询）失败时原样返回驱动结果 |
-| C-6 | 层自身任何错误都不能让未受管的设备（非 NVIDIA、未分配给本 Pod、未设显存限额）的调用失败 |
+| C-6 | 层的**限额策略**（映射、额度判定）不能让未受管的设备（非 NVIDIA、未分配给本 Pod、未设显存限额）的调用失败。层的**基础设施**失败（拿不到 loader 链信息、登记表内存分配失败）意味着无法转发，`vkCreateInstance` / `vkCreateDevice` 返回规范错误是唯一正确做法，不区分设备是否受管（V1 审计确认） |
 
 ---
 
@@ -1023,6 +1023,8 @@ executable mappings=1 distinct inodes=1
 
 1. `accumulate_used_memory` 直接累加 `usedGpuMemory`，没有防护 `NVML_VALUE_NOT_AVAILABLE`（全 1）。一旦出现，会让已用量回绕成错误值。Linux 上通常不会出现，但 G0-1 要专门确认 graphics 列表的情况。如需修复，单独开分支并先报告。
 2. `library/CMakeLists.txt` 与 `exports.ld` 注释引用不存在的 `src/vulkan/layer.c`（旧分支残留），V1 落地后自然对上；若 V1 不做，则应单独修正注释。
+3. `test-sanitize` 默认 120 s 单项超时对 delta 仿真余量太小：V1 测得两项空载单跑 87 s、88 s，与其他构建并行时超时。待在 main 上做对照确认是既有问题；确认后单独开分支处理（提高上限或缩小仿真规模），需先报告。
+4. `library/hack/check_session_paths.sh` 对预处理失败的文件静默通过，等于没检查。V1 把扫描范围扩到 `src/vulkan/`，必须证明这些文件确实被预处理并检查到（变异测试），否则扩展是空转。工具本身的修复单独处理，需先报告。
 
 ---
 
