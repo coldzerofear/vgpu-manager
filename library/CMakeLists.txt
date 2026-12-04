@@ -69,8 +69,27 @@ if(VGPU_SANITIZE)
     add_link_options(-fsanitize=address,undefined)
 endif()
 
-# Vulkan implicit layer (docs/how_to_develop_vulkan_implicit_layer.md).
+# Vulkan implicit layer (docs/how_to_develop_vulkan_implicit_layer.md), linked
+# into libvgpu-control.so: the loader dlopens the same file that is preloaded
+# and gets the same link map, so both sides share one copy of the library state.
+#
+# An OBJECT library because it needs its own flags: the vendored headers, and
+# VK_NO_PROTOTYPES so that nothing can reference a libvulkan symbol -- the
+# library must not grow a DT_NEEDED (hack/check_needed_libs.sh).
 option(BUILD_VULKAN_LAYER "Build the Vulkan implicit layer into libvgpu-control.so" ON)
+set(VGPU_VULKAN_OBJECTS "")
+if(BUILD_VULKAN_LAYER)
+    add_library(vgpu-vulkan OBJECT
+        include/vulkan/layer.h
+        include/vulkan/dispatch.h
+        src/vulkan/layer.c
+        src/vulkan/dispatch.c)
+    set_target_properties(vgpu-vulkan PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(vgpu-vulkan PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers)
+    target_compile_definitions(vgpu-vulkan PRIVATE VK_NO_PROTOTYPES)
+    set(VGPU_VULKAN_OBJECTS $<TARGET_OBJECTS:vgpu-vulkan>)
+endif()
 
 # controller related
 add_library(vgpu-control SHARED
@@ -100,7 +119,8 @@ add_library(vgpu-control SHARED
     src/checkpoint_provider.c
     src/util.c
     src/lock.c
-    src/metrics.c)
+    src/metrics.c
+    ${VGPU_VULKAN_OBJECTS})
 target_link_libraries(vgpu-control ${STATIC_C_LIBRARIES})
 target_compile_options(vgpu-control PUBLIC $<$<COMPILE_LANGUAGE:CXX>:-std=c++11>)
 
