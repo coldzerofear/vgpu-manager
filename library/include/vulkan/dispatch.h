@@ -51,11 +51,21 @@ typedef struct {
   PFN_vkGetPhysicalDeviceMemoryProperties2 next_memory_properties2;
 } vgpu_vk_instance_t;
 
+/* A device group has at most this many members (VK_MAX_DEVICE_GROUP_SIZE). */
+#define VGPU_VK_MAX_MEMBERS 32
+
 typedef struct {
   uint64_t id; /* assigned by vgpu_vk_device_add */
   VkDevice device;
   PFN_vkGetDeviceProcAddr next_gdpa;
   PFN_vkDestroyDevice next_destroy;
+  PFN_vkAllocateMemory next_allocate;
+  /* the physical devices an allocation lands on: the creator, or every
+   * member of the device group it was created over */
+  uint32_t member_count;
+  VkPhysicalDevice members[VGPU_VK_MAX_MEMBERS];
+  /* bit i: memory type i draws from a device-local heap */
+  uint32_t vram_types;
 } vgpu_vk_device_t;
 
 /* The first word of a dispatchable handle. */

@@ -28,6 +28,7 @@
 
 #include "include/hook.h" /* load_necessary_data, init_devices_mapping, LOGGER */
 #include "include/vulkan/dispatch.h"
+#include "include/vulkan/hooks_alloc.h"
 #include "include/vulkan/hooks_memory.h"
 #include "include/vulkan/layer.h"
 #include "include/vulkan/physdev.h"
@@ -190,6 +191,8 @@ static VkResult add_identity_extensions(const VkInstanceCreateInfo *info,
   return VK_SUCCESS;
 }
 
+int vgpu_vk_disabled(void) { return 0; }
+
 /* A 1.1 core command promoted from an extension: the core name from 1.1, the
  * extension's KHR name below it, and the other one when that is all there is. */
 static PFN_vkVoidFunction next_core_or_khr(PFN_vkGetInstanceProcAddr next_gipa, VkInstance instance,
@@ -337,6 +340,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(VkPhysicalDevice physic
       .device = *device,
       .next_gdpa = next_gdpa,
       .next_destroy = (PFN_vkDestroyDevice)next_gdpa(*device, "vkDestroyDevice"),
+      .next_allocate = (PFN_vkAllocateMemory)next_gdpa(*device, "vkAllocateMemory"),
   };
   if (vgpu_vk_device_add(&entry) != 0) {
     LOGGER(ERROR, "vkCreateDevice: out of memory registering the device");
@@ -463,6 +467,7 @@ static PFN_vkVoidFunction instance_route(const char *name) {
       ROUTE(vkGetPhysicalDeviceMemoryProperties, vgpu_vk_GetPhysicalDeviceMemoryProperties),
       ROUTE(vkGetPhysicalDeviceMemoryProperties2, vgpu_vk_GetPhysicalDeviceMemoryProperties2),
       ROUTE(vkGetPhysicalDeviceMemoryProperties2KHR, vgpu_vk_GetPhysicalDeviceMemoryProperties2),
+      ROUTE(vkAllocateMemory, vgpu_vk_AllocateMemory),
   };
   return lookup(routes, sizeof(routes) / sizeof(routes[0]), name);
 }
@@ -471,6 +476,7 @@ static PFN_vkVoidFunction device_route(const char *name) {
   static const route_t routes[] = {
       ROUTE(vkGetDeviceProcAddr, layer_GetDeviceProcAddr),
       ROUTE(vkDestroyDevice, layer_DestroyDevice),
+      ROUTE(vkAllocateMemory, vgpu_vk_AllocateMemory),
   };
   return lookup(routes, sizeof(routes) / sizeof(routes[0]), name);
 }

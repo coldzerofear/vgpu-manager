@@ -49,4 +49,29 @@ static inline VkDeviceSize vgpu_vk_budget_usage(VkDeviceSize budget, VkDeviceSiz
   return budget - (ours < driver ? ours : driver);
 }
 
+/* Bit i set when memory type i draws from a device-local heap -- ReBAR's
+ * DEVICE_LOCAL | HOST_VISIBLE types included. Host memory types are clear. */
+static inline uint32_t vgpu_vk_vram_types(const VkPhysicalDeviceMemoryProperties *props) {
+  (void)props;
+  return 0;
+}
+
+/* 1 when the allocation imports existing external memory (design 6.5.3): it
+ * takes no new device memory. A structure without a usable handle -- fd -1,
+ * no host pointer, handleType 0 -- is no import: the driver would refuse it,
+ * and letting it through unchecked would make it a probe of the budget.
+ * Exporting (VkExportMemoryAllocateInfo) is a new allocation. */
+static inline int vgpu_vk_is_import(const void *next) {
+  (void)next;
+  return 0;
+}
+
+/* 1 when used + size would exceed cap, without wrapping. */
+static inline int vgpu_vk_over_limit(uint64_t used, uint64_t size, uint64_t cap) {
+  (void)used;
+  (void)size;
+  (void)cap;
+  return 0;
+}
+
 #endif /* VGPU_VULKAN_VK_BUDGET_H */

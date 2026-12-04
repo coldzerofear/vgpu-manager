@@ -124,8 +124,8 @@ int main(void) {
   CHECK(g_gdpa(MOCK_DEVICE(&g_device_one), "vkGetDeviceProcAddr") == (PFN_vkVoidFunction)g_gdpa,
         "GDPA does not return itself");
   /* the memory properties are the layer's (V3); anything it does not hook passes */
-  CHECK(g_gdpa(MOCK_DEVICE(&g_device_one), "vkAllocateMemory") == SENTINEL(1),
-        "vkAllocateMemory is not passed through");
+  CHECK(g_gdpa(MOCK_DEVICE(&g_device_one), "vkFreeMemory") == SENTINEL(1),
+        "vkFreeMemory is not passed through");
   CHECK(g_gipa(MOCK_INSTANCE(&g_instance_two), "vkGetPhysicalDeviceFeatures") == SENTINEL(1),
         "vkGetPhysicalDeviceFeatures is not passed through");
   const char *memory_names[] = {"vkGetPhysicalDeviceMemoryProperties", "vkGetPhysicalDeviceMemoryProperties2",

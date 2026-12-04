@@ -25,7 +25,7 @@
  * a report does not), or no memory limit. Vulkan cannot page, so with
  * oversold on it gets the physical slice, real_memory; without it the two
  * sizes are equal. */
-static uint64_t cap_of(int host_index) {
+uint64_t vgpu_vk_memory_cap(int host_index) {
   if (host_index < 0) {
     return 0;
   }
@@ -56,7 +56,7 @@ VKAPI_ATTR void VKAPI_CALL vgpu_vk_GetPhysicalDeviceMemoryProperties(
     return;
   }
   owner.next_memory_properties(physical, properties);
-  uint64_t cap = properties != NULL ? cap_of(vgpu_vk_physdev_host_index(physical)) : 0;
+  uint64_t cap = properties != NULL ? vgpu_vk_memory_cap(vgpu_vk_physdev_host_index(physical)) : 0;
   if (cap != 0) {
     vgpu_vk_clamp_heaps(properties, cap);
   }
@@ -74,7 +74,7 @@ VKAPI_ATTR void VKAPI_CALL vgpu_vk_GetPhysicalDeviceMemoryProperties2(
     return;
   }
   int host_index = vgpu_vk_physdev_host_index(physical);
-  uint64_t cap = cap_of(host_index);
+  uint64_t cap = vgpu_vk_memory_cap(host_index);
   if (cap == 0) {
     return;
   }
