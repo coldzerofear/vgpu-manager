@@ -144,7 +144,8 @@ target_compile_options(vgpu-control PUBLIC $<$<COMPILE_LANGUAGE:CXX>:-std=c++11>
 # Version-script-only is the standard approach: every symbol stays at
 # default visibility through compilation, and the linker's `local: *;`
 # below hides everything not matched by `global:`. This produces the
-# desired narrow .dynsym (only cu* + nvml* + dlsym + vkNegotiate) AND
+# desired narrow .dynsym (only cu* + nvml* + dlsym, the lupine provider
+# lookups, and vkNegotiate* when BUILD_VULKAN_LAYER is ON) AND
 # preserves the LD_PRELOAD intercept path.
 #
 # Applied only to the vgpu-control library — the mem_*_tool /
@@ -227,9 +228,20 @@ if(VGPU_RUN_HOOK_CHECKS)
     add_custom_command(TARGET vgpu-control POST_BUILD
         COMMAND bash
                 ${CMAKE_CURRENT_SOURCE_DIR}/hack/check_exported_symbols.sh
-                $<TARGET_FILE:vgpu-control>
+                $<TARGET_FILE:vgpu-control> ${BUILD_VULKAN_LAYER}
         COMMENT "[vgpu] check ABI-conflict symbol exports in libvgpu-control.so"
         VERBATIM)
+
+    # Post-build: no DT_NEEDED beyond the C library. A sanitized library links
+    # the sanitizer runtimes and is for testing only.
+    if(NOT VGPU_SANITIZE)
+        add_custom_command(TARGET vgpu-control POST_BUILD
+            COMMAND bash
+                    ${CMAKE_CURRENT_SOURCE_DIR}/hack/check_needed_libs.sh
+                    $<TARGET_FILE:vgpu-control>
+            COMMENT "[vgpu] check DT_NEEDED of libvgpu-control.so"
+            VERBATIM)
+    endif()
 
     # Pre-build: forbid __attribute__((constructor)) / ((destructor)) in
     # library/src/. .init_array entries run at .so load time inside every

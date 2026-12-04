@@ -158,8 +158,9 @@ check-abi-signatures: ## Classify every versioned API family against a real <cud
 	$(PYTHON) $(LIBRARY_DIR)hack/check_abi_signatures.py --cuda-home $(CUDA_HOME) --check-wrappers $(ARGS)
 
 .PHONY: check-exports
-check-exports: $(SO_FILE) ## Verify the built .so exports both ABI versions of every conflict family.
-	$(BASH) $(LIBRARY_DIR)hack/check_exported_symbols.sh $(SO_FILE)
+check-exports: $(SO_FILE) ## Verify the built .so's export surface and DT_NEEDED.
+	$(BASH) $(LIBRARY_DIR)hack/check_exported_symbols.sh $(SO_FILE) $(BUILD_VULKAN_LAYER)
+	$(BASH) $(LIBRARY_DIR)hack/check_needed_libs.sh $(SO_FILE)
 
 $(SO_FILE): build
 
