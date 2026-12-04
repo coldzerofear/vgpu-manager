@@ -414,7 +414,7 @@ NVML 模型成立依赖以下驱动行为。在写任何层代码之前，用独
 
 | 编号 | 问题 | 通过标准 | 不通过的后果 |
 |---|---|---|---|
-| G0-1 | 纯 Vulkan 进程（只创建实例/设备并分配，无 CUDA）是否出现在 `nvmlDeviceGetGraphicsRunningProcesses` 里，`usedGpuMemory` 是有效值（不是 `NVML_VALUE_NOT_AVAILABLE`）？宿主机和容器内（经现有 PID 归属）都要测 | 出现且有效 | 主方案不成立 → §7.3 |
+| G0-1 | 纯 Vulkan 进程（只创建实例/设备并分配，无 CUDA）是否出现在 `nvmlDeviceGetGraphicsRunningProcesses` 里，`usedGpuMemory` 是有效值（不是 `NVML_VALUE_NOT_AVAILABLE`）？在宿主机上测（NVML 报告的是宿主机层面的进程与用量，容器内结果相同；容器内 PID 归属复用 CUDA 路径已验证的逻辑，放到 V6 端到端时一并确认） | 出现且有效 | 主方案不成立 → §7.3 |
 | G0-2 | **是否立即提交**：`vkAllocateMemory` 返回后、未绑定、未访问时，NVML 用量是否已增加 ≥ `allocationSize`？在 0 / 1 / 10 / 100 ms 各采一次；块大小 64 MiB / 256 MiB / 1 GiB 各测 | 返回即可见 | 连续分配会全部通过检查而超限 → §7.3 |
 | G0-3 | `vkFreeMemory` 后多久从 NVML 消失 | 记录时延 | 仅影响释放后马上再分配时的误拒，记录即可 |
 | G0-4 | 同进程同时有 CUDA 和 Vulkan 上下文时，两个列表的 `usedGpuMemory` 是否同值（现有去重逻辑的前提） | 同值 | 需要调整去重逻辑 |
@@ -452,7 +452,7 @@ NVML 模型成立依赖以下驱动行为。在写任何层代码之前，用独
 
 - **范围**：只写 §7.1 的探针和运行脚本，不碰库代码。
 - **产出**：G0-1 ~ G0-8 的数据写入 §9.4，给出是否进入 V1 的结论。
-- **验收**：每项都有原始输出；G0-2 至少覆盖 3 种块大小 × 4 个时间点；宿主机和容器内各一组。
+- **验收**：每项都有原始输出；G0-2 至少覆盖 3 种块大小 × 4 个时间点；只在宿主机上测，不需要容器运行时或 k8s（容器内确认放到 V6）。环境只需：NVIDIA 驱动、Vulkan loader（libvulkan.so.1）、能编译探针的 Vulkan 头文件、NVIDIA Vulkan ICD 可用、CUDA（仅 G0-4/G0-5）。
 - **审计要点**：
   - 探针是否真的没有 CUDA 上下文（NVML compute 列表里不应出现该 PID）；
   - 时间点采样是否在 `vkAllocateMemory` 返回后立即开始；
@@ -569,6 +569,7 @@ NVML 模型成立依赖以下驱动行为。在写任何层代码之前，用独
 
 - **范围**：真机/集群端到端，以及全量回归。
 - **必做**：
+  - 补做 G0-1 的容器内确认：Pod 里的纯 Vulkan 进程能被现有 PID 归属逻辑算进本容器用量（V0 只测了宿主机）；
   - V4 的六项真机验收在集群里各跑一遍（device-plugin 一组、DRA 一组）；
   - 至少一个真实应用（Blender EEVEE 无头渲染或同类 Vulkan 计算负载）：无限额峰值 vs 有限额峰值、被拒次数、应用是否完成；
   - 被 `VK_LOADER_LAYERS_DISABLE=~implicit~` 关层的应用确认能被 `VK_LOADER_LAYERS_ENABLE` 开回；
