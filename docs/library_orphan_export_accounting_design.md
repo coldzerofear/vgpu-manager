@@ -223,4 +223,153 @@ device-monitor 增加每卡指标 `unattributed_memory_bytes`（设备总用量 
 
 ## 10. 测试数据记录区
 
-（暂无）
+### 2026-12-04　S0 真机 spike（宿主机）
+
+**判定**：S0-1～S0-4 按 §6 的通过标准**全部通过**；S0-5 记录；S0-6 确认旧式 IPC 不产生孤儿。
+但 S0-4 补测出一条与 §1 前提不符的记账规律（下文发现 A），**建议在进入 O1 之前先评审**。
+
+**环境**：RTX 3080（10240 MiB），驱动 595.84（开源内核模块），Ubuntu 24.04.3，内核 7.0.0-28-generic，QEMU 虚拟机，
+非容器；`kernel.yama.ptrace_scope=1`；Vulkan loader 1.3.275，CUDA 驱动 API 13.2（头文件 13.0）；背景只有 Xorg。
+
+**方法**：`library/test/vulkan/probes/orphan_probe.c`，`./run_s0.sh <输出目录>` 编译并跑完整套（需要 root：S0-3 创建并
+删除两个临时用户）。“设备总用量”默认指原始 `nvmlDeviceGetMemoryInfo.used`（v1）；“进程用量”按 PID 合并 compute 和
+graphics 两个列表，与 `get_used_gpu_memory_by_device` 的去重方式一致。跨进程场景由一个只用 NVML 的观察进程驱动。
+
+**S0-1　导出 fd 能否注册进 epoll：通过**
+
+```
+RESULT S0-1 control eventfd add=ok
+RESULT S0-1 control regular_file add=Operation not permitted        （对照：不支持 poll 的文件会被拒）
+RESULT S0-1 vk_opaque_fd fd=open->/dev/nvidiactl EPOLL_CTL_ADD=ok in_fdinfo=1
+RESULT S0-1 vk_dma_buf fd=open->/dmabuf: EPOLL_CTL_ADD=ok in_fdinfo=1
+RESULT S0-1 cuda_posix_fd fd=open->/dev/nvidiactl EPOLL_CTL_ADD=ok in_fdinfo=1
+```
+
+**S0-2　注册存活语义：通过，与 §3.1 一致**
+
+三种 fd 各用 256 MiB 的孤儿测，结果完全相同（`registered` 是 fdinfo 里还有没有这条注册；设备总用量在
+663617536 基线与 932052992 之间跟着变）：
+
+| 步骤 | 注册 | 显存 |
+|---|---|---|
+| 对照：只有一个 fd，注册后关闭 | 在 → 消失 | 占用 → 释放 |
+| `dup` 后关原号 | 在 | 占用 |
+| 再关 dup 出的号 | 消失 | 释放 |
+| `dup2` 到 700、关原号、原号被 `/dev/null` 占用（`old=87 new=87`） | 在 | 占用 |
+| 关 700 | 消失 | 释放 |
+| `SCM_RIGHTS` 传给另一进程后本进程关闭 | 在 | 占用 |
+| 接收方关闭 | 消失 | 释放 |
+
+各种导入对 fd 的处置：
+
+| 导入 | 导入后 fd | 导入后注册 | 释放导入对象后 |
+|---|---|---|---|
+| Vulkan opaque fd → `vkAllocateMemory` | **被驱动关闭** | 消失 | 显存释放 |
+| Vulkan dma-buf → `vkAllocateMemory` | 被关闭 | 消失 | 释放 |
+| CUDA POSIX fd → `vkAllocateMemory` | 被关闭 | 消失 | 释放 |
+| Vulkan opaque fd → `cuImportExternalMemory` | 被关闭 | 消失 | 释放 |
+| CUDA POSIX fd → `cuMemImportFromShareableHandle` | **仍打开**（归调用方） | 在；调用方 `close` 后消失 | 释放 |
+
+**S0-3　另一进程读 fdinfo：通过**
+
+属主进程建 epoll，注册三种导出 fd（按 §3.2 的位布局）和一个哨兵 eventfd。
+
+| 读者 | 属主 | 结果 |
+|---|---|---|
+| 同 uid（非 root） | 非 root | 可读、可解析；隔 1 s 重读一致 |
+| 另一个非 root uid | 非 root | `Permission denied` |
+| root | 非 root | 可读 |
+| 同 uid（非 root） | 非 root 且 `PR_SET_DUMPABLE=0` | **`Permission denied`** |
+| root | 非 root 且不可 dump | 可读 |
+| root | root | 可读 |
+
+```
+tfd:       59 events:       18 data:             1000  pos:0 ino:318 sdev:7          （S0-1 的原始行）
+PARSED tfd=33 data=0x8000004000000001 magic=1 host_index=0 pages=64 group=1          （S0-3 解析结果）
+```
+
+**行的顺序不固定**（不同次读取、不同进程顺序不同），解析不能依赖顺序。`ptrace_scope=1` 不妨碍同 uid 读取。
+属主不可 dump（换过凭据的进程、主动 `prctl` 的运行时）或检查方与属主不同 uid（且不是 root）时落到 R-3。
+
+**S0-4　未归属显存：通过**
+
+单位字节；增量相对“两个工作进程就绪、没有孤儿”的基线。v2 是 `nvmlDeviceGetMemoryInfo_v2.used`（不含 reserved）。
+
+| 状态 | 未归属（v1） | v1 增量 | 未归属（v2） |
+|---|---|---|---|
+| 空闲（只有 Xorg） | 395026432 | — | 13148160 |
+| 两个进程各有 Vulkan 设备 + CUDA 上下文（基线，隔 1 s 共 6 次完全相同） | 445816832 | 0 | 63938560 |
+| Vulkan 1 GiB 存活 | 447913984 | +2097152 | 66035712 |
+| Vulkan 1 GiB 孤儿 | 1519558656 | **+1073741824** | 1137680384 |
+| 全部释放 | 445816832 | 0 | 63938560 |
+| CUDA 1 GiB 映射中 | 445816832 | 0 | 63938560 |
+| 映射后立即 `cuMemRelease`（映射仍可读写） | 445816832 | **0** | 63938560 |
+| 同上且导出 fd 仍打开、映射仍在 | 445816832 | **0** | 63938560 |
+| 随后解除映射（只剩 fd） | 1519558656 | +1073741824 | 1137680384 |
+| 关闭 fd | 445816832 | 0 | 63938560 |
+
+v1 的基线里有 381878272 字节是 v2 单列的 reserved。按 §3.4 用 v1 做封顶时，这张卡上封顶值的“底噪”约 400～450 MB
+（R-4 的多计上限随之很大）；用 v2 的 `used` 则是 13～64 MB。**这里只记录，没有改设计。**
+
+**发现 A：重新记账发生在“最后一个导出 fd 关闭”时，而不是导入时**
+
+`s4x`，512 MiB；增量单位 MiB，相对双方就绪时。四种组合（Vulkan/CUDA 导出 × Vulkan/CUDA 导入）结果相同：
+
+| 顺序 | 步骤 | A | B | 未归属 |
+|---|---|---|---|---|
+| A 先释放对象，B 再导入 | A 释放对象 | 0 | 0 | 512 |
+| | **B 导入（成功）** | 0 | **0** | **512** |
+| | 所有导出 fd 关闭 | 0 | 512 | 0 |
+| B 先导入，A 再释放对象 | B 导入 | 512 | 0 | 1 |
+| | **A 释放对象** | 0 | **0** | **512** |
+| | 所有导出 fd 关闭 | 0 | 512 | 0 |
+| 同一进程先释放再导入自己的 fd | 导入后 | 0 | — | **512** |
+| | fd 关闭后 | 512 | — | 0 |
+
+```
+RESULT S0-4X scene=vk->vk,free_then_import step=B_imported A_delta_MiB=0 B_delta_MiB=0 unattributed_delta_MiB=513
+RESULT S0-4X scene=vk->vk,free_then_import step=all_exported_fds_closed A_delta_MiB=0 B_delta_MiB=512 unattributed_delta_MiB=1
+```
+
+规律：原分配进程还持有内存对象或映射时记在它名下；它全部放掉之后，**只要还有任何一个导出 fd（同一文件的任何拷贝）
+打开着，这块显存就不记在任何进程名下，即使已经被别的进程导入并在使用**；最后一个拷贝关闭后才记到仍持有它的进程上。
+
+影响：
+
+- §1 “导入这个 fd 后才重新记到导入进程名下”、§1 末段和 §3.1 “只要还有任何进程持有内存对象……恰好记一次”**不成立**。
+- Vulkan 设计文档 §9.4 里 V0 的 G0-5 结论（“只要还有一个进程持有内存对象……恰好记一次”“原分配方释放后转到导入
+  方”）同样不成立：那组场景里没有留下任何 fd 拷贝（Vulkan 导入关掉了唯一的一份），所以看起来像是导入时转移。
+- §3.4 的判据“已释放且 fd 仍活着”与这个规律吻合：原分配进程还活着时，它的 epoll 注册活着的时间正好等于这块
+  显存无人记账的时间，导入方不需要跟踪。
+- **R-1 比 §7 写的大**：导出方进程退出后，只要还有一份 fd 拷贝开着，显存无人记账，**与是否已被导入无关**：
+
+```
+RESULT S0-4X scene=vk->vk,exporter_exits_importer_keeps_fd step=A_exited_fd_copy_open A_delta_MiB=-226 B_delta_MiB=0 unattributed_delta_MiB=489
+RESULT S0-4X scene=vk->vk,exporter_exits_importer_keeps_fd step=fd_copy_closed A_delta_MiB=-226 B_delta_MiB=512 unattributed_delta_MiB=-22
+```
+
+  （489 = 512 减去 A 的上下文等开销一起消失的约 23 MiB。CUDA 的同一场景数字相同。fd 拷贝由观察进程代持，代表导入方
+  留下的那一份：同一个文件。）`cuMemImportFromShareableHandle` 不关 fd，不主动 `close` 的应用会自然进入这个状态。
+
+**S0-5　读 fdinfo 的耗时**（另一进程，2000 次；含 `open` + 读完 + 解析 + `close`，µs）
+
+| 注册数（含哨兵） | P50 同 uid / root | P99 同 uid / root |
+|---|---|---|
+| 2 | 15.8 / 15.2 | 49.1 / 49.4 |
+| 17 | 28.2 / 28.9 | 110.2 / 103.7 |
+| 257 | 490.4 / 490.3 | 868.1 / 740.4 |
+
+**S0-6　旧式 CUDA IPC：不产生孤儿**（512 MiB）
+
+| 情况 | 结果 |
+|---|---|
+| 取了句柄、没人打开，导出方 `cuMemFree` | 设备总用量回到基线 |
+| 之后再 `cuIpcOpenMemHandle` | 失败，`CUresult=1` |
+| 导入方已打开，导出方 `cuMemFree`（成功） | 设备总用量不变，**记账立即转到导入方** |
+| 导入方 `cuIpcCloseMemHandle` | 回到基线 |
+
+**其他记录**：非 root 且不在 `render` 组的进程拿不到 `VK_EXT_external_memory_dma_buf`（它依赖
+`/dev/dri/renderD*` 的访问权限）：同一台机器上 root 有这个扩展，临时用户（uid 1001）没有，直接请求时
+`vkCreateDevice` 返回 -7。因此 S0-3 非 root 属主只注册了 opaque fd 和 CUDA fd（及哨兵）。
+
+**未覆盖**：容器内（含不同 uid 的 sidecar、PID 命名空间）、多卡、MIG、闭源内核模块、其他内核与驱动版本。
