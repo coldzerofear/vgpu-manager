@@ -958,6 +958,83 @@ executable mappings=1 distinct inodes=1
 
 **未覆盖**：容器内；把层做成隐式层并用 `enable_environment` 启用（V5）；多卡、设备组。
 
+#### 2026-12-04　V2　物理卡映射
+
+分支 `feat/vulkan-physdev-map`，从 V1 头拉出并并入 `21b30c6`。
+
+**实现**：`src/vulkan/physdev.c`（+ `include/vulkan/physdev.h`）按 §6.3；`layer.c` 的 `vkCreateInstance` 入口调
+`load_necessary_data()`，1.0 实例补开扩展（拷贝一份 create info，应用的结构不改），下层成功后登记实例、调
+`init_devices_mapping()`、对全部物理卡预解析；销毁时先删物理卡缓存再删实例登记。
+
+**红测试**（实现之前）：V1 的 6 项通过，新增 `test_vk_physdev` 70 个检查 23 个失败。**实现后** `test-vulkan`
+7 PASS / 0 SKIP / 0 FAIL。
+
+**真机映射**（`library/test/vulkan/e2e/run_physdev_map.sh`；RTX 3080，驱动 595.84，loader 1.3.275；单卡机器，
+用占位 UUID 改变槽位；每个场景用独立临时会话，跑完 `/etc/vgpu-manager/config` 仍不存在）：
+
+| `MANAGER_VISIBLE_DEVICES` | 层内结果 |
+|---|---|
+| `<gpu>` | host device 0 |
+| `<fake>,<fake>,<gpu>` | host device 2 |
+| `<other>,<gpu>` | host device 1 |
+| `<gpu>,<other>` | host device 0 |
+| `<other>` | is not this container's（UNMANAGED） |
+| `<gpu>`，同时 `CUDA_VISIBLE_DEVICES=""` | host device 0（CUDA 的可见性不影响 Vulkan 映射） |
+
+双卡场景在这台机器上无法覆盖。
+
+**G0-8 层内复核**（下一层 GIPA 取到的函数、层内调用）：五种实例（1.0 不开任何扩展 / 只开 properties2 / 只开
+external_memory_capabilities / 两个都开 / 1.1）层内都解析出 `host device 0`，没有一次 `no UUID`。补开日志：
+
+| 场景 | loader 不在全局作用域 | loader 在全局作用域（`PROBE_VK_GLOBAL=1`） |
+|---|---|---|
+| 1.0 不开任何扩展 | 补 properties2 | 补 properties2 + capabilities |
+| 1.0 只开 properties2 | 不补 | 补 capabilities |
+| 1.0 只开 capabilities | 补 properties2 | 补 properties2 |
+
+向应用的 loader 查询扩展（`dlsym(RTLD_DEFAULT, ...)` 后在 `vkCreateInstance` 内调用）在全局作用域场景实际执行过，
+没有死锁。
+
+**两点与设计表述不完全一致的实测**
+
+- 用 `RTLD_LOCAL` `dlopen` `libvulkan`（很多引擎和本仓库探针都是这样）时，`dlsym(RTLD_DEFAULT, ...)` 找不到 loader，
+  `external_memory_capabilities` 不会被补开；在 595.84 上只靠 properties2 仍拿到有效 UUID。按规范这个扩展是
+  `VkPhysicalDeviceIDProperties` 的来源，别的驱动上可能落到 UNRESOLVED（拒绝分配）。
+- §6.3 说“应用看到的扩展视图不变”：应用自己的扩展列表没有被改，但它**能观察到**补开的效果——经层后，什么都没开的
+  1.0 实例上 `vkGetPhysicalDeviceProperties2KHR` 经 GIPA 非 NULL 且写入 UUID（V0 不带层时为 NULL / 不写）。
+
+**直通回归**（`run_layer_passthrough.sh`，V2 的 .so）：`available` 对 `enabled` / `preloaded`，`vulkaninfo --summary`
+0 差异、全量 1 处 llvmpipe 主机内存读数、探针结果 42 行 0 差异；预加载与层仍是一份映射。脚本改为给启用层的场景指定
+临时会话目录（层现在会加载库配置），并从比较里去掉 `uuid` 子命令（1.0 实例的结果是本阶段有意改变的）。
+
+**无 GPU 检查**
+
+| 命令（开发容器，空载） | 结果 |
+|---|---|
+| `make check` | 通过；`cppcheck` 实际分析了 `src/vulkan/` 三个文件；两项依赖 `<cuda.h>` 的检查 SKIP |
+| `test-nogpu`（默认超时） | 22 PASS / 0 SKIP / 0 FAIL |
+| `test-vulkan` | 7 PASS / 0 SKIP / 0 FAIL（`test_vk_physdev` 72 个检查） |
+| `check-exports`，开关 ON 与 OFF | PASS；`NEEDED` 不变 |
+| `test-sanitize TEST_TIMEOUT=900` | 28 PASS / 1 SKIP / 0 FAIL（SKIP 为 `test_vk_dlsym`）；之后补强的缓存断言又单独以 `SANITIZE=ON` 跑过 `test-vulkan`：6 PASS / 1 SKIP |
+
+默认超时下的 `test-sanitize` 本阶段没有再跑（V1 补证已确认两项 delta 仿真超时是 `main` 上的既有问题）。
+
+**变异对照**（测试机；未改与还原后 `test-vulkan` 全过）
+
+| 破坏 | 变红的检查 |
+|---|---|
+| ID 结构不清零 | the ID struct was not zeroed before the call |
+| 缓存 UNRESOLVED | UNRESOLVED was cached |
+| 不查 vendor | Properties2 called on a non-NVIDIA device |
+| 不调 `load_necessary_data` | load_necessary_data not run before the driver |
+| 下层创建前就 `init_devices_mapping` | init_devices_mapping after a failed create |
+| 不问 loader 就补 capabilities | unsupported extcaps added |
+| 不补 properties2 | 1.0 … props2=0 |
+| 1.0 实例用 core 名 | 1.0 instance: core=1 khr=0 |
+| 销毁实例不清缓存 | **起初没有变红**：缓存键含实例登记 id，旧条目永远匹配不上，只是泄漏。补了条目数断言后变红：the instance's devices outlived it |
+
+**未覆盖**：双卡 / 多卡、设备组、容器内。
+
 ---
 
 ## 10. 踩坑与边界经验
