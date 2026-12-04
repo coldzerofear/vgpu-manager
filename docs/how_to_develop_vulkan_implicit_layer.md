@@ -1078,6 +1078,73 @@ vulkan physical device <gpu> => host device 0   (x5)
 | 去掉 `dlclose` | the layer kept a reference to the loader | 开发容器 |
 | 去掉 `RTLD_NOLOAD`（会真正加载 loader） | no loader loaded: extcaps=1 | 只有装了 libvulkan 的机器：开发容器里没有 `libvulkan.so.1`，`dlopen` 加载不到任何东西，测不出来 |
 
+#### 2026-12-04　V3　显存属性与预算报告
+
+分支 `feat/vulkan-memprops`（从 V2 修正后的头拉出）。实现 §6.4。
+
+- `vk_budget.h`：两个纯函数，`vgpu_vk_clamp_heaps`（每个显存堆不超过上限）和 `vgpu_vk_budget_usage`（D-4 公式，无溢出）。
+- `hooks_memory.c`：`vkGetPhysicalDeviceMemoryProperties`、`_2`、`_2KHR` 三个入口；KHR 别名与 core 名路由到同一函数。转发时，
+  1.0 实例走下一层的 KHR 名，1.1 及以上走 core 名，与 `Properties2` 用同一个选择函数。
+- 上限取 `real_memory`；未受管、UNRESOLVED（报告不阻断，分配在 V4 拒绝）或 `memory_limit == 0` 时不改。
+- 只有链里带预算结构时才查 NVML；查询经新增的 `get_used_gpu_memory_by_host_index()`，它与 `get_used_gpu_memory()`
+  共用"取 NVML 句柄"那一段，最终仍是 `get_used_gpu_memory_by_device()`；不加锁；取不到 NVML 句柄时原样返回驱动的预算值
+  （堆大小照样压）。
+
+**单测**（`test_vk_memprops`，76 项检查）：纯函数（含 `uint64` 两端溢出、驱动可用量更小、超限归零）；1.0 入口与 `_2` 都压显存堆、
+主机堆和小于上限的显存堆不动；无限额、未受管不动且不查用量；oversold 压到 `real_memory`；预算公式、`heapBudget` 不变、
+主机堆预算不变、只查一次用量、不加锁；NVML 失败时预算原样、堆照压；无预算结构时不碰 `pNext` 里的其他结构、不查用量；
+KHR 别名同一函数且 1.0 实例转发到下一层 KHR。红测试提交时 11 项失败。
+
+**真机**（RTX 3080 10 GiB / 595.84，宿主机，`MANAGER_COMPATIBILITY_MODE=0`：卡上所有进程都算本容器，用来模拟"同 Pod
+另一进程"；`run_memprops.sh`）：
+
+| 场景 | 堆 0（显存）size / budget / usage / 可用（MiB） | 堆 2（显存，246 MiB BAR） |
+|---|---|---|
+| 不加载层 | 10240 / 9849 / 0 / 9849 | 不变 |
+| 层，无限额 | 10240 / 9849 / 0 / 9849（与不加载逐字相同） | 不变 |
+| 层，`CUDA_MEM_LIMIT=2g` | **2048** / 9849 / 7809 / **2039** | 不变（驱动可用 240 < 上限余量） |
+| 层，`4g` + `RATIO=2` + oversold | **2048**（`real_memory`）/ 9849 / 7809 / 2039 | 不变 |
+| 层，`2g`，另一进程（不加载层）占 512 MiB | 2048 / … / 可用 **1517**（减少 522） | 不变 |
+
+`vulkaninfo`（`2g`）显示 `memoryHeaps[0]: size = 2.00 GiB, budget = 9.62 GiB, usage = 7.63 GiB`；llvmpipe 的堆不受影响。
+
+**预算查询耗时**（`vk_probe budget 2000`，每次一个带预算结构的 `vkGetPhysicalDeviceMemoryProperties2`）：
+
+| 条件 | p50 | p99 | max |
+|---|---|---|---|
+| 不加载层 | 9.5 µs | 16.4 µs | 51.4 µs |
+| 层 + 限额，卡上 1 个 GPU 进程 | 81.1 µs | 108.4 µs | 394.2 µs |
+| 层 + 限额，卡上 9 个 GPU 进程 | 650.4 µs | 713.6 µs | 9932.7 µs |
+
+增量约 70 µs/进程，与 G0-7 的 85 µs/进程一致（耗时来自 NVML 进程枚举）。
+
+**调用频率**：`vulkaninfo` 整个运行只走了 1 次预算路径（每个显存堆一行 DETAIL 日志，共 2 行）。`vkcube` 只能在窗口系统下运行
+（无无头 WSI），本阶段没测；按每帧查一次预算的分配器估算（常见做法是每帧刷新一次预算）：60 fps、卡上 9 个进程时约
+39 ms/s（每帧 0.65 ms），32 个进程时按线性外推约每帧 2.3 ms。是否需要缓存属性能取舍，按 §6.4 不自行加缓存，列为待拍板事项；
+真实应用（Blender）的调用频率在 V6 补测。
+
+**回归**：在共用脚手架（`e2e/common.sh`）上重跑 V2 映射脚本（全部场景映射正确、G0-8 五种实例都解析出 host 0）和 V1 直通脚本
+（`vulkaninfo --summary` 启用与否 0 差异；全量只差 llvmpipe 主机堆的 2 个读数；探针 42 行 0 差异；预加载与层仍是同一份映射）。
+
+**提交前检查**（开发容器）：`check` 通过（cppcheck 分析了 `hooks_memory.c` 与 `cuda_hook.c`）；`test-nogpu` 22 通过；
+`check-exports` 开关 ON/OFF 都通过，`NEEDED` 不变；`test-sanitize TEST_TIMEOUT=900` 29 通过 / 1 跳过（`test_vk_dlsym`，插桩库按设计跳过）。
+
+**变异对照**（开发容器，`test_vk_memprops`）
+
+| 破坏 | 变红的检查 |
+|---|---|
+| 同时压低 `heapBudget` | heapBudget changed (D-4) |
+| 报告路径加设备锁 | a report took the device lock |
+| NVML 失败仍改预算 | budget changed without usage |
+| 上限用 `total_memory` | oversold: 4294967296, not real_memory |
+| 压所有堆 | host heap changed |
+| 无预算结构也查用量 | usage read without a budget structure |
+| 去掉驱动可用量下限 | driver's lower bound lost |
+| 1.0 入口不压 | 1.0 device-local heap 10737418240 |
+
+**未覆盖**：多卡、设备组、容器内；`get_used_gpu_memory_by_device` 内部某个进程列表枚举失败时只少算该列表（既有行为），
+报告路径无法区分，按部分用量计算。
+
 ---
 
 ## 10. 踩坑与边界经验
