@@ -112,6 +112,8 @@ const (
 	HonorPreAllocatedDeviceIDs featuregate.Feature = util.HonorPreAllocatedDeviceIDs
 	// RemoteGPUSupport feature gate allows this node to serve its GPUs to remote vGPU pods.
 	RemoteGPUSupport featuregate.Feature = util.RemoteGPUSupport
+	// VulkanMemoryLimit feature gate injects the Vulkan implicit layer into vGPU containers.
+	VulkanMemoryLimit featuregate.Feature = util.VulkanMemoryLimit
 )
 
 var (

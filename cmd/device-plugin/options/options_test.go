@@ -101,3 +101,18 @@ func TestValidateRemoteRoles(t *testing.T) {
 		})
 	}
 }
+
+// VulkanMemoryLimit is registered in the device-plugin registry as an Alpha
+// gate that is off unless turned on (decision D-2).
+func TestVulkanMemoryLimitGate(t *testing.T) {
+	spec, ok := defaultFeatureGates[VulkanMemoryLimit]
+	require.True(t, ok, "VulkanMemoryLimit must be registered")
+	assert.False(t, spec.Default)
+	assert.Equal(t, featuregate.Alpha, spec.PreRelease)
+
+	gate := featuregate.NewFeatureGate()
+	require.NoError(t, gate.Add(defaultFeatureGates))
+	assert.False(t, gate.Enabled(VulkanMemoryLimit))
+	require.NoError(t, gate.Set("VulkanMemoryLimit=true"))
+	assert.True(t, gate.Enabled(VulkanMemoryLimit))
+}

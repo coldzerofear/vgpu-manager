@@ -128,6 +128,12 @@ const (
 	// this gate opens the remote feature within it (design D21, v1.7).
 	RemoteGPUSupport featuregate.Feature = util.RemoteGPUSupport
 
+	// VulkanMemoryLimit writes the Vulkan implicit layer manifest at startup
+	// and injects it, with its environment, through the vGPU container edits,
+	// so Vulkan device memory counts against the claim's memory limit. Remote
+	// (inject mode) claims never get it: the consumer has no libvgpu-control.so.
+	VulkanMemoryLimit featuregate.Feature = util.VulkanMemoryLimit
+
 	// ComputeDomainCliques enables using ComputeDomainClique CRD objects instead of
 	// storing daemon info directly in ComputeDomainStatus.Nodes.
 	//ComputeDomainCliques featuregate.Feature = "ComputeDomainCliques"

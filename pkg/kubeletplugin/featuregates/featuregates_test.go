@@ -565,3 +565,18 @@ func TestValidateFeatureGates(t *testing.T) {
 		})
 	}
 }
+
+// VulkanMemoryLimit is registered in the kubelet-plugin registry as an Alpha
+// gate that is off unless turned on (decision D-2).
+func TestVulkanMemoryLimitGate(t *testing.T) {
+	specs, ok := defaultFeatureGates[VulkanMemoryLimit]
+	require.True(t, ok, "VulkanMemoryLimit must be registered")
+	require.Len(t, specs, 1)
+	require.False(t, specs[0].Default)
+	require.Equal(t, featuregate.Alpha, specs[0].PreRelease)
+
+	fg := newFeatureGates(featureGateEmulationVersion)
+	require.False(t, fg.Enabled(VulkanMemoryLimit))
+	require.NoError(t, fg.SetFromMap(map[string]bool{string(VulkanMemoryLimit): true}))
+	require.True(t, fg.Enabled(VulkanMemoryLimit))
+}
