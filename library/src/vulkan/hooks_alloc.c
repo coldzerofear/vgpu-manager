@@ -19,6 +19,7 @@
 
 #include "include/hook.h" /* get_used_gpu_memory_by_host_index, LOGGER */
 #include "include/metrics.h"
+#include "include/orphan.h"
 #include "include/vulkan/hooks_alloc.h"
 #include "include/vulkan/hooks_memory.h"
 #include "include/vulkan/layer.h"
@@ -110,22 +111,60 @@ VKAPI_ATTR VkResult VKAPI_CALL vgpu_vk_AllocateMemory(VkDevice device, const VkM
   if (n < 0) {
     return VK_ERROR_OUT_OF_DEVICE_MEMORY;
   }
+  VkResult result;
   if (n == 0) {
-    return d.next_allocate(device, info, allocator, memory);
-  }
-  /* held across the driver call, so that no other allocation of the
-   * container checks against a usage this one is about to change. As on the
-   * CUDA path, a lock that cannot be had is logged by lock_gpu_device and the
-   * check goes on without it. */
-  for (int i = 0; i < n; i++) {
-    m[i].lock_fd = lock_gpu_device(m[i].host_index);
-  }
-  VkResult result = check_members(m, n, info->allocationSize);
-  if (result == VK_SUCCESS) {
     result = d.next_allocate(device, info, allocator, memory);
+  } else {
+    /* held across the driver call, so that no other allocation of the
+     * container checks against a usage this one is about to change. As on
+     * the CUDA path, a lock that cannot be had is logged by lock_gpu_device
+     * and the check goes on without it. */
+    for (int i = 0; i < n; i++) {
+      m[i].lock_fd = lock_gpu_device(m[i].host_index);
+    }
+    result = check_members(m, n, info->allocationSize);
+    if (result == VK_SUCCESS) {
+      result = d.next_allocate(device, info, allocator, memory);
+    }
+    for (int i = n - 1; i >= 0; i--) {
+      unlock_gpu_device(m[i].lock_fd);
+    }
   }
-  for (int i = n - 1; i >= 0; i--) {
-    unlock_gpu_device(m[i].lock_fd);
+  /* Exportable device memory of the container: remembered, so that an fd
+   * taken of it can be watched and its release can turn the live fds into
+   * orphans. Charged to the device that created it. */
+  int host_index = d.member_count > 0 ? vgpu_vk_physdev_host_index(d.members[0]) : -1;
+  if (result == VK_SUCCESS && host_index >= 0 && vgpu_vk_exportable_fd(info->pNext)) {
+    (void)orphan_track(ORPHAN_KIND_VULKAN, (uint64_t)(uintptr_t)*memory, (uint32_t)host_index,
+                       info->allocationSize);
   }
   return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vgpu_vk_GetMemoryFdKHR(VkDevice device, const VkMemoryGetFdInfoKHR *info,
+                                                      int *fd) {
+  vgpu_vk_device_t d;
+  if (!vgpu_vk_device_find(device, &d) || d.next_get_memory_fd == NULL) {
+    LOGGER(ERROR, "vkGetMemoryFdKHR: unknown device %p", (void *)device);
+    return VK_ERROR_INITIALIZATION_FAILED;
+  }
+  VkResult result = d.next_get_memory_fd(device, info, fd);
+  if (result == VK_SUCCESS && info != NULL && fd != NULL &&
+      (info->handleType & VGPU_VK_FD_HANDLE_TYPES) != 0) {
+    (void)orphan_track_exported(ORPHAN_KIND_VULKAN, (uint64_t)(uintptr_t)info->memory, *fd);
+  }
+  return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL vgpu_vk_FreeMemory(VkDevice device, VkDeviceMemory memory,
+                                              const VkAllocationCallbacks *allocator) {
+  vgpu_vk_device_t d;
+  if (!vgpu_vk_device_find(device, &d) || d.next_free == NULL) {
+    LOGGER(ERROR, "vkFreeMemory: unknown device %p", (void *)device);
+    return;
+  }
+  d.next_free(device, memory, allocator);
+  if (memory != VK_NULL_HANDLE) {
+    orphan_track_released(ORPHAN_KIND_VULKAN, (uint64_t)(uintptr_t)memory);
+  }
 }

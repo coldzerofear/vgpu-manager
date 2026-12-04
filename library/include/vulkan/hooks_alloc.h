@@ -26,4 +26,13 @@ VGPU_VK_HIDDEN VKAPI_ATTR VkResult VKAPI_CALL vgpu_vk_AllocateMemory(
     VkDevice device, const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *allocator,
     VkDeviceMemory *memory);
 
+/* An fd taken of tracked memory is watched (orphan.h); the result is the driver's. */
+VGPU_VK_HIDDEN VKAPI_ATTR VkResult VKAPI_CALL vgpu_vk_GetMemoryFdKHR(VkDevice device,
+                                                                    const VkMemoryGetFdInfoKHR *info,
+                                                                    int *fd);
+
+/* Freed: whatever fd was taken of it and is still open is an orphan now. */
+VGPU_VK_HIDDEN VKAPI_ATTR void VKAPI_CALL vgpu_vk_FreeMemory(VkDevice device, VkDeviceMemory memory,
+                                                            const VkAllocationCallbacks *allocator);
+
 #endif /* VGPU_VULKAN_HOOKS_ALLOC_H */

@@ -397,6 +397,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(VkPhysicalDevice physic
       .next_gdpa = next_gdpa,
       .next_destroy = (PFN_vkDestroyDevice)next_gdpa(*device, "vkDestroyDevice"),
       .next_allocate = (PFN_vkAllocateMemory)next_gdpa(*device, "vkAllocateMemory"),
+      .next_free = (PFN_vkFreeMemory)next_gdpa(*device, "vkFreeMemory"),
+      .next_get_memory_fd = (PFN_vkGetMemoryFdKHR)next_gdpa(*device, "vkGetMemoryFdKHR"),
       /* set before the device reaches the application: no allocation races it */
       .vram_types = vram_types_of(physical),
   };
@@ -527,6 +529,8 @@ static PFN_vkVoidFunction instance_route(const char *name) {
       ROUTE(vkGetPhysicalDeviceMemoryProperties2, vgpu_vk_GetPhysicalDeviceMemoryProperties2),
       ROUTE(vkGetPhysicalDeviceMemoryProperties2KHR, vgpu_vk_GetPhysicalDeviceMemoryProperties2),
       ROUTE(vkAllocateMemory, vgpu_vk_AllocateMemory),
+      ROUTE(vkFreeMemory, vgpu_vk_FreeMemory),
+      ROUTE(vkGetMemoryFdKHR, vgpu_vk_GetMemoryFdKHR),
   };
   return lookup(routes, sizeof(routes) / sizeof(routes[0]), name);
 }
@@ -536,6 +540,8 @@ static PFN_vkVoidFunction device_route(const char *name) {
       ROUTE(vkGetDeviceProcAddr, layer_GetDeviceProcAddr),
       ROUTE(vkDestroyDevice, layer_DestroyDevice),
       ROUTE(vkAllocateMemory, vgpu_vk_AllocateMemory),
+      ROUTE(vkFreeMemory, vgpu_vk_FreeMemory),
+      ROUTE(vkGetMemoryFdKHR, vgpu_vk_GetMemoryFdKHR),
   };
   return lookup(routes, sizeof(routes) / sizeof(routes[0]), name);
 }
@@ -563,10 +569,16 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL layer_GetDeviceProcAddr(VkDevice
     return NULL;
   }
   PFN_vkVoidFunction own = device_route(name);
+  vgpu_vk_device_t entry;
+  /* an extension command is offered only where the device has it: an
+   * application takes a non-NULL answer for the extension being there */
+  if (own == (PFN_vkVoidFunction)vgpu_vk_GetMemoryFdKHR && device != VK_NULL_HANDLE &&
+      vgpu_vk_device_find(device, &entry) && entry.next_get_memory_fd == NULL) {
+    return NULL;
+  }
   if (own != NULL || device == VK_NULL_HANDLE) {
     return own;
   }
-  vgpu_vk_device_t entry;
   if (vgpu_vk_device_find(device, &entry)) {
     return entry.next_gdpa(device, name);
   }
