@@ -58,6 +58,19 @@ static unsigned long g_fdinfo_reads;
 static int g_map_failure_logged;
 static int g_reported[REPORTED_PIDS];
 
+/* The exportable objects of this process, under g_lock. */
+typedef struct {
+  int kind;
+  uint64_t object;
+  uint32_t host_index;
+  uint32_t group; /* 0 until first exported */
+  uint64_t bytes;
+} tracked_t;
+static tracked_t *g_tracked;
+static size_t g_tracked_count, g_tracked_cap;
+/* g_tracked_count, readable without the lock: the release hook's fast path */
+static size_t g_tracked_live;
+
 /* The child shares the parent's epoll instance and slot and must use neither;
  * the inherited numbers stay open, they belong to the application now. The
  * mapping is dropped too: a lupine child is moved to another session after the
@@ -75,6 +88,10 @@ static void child_after_fork_reset(void) {
   g_view = NULL;
   g_map_failure_logged = 0;
   memset(g_reported, 0, sizeof(g_reported));
+  /* the parent's objects: not this process's to release (the copy leaks) */
+  g_tracked = NULL;
+  g_tracked_count = g_tracked_cap = 0;
+  g_tracked_live = 0;
 }
 
 /* Registered on first use: the library has no constructors. */
@@ -581,27 +598,81 @@ void orphan_export_released(uint32_t group) {
 
 /* ---- exportable objects of this process --------------------------------- */
 
+/* g_lock held. */
+static tracked_t *tracked_find_locked(int kind, uint64_t object) {
+  for (size_t i = 0; i < g_tracked_count; i++) {
+    if (g_tracked[i].kind == kind && g_tracked[i].object == object) {
+      return &g_tracked[i];
+    }
+  }
+  return NULL;
+}
+
 int orphan_track(int kind, uint64_t object, uint32_t host_index, uint64_t bytes) {
-  (void)kind;
-  (void)object;
-  (void)host_index;
-  (void)bytes;
-  return 0;
+  int result = 0;
+  lock();
+  /* a handle value the driver reuses after a release it did not tell us of */
+  tracked_t *t = tracked_find_locked(kind, object);
+  if (t == NULL && g_tracked_count == g_tracked_cap) {
+    size_t cap = g_tracked_cap ? g_tracked_cap * 2 : 16;
+    tracked_t *grown = realloc(g_tracked, cap * sizeof(*grown));
+    if (grown == NULL) {
+      result = -ENOMEM;
+    } else {
+      g_tracked = grown;
+      g_tracked_cap = cap;
+    }
+  }
+  if (result == 0) {
+    if (t == NULL) {
+      t = &g_tracked[g_tracked_count++];
+    }
+    *t = (tracked_t){.kind = kind, .object = object, .host_index = host_index, .bytes = bytes};
+    __atomic_store_n(&g_tracked_live, g_tracked_count, __ATOMIC_RELEASE);
+  }
+  unlock();
+  if (result != 0) {
+    LOGGER(WARNING, "exportable allocation of %llu bytes on device %u is not tracked: %s",
+           (unsigned long long)bytes, host_index, strerror(-result));
+  }
+  return result;
 }
 
 int orphan_track_exported(int kind, uint64_t object, int fd) {
-  (void)kind;
-  (void)object;
-  (void)fd;
-  return -ENOENT;
+  lock();
+  tracked_t *t = tracked_find_locked(kind, object);
+  if (t == NULL) {
+    unlock();
+    LOGGER(DETAIL, "exported fd %d of an object not tracked (kind %d), not watched", fd, kind);
+    return -ENOENT;
+  }
+  if (t->group == 0) {
+    t->group = orphan_new_group();
+  }
+  tracked_t copy = *t;
+  unlock();
+  return orphan_export_register(fd, copy.host_index, copy.bytes, copy.group);
 }
 
 void orphan_track_released(int kind, uint64_t object) {
-  (void)kind;
-  (void)object;
+  if (__atomic_load_n(&g_tracked_live, __ATOMIC_ACQUIRE) == 0) {
+    return;
+  }
+  lock();
+  tracked_t *t = tracked_find_locked(kind, object);
+  uint32_t group = 0;
+  if (t != NULL) {
+    group = t->group;
+    *t = g_tracked[--g_tracked_count];
+    __atomic_store_n(&g_tracked_live, g_tracked_count, __ATOMIC_RELEASE);
+  }
+  unlock();
+  if (group != 0) {
+    orphan_export_released(group);
+  }
 }
 
-size_t orphan_tracked(void) { return 0; }
+size_t orphan_tracked(void) { return __atomic_load_n(&g_tracked_live, __ATOMIC_ACQUIRE); }
 
 /* ---- accounting side ------------------------------------------------------ */
 

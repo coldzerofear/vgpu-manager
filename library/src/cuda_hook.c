@@ -674,6 +674,9 @@ CUresult cuMemAllocAsync(CUdeviceptr *dptr, size_t bytesize, CUstream hStream);
 CUresult cuMemAllocAsync_ptsz(CUdeviceptr *dptr, size_t bytesize, CUstream hStream);
 CUresult cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
                      const CUmemAllocationProp *prop, unsigned long long flags);
+CUresult cuMemExportToShareableHandle(void *shareableHandle, CUmemGenericAllocationHandle handle,
+                                      CUmemAllocationHandleType handleType, unsigned long long flags);
+CUresult cuMemRelease(CUmemGenericAllocationHandle handle);
 CUresult cuMemPoolCreate(CUmemoryPool *pool, const CUmemPoolProps *poolProps);
 CUresult cuMemPoolDestroy(CUmemoryPool pool);
 CUresult cuDeviceGetDefaultMemPool(CUmemoryPool *pool_out, CUdevice dev);
@@ -766,6 +769,8 @@ entry_t cuda_hooks_entry[] = {
     {.name = "cuMemAllocAsync", .fn_ptr = cuMemAllocAsync},
     {.name = "cuMemAllocAsync_ptsz", .fn_ptr = cuMemAllocAsync_ptsz},
     {.name = "cuMemCreate", .fn_ptr = cuMemCreate},
+    {.name = "cuMemExportToShareableHandle", .fn_ptr = cuMemExportToShareableHandle},
+    {.name = "cuMemRelease", .fn_ptr = cuMemRelease},
     {.name = "cuMemPoolCreate", .fn_ptr = cuMemPoolCreate},
     {.name = "cuMemPoolDestroy", .fn_ptr = cuMemPoolDestroy},
     {.name = "cuDeviceGetDefaultMemPool", .fn_ptr = cuDeviceGetDefaultMemPool},
@@ -4407,8 +4412,37 @@ CALL:
   if (ret == CUDA_ERROR_OUT_OF_MEMORY) {
     metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
   }
+  /* Exportable as a POSIX fd: remembered, so that an export of it can be
+   * watched and its release can turn the live exports into orphans. Device
+   * memory only -- host_index is -1 on every other path to here. */
+  if (ret == CUDA_SUCCESS && host_index >= 0 &&
+      (prop->requestedHandleTypes & CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) != 0) {
+    (void)orphan_track(ORPHAN_KIND_CUDA, (uint64_t)*handle, (uint32_t)host_index, size);
+  }
 DONE:
   unlock_gpu_device(lock_fd);
+  return ret;
+}
+
+/* An export of tracked memory as a POSIX fd is watched (orphan.h). Its own
+ * result is the driver's whatever happens to the watch. */
+CUresult cuMemExportToShareableHandle(void *shareableHandle, CUmemGenericAllocationHandle handle,
+                                      CUmemAllocationHandleType handleType, unsigned long long flags) {
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemExportToShareableHandle, shareableHandle,
+                                  handle, handleType, flags);
+  if (ret == CUDA_SUCCESS && handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR &&
+      shareableHandle != NULL) {
+    (void)orphan_track_exported(ORPHAN_KIND_CUDA, (uint64_t)handle, *(int *)shareableHandle);
+  }
+  return ret;
+}
+
+/* Released: whatever was exported of it and is still open is an orphan now. */
+CUresult cuMemRelease(CUmemGenericAllocationHandle handle) {
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemRelease, handle);
+  if (ret == CUDA_SUCCESS) {
+    orphan_track_released(ORPHAN_KIND_CUDA, (uint64_t)handle);
+  }
   return ret;
 }
 

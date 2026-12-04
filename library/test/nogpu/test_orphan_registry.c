@@ -311,9 +311,10 @@ static void tracked_objects(void) {
   CHECK(counted(16) == 3 * MIB, "two exports of one object: %llu MiB, want 3", counted(16) / MIB);
   CHECK(orphan_tracked() == 0, "the record outlived the release");
   CHECK(orphan_track_exported(ORPHAN_KIND_CUDA, h, fd) == -ENOENT, "export after the release");
-  close(fd);
-  CHECK(counted(16) == 3 * MIB, "one fd left keeps the orphan");
+  /* the first export's fd outlives the second: still the object's orphan */
   close(twice);
+  CHECK(counted(16) == 3 * MIB, "one fd left keeps the orphan");
+  close(fd);
   CHECK(counted(16) == 0, "still charged after every fd closed");
 
   /* released without ever being exported: nothing to charge, record gone */
