@@ -1,0 +1,226 @@
+# 孤儿导出显存记账设计（CUDA + Vulkan）
+
+> **状态**：设计稿，待 S0 真机 spike 验证后定稿；未开发。
+> **来源**：Vulkan 显存限额设计 `how_to_develop_vulkan_implicit_layer.md` 的决策 D-8（V0 发现 A）。D-8 已决策：先做本方案（A），再做监控指标（B，§9）。
+> **目标读者**：实施者与审计者。实施规则同 Vulkan 文档 §8（一阶段一分支、红测试先提交、汇报按其附录 B）。
+> **原则**：以最小成本堵住漏洞。能交给内核和 NVML 判断的，不自己维护状态。
+
+---
+
+## 1. 问题
+
+显存限额按"容器（会话）内所有进程的 NVML 显存用量之和"检查。V0 实测（RTX 3080，驱动 595.84）发现一个不记在任何进程名下的状态：
+
+```
+分配可导出显存 → 导出成 fd → 释放内存对象（vkFreeMemory / cuMemRelease），保留 fd
+```
+
+此时显存仍被驱动占用（设备总用量上涨），但不在任何进程的 `usedGpuMemory` 里。导入这个 fd 后才重新记到导入进程名下；fd 全部关闭后才真正释放。
+
+**后果**：
+- 反复"分配、导出、释放"每次都能通过限额检查，最后再导入使用，实际占用可以超过限额。V0 在当前 main 的 CUDA 路径上实测：限额 1 GiB，申请了 8 块 256 MiB 共 2 GiB，全部成功。
+- 应用 bug（导入并释放后忘了关导出的 fd）会让显存在限额之外持续泄漏，挤占同卡的其他 Pod。
+
+V0 同时证实：只要还有任何进程持有内存对象（原分配方、导入方，或仍映射着它的进程），这块显存在 NVML 里**恰好记一次**。所以需要补的**只有**"所有内存对象都已释放、只剩 fd"这一个窗口。
+
+## 2. 目标与非目标
+
+**目标**
+- O-1：处于孤儿状态（只剩导出 fd）的显存计入持有 fd 的容器（会话）的用量，限额检查和用量报告（`cuMemGetInfo`、`nvmlDeviceGetMemoryInfo`、Vulkan 预算）都能看到。
+- O-2：CUDA 与 Vulkan 共用同一套机制。
+- O-3：没有导出行为的工作负载零开销（不多一次系统调用）。
+- O-4：遵守库的全部硬约束：不加构造函数、不新增导出符号、共享文件经 `session_path()` 派生、fork 安全、不依赖 kcmp 等在 k8s 默认 seccomp 下被禁的系统调用。
+
+**非目标**
+- 导出方进程退出后，fd 仍留在别的进程里且未导入的情况（§7 残余 R-1）。
+- 非 fd 形式的导出句柄（CUDA fabric 句柄、Win32 句柄）。
+- 恶意租户的通用防护：静态链接程序、直接调驱动 ioctl 的程序本来就能绕过全部钩子，本方案只堵"经由正常 API 就能做到"的这条路。
+
+## 3. 设计
+
+### 3.1 两个关键想法
+
+**想法一：让内核当账本。**
+
+每个进程第一次导出时惰性创建一个 epoll 实例。每个导出的 fd 用 `EPOLL_CTL_ADD` 注册进去，注册数据（64 位）编码这块内存的信息。epoll 注册的生命周期属于**文件本身**：只有文件的最后一个引用关闭时内核才删除它（`__fput` → `eventpoll_release`）。应用 dup、dup2 换号、通过 `SCM_RIGHTS` 传给同机其他进程，注册都还在；最后一个 fd 关掉，注册自动消失。
+
+- "fd 是否还活着"由内核回答，读 `/proc/<pid>/fdinfo/<epfd>` 就能拿到当前全部注册。
+- 不需要 kcmp（被 k8s 默认 seccomp 禁用）、不需要扫 `/proc/self/fd`（有 dup2 竞态）、不需要回收钩子和后台清理线程。
+- 同容器的**任何**进程都能直接读到真相（同 uid 可读 fdinfo），不依赖导出方进程配合，避免了"已关闭的 fd 迟迟不被回收导致误 OOM"的问题。
+- epoll 注册不持有文件引用，不改变应用的内存生命周期。
+
+**想法二：用设备的"未归属显存"给孤儿计费封顶。**
+
+```
+orphan_charge(dev) = min( Σ 已释放且 fd 仍活着的孤儿组大小 , unattributed(dev) )
+unattributed(dev)  = NVML 设备总用量 − Σ 该卡上所有进程的 usedGpuMemory（按 PID 去重）
+```
+
+- 内存对象释放后如果还被映射着（CUDA VMM 的常规写法是映射后立即 `cuMemRelease`），或已被同容器其他进程导入，它仍记在某个进程名下，不在 `unattributed` 里；封顶会把这部分重复计费压掉。
+- 所以**不需要跟踪 CUDA 的映射、retain 引用计数**，也不需要知道导入方是谁。这是方案里省下的最大一块。
+- 代价：`unattributed` 还包含驱动开销和其他 Pod 的孤儿，在"标记为孤儿、实际仍被映射"时可能多计至多这么多。方向是多计，不会让限额失守。
+
+### 3.2 数据编码（epoll 注册数据，64 位）
+
+| 位 | 字段 | 说明 |
+|---|---|---|
+| 63 | `magic` | 固定为 1，与哨兵区分 |
+| 58–62 | `host_index` | 0–31 |
+| 32–57 | `pages` | 大小，单位 1 MiB，向上取整（26 位，上限 64 TiB） |
+| 0–31 | `group` | 本进程内的内存组号，同一块内存多次导出共用一个组号，计费时按组去重。0 保留给哨兵 |
+
+哨兵：每个 epoll 实例同时注册一个私有 eventfd，数据为 `group=0` 加进程特征值。检查方读 fdinfo 时必须看到哨兵，才承认这是对应进程的那个 epoll 实例（防止应用关掉了我们的 epfd、这个号又被别的 epoll 占用）。
+
+### 3.3 共享登记表（会话路径）
+
+新增一个小文件，经 `session_path()` 新增 `SESSION_ORPHAN_FILE` 派生，格式参照 `vmem_node`（固定头部 + 版本号）：
+
+```
+header: magic, layout_version, active_slots
+slot[N]（N = 64，固定大小）:
+  pid, epfd, sentinel_data,
+  released[64] : 已释放内存对象的组号（环形，含 overflow 标志）
+```
+
+- 进程第一次导出时占一个空槽（或 pid 已死的槽），写入 pid、epfd、哨兵数据。
+- **释放**（`vkFreeMemory` / `cuMemRelease`）一个导出过的内存时，把它的组号写进本进程槽的 `released[]`。数组满了置 overflow，此时检查方把该进程所有活注册都当孤儿（多计，安全）。
+- 进程在自己的钩子里顺便压缩 `released[]`：注册已消失的组号可以移除。不做也只是浪费槽位，不影响正确性。
+- `active_slots == 0` 时检查路径直接跳过，满足 O-3。
+
+### 3.4 检查方计算（接入点）
+
+接在 `get_used_gpu_memory_by_device()` 末尾（它是限额检查和所有用量报告的共同来源）：
+
+```
+if 登记表 active_slots == 0: 返回（零开销）
+对每个槽：pid 已死 → 跳过；pid 不在本容器（会话）进程集合 → 跳过
+  读 /proc/<pid>/fdinfo/<epfd> → 必须含哨兵，否则跳过并记一次 WARNING
+  live = 所有注册中 magic=1 且 host_index 匹配的 (group, pages)
+  孤儿 = live 中 group ∈ released[]（overflow 时 = 全部 live），按 group 去重求和
+Σ孤儿 → orphan_bytes
+unattributed = 设备总用量（原始 nvmlDeviceGetMemoryInfo）− 本次已枚举到的全部进程用量之和
+used += min(orphan_bytes, unattributed)
+```
+
+- 本容器的进程集合复用 `accumulate_used_memory` 的归属判断（cgroup / client / SESSION 三种模式），不另写一套。
+- 枚举全部进程用量在现有函数里已经做了，求和几乎免费；`nvmlDeviceGetMemoryInfo` 原始调用只在有孤儿登记时才发生。
+- fdinfo 读不了（EACCES 等）时：本槽按 overflow 处理会多计，但我们读不到 live 集合也就算不出量。所以策略是**本槽跳过并记 ERROR 一次**，作为残余 R-3 写进文档，S0 要验证容器内同 uid 可读。
+
+### 3.5 钩子
+
+| API | 动作 |
+|---|---|
+| `cuMemCreate`（已拦截） | 只在 `prop->requestedHandleTypes` 含 `POSIX_FILE_DESCRIPTOR` 时，记录 handle → (size, host_index)。不可导出的分配不记 |
+| `cuMemExportToShareableHandle`（新拦截） | 转发成功、类型是 POSIX fd 时：分配组号（同一 handle 复用），`EPOLL_CTL_ADD` 注册返回的 fd。注册失败时导出照常返回成功、记 WARNING，这块内存不受保护（残余 R-2） |
+| `cuMemRelease`（新拦截） | 转发成功后，若 handle 导出过：把组号写入 `released[]`，删除 handle 记录 |
+| `vkAllocateMemory`（Vulkan 层，V4） | `pNext` 含 `VkExportMemoryAllocateInfo` 时记录 memory → (size, host_index) |
+| `vkGetMemoryFdKHR`（Vulkan 层，新拦截） | OPAQUE_FD / DMA_BUF：同 `cuMemExportToShareableHandle` |
+| `vkFreeMemory`（Vulkan 层，V4 已有） | 同 `cuMemRelease` |
+| `cuIpcGetMemHandle` / `cuIpcOpenMemHandle` | 不处理：旧式 IPC 句柄是数据而不是 fd 引用，导出方释放后内存即释放，不会形成孤儿（S0 确认） |
+
+新增 CUDA 钩子按 AGENTS.md §4.3 同步 6 处，覆盖表必须登记，否则经 `cuGetProcAddress` 拿到的是直通实现。
+
+**为什么在注册时就写入大小，而不是释放时再 MOD**：释放时应用可能已经把 fd 换了号（dup2 后关闭原号），`EPOLL_CTL_MOD` 需要原号仍指向同一文件才能找到注册，会失败。所以注册数据一次写全，"是否已释放"放在登记表里。
+
+### 3.6 fork 与线程
+
+- 子进程继承了父进程 epfd 这个号，但不能把它当成自己的实例使用：在 atfork 子进程回调里把本进程的 epfd 和槽位清空（不 close 继承来的号，交给应用；也不碰父进程的槽）。子进程导出时会重新创建自己的实例和槽。
+- 本进程的 handle 表、组号计数器用一把互斥量保护，atfork 子进程里重新初始化。
+- 登记表写入用与 `vmem_node` 相同的文件锁，并经 `session_path()` 派生锁路径。
+
+## 4. 与外部同类实现的对比（为什么更省）
+
+| 方面 | 计数器模型的做法 | 本方案 |
+|---|---|---|
+| 跟踪范围 | 每一块分配的全部持有者（对象、导入、导出 fd） | 只跟踪"导出过的内存"和它们的 fd |
+| fd 存活判断 | kcmp → `F_DUPFD_QUERY` → 状态标志试探 → 扫 `/proc/self/fd`，并有 dup2 竞态；后来改 epoll | 只用 epoll，内核自动删除注册 |
+| 跨进程回收 | 依赖导出方进程再次进入钩子，否则一直多计 | 任何进程直接读内核状态，没有"回收"这个动作 |
+| CUDA 映射引用 | 需要跟踪 | 用"未归属显存"封顶，不需要 |
+| 导入 | 需要证明"是同一次导出"才能共用计费 | 不处理（导入后 NVML 自动记账） |
+
+## 5. 硬约束核对
+
+| 约束 | 本方案 |
+|---|---|
+| 不加构造函数 | 全部惰性：第一次导出时才创建 epoll 和槽位 |
+| 不新增导出符号 | 新钩子都是 `cu*`，被版本脚本通配覆盖；Vulkan 侧都是层内 static 函数 |
+| 共享文件走 `session_path()` | 新增 `SESSION_ORPHAN_FILE`，`check-session-paths` 校验 |
+| 不用被禁系统调用 | 只用 epoll、eventfd、读 `/proc`，都在 Docker/k8s 默认 seccomp 白名单内 |
+| lupine `restore()` 前不初始化 | 只在导出钩子里初始化 |
+| 无导出时零开销 | 检查路径先看 `active_slots` |
+| fd 资源 | 每个导出过的进程多占 2 个 fd（epoll + eventfd） |
+
+## 6. 阶段
+
+### S0 真机 spike —— 分支 `spike/orphan-export-epoll`
+
+在 V0 的宿主机上，扩展现有探针（`library/test/vulkan/probes/`），不碰库代码。逐项验证并把数据写进本文档 §10：
+
+| 编号 | 验证项 | 通过标准 |
+|---|---|---|
+| S0-1 | NVIDIA 导出 fd 能否注册进 epoll：Vulkan OPAQUE_FD、Vulkan DMA_BUF、CUDA POSIX fd 各测 | `EPOLL_CTL_ADD` 成功 |
+| S0-2 | 注册存活语义：dup 后关原号、dup2 换号、`SCM_RIGHTS` 传给另一进程后本进程关闭，注册都还在；最后一个引用关闭后消失；Vulkan 导入（驱动接管 fd）、`cuImportExternalMemory`、`cuMemImportFromShareableHandle` 之后各自的情况 | 与 §3.1 描述一致；记录各种导入是否会关闭 fd |
+| S0-3 | 另一进程（同 uid）能读 `/proc/<pid>/fdinfo/<epfd>`，字段格式稳定，能解析出 data | 可读、可解析 |
+| S0-4 | `unattributed` 的数值行为：无孤儿时的基线（驱动开销）；造 1 GiB 孤儿后增加量；CUDA 映射后立即 release（未孤儿）时 `unattributed` 不增加 | 孤儿使 `unattributed` 增加约等于孤儿大小；映射中的内存不进入 `unattributed` |
+| S0-5 | 读一个 epfd 的 fdinfo 的耗时（注册数 1 / 16 / 256） | 记录 |
+| S0-6 | 旧式 IPC（`cuIpcGetMemHandle`）：导出方 `cuMemFree` 后、导入方未打开 / 已打开时，设备总用量的变化 | 确认不会形成孤儿 |
+
+**判定**：S0-1～S0-4 全部通过才进入 O1；任何一项不通过，带数据回来重新设计。
+
+### O1 核心模块 —— 分支 `feat/orphan-export-core`
+
+- `library/src/orphan.c` + `library/include/orphan.h`：epoll/哨兵惰性创建、注册数据编解码（纯函数）、登记表（会话路径、文件锁、槽位分配与死进程复用、`released[]` 环形与 overflow）、fdinfo 解析（纯函数）、检查方汇总。
+- 接入 `get_used_gpu_memory_by_device()`：§3.4 的计算，`active_slots == 0` 快速返回。
+- 红测试（nogpu）：
+  - 编解码边界（大小取整、host_index 32、组号 0 保留）；
+  - fdinfo 解析（多行、缺哨兵、格式异常）；
+  - 槽位分配与死进程复用；
+  - overflow；
+  - 按组去重；
+  - `min(orphan, unattributed)` 封顶；
+  - 无登记时不读任何文件；
+  - fork 后子进程不使用父实例；
+  - 用真实 eventfd/pipe 代替导出 fd，测"dup2 换号 / 传给子进程 / 最后关闭"后注册存活语义。
+- 验收：`make -C library check`（含 cppcheck）、`check-session-paths`、`test-nogpu`、`test-sanitize`、`check-exports` 全部通过并给出用例数。
+
+### O2 CUDA 钩子 —— 分支 `feat/orphan-export-cuda`
+
+- 拦截 `cuMemExportToShareableHandle`、`cuMemRelease`，`cuMemCreate` 记录可导出 handle；按 6 处同步要求登记。
+- 真机验收：
+  - 用 V0 的 `CU-ORPHAN` 复现程序，1 GiB 限额下第 4 块被拒（与"保留句柄"的对照组结果一致）；
+  - 关闭孤儿 fd 后额度恢复；
+  - 映射后立即 release 的常规 VMM 写法不误报 OOM（`unattributed` 封顶生效）；
+  - 同容器两进程，fd 经 `SCM_RIGHTS` 传递后的计费正确。
+- 回归：CUDA GPU 测试套件、SESSION 回归。
+
+### O3 Vulkan 钩子 —— 并入 Vulkan V4 之后的独立小分支 `feat/orphan-export-vulkan`
+
+- 依赖 Vulkan 层 V4。拦截 `vkGetMemoryFdKHR`，`vkAllocateMemory` / `vkFreeMemory` 增加对可导出内存的记录。
+- 真机验收：V0 发现 A 的 Vulkan 复现程序在限额下被拒；Vulkan 导出 → CUDA 导入的互操作不误报 OOM。
+
+## 7. 残余边界（写进用户文档）
+
+| 编号 | 情况 | 结果 |
+|---|---|---|
+| R-1 | 导出方进程退出，fd 留在同容器其他进程里且从未导入 | 导出方的 epoll 随进程消失，这块孤儿不再计费。需要"导出、传 fd、导出方退出、接收方只持有不导入"，很罕见 |
+| R-2 | 导出 fd 注册进 epoll 失败（fd 耗尽等） | 导出照常成功，这块内存不受保护，记 WARNING |
+| R-3 | 检查方读不了导出方的 fdinfo | 跳过该进程，记 ERROR 一次 |
+| R-4 | 内存仍被映射或被导入，同时被标记为孤儿 | `unattributed` 封顶，至多多计驱动开销加其他 Pod 的孤儿量 |
+| R-5 | fd 被传给其他容器（Pod）的进程 | 仍计在导出方的容器（会话）头上，直到最后一个引用关闭 |
+
+## 8. 风险
+
+| 风险 | 缓解 |
+|---|---|
+| 某种 NVIDIA 导出 fd 不支持 poll，无法注册进 epoll | S0-1 门槛 |
+| 某种导入会让驱动在内部持有文件引用，导致注册在导入后仍不消失 | S0-2 记录；若发生，导入后的内存已记在导入方名下，`unattributed` 封顶压掉重复 |
+| `unattributed` 基线（驱动开销）随驱动版本变化 | 只用于封顶，不单独计费，不需要校准 |
+| fdinfo 格式变化 | 解析只依赖 `tfd:` / `data:` 两个字段，自 3.x 内核起稳定；解析失败按 R-3 处理 |
+
+## 9. 方案 B（之后做）
+
+device-monitor 增加每卡指标 `unattributed_memory_bytes`（设备总用量 − 所有进程用量之和），以及按 Pod 汇总的孤儿计费字节数。用于发现本方案覆盖不到的情况（R-1、非 fd 句柄）和驱动开销异常。单独设计。
+
+## 10. 测试数据记录区
+
+（暂无）

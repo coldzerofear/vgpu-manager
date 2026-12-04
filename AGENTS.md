@@ -205,6 +205,7 @@ make -C library test-probes     # 需 GPU：表回收、fork、限流等长时�
 - `resource_data_seqlock_versioning_design.md` — resource_data_t 冻结区版本化 + 每设备 seqlock（已落地：`CONFIG_LAYOUT_VERSION`、
   `device_t.seq`、`get_device_snapshot()`；运行时改写接口 `ModifyDevice` 已就绪，目前没有调用方）
 - `how_to_develop_vulkan_implicit_layer.md` — 用 Vulkan 隐式层把 Vulkan 显存纳入限额（未开发）
+- `library_orphan_export_accounting_design.md` — 只剩导出 fd 的"孤儿"显存计入限额（CUDA + Vulkan，epoll 存活判断 + 未归属显存封顶；设计稿）
 
 **拓扑调度**
 - `scheduler_strategy_topology_refactor_design.md` — binpack/spread 策略与 NUMA/NVLink 分配重构（已落地）
