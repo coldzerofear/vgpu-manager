@@ -25,8 +25,13 @@
 
 /* Every device-local heap is at most cap bytes; other heaps are left alone. */
 static inline void vgpu_vk_clamp_heaps(VkPhysicalDeviceMemoryProperties *props, VkDeviceSize cap) {
-  (void)props;
-  (void)cap;
+  uint32_t n = props->memoryHeapCount < VK_MAX_MEMORY_HEAPS ? props->memoryHeapCount : VK_MAX_MEMORY_HEAPS;
+  for (uint32_t i = 0; i < n; i++) {
+    if ((props->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 &&
+        props->memoryHeaps[i].size > cap) {
+      props->memoryHeaps[i].size = cap;
+    }
+  }
 }
 
 /* VK_EXT_memory_budget for one device-local heap (D-4): heapBudget stays the
@@ -35,10 +40,13 @@ static inline void vgpu_vk_clamp_heaps(VkPhysicalDeviceMemoryProperties *props, 
  * Returns the new heapUsage. */
 static inline VkDeviceSize vgpu_vk_budget_usage(VkDeviceSize budget, VkDeviceSize usage,
                                                 uint64_t cap, uint64_t pod_used) {
-  (void)budget;
-  (void)cap;
-  (void)pod_used;
-  return usage;
+  if (usage >= budget) {
+    return usage; /* the driver has nothing left: nothing to lower */
+  }
+  VkDeviceSize driver = budget - usage;
+  uint64_t ours = cap > pod_used ? cap - pod_used : 0;
+  /* available <= driver <= budget, so neither subtraction wraps */
+  return budget - (ours < driver ? ours : driver);
 }
 
 #endif /* VGPU_VULKAN_VK_BUDGET_H */

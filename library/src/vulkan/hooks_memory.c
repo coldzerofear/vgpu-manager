@@ -20,6 +20,28 @@
 #include "include/vulkan/physdev.h"
 #include "include/vulkan/vk_budget.h"
 
+/* The container's cap on a device in bytes, 0 when none applies: a device
+ * that is not the container's, one not resolved yet (allocation refuses those,
+ * a report does not), or no memory limit. Vulkan cannot page, so with
+ * oversold on it gets the physical slice, real_memory; without it the two
+ * sizes are equal. */
+static uint64_t cap_of(int host_index) {
+  if (host_index < 0) {
+    return 0;
+  }
+  device_t d = get_device_snapshot(host_index);
+  return d.memory_limit ? d.real_memory : 0;
+}
+
+static VkPhysicalDeviceMemoryBudgetPropertiesEXT *budget_of(VkPhysicalDeviceMemoryProperties2 *p) {
+  for (VkBaseOutStructure *s = (VkBaseOutStructure *)p->pNext; s != NULL; s = s->pNext) {
+    if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) {
+      return (VkPhysicalDeviceMemoryBudgetPropertiesEXT *)s;
+    }
+  }
+  return NULL;
+}
+
 /* The next layer's functions of the instance the device belongs to. */
 static int owner_of(VkPhysicalDevice physical, vgpu_vk_instance_t *owner) {
   return physical != VK_NULL_HANDLE &&
@@ -34,6 +56,10 @@ VKAPI_ATTR void VKAPI_CALL vgpu_vk_GetPhysicalDeviceMemoryProperties(
     return;
   }
   owner.next_memory_properties(physical, properties);
+  uint64_t cap = properties != NULL ? cap_of(vgpu_vk_physdev_host_index(physical)) : 0;
+  if (cap != 0) {
+    vgpu_vk_clamp_heaps(properties, cap);
+  }
 }
 
 VKAPI_ATTR void VKAPI_CALL vgpu_vk_GetPhysicalDeviceMemoryProperties2(
@@ -44,4 +70,36 @@ VKAPI_ATTR void VKAPI_CALL vgpu_vk_GetPhysicalDeviceMemoryProperties2(
     return;
   }
   owner.next_memory_properties2(physical, properties);
+  if (properties == NULL) {
+    return;
+  }
+  int host_index = vgpu_vk_physdev_host_index(physical);
+  uint64_t cap = cap_of(host_index);
+  if (cap == 0) {
+    return;
+  }
+  VkPhysicalDeviceMemoryProperties *heaps = &properties->memoryProperties;
+  vgpu_vk_clamp_heaps(heaps, cap);
+  VkPhysicalDeviceMemoryBudgetPropertiesEXT *budget = budget_of(properties);
+  if (budget == NULL) {
+    return;
+  }
+  /* no lock: this is a report, and the driver's own figures are unsynchronised too */
+  size_t pod_used = 0;
+  if (get_used_gpu_memory_by_host_index(host_index, &pod_used) != 0) {
+    LOGGER(VERBOSE, "memory budget of host device %d: container usage unknown, driver's figures kept",
+           host_index);
+    return;
+  }
+  uint32_t n = heaps->memoryHeapCount < VK_MAX_MEMORY_HEAPS ? heaps->memoryHeapCount : VK_MAX_MEMORY_HEAPS;
+  for (uint32_t i = 0; i < n; i++) {
+    if ((heaps->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0) {
+      continue;
+    }
+    VkDeviceSize usage = vgpu_vk_budget_usage(budget->heapBudget[i], budget->heapUsage[i], cap, pod_used);
+    LOGGER(DETAIL, "memory budget of host device %d heap %u: usage %llu -> %llu (budget %llu, cap %llu, used %zu)",
+           host_index, i, (unsigned long long)budget->heapUsage[i], (unsigned long long)usage,
+           (unsigned long long)budget->heapBudget[i], (unsigned long long)cap, pod_used);
+    budget->heapUsage[i] = usage;
+  }
 }

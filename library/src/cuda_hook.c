@@ -2472,6 +2472,7 @@ static void active_utilization_notifier(int batch_code) {
 }
 
 extern nvmlReturn_t _nvmlDeviceGetHandleByIndex(unsigned int index, nvmlDevice_t *device);
+extern int get_nvml_device_index_by_host_index(int host_index);
 
 static void init_device_cuda_cores(int *device_count) {
   CUresult ret = CUDA_INTERNAL_CALL(cuda_library_entry, cuDeviceGetCount, device_count);
@@ -3075,6 +3076,22 @@ void get_used_gpu_memory_by_device(void *arg, nvmlDevice_t device) {
   LOGGER(VERBOSE, "total used memory: %zu", *used_memory);
 }
 
+/* The container's usage of the device NVML numbers nvml_index: 0, or -1 with
+ * *used_memory 0 when NVML has no handle for it. */
+static int get_used_gpu_memory_by_nvml_index(int nvml_index, size_t *used_memory) {
+  nvmlDevice_t dev;
+  nvmlReturn_t ret = _nvmlDeviceGetHandleByIndex(nvml_index, &dev);
+  if (unlikely(ret)) {
+    *used_memory = 0;
+    LOGGER(ERROR, "nvmlDeviceGetHandleByIndex call failed, nvml device: %d, return: %d, str: %s",
+                   nvml_index, ret, NVML_ERROR(nvml_library_entry, ret));
+    return -1;
+  }
+
+  get_used_gpu_memory_by_device((void *)used_memory, dev);
+  return 0;
+}
+
 void get_used_gpu_memory(void *arg, CUdevice device) {
   size_t *used_memory = arg;
 
@@ -3084,17 +3101,18 @@ void get_used_gpu_memory(void *arg, CUdevice device) {
     LOGGER(ERROR, "cuda device %d cannot find the corresponding nvml devices", device);
     return;
   }
+  (void)get_used_gpu_memory_by_nvml_index(nvml_index, used_memory);
+}
 
-  nvmlDevice_t dev;
-  nvmlReturn_t ret = _nvmlDeviceGetHandleByIndex(nvml_index, &dev);
-  if (unlikely(ret)) {
-    *used_memory = 0;
-    LOGGER(ERROR, "nvmlDeviceGetHandleByIndex call failed, nvml device: %d, return: %d, str: %s",
-                   nvml_index, ret, NVML_ERROR(nvml_library_entry, ret));
-    return;
+/* For the Vulkan layer, which knows a device by its slot only. */
+int get_used_gpu_memory_by_host_index(int host_index, size_t *used) {
+  int nvml_index = get_nvml_device_index_by_host_index(host_index);
+  if (nvml_index < 0) {
+    *used = 0;
+    LOGGER(ERROR, "host device %d cannot find the corresponding nvml device", host_index);
+    return -1;
   }
-
-  get_used_gpu_memory_by_device((void *)used_memory, dev);
+  return get_used_gpu_memory_by_nvml_index(nvml_index, used);
 }
 
 static nvmlReturn_t get_process_utilization_samples(
