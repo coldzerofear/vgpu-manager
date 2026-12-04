@@ -23,33 +23,12 @@
 # Needs an NVIDIA GPU with its Vulkan ICD, vulkaninfo, and the Vulkan headers
 # for the probes in ../probes (libvulkan-dev).
 set -o errexit -o nounset -o pipefail
-
-SO="$(readlink -f "${1:?usage: $0 <libvgpu-control.so> <out-dir>}")"
-OUT="${2:?usage: $0 <libvgpu-control.so> <out-dir>}"
-HERE="$(cd "$(dirname "$0")" && pwd)"
-LIBDIR="$(cd "$HERE/../../.." && pwd)"
-LAYER=VK_LAYER_VGPU_MANAGER_vgpu
-mkdir -p "$OUT"
-WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
-mkdir -p "$WORK/layers" "$WORK/session/config" "$WORK/session-e/config"
-
-cat >"$WORK/layers/vgpu_manager_layer.json" <<EOF
-{
-  "file_format_version": "1.2.0",
-  "layer": {
-    "name": "$LAYER",
-    "type": "INSTANCE",
-    "library_path": "$SO",
-    "api_version": "1.4.370",
-    "implementation_version": "1",
-    "description": "vgpu-manager Vulkan layer: per-pod GPU memory limit"
-  }
-}
-EOF
-
-gcc -std=gnu11 -O2 -I"$LIBDIR/include" "$HERE/../probes/vk_probe.c" -o "$WORK/vk_probe" -ldl
-gcc -std=gnu11 -O2 -I"$LIBDIR/include" "$HERE/../probes/nvml_probe.c" -o "$WORK/nvml_probe" -ldl
+export USAGE="<libvgpu-control.so> <out-dir>"
+# shellcheck source=common.sh
+source "$(dirname "$0")/common.sh"
+mkdir -p "$WORK/session/config" "$WORK/session-e/config"
+build_probe vk_probe
+build_probe nvml_probe
 
 # baseline   nothing set
 # available  the layer can be found but is not enabled
@@ -96,7 +75,6 @@ normalise() {
 } | tee "$OUT/00_env.log"
 
 # the layer is inserted, and its create hooks run
-UUID="$(nvidia-smi --query-gpu=uuid --format=csv,noheader | head -1)"
 run_case enabled env VK_LOADER_DEBUG=layer LOGGER_LEVEL=4 "$WORK/vk_probe" icd >"$OUT/10_insert.log" 2>&1
 echo "== loader and layer evidence"
 grep -E "Insert instance layer|$LAYER|vulkan layer:|^RESULT" "$OUT/10_insert.log" | head -20
