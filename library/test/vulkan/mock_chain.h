@@ -74,6 +74,10 @@ typedef struct mock_chain {
   int driver_writes_uuid[4];
   int properties_calls, properties2_calls, properties2_khr_calls;
   int uuid_was_zeroed; /* the ID struct arrived cleared */
+  /* memory properties, the same for every device, and the budget the driver reports */
+  VkPhysicalDeviceMemoryProperties memory;
+  VkDeviceSize heap_budget[VK_MAX_MEMORY_HEAPS], heap_usage[VK_MAX_MEMORY_HEAPS];
+  int memory_calls, memory2_calls, memory2_khr_calls;
 } mock_chain_t;
 
 static mock_chain_t g_chain[2];
@@ -129,6 +133,16 @@ static void mock_fill_properties2(mock_chain_t *c, VkPhysicalDevice p, VkPhysica
     static const uint8_t zero[VK_UUID_SIZE];
     c->uuid_was_zeroed = memcmp(id->deviceUUID, zero, VK_UUID_SIZE) == 0;
     if (i >= 0 && c->driver_writes_uuid[i]) memcpy(id->deviceUUID, c->uuid[i], VK_UUID_SIZE);
+  }
+}
+
+static void mock_fill_memory2(mock_chain_t *c, VkPhysicalDeviceMemoryProperties2 *out) {
+  out->memoryProperties = c->memory;
+  for (VkBaseOutStructure *s = (VkBaseOutStructure *)out->pNext; s != NULL; s = s->pNext) {
+    if (s->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) continue;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT *b = (VkPhysicalDeviceMemoryBudgetPropertiesEXT *)s;
+    memcpy(b->heapBudget, c->heap_budget, sizeof(b->heapBudget));
+    memcpy(b->heapUsage, c->heap_usage, sizeof(b->heapUsage));
   }
 }
 
@@ -210,7 +224,31 @@ static void mock_fill_properties2(mock_chain_t *c, VkPhysicalDevice p, VkPhysica
     g_chain[N].properties2_khr_calls++;                                                          \
     mock_fill_properties2(&g_chain[N], p, out);                                                  \
   }                                                                                              \
+  static VKAPI_ATTR void VKAPI_CALL mock_memory_##N(VkPhysicalDevice p,                         \
+                                                    VkPhysicalDeviceMemoryProperties *out) {     \
+    (void)p;                                                                                     \
+    g_chain[N].memory_calls++;                                                                   \
+    *out = g_chain[N].memory;                                                                    \
+  }                                                                                              \
+  static VKAPI_ATTR void VKAPI_CALL mock_memory2_##N(VkPhysicalDevice p,                        \
+                                                     VkPhysicalDeviceMemoryProperties2 *out) {   \
+    (void)p;                                                                                     \
+    g_chain[N].memory2_calls++;                                                                  \
+    mock_fill_memory2(&g_chain[N], out);                                                         \
+  }                                                                                              \
+  static VKAPI_ATTR void VKAPI_CALL mock_memory2_khr_##N(VkPhysicalDevice p,                    \
+                                                         VkPhysicalDeviceMemoryProperties2 *out) { \
+    (void)p;                                                                                     \
+    g_chain[N].memory2_khr_calls++;                                                              \
+    mock_fill_memory2(&g_chain[N], out);                                                         \
+  }                                                                                              \
   static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL mock_gipa_##N(VkInstance i, const char *name) { \
+    if (!strcmp(name, "vkGetPhysicalDeviceMemoryProperties"))                                    \
+      return (PFN_vkVoidFunction)mock_memory_##N;                                                \
+    if (!strcmp(name, "vkGetPhysicalDeviceMemoryProperties2"))                                   \
+      return (PFN_vkVoidFunction)mock_memory2_##N;                                               \
+    if (!strcmp(name, "vkGetPhysicalDeviceMemoryProperties2KHR"))                                \
+      return (PFN_vkVoidFunction)mock_memory2_khr_##N;                                           \
     if (!strcmp(name, "vkEnumeratePhysicalDevices"))                                             \
       return (PFN_vkVoidFunction)mock_enum_physicals_##N;                                        \
     if (!strcmp(name, "vkGetPhysicalDeviceProperties"))                                          \

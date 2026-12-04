@@ -43,6 +43,41 @@ void get_host_device_index_by_uuid(char *uuid, int *host_index) {
   }
 }
 
+device_t get_device_snapshot(int host_index) {
+  device_t d;
+  memset(&d, 0, sizeof(d));
+  if (host_index >= 0 && host_index < STUB_SLOTS) {
+    snprintf(d.uuid, sizeof(d.uuid), "%s", g_stub.slot_uuid[host_index]);
+    d.activate = g_stub.slot_active[host_index];
+    d.memory_limit = g_stub.memory_limit[host_index];
+    d.memory_oversold = g_stub.memory_oversold[host_index];
+    d.total_memory = g_stub.total_memory[host_index];
+    d.real_memory = g_stub.real_memory[host_index];
+  }
+  return d;
+}
+
+int get_used_gpu_memory_by_host_index(int host_index, size_t *used) {
+  g_stub.used_calls++;
+  *used = 0;
+  if (g_stub.used_fails || host_index < 0 || host_index >= STUB_SLOTS) {
+    return -1;
+  }
+  *used = g_stub.pod_used[host_index];
+  return 0;
+}
+
+int lock_gpu_device(int host_index) {
+  (void)host_index;
+  g_stub.lock_calls++;
+  return 100 + host_index;
+}
+
+void unlock_gpu_device(int fd) {
+  (void)fd;
+  g_stub.unlock_calls++;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL stub_loader_extensions(const char *layer, uint32_t *count,
                                                             VkExtensionProperties *props) {
   (void)layer;

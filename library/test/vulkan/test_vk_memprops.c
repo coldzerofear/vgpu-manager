@@ -1,0 +1,229 @@
+/*
+ * Copyright 2026 coldzerofear
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Memory properties and VK_EXT_memory_budget as the container sees them
+ * (design 6.4), over the mocked chain and stubbed library services. */
+#include <stdint.h>
+
+#include "include/vulkan/physdev.h"
+#include "include/vulkan/vk_budget.h"
+
+#include "mock_chain.h"
+
+#define GIB (1ULL << 30)
+#define MIB (1ULL << 20)
+
+static const uint8_t k_uuid[VK_UUID_SIZE] = {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+                                             0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe};
+#define UUID "GPU-01234567-89ab-cdef-1032-547698badcfe"
+
+static mock_handle_t g_gpu = {&g_key_one};
+
+/* One NVIDIA device, slot 1 of the container, behind chain 0: a 10 GiB
+ * device-local heap, a 32 GiB host heap and a 256 MiB device-local BAR heap. */
+static void setup(int limit) {
+  stub_reset();
+  memset(&g_chain[0], 0, sizeof(g_chain[0]));
+  g_chain[0].physical_count = 1;
+  g_chain[0].physicals[0] = MOCK_PHYS(&g_gpu);
+  g_chain[0].vendor[0] = 0x10DE;
+  g_chain[0].driver_writes_uuid[0] = 1;
+  memcpy(g_chain[0].uuid[0], k_uuid, VK_UUID_SIZE);
+  VkPhysicalDeviceMemoryProperties *m = &g_chain[0].memory;
+  m->memoryHeapCount = 3;
+  m->memoryHeaps[0] = (VkMemoryHeap){10 * GIB, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+  m->memoryHeaps[1] = (VkMemoryHeap){32 * GIB, 0};
+  m->memoryHeaps[2] = (VkMemoryHeap){256 * MIB, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+  m->memoryTypeCount = 2;
+  m->memoryTypes[0] = (VkMemoryType){VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0};
+  m->memoryTypes[1] = (VkMemoryType){VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 1};
+  g_chain[0].heap_budget[0] = 9 * GIB;
+  g_chain[0].heap_usage[0] = 1 * GIB;
+  g_chain[0].heap_budget[1] = 30 * GIB;
+  g_chain[0].heap_usage[1] = 2 * GIB;
+  g_chain[0].heap_budget[2] = 200 * MIB;
+  g_chain[0].heap_usage[2] = 10 * MIB;
+  snprintf(g_stub.slot_uuid[1], sizeof(g_stub.slot_uuid[1]), "%s", UUID);
+  g_stub.slot_active[1] = 1;
+  g_stub.memory_limit[1] = limit;
+  g_stub.total_memory[1] = 2 * GIB;
+  g_stub.real_memory[1] = 2 * GIB;
+  VkInstance out;
+  REQUIRE(layer_create_instance(0, &g_instance_one, VK_SUCCESS, &out) == VK_SUCCESS, "create");
+  REQUIRE(vgpu_vk_physdev_host_index(MOCK_PHYS(&g_gpu)) == 1, "the device is not slot 1");
+}
+
+static void teardown(void) { layer_destroy_instance(&g_instance_one); }
+
+static VkPhysicalDeviceMemoryProperties props1(void) {
+  VkPhysicalDeviceMemoryProperties p;
+  memset(&p, 0xcd, sizeof(p));
+  LAYER_FN(MOCK_INSTANCE(&g_instance_one), vkGetPhysicalDeviceMemoryProperties)(MOCK_PHYS(&g_gpu), &p);
+  return p;
+}
+
+/* _2 with a budget structure behind an unrelated one. */
+typedef struct {
+  VkPhysicalDeviceMemoryProperties2 props;
+  VkPhysicalDeviceIDProperties other; /* stands for any structure the layer must not touch */
+  VkPhysicalDeviceMemoryBudgetPropertiesEXT budget;
+} query_t;
+
+static void props2(query_t *q, int with_budget, const char *name) {
+  memset(q, 0, sizeof(*q));
+  q->budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+  q->other.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+  q->other.pNext = with_budget ? &q->budget : NULL;
+  memset(q->other.deviceUUID, 0x5a, sizeof(q->other.deviceUUID));
+  q->props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+  q->props.pNext = &q->other;
+  PFN_vkGetPhysicalDeviceMemoryProperties2 f =
+      (PFN_vkGetPhysicalDeviceMemoryProperties2)g_gipa(MOCK_INSTANCE(&g_instance_one), name);
+  REQUIRE(f != NULL, "%s = NULL", name);
+  f(MOCK_PHYS(&g_gpu), &q->props);
+}
+
+static void pure_functions(void) {
+  VkPhysicalDeviceMemoryProperties p = {.memoryHeapCount = 3};
+  p.memoryHeaps[0] = (VkMemoryHeap){10 * GIB, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+  p.memoryHeaps[1] = (VkMemoryHeap){32 * GIB, 0};
+  p.memoryHeaps[2] = (VkMemoryHeap){1 * GIB, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+  vgpu_vk_clamp_heaps(&p, 2 * GIB);
+  CHECK(p.memoryHeaps[0].size == 2 * GIB, "device-local heap: %llu", (unsigned long long)p.memoryHeaps[0].size);
+  CHECK(p.memoryHeaps[1].size == 32 * GIB, "host heap changed");
+  CHECK(p.memoryHeaps[2].size == 1 * GIB, "a heap below the cap grew or shrank");
+
+  /* available = min(driver 8 GiB, 2 GiB - 512 MiB) */
+  CHECK(vgpu_vk_budget_usage(9 * GIB, 1 * GIB, 2 * GIB, 512 * MIB) == 9 * GIB - 1536 * MIB,
+        "usage %llu", (unsigned long long)vgpu_vk_budget_usage(9 * GIB, 1 * GIB, 2 * GIB, 512 * MIB));
+  /* the driver has less left than the container */
+  CHECK(vgpu_vk_budget_usage(9 * GIB, 8704 * MIB, 2 * GIB, 0) == 8704 * MIB, "driver's lower bound lost");
+  /* over the limit: nothing available, never negative */
+  CHECK(vgpu_vk_budget_usage(9 * GIB, 1 * GIB, 2 * GIB, 3 * GIB) == 9 * GIB, "over the limit");
+  /* no uint64 overflow at either end */
+  CHECK(vgpu_vk_budget_usage(UINT64_MAX, 0, 2 * GIB, 0) == UINT64_MAX - 2 * GIB, "huge budget");
+  CHECK(vgpu_vk_budget_usage(UINT64_MAX, UINT64_MAX - 1, UINT64_MAX, 0) == UINT64_MAX - 1, "huge usage");
+  CHECK(vgpu_vk_budget_usage(1 * GIB, 2 * GIB, 4 * GIB, 0) == 2 * GIB, "usage above budget changed");
+}
+
+static void heaps_cut(void) {
+  setup(1);
+  VkPhysicalDeviceMemoryProperties p = props1();
+  CHECK(p.memoryHeaps[0].size == 2 * GIB, "1.0 device-local heap %llu", (unsigned long long)p.memoryHeaps[0].size);
+  CHECK(p.memoryHeaps[1].size == 32 * GIB, "1.0 host heap changed");
+  CHECK(p.memoryHeaps[2].size == 256 * MIB, "1.0 small device-local heap changed");
+  CHECK(p.memoryTypeCount == 2 && p.memoryTypes[1].heapIndex == 1, "memory types changed");
+  CHECK(g_chain[0].memory_calls == 1, "not forwarded");
+  query_t q;
+  props2(&q, 0, "vkGetPhysicalDeviceMemoryProperties2");
+  CHECK(q.props.memoryProperties.memoryHeaps[0].size == 2 * GIB, "_2 device-local heap");
+  CHECK(q.props.memoryProperties.memoryHeaps[1].size == 32 * GIB, "_2 host heap changed");
+  teardown();
+}
+
+static void unmanaged_or_unlimited(void) {
+  setup(0); /* no memory limit */
+  VkPhysicalDeviceMemoryProperties p = props1();
+  CHECK(p.memoryHeaps[0].size == 10 * GIB, "cut without a limit");
+  query_t q;
+  props2(&q, 1, "vkGetPhysicalDeviceMemoryProperties2");
+  CHECK(q.budget.heapUsage[0] == 1 * GIB && q.budget.heapBudget[0] == 9 * GIB, "budget without a limit");
+  teardown();
+
+  setup(1);
+  g_stub.slot_active[1] = 0; /* not this container's */
+  layer_destroy_instance(&g_instance_one);
+  VkInstance out;
+  REQUIRE(layer_create_instance(0, &g_instance_one, VK_SUCCESS, &out) == VK_SUCCESS, "create");
+  REQUIRE(vgpu_vk_physdev_host_index(MOCK_PHYS(&g_gpu)) == VGPU_VK_UNMANAGED, "managed");
+  p = props1();
+  CHECK(p.memoryHeaps[0].size == 10 * GIB, "an unmanaged device was cut");
+  CHECK(g_stub.used_calls == 0, "usage read for an unmanaged device");
+  teardown();
+}
+
+static void oversold(void) {
+  setup(1);
+  g_stub.memory_oversold[1] = 1;
+  g_stub.total_memory[1] = 4 * GIB;
+  g_stub.real_memory[1] = 3 * GIB;
+  VkPhysicalDeviceMemoryProperties p = props1();
+  CHECK(p.memoryHeaps[0].size == 3 * GIB, "oversold: %llu, not real_memory",
+        (unsigned long long)p.memoryHeaps[0].size);
+  teardown();
+}
+
+static void budget(void) {
+  setup(1);
+  g_stub.pod_used[1] = 512 * MIB;
+  query_t q;
+  props2(&q, 1, "vkGetPhysicalDeviceMemoryProperties2");
+  CHECK(q.budget.heapBudget[0] == 9 * GIB, "heapBudget changed (D-4)");
+  CHECK(q.budget.heapUsage[0] == 9 * GIB - 1536 * MIB, "heapUsage %llu",
+        (unsigned long long)q.budget.heapUsage[0]);
+  CHECK(q.budget.heapBudget[1] == 30 * GIB && q.budget.heapUsage[1] == 2 * GIB, "host heap budget changed");
+  CHECK(q.budget.heapBudget[2] == 200 * MIB, "small heap budget changed");
+  CHECK(g_stub.used_calls == 1, "container usage read %d times", g_stub.used_calls);
+  CHECK(g_stub.lock_calls == 0, "a report took the device lock");
+
+  /* NVML failed: the driver's figures, heaps still cut */
+  g_stub.used_fails = 1;
+  props2(&q, 1, "vkGetPhysicalDeviceMemoryProperties2");
+  CHECK(q.budget.heapUsage[0] == 1 * GIB && q.budget.heapBudget[0] == 9 * GIB, "budget changed without usage");
+  CHECK(q.props.memoryProperties.memoryHeaps[0].size == 2 * GIB, "heap not cut when usage failed");
+  teardown();
+}
+
+static void no_budget_structure(void) {
+  setup(1);
+  query_t q;
+  props2(&q, 0, "vkGetPhysicalDeviceMemoryProperties2");
+  uint8_t pattern[VK_UUID_SIZE];
+  memset(pattern, 0x5a, sizeof(pattern));
+  CHECK(q.other.pNext == NULL && memcmp(q.other.deviceUUID, pattern, VK_UUID_SIZE) == 0,
+        "an unrelated structure was touched");
+  CHECK(q.budget.heapUsage[0] == 0, "a budget structure outside the chain was written");
+  CHECK(g_stub.used_calls == 0, "usage read without a budget structure");
+  teardown();
+}
+
+static void khr_alias(void) {
+  setup(1);
+  PFN_vkVoidFunction core = g_gipa(MOCK_INSTANCE(&g_instance_one), "vkGetPhysicalDeviceMemoryProperties2");
+  PFN_vkVoidFunction khr = g_gipa(MOCK_INSTANCE(&g_instance_one), "vkGetPhysicalDeviceMemoryProperties2KHR");
+  CHECK(core != NULL && core == khr, "KHR alias is not the same function");
+  CHECK(core != SENTINEL(0), "_2 not hooked");
+  g_stub.pod_used[1] = 512 * MIB;
+  query_t q;
+  props2(&q, 1, "vkGetPhysicalDeviceMemoryProperties2KHR");
+  CHECK(q.budget.heapUsage[0] == 9 * GIB - 1536 * MIB, "KHR budget");
+  /* a 1.0 instance: forwarded to the next layer's KHR entry */
+  CHECK(g_chain[0].memory2_khr_calls == 1 && g_chain[0].memory2_calls == 0, "core=%d khr=%d",
+        g_chain[0].memory2_calls, g_chain[0].memory2_khr_calls);
+  teardown();
+}
+
+int main(void) {
+  layer_open();
+  pure_functions();
+  heaps_cut();
+  unmanaged_or_unlimited();
+  oversold();
+  budget();
+  no_budget_structure();
+  khr_alias();
+  return vk_test_report("test_vk_memprops");
+}

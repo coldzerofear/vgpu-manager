@@ -29,6 +29,12 @@ typedef struct {
   int loader_has_extcaps;
   int no_loader; /* dlsym(RTLD_DEFAULT) finds no loader */
   int real_dlsym; /* get_real_dlsym() is the real dlsym: no stub loader at all */
+  /* the container's view of each slot */
+  int memory_limit[STUB_SLOTS], memory_oversold[STUB_SLOTS];
+  uint64_t total_memory[STUB_SLOTS], real_memory[STUB_SLOTS];
+  uint64_t pod_used[STUB_SLOTS]; /* NVML usage of the container */
+  int used_fails;                /* get_used_gpu_memory_by_host_index fails */
+  int used_calls, lock_calls, unlock_calls;
 } stub_state_t;
 
 extern stub_state_t g_stub;

@@ -123,10 +123,16 @@ int main(void) {
   }
   CHECK(g_gdpa(MOCK_DEVICE(&g_device_one), "vkGetDeviceProcAddr") == (PFN_vkVoidFunction)g_gdpa,
         "GDPA does not return itself");
-  /* nothing beyond the skeleton is hooked yet */
+  /* the memory properties are the layer's (V3); anything it does not hook passes */
   CHECK(g_gdpa(MOCK_DEVICE(&g_device_one), "vkAllocateMemory") == SENTINEL(1),
         "vkAllocateMemory is not passed through");
-  CHECK(g_gipa(MOCK_INSTANCE(&g_instance_two), "vkGetPhysicalDeviceMemoryProperties") == SENTINEL(1),
-        "vkGetPhysicalDeviceMemoryProperties is not passed through");
+  CHECK(g_gipa(MOCK_INSTANCE(&g_instance_two), "vkGetPhysicalDeviceFeatures") == SENTINEL(1),
+        "vkGetPhysicalDeviceFeatures is not passed through");
+  const char *memory_names[] = {"vkGetPhysicalDeviceMemoryProperties", "vkGetPhysicalDeviceMemoryProperties2",
+                                "vkGetPhysicalDeviceMemoryProperties2KHR"};
+  for (int i = 0; i < 3; i++) {
+    PFN_vkVoidFunction f = g_gipa(MOCK_INSTANCE(&g_instance_two), memory_names[i]);
+    CHECK(f != NULL && f != SENTINEL(0) && f != SENTINEL(1), "GIPA does not hook %s", memory_names[i]);
+  }
   return vk_test_report("test_vk_dispatch");
 }
