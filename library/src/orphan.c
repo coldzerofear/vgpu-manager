@@ -46,8 +46,8 @@ int orphan_export_register(int fd, uint32_t host_index, uint64_t bytes, uint32_t
 }
 void orphan_export_released(uint32_t group) { (void)group; }
 int orphan_registry_active(void) { return 0; }
-uint64_t orphan_released_bytes(uint32_t host_index, orphan_member_fn member, void *ctx) {
-  (void)host_index; (void)member; (void)ctx;
+uint64_t orphan_released_bytes(uint32_t host_index) {
+  (void)host_index;
   return 0;
 }
 unsigned long orphan_fdinfo_reads(void) { return 0; }

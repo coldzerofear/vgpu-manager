@@ -40,7 +40,7 @@ static int exported(uint32_t host, uint64_t bytes, uint32_t group) {
 }
 
 static unsigned long long counted(uint32_t host) {
-  return (unsigned long long)orphan_released_bytes(host, NULL, NULL);
+  return (unsigned long long)orphan_released_bytes(host);
 }
 
 static const orphan_registry_t *registry(void) {
@@ -155,14 +155,33 @@ static void passed_to_another_process(void) {
   CHECK(counted(4) == 0, "last holder exited: %llu", counted(4));
 }
 
-static int nobody(int pid, void *ctx) { (void)pid; (void)ctx; return 0; }
+static orphan_registry_t *registry_rw(void) {
+  int fd = open(session_path(SESSION_ORPHAN_FILE), O_RDWR);
+  REQUIRE(fd >= 0, "open registry rw: %s", strerror(errno));
+  void *m = mmap(NULL, ORPHAN_REGISTRY_FILE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  close(fd);
+  REQUIRE(m != MAP_FAILED, "mmap registry rw");
+  return m;
+}
 
-static void membership(void) {
+/* A slot whose epoll does not carry its sentinel names somebody else's: a
+ * reused pid, or the same number seen from another pid namespace. */
+static void sentinel_mismatch(void) {
   uint32_t g = orphan_new_group();
   int fd = exported(8, MIB, g);
   orphan_export_released(g);
   CHECK(counted(8) == MIB, "counted");
-  CHECK(orphan_released_bytes(8, nobody, NULL) == 0, "a process outside the container was charged");
+  orphan_registry_t *r = registry_rw();
+  orphan_slot_t *mine = NULL;
+  for (int i = 0; i < ORPHAN_SLOTS; i++) {
+    if (r->slots[i].pid == getpid()) mine = &r->slots[i];
+  }
+  REQUIRE(mine != NULL, "no slot");
+  uint64_t sentinel = mine->sentinel;
+  mine->sentinel = sentinel ^ (1ULL << 40);
+  CHECK(counted(8) == 0, "charged from an epoll without the sentinel: %llu", counted(8));
+  mine->sentinel = sentinel;
+  CHECK(counted(8) == MIB, "restored");
   close(fd);
 }
 
@@ -315,7 +334,7 @@ int main(void) {
   one_group_once();
   renumbered();
   passed_to_another_process();
-  membership();
+  sentinel_mismatch();
   overflow();
   compaction();
   refused();

@@ -46,7 +46,6 @@ static const path_spec SPECS[SESSION_PATH_COUNT] = {
   [SESSION_SM_FILE]    = {SM_NODE_DIR "/sm_node.config",                SM_NODE_FILE_PATH_LOCAL,            0},
   [SESSION_SM_LOCK]    = {SM_NODE_DIR "/sm_node.lock",                  SM_NODE_LOCK_PATH_LOCAL,            0},
   [SESSION_SM_UTIL]    = {"/watcher/" CONTROLLER_SM_UTIL_FILE_NAME,     CONTROLLER_SM_UTIL_FILE_PATH_LOCAL, 1},
-  [SESSION_ORPHAN_DIR]  = {"",                                          "",                                 0},
   [SESSION_ORPHAN_FILE] = {"",                                          "",                                 0},
 };
 

@@ -27,7 +27,8 @@
  *     happens to the fd number, and any process of the same user can list the
  *     live ones in /proc/<pid>/fdinfo/<epfd>;
  *   - the registration data carries the device and the size;
- *   - a small shared registry per container (or session) names each exporting
+ *   - a small registry next to the vmem ledger -- private to one accounting
+ *     unit: a container, a DRA partition or a session -- names each exporting
  *     process's epoll and the memory groups it has released;
  *   - the charge is capped by what NVML leaves unattributed on the device.
  */
@@ -72,6 +73,12 @@ ORPHAN_HIDDEN int orphan_parse_fdinfo_line(const char *line, uint64_t *data);
 ORPHAN_HIDDEN uint64_t orphan_cap(uint64_t orphan, uint64_t device_used, uint64_t attributed);
 
 /* ---- the shared registry ---------------------------------------------------
+ * SESSION_ORPHAN_FILE, in SESSION_VMEM_DIR: it has the scope of the accounting
+ * unit, so every slot in it is ours and no ownership of NVML's host pids is
+ * judged. Slots record getpid() and are checked with kill(pid, 0), as the vmem
+ * ledger does; the sentinel tells whether /proc/<pid>/fdinfo/<epfd> is still
+ * that process's instance.
+ *
  * THIS STRUCT IS AN ABI: written to a file and mapped by several processes. */
 #define ORPHAN_REGISTRY_MAGIC 0x56474f52U /* "VGOR" */
 #define ORPHAN_REGISTRY_VERSION 1U
@@ -127,14 +134,10 @@ ORPHAN_HIDDEN void orphan_export_released(uint32_t group);
  * (which maps the registry) it costs one load and no system call. */
 ORPHAN_HIDDEN int orphan_registry_active(void);
 
-/* Whether an exporting pid belongs to the container being accounted. NULL:
- * every slot of the registry does. */
-typedef int (*orphan_member_fn)(int pid, void *ctx);
-
 /* Sum of the released, still alive memory groups on host_index, over every
- * exporting process of the registry, in bytes. */
-ORPHAN_HIDDEN uint64_t orphan_released_bytes(uint32_t host_index, orphan_member_fn member,
-                                             void *ctx);
+ * live process of the registry whose epoll still carries its sentinel, in
+ * bytes. */
+ORPHAN_HIDDEN uint64_t orphan_released_bytes(uint32_t host_index);
 
 /* Number of fdinfo files read so far, for the tests. */
 ORPHAN_HIDDEN unsigned long orphan_fdinfo_reads(void);

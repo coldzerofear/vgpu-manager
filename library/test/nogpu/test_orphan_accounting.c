@@ -16,7 +16,8 @@
 
 /* get_used_gpu_memory_by_device() with orphaned exports, over a faked NVML:
  * the charge, the cap by unattributed memory, the choice between
- * nvmlDeviceGetMemoryInfo_v2 and v1, and SESSION membership. No GPU. */
+ * nvmlDeviceGetMemoryInfo_v2 and v1, and that no mode judges the ownership of
+ * an exporter -- the registry is the accounting unit's own. No GPU. */
 #include <sys/eventfd.h>
 
 #include "include/hook.h"
@@ -149,15 +150,19 @@ int main(void) {
   u = used_now();
   CHECK(u == SELF_USED + 20 * MIB && g_v1_calls == 1, "v1 when v2 is absent: %llu v1=%d", u / MIB, g_v1_calls);
 
-  /* SESSION accounting: only exporters in pids.config are ours */
+  /* SESSION mode: process usage comes from pids.config, orphans from the
+   * registry, whether or not the exporter is listed */
   install(SESSION_COMPATIBILITY_MODE);
   g_v2_used = 500 * MIB;
-  write_pids(getpid(), 101);
-  u = used_now();
-  CHECK(u == 100 * MIB + 64 * MIB, "session member: %llu", u / MIB);
   write_pids(0, 101);
   u = used_now();
-  CHECK(u == 100 * MIB, "an exporter outside the session was charged: %llu", u / MIB);
+  CHECK(u == 100 * MIB + 64 * MIB, "session mode: %llu", u / MIB);
+
+  /* cgroup mode with no host proc mounted attributes no process to us, and the
+   * orphan is still ours */
+  install(CGROUPV2_COMPATIBILITY_MODE);
+  u = used_now();
+  CHECK(u == 64 * MIB, "cgroup mode: %llu", u / MIB);
 
   close(fd);
   return test_report("test_orphan_accounting");

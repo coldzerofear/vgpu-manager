@@ -67,11 +67,13 @@ static void paths(void) {
   session_paths_reset();
   CHECK(strcmp(session_path(SESSION_ORPHAN_FILE), ORPHAN_FILE_PATH_LOCAL) == 0, "local file %s",
         session_path(SESSION_ORPHAN_FILE));
-  CHECK(strcmp(session_path(SESSION_ORPHAN_DIR), ORPHAN_PATH_LOCAL) == 0, "local dir %s",
-        session_path(SESSION_ORPHAN_DIR));
+  CHECK(strncmp(session_path(SESSION_ORPHAN_FILE), session_path(SESSION_VMEM_DIR),
+                strlen(session_path(SESSION_VMEM_DIR))) == 0,
+        "not in the vmem directory: %s", session_path(SESSION_ORPHAN_FILE));
   setenv(SESSION_PATH_ENV, "/tmp/x/sess-a", 1);
   session_paths_reset();
-  CHECK(strcmp(session_path(SESSION_ORPHAN_FILE), "/tmp/x/sess-a" ORPHAN_DIR "/registry.config") == 0,
+  CHECK(strcmp(session_path(SESSION_ORPHAN_FILE),
+               "/tmp/x/sess-a" VMEMORY_NODE_DIR "/" ORPHAN_FILE_NAME) == 0,
         "session file %s", session_path(SESSION_ORPHAN_FILE));
 }
 
