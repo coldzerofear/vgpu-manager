@@ -24,9 +24,9 @@
 #define PROPS2 "VK_KHR_get_physical_device_properties2"
 #define EXTCAPS "VK_KHR_external_memory_capabilities"
 
-static const uint8_t k_uuid_a[VK_UUID_SIZE] = {0x07, 0x59, 0x48, 0x76, 0xb1, 0x30, 0x16, 0x43,
-                                               0x50, 0xd2, 0x67, 0x18, 0x6f, 0xe6, 0x7e, 0xae};
-#define UUID_A "GPU-07594876-b130-1643-50d2-67186fe67eae"
+static const uint8_t k_uuid_a[VK_UUID_SIZE] = {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+                                               0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe};
+#define UUID_A "GPU-01234567-89ab-cdef-1032-547698badcfe"
 
 static mock_handle_t g_nv = {&g_key_one}, g_other = {&g_key_one};
 
