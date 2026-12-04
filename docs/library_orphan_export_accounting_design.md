@@ -385,3 +385,79 @@ RESULT S0-4X scene=vk->vk,exporter_exits_importer_keeps_fd step=fd_copy_closed A
 `vkCreateDevice` 返回 -7。因此 S0-3 非 root 属主只注册了 opaque fd 和 CUDA fd（及哨兵）。
 
 **未覆盖**：容器内（含不同 uid 的 sidecar、PID 命名空间）、多卡、MIG、闭源内核模块、其他内核与驱动版本。
+
+### O1 核心模块（分支 `feat/orphan-export-core`，从 `main` `ca5a465` 拉出）
+
+**实现**：`library/src/orphan.c` + `library/include/orphan.h`；接入点是 `cuda_hook.c` 的
+`get_used_gpu_memory_by_device()` 末尾（`charge_orphaned_exports`）。登记表
+`SESSION_ORPHAN_FILE` = `SESSION_VMEM_DIR` 下的 `orphan_registry.config`。本阶段没有任何 CUDA / Vulkan 钩子，
+也就没有任何进程会导出登记：线上行为只是每个查询过显存的进程多一个登记表文件和一次映射。
+
+**实现中定下、设计没有写明的点**
+
+- 导出进程发现自己的 epoll 被应用关掉（读自身 fdinfo 找不到哨兵）时新建一个实例，原实例里的登记丢失。
+- `released[]` 按数组使用：满了先按本实例仍存活的组压缩，压不掉才置 `overflow`；之后在**注册时**发现实例里已经
+  没有任何活登记就整槽清零（只在释放时清不掉：触发清理的那次释放之前总有一个新注册）。
+- 登记表的文件锁在持有者里一律在进程内互斥量之下使用（同时至多一个锁 fd），抢锁有上限（约 100 ms）；读方抢不到
+  时不加锁读并记 WARNING，写方抢不到时放弃本次登记（R-2）。fork 子进程只 `close` 继承来的锁 fd，不解锁。
+- 读不到设备已用量（`_v2` 和 v1 都失败）时按全部孤儿量计费（只会多计）。
+
+**红测试**（实现之前，两个提交）：第一版接口与 3 个测试文件全部失败；按 §3.3、§3.4 的更正去掉归属回调、把登记表
+放进 vmem 目录后，作为第二个红提交，仍全部失败。
+
+**实现中测试抓到的问题**
+
+- 用加了锁的 fd 做 `mmap`，`close` 之后 OFD 锁不释放（映射持有同一个打开文件描述），所有后续登记报
+  `Device or resource busy`。改为解锁时显式 `F_UNLCK`。
+- `overflow` 置位后清不掉（见上）。
+- 测试里用编译期拼接断言本地回退路径，被 `check-session-paths` 拦下；断言移到 `test_session_paths.c`。
+
+**结果**（开发容器 16 核，gcc，cppcheck 2.13.0）
+
+| 命令 | 结果 |
+|---|---|
+| `make check` | 通过：hook 一致性、session 路径、`cppcheck`（22 个文件，含 `orphan.c`）；两项依赖 `<cuda.h>` 的检查 SKIP |
+| `check-session-paths` | PASS |
+| `test-nogpu`（默认超时） | **25 PASS / 0 SKIP / 0 FAIL**（原有 22 + `test_orphan_codec` 29 项、`test_orphan_registry` 612 项、`test_orphan_accounting` 17 项检查） |
+| `test-sanitize` | `TEST_TIMEOUT=900`：**25 PASS / 0 SKIP / 0 FAIL**，无 sanitizer 报告。默认超时在这台容器上对两项 delta 仿真不够（`main` 同样，见 Vulkan 文档 §9.4 V1 补证），未再用默认超时跑本分支的 sanitizer |
+| `check-exports` | PASS |
+| 测试机（CUDA 13.0）`check-abi-signatures`、`check-hook-consistency`、`check-no-constructors` | PASS |
+| 测试机 `check-struct-layout` | 4 项预期失败（工具链比子集旧），与本分支无关 |
+
+`test_orphan_registry` 里“属主不可 dump”一例需要非 root 运行：开发容器上执行了；测试机以 root 运行时跳过该检查。
+
+**硬约束**
+
+```
+nm -D defined: main=944 o1=944  (identical)                       L-1
+NEEDED（main 与本分支）libc.so.6 ld-linux-x86-64.so.2；.init_array 同为 8 字节
+[PASS] no constructor/destructor attributes                       L-2
+[PASS] session path routing                                       L-6
+```
+
+L-7（fork）：`test_orphan_registry` 里子进程在父进程已有实例后登记，拿到自己的槽和实例、父进程槽逐字节不变。
+
+**O-3 零开销**（测试机 `strace`）：首次查询建目录、建并映射登记表；之后在两个标记之间连续 1000 次
+`orphan_registry_active()` + `orphan_released_bytes()`，**0 个系统调用**，`fdinfo` 读取 0 次。
+
+**变异对照**（测试机；未改与还原后三个测试全过）
+
+| 破坏 | 变红的检查 |
+|---|---|
+| 不检查哨兵 | charged from an epoll without the sentinel |
+| 所有登记都算已释放 | an export whose object is alive is no orphan |
+| 不按组去重 | two exports of one object |
+| 不按未归属显存封顶 | not capped by unattributed |
+| 解锁只靠 `close` | register … -16（`EBUSY`） |
+| 注册时不清空的 `overflow` | overflow stuck after everything closed |
+| fork 子进程不重置 `epfd`、槽、哨兵 | the child reused the parent's epoll |
+| 只用 v1 `nvmlDeviceGetMemoryInfo` | v2 preferred |
+| 不回收死进程的槽 | the dead process's slot was not reused |
+
+（只删 `epfd` 和槽两行、保留哨兵清零的变异不会变红：子进程仍会因哨兵不匹配而新建实例。）
+
+**未覆盖**：任何真机导出路径（O2、O3 之后）、容器内、SESSION 端到端。
+
+**另记**：仓库 `include/nvml-subset.h` 里 `nvmlMemory_v2_t` 的注释称 `used` 包含 `reserved`，与 S0 在 595.84 上
+的实测相反（v1 `used` = v2 `used` + `reserved`）。按本方案优先取 v2；若某驱动的 v2 `used` 确实含 reserved，只是
+上限变松。注释未改。
