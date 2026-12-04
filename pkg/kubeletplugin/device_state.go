@@ -198,6 +198,11 @@ func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 
 	if featuregates.Enabled(featuregates.VGPUSupport) {
 		vgpuManager = NewVGPUManager(nvdevlib, config)
+		// Before any claim is prepared, so no container gets a mount whose
+		// source does not exist yet. A failure fails the startup.
+		if err := vgpuManager.EnsureVulkanLayerManifest(); err != nil {
+			return nil, fmt.Errorf("unable to write vulkan layer manifest: %w", err)
+		}
 	}
 
 	if featuregates.Enabled(featuregates.TimeSlicingSettings) {

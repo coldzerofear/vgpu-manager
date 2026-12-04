@@ -216,7 +216,7 @@ func (m *VGPUManager) GetClaimCommonContainerEdits(claim *resourceapi.ResourceCl
 		compMode |= util.CGroupv1Mode
 	}
 	compMode |= util.OpenKernelMode
-	containerDriverFile := filepath.Join(m.contManagerPath, util.Driver, vgpu.VGPUControlFileName)
+	containerDriverFile := m.containerLibraryPath()
 
 	oversold := "FALSE"
 	ratio := float64(m.deviceMemoryRatio) / float64(util.HundredCore)
@@ -297,6 +297,10 @@ func (m *VGPUManager) GetClaimCommonContainerEdits(claim *resourceapi.ResourceCl
 		})
 	}
 	envs = append(envs, fmt.Sprintf("%s=%s", util.ExternalSmWatcherEnabled, smWatcherEnabled))
+	// Vulkan layer manifest + env: the layer is the library LD_PRELOAD loads.
+	vulkanMounts, vulkanEnvs := m.vulkanLayerContainerEdits()
+	mounts = append(mounts, vulkanMounts...)
+	envs = append(envs, vulkanEnvs...)
 	return &cdiapi.ContainerEdits{
 		ContainerEdits: &cdispec.ContainerEdits{
 			Env:    envs,

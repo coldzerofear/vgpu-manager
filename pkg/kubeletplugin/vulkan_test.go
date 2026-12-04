@@ -58,10 +58,13 @@ func envValue(envs []string, key string) (string, bool) {
 	return "", false
 }
 
+// vulkanMounts picks the mounts that touch a Vulkan directory. It matches
+// path components, not substrings: the test's own temp dir is named after
+// the test and so contains "Vulkan".
 func vulkanMounts(mounts []*cdispec.Mount) []*cdispec.Mount {
 	var out []*cdispec.Mount
 	for _, m := range mounts {
-		if strings.Contains(strings.ToLower(m.ContainerPath+m.HostPath), "vulkan") {
+		if strings.Contains(m.ContainerPath+"/", "/vulkan/") || strings.Contains(m.HostPath+"/", "/vulkan/") {
 			out = append(out, m)
 		}
 	}

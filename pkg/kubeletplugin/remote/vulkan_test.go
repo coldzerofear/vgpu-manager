@@ -135,7 +135,7 @@ func TestPrepareClaimInjectsNoVulkanLayer(t *testing.T) {
 						"no Vulkan env on a remote consumer, got %s", env)
 				}
 				for _, m := range e.Mounts {
-					assert.NotContains(t, strings.ToLower(m.ContainerPath+m.HostPath), "vulkan",
+					assert.NotContains(t, strings.ToLower(m.ContainerPath+"/"+m.HostPath+"/"), "/vulkan/",
 						"no Vulkan mount on a remote consumer")
 					if m.ContainerPath == "/etc/ld.so.preload" {
 						sawPreload = true

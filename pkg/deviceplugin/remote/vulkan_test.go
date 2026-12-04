@@ -69,7 +69,7 @@ func TestConsumerAllocateInjectsNoVulkanLayer(t *testing.T) {
 			"no Vulkan env on a remote consumer, got %s=%s", key, value)
 	}
 	for _, mount := range container.Mounts {
-		assert.NotContains(t, strings.ToLower(mount.ContainerPath+mount.HostPath), "vulkan",
+		assert.NotContains(t, strings.ToLower(mount.ContainerPath+"/"+mount.HostPath+"/"), "/vulkan/",
 			"no Vulkan mount on a remote consumer")
 	}
 }
