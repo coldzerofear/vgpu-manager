@@ -734,3 +734,43 @@ Week 2:
 - [NVIDIA Vulkan ICD documentation](https://docs.nvidia.com/vulkan/index.html)
 - [Vulkan Layer Interface specification](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderLayerInterface.md)
 - [Khronos Vulkan-Loader: layer manifest format](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderLayerInterface.md#layer-manifest-file-format)
+
+## 测试数据记录（V5 部署注入）
+
+本分支基于 `main`，其上的本设计文档仍是旧版；现行设计文档的数据区（§9.4）在 Vulkan 系列分支上，下面一节与那里的记录相同，合入时以现行版本为准。
+
+#### 2026-12-05　V5　部署注入（Go，分支 `feat/vulkan-deploy-inject`，从 `main` 拉出）
+
+提交：`8c7e199`（红测试）→ `2968a85`（清单生成）→ `ac20be1`（gate）→ `fdca123`（经典 device-plugin）→ `0abd6be`（DRA，含 NRI）
+→ `2d88673`（Helm、`feature_gates.md`）→ `bc407b1`（用户文档 `how_to_use_vulkan_workload.md`）。
+
+- 共享包 `pkg/util/vulkanlayer`：两个组件共用的清单内容（与 §6.9.1 逐项相同，`api_version` 1.4.370）、路径、环境变量和原子写入
+  （同目录临时文件、0644、fsync 后 rename；内容和权限都相同时不写）。
+- gate `VulkanMemoryLimit` 在两个注册表中都是 Alpha、默认关（D-2）。
+- 经典：启动时（创建 vnumber 插件之前）写清单，失败则 `GetDevicePlugins` 返回错误、进程退出；`Allocate` 在 `ld.so.preload`
+  挂载之后、以相同条件（gate 开、容器未设 `DISABLE_VGPU_CONTROL`）注入单文件只读挂载和两个环境变量；四种 device-list 策略
+  （含两种 CDI）返回结果里都有。
+- DRA：`NewDeviceState` 在 VGPUSupport 分支写清单，失败则启动失败；新增 `containerLibraryPath()`，`LD_PRELOAD` 与清单的
+  `library_path` 都从它取值（自定义 `--container-manager-dir` 时也逐字相同）；`GetClaimCommonContainerEdits`（NRI 共用）追加挂载
+  （`ro,nosuid,nodev,bind`）和环境变量。
+
+**测试**：红测试提交时新加的 19 个顶层测试失败（L-8 守护测试本来就通过）。`go test` 覆盖 util、deviceplugin、kubeletplugin、
+`cmd/device-plugin`、`cmd/kubelet-plugin` 全部包，全部 ok（顶层 292 通过 / 0 失败 / 0 跳过）。新测试包括：清单内容与 `library_path`
+原样、非绝对路径拒绝、原子替换、幂等（inode 与 mtime 不变）、目标不可写返回错误；gate 开/关 × 四种策略；DRA gate 开/关 × CDI/NRI；
+自定义目录下 `library_path` 与预加载路径一致；两个远程路径（经典 consumer、DRA inject 的 CDI 与 NRI）不含任何 Vulkan 项。
+
+**lint**：`golangci-lint run --new-from-rev=main ./...` 0 问题（与 CI 的 only-new-issues 口径一致）。全量 `make lint` 因 main 上的存量
+问题失败；本分支改过的文件里出现的 4 条全量问题与 main 上同文件完全相同（逐条对比）。
+
+**L-8**：`git diff --stat main -- pkg/deviceplugin/remote pkg/kubeletplugin/remote` 只有两个新测试文件；`library/` 零改动。
+变异对照：往远程注入代码里临时加 Vulkan 挂载和环境变量，两个 L-8 测试都失败；关掉"内容相同不写"，幂等测试失败。
+
+**待集群**：Pod 内能看到清单与两个环境变量；`VK_LOADER_DEBUG=layer vulkaninfo` 显示层被加载；CDI 模式下 ICD 文件确实被注入；
+用户自设 `VK_LOADER_LAYERS_ENABLE` 时的合并行为（用户文档已注明待测）；容器进程里只映射一份 `libvgpu-control.so`。
+
+**发现（只报告）**：
+- DRA 镜像里的 `ld.so.preload` 内容是写死的 `/etc/vgpu-manager/driver/libvgpu-control.so`，而 `LD_PRELOAD` 跟随
+  `--container-manager-dir`；改过该目录时两者不一致（main 上既有问题）。清单与 `LD_PRELOAD` 逐字相同。
+- DRA 没有按容器关闭 vGPU 控制的开关，`DISABLE_VGPU_CONTROL` 只在经典路径生效。
+- DRA 的 `VulkanMemoryLimit` 没有声明依赖 `VGPUSupport`；inject 模式下打开也不会被拒绝（此时什么都不做）。是否加启动校验待定。
+- 单 MIG 策略节点、只有远程角色的节点不创建 vnumber 插件，因此不写清单、不注入；MIG 插件不注入 Vulkan 层。
