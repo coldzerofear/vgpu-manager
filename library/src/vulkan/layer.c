@@ -15,17 +15,23 @@
  */
 
 /* Layer plumbing: loader negotiation, the create chains and the GetProcAddr
- * routing. Nothing is modified yet; every call goes to the next layer.
+ * routing. A 1.0 instance gains the extensions needed to identify its devices;
+ * everything else goes to the next layer unchanged.
  *
  * Only vkNegotiateLoaderLayerInterfaceVersion is exported. In particular not
  * vkGetInstanceProcAddr / vkGetDeviceProcAddr: this library is also preloaded
  * into CUDA processes, and the dynamic linker would bind those two names to the
  * layer instead of the loader in any of them that uses Vulkan. */
+#include <dlfcn.h>
+#include <stdlib.h>
 #include <string.h>
 
-#include "include/hook.h" /* LOGGER */
+#include "include/hook.h" /* load_necessary_data, init_devices_mapping, LOGGER */
 #include "include/vulkan/dispatch.h"
 #include "include/vulkan/layer.h"
+#include "include/vulkan/physdev.h"
+
+extern fp_dlsym get_real_dlsym(void);
 
 /* The next-layer GetProcAddr of the create call this thread is inside of, so a
  * callback from below resolves in the chain being built, not in another
@@ -81,9 +87,97 @@ static VkLayerDeviceCreateInfo *device_link(const VkDeviceCreateInfo *info) {
   return NULL;
 }
 
+/* Whether the application's loader offers an instance extension. Asked of the
+ * loader's own export: inside vkCreateInstance the next layer's GIPA(NULL) need
+ * not know the global commands. Without a loader to ask, the answer is no --
+ * enabling an unsupported extension would fail the instance. */
+static int loader_supports(const char *name) {
+  fp_dlsym real = get_real_dlsym();
+  if (real == NULL) {
+    return 0;
+  }
+  PFN_vkEnumerateInstanceExtensionProperties enumerate =
+      (PFN_vkEnumerateInstanceExtensionProperties)real(RTLD_DEFAULT,
+                                                       "vkEnumerateInstanceExtensionProperties");
+  uint32_t count = 0;
+  if (enumerate == NULL || enumerate(NULL, &count, NULL) != VK_SUCCESS || count == 0) {
+    return 0;
+  }
+  VkExtensionProperties *all = malloc(count * sizeof(*all));
+  if (all == NULL) {
+    return 0;
+  }
+  int found = 0;
+  VkResult r = enumerate(NULL, &count, all);
+  if (r == VK_SUCCESS || r == VK_INCOMPLETE) {
+    for (uint32_t i = 0; i < count && !found; i++) {
+      found = strcmp(all[i].extensionName, name) == 0;
+    }
+  }
+  free(all);
+  return found;
+}
+
+static int enabled(const VkInstanceCreateInfo *info, const char *name) {
+  for (uint32_t i = 0; i < info->enabledExtensionCount; i++) {
+    if (strcmp(info->ppEnabledExtensionNames[i], name) == 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static uint32_t application_version(const VkInstanceCreateInfo *info) {
+  uint32_t v = info->pApplicationInfo != NULL ? info->pApplicationInfo->apiVersion : 0;
+  return v != 0 ? v : VK_API_VERSION_1_0;
+}
+
+/* A 1.0 instance cannot read VkPhysicalDeviceIDProperties::deviceUUID unless it
+ * enabled these. Fills *changed with a copy of info carrying them added, and
+ * *names with the list to free; *names stays NULL when nothing is added. The
+ * application's structures are not touched. */
+static VkResult add_identity_extensions(const VkInstanceCreateInfo *info,
+                                        VkInstanceCreateInfo *changed, const char ***names) {
+  static const char *const props2 = VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
+  static const char *const capabilities = VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME;
+  *names = NULL;
+  *changed = *info;
+  if (application_version(info) >= VK_API_VERSION_1_1) {
+    return VK_SUCCESS;
+  }
+  int add_props2 = !enabled(info, props2); /* the loader implements it for any driver */
+  int add_capabilities = !enabled(info, capabilities) && loader_supports(capabilities);
+  if (!add_props2 && !add_capabilities) {
+    return VK_SUCCESS;
+  }
+  const char **list = malloc((info->enabledExtensionCount + 2) * sizeof(*list));
+  if (list == NULL) {
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
+  }
+  uint32_t n = info->enabledExtensionCount;
+  if (n != 0) {
+    memcpy(list, info->ppEnabledExtensionNames, n * sizeof(*list));
+  }
+  if (add_props2) {
+    list[n++] = props2;
+  }
+  if (add_capabilities) {
+    list[n++] = capabilities;
+  }
+  changed->enabledExtensionCount = n;
+  changed->ppEnabledExtensionNames = list;
+  *names = list;
+  LOGGER(VERBOSE, "vulkan layer: 1.0 instance, also enabling%s%s%s%s", add_props2 ? " " : "",
+         add_props2 ? props2 : "", add_capabilities ? " " : "", add_capabilities ? capabilities : "");
+  return VK_SUCCESS;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateInstance(const VkInstanceCreateInfo *info,
                                                            const VkAllocationCallbacks *allocator,
                                                            VkInstance *instance) {
+  /* a pure Vulkan process passes no CUDA or NVML hook that would load the
+   * library's configuration */
+  load_necessary_data();
   VkLayerInstanceCreateInfo *link = instance_link(info);
   if (link == NULL || link->u.pLayerInfo == NULL ||
       link->u.pLayerInfo->pfnNextGetInstanceProcAddr == NULL) {
@@ -97,15 +191,32 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateInstance(const VkInstanceCreat
     LOGGER(ERROR, "vkCreateInstance: the next layer has no vkCreateInstance");
     return VK_ERROR_INITIALIZATION_FAILED;
   }
+  VkInstanceCreateInfo with_extensions;
+  const char **extension_names = NULL;
+  VkResult result = add_identity_extensions(info, &with_extensions, &extension_names);
+  if (result != VK_SUCCESS) {
+    return result;
+  }
   /* The next layer reads its own link from the same record. */
   link->u.pLayerInfo = link->u.pLayerInfo->pNext;
 
   PFN_vkGetInstanceProcAddr outer = t_pending_gipa;
   t_pending_gipa = next_gipa;
-  VkResult result = next_create(info, allocator, instance);
+  result = next_create(&with_extensions, allocator, instance);
   t_pending_gipa = outer;
+  free(extension_names);
   if (result != VK_SUCCESS) {
     return result;
+  }
+  uint32_t api = application_version(info);
+  /* core Properties2 from 1.1; below it the extension's name */
+  const char *preferred = api >= VK_API_VERSION_1_1 ? "vkGetPhysicalDeviceProperties2"
+                                                    : "vkGetPhysicalDeviceProperties2KHR";
+  const char *other = api >= VK_API_VERSION_1_1 ? "vkGetPhysicalDeviceProperties2KHR"
+                                                : "vkGetPhysicalDeviceProperties2";
+  PFN_vkVoidFunction properties2 = next_gipa(*instance, preferred);
+  if (properties2 == NULL) {
+    properties2 = next_gipa(*instance, other);
   }
 
   vgpu_vk_instance_t entry = {
@@ -117,6 +228,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateInstance(const VkInstanceCreat
           *instance, "vkEnumerateDeviceExtensionProperties"),
       .next_enumerate_device_layers = (PFN_vkEnumerateDeviceLayerProperties)next_gipa(
           *instance, "vkEnumerateDeviceLayerProperties"),
+      .api_version = api,
+      .next_enumerate_physical_devices =
+          (PFN_vkEnumeratePhysicalDevices)next_gipa(*instance, "vkEnumeratePhysicalDevices"),
+      .next_properties =
+          (PFN_vkGetPhysicalDeviceProperties)next_gipa(*instance, "vkGetPhysicalDeviceProperties"),
+      .next_properties2 = (PFN_vkGetPhysicalDeviceProperties2)properties2,
   };
   if (vgpu_vk_instance_add(&entry) != 0) {
     /* Unregistered, nothing could be forwarded for it: fail the create. */
@@ -131,6 +248,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateInstance(const VkInstanceCreat
   __atomic_compare_exchange_n(&g_first_gipa, &unset, next_gipa, 0, __ATOMIC_ACQ_REL,
                               __ATOMIC_ACQUIRE);
   LOGGER(VERBOSE, "vulkan layer: instance %p created", (void *)*instance);
+  /* only now that the driver is up: NVML initialisation failing is fatal */
+  init_devices_mapping();
+  vgpu_vk_instance_t registered;
+  if (vgpu_vk_instance_find(*instance, &registered)) {
+    vgpu_vk_physdev_scan(&registered);
+  }
   return VK_SUCCESS;
 }
 
@@ -143,7 +266,9 @@ static VKAPI_ATTR void VKAPI_CALL layer_DestroyInstance(VkInstance instance,
   if (entry.next_destroy != NULL) {
     entry.next_destroy(instance, allocator);
   }
-  /* By id: the handle value may already belong to a new instance. */
+  /* By id: the handle value may already belong to a new instance. The cached
+   * devices go first, so that none outlives its registration. */
+  vgpu_vk_physdev_forget(entry.id);
   vgpu_vk_instance_remove(entry.id);
 }
 
