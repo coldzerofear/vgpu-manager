@@ -128,6 +128,30 @@ ORPHAN_HIDDEN int orphan_export_register(int fd, uint32_t host_index, uint64_t b
  * registrations are orphans. */
 ORPHAN_HIDDEN void orphan_export_released(uint32_t group);
 
+/* ---- exportable objects of this process --------------------------------------
+ * What the hooks know about an allocation between its creation and its
+ * release: its device and size, and -- once exported -- its memory group. One
+ * table for every API, keyed by the API's kind and its own handle value. */
+#define ORPHAN_KIND_CUDA 1   /* CUmemGenericAllocationHandle */
+#define ORPHAN_KIND_VULKAN 2 /* VkDeviceMemory */
+
+/* An exportable allocation was created. 0, or -ENOMEM (then never charged). */
+ORPHAN_HIDDEN int orphan_track(int kind, uint64_t object, uint32_t host_index, uint64_t bytes);
+
+/* fd was exported from a tracked object: watched under the object's group,
+ * assigned on its first export so that every export of it counts once.
+ * 0; -ENOENT for an object not tracked (created before the library was there,
+ * or imported); otherwise orphan_export_register()'s error. */
+ORPHAN_HIDDEN int orphan_track_exported(int kind, uint64_t object, int fd);
+
+/* The object was released. An exported one's group becomes released -- from
+ * now on its live exports are orphans -- and the record goes either way. No
+ * lock and no system call while nothing is tracked. */
+ORPHAN_HIDDEN void orphan_track_released(int kind, uint64_t object);
+
+/* Number of tracked objects, for the tests. */
+ORPHAN_HIDDEN size_t orphan_tracked(void);
+
 /* ---- accounting side ------------------------------------------------------ */
 
 /* 0 while nothing in this container has ever exported. After the first call

@@ -293,6 +293,68 @@ static void unreadable_exporter(void) {
   reap(child, release);
 }
 
+/* The hooks' view: create, export, release, by kind and handle. */
+static void tracked_objects(void) {
+  const uint64_t h = 0x7f0000001000ULL;
+  CHECK(orphan_track(ORPHAN_KIND_CUDA, h, 16, 3 * MIB) == 0, "track");
+  CHECK(orphan_tracked() == 1, "tracked %zu", orphan_tracked());
+  int fd = eventfd(0, EFD_CLOEXEC), twice = eventfd(0, EFD_CLOEXEC);
+  REQUIRE(fd >= 0 && twice >= 0, "eventfd");
+  CHECK(orphan_track_exported(ORPHAN_KIND_CUDA, h, fd) == 0, "export");
+  CHECK(orphan_track_exported(ORPHAN_KIND_CUDA, h, twice) == 0, "second export");
+  CHECK(counted(16) == 0, "charged before the release");
+  /* the same value in another API is another object */
+  CHECK(orphan_track_exported(ORPHAN_KIND_VULKAN, h, fd) == -ENOENT, "kinds mixed up");
+  orphan_track_released(ORPHAN_KIND_VULKAN, h);
+  CHECK(counted(16) == 0 && orphan_tracked() == 1, "a release of another kind took effect");
+  orphan_track_released(ORPHAN_KIND_CUDA, h);
+  CHECK(counted(16) == 3 * MIB, "two exports of one object: %llu MiB, want 3", counted(16) / MIB);
+  CHECK(orphan_tracked() == 0, "the record outlived the release");
+  CHECK(orphan_track_exported(ORPHAN_KIND_CUDA, h, fd) == -ENOENT, "export after the release");
+  close(fd);
+  CHECK(counted(16) == 3 * MIB, "one fd left keeps the orphan");
+  close(twice);
+  CHECK(counted(16) == 0, "still charged after every fd closed");
+
+  /* released without ever being exported: nothing to charge, record gone */
+  CHECK(orphan_track(ORPHAN_KIND_CUDA, h + 1, 17, 2 * MIB) == 0, "track");
+  orphan_track_released(ORPHAN_KIND_CUDA, h + 1);
+  CHECK(orphan_tracked() == 0 && counted(17) == 0, "unexported release");
+
+  /* an object nobody tracked: no registration */
+  int other = eventfd(0, EFD_CLOEXEC);
+  CHECK(orphan_track_exported(ORPHAN_KIND_CUDA, 0xdead, other) == -ENOENT, "untracked export accepted");
+  orphan_track_released(ORPHAN_KIND_CUDA, 0xdead);
+  close(other);
+
+  /* many objects at once */
+  for (uint64_t i = 0; i < 100; i++) CHECK(orphan_track(ORPHAN_KIND_VULKAN, 0x100 + i, 18, MIB) == 0, "track %llu", (unsigned long long)i);
+  int fds[100];
+  for (int i = 0; i < 100; i++) {
+    fds[i] = eventfd(0, EFD_CLOEXEC);
+    CHECK(orphan_track_exported(ORPHAN_KIND_VULKAN, 0x100 + (uint64_t)i, fds[i]) == 0, "export %d", i);
+  }
+  for (int i = 0; i < 100; i += 2) orphan_track_released(ORPHAN_KIND_VULKAN, 0x100 + (uint64_t)i);
+  CHECK(counted(18) == 50 * MIB, "half released: %llu MiB", counted(18) / MIB);
+  CHECK(orphan_tracked() == 50, "tracked %zu", orphan_tracked());
+  for (int i = 1; i < 100; i += 2) orphan_track_released(ORPHAN_KIND_VULKAN, 0x100 + (uint64_t)i);
+  for (int i = 0; i < 100; i++) close(fds[i]);
+  CHECK(counted(18) == 0 && orphan_tracked() == 0, "all gone");
+}
+
+/* A forked child starts with nothing tracked: the parent's objects are not
+ * its to release. */
+static void tracked_after_fork(void) {
+  CHECK(orphan_track(ORPHAN_KIND_CUDA, 0xabc, 19, MIB) == 0, "track");
+  pid_t child = fork();
+  REQUIRE(child >= 0, "fork");
+  if (child == 0) _exit(orphan_tracked() == 0 ? 0 : 1);
+  int status;
+  REQUIRE(waitpid(child, &status, 0) == child, "waitpid");
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "the child inherited the parent's objects");
+  orphan_track_released(ORPHAN_KIND_CUDA, 0xabc);
+}
+
 int main(void) {
   test_session();
   empty_registry();
@@ -307,5 +369,7 @@ int main(void) {
   epoll_closed_behind_our_back();
   fork_and_slots();
   unreadable_exporter();
+  tracked_objects();
+  tracked_after_fork();
   return test_report("test_orphan_registry");
 }

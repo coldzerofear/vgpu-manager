@@ -579,6 +579,30 @@ void orphan_export_released(uint32_t group) {
   unlock();
 }
 
+/* ---- exportable objects of this process --------------------------------- */
+
+int orphan_track(int kind, uint64_t object, uint32_t host_index, uint64_t bytes) {
+  (void)kind;
+  (void)object;
+  (void)host_index;
+  (void)bytes;
+  return 0;
+}
+
+int orphan_track_exported(int kind, uint64_t object, int fd) {
+  (void)kind;
+  (void)object;
+  (void)fd;
+  return -ENOENT;
+}
+
+void orphan_track_released(int kind, uint64_t object) {
+  (void)kind;
+  (void)object;
+}
+
+size_t orphan_tracked(void) { return 0; }
+
 /* ---- accounting side ------------------------------------------------------ */
 
 int orphan_registry_active(void) {
