@@ -188,9 +188,11 @@ if [[ -n "$VGPU_SO" ]]; then
   for variant in orphan keep; do
     rm -rf "$SESSION"
     mkdir -p "$SESSION/config"
+    args=(cu-orphan 256 8)
+    [[ $variant == keep ]] && args+=(keep)
     step "60_cuda_limit1g_$variant" env VGPU_CONFIG_SESSION_PATH="$SESSION" \
       MANAGER_COMPATIBILITY_MODE=0 NVIDIA_VISIBLE_DEVICES="$UUID" CUDA_MEM_LIMIT=1g \
-      LD_PRELOAD="$VGPU_SO" "$BIN/vk_cuda_probe" cu-orphan 256 8 $([[ $variant == keep ]] && echo keep)
+      LD_PRELOAD="$VGPU_SO" "$BIN/vk_cuda_probe" "${args[@]}"
   done
 fi
 
