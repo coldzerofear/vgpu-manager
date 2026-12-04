@@ -70,7 +70,7 @@ Vulkan 在不改应用的前提下唯一的通用拦截点是 **Vulkan implicit 
 
 | 设施 | 位置 | Vulkan 用法 |
 |---|---|---|
-| 容器内进程显存聚合 `get_used_gpu_memory_by_device(arg, nvmlDevice_t)` | `library/src/cuda_hook.c` | **记账核心**：同时枚举 compute 和 graphics 进程列表，按 PID 去重（同时持有 CUDA 和 Vulkan 上下文的进程只算一次），再按兼容模式（cgroup / client / SESSION）筛出本容器/本会话的进程求和。Vulkan 进程出现在 graphics 列表里，天然被计入 |
+| 容器内进程显存聚合 `get_used_gpu_memory_by_device(arg, nvmlDevice_t)` | `library/src/cuda_hook.c` | **记账核心**：同时枚举 compute 和 graphics 进程列表，按 PID 去重（同时持有 CUDA 和 Vulkan 上下文的进程只算一次），再按兼容模式（cgroup / client / SESSION）筛出本容器/本会话的进程求和。建了设备的 Vulkan 进程同时出现在 compute 和 graphics 两个列表、数值相同（V0 实测），按 PID 去重后只算一次，天然被计入 |
 | 按 UUID 找配置槽位 `get_host_device_index_by_uuid(char *uuid, int *host_index)` | `library/src/loader.c` | Vulkan deviceUUID（16 字节）格式化成 `GPU-xxxxxxxx-...` 后调用 |
 | 槽位 → NVML 索引 `get_nvml_device_index_by_host_index(int)` | `library/src/loader.c` | 内部会调 `init_devices_mapping()`（真正的 `nvmlInit`，失败是 FATAL） |
 | CUDA 序号 → 槽位 `get_host_device_index_by_cuda_device` | `library/src/loader.c` | Vulkan 不用 |
@@ -128,7 +128,7 @@ vkFreeMemory      : 直通（不维护任何账本）
 
 | 方面 | NVML 聚合（本设计） | 自维护计数器（外部同类实现的做法） |
 |---|---|---|
-| 驱动内部开销（上下文、描述符堆、管线缓存、swapchain） | 自动计入 | 不计（外部实测：2048m 限额下 Blender 实际峰值 2185 MiB） |
+| 驱动内部开销（上下文、描述符堆、管线缓存、swapchain） | 记在进程名下的部分自动计入；V0 实测仍有一部分只体现在设备总量（每个 Vulkan 设备约 22.7 MiB，每次分配约 `allocationSize/512`），限额要为此预留 | 不计（外部实测：2048m 限额下 Blender 实际峰值 2185 MiB） |
 | 释放 / 进程退出 | 驱动释放后下次查询自动反映 | 必须每条释放路径配对扣减；进程异常退出要靠回收 |
 | 导出/导入（opaque fd、dma-buf）生命周期 | 无需跟踪：导入不新占显存，直接放行 | 需要引用计数、fd 存活检测（kcmp / epoll / `/proc/self/fd` 扫描），并有 dup2 竞态、跨进程回收等多个至今未完全解决的问题 |
 | CUDA ↔ Vulkan 互操作 | 不会重复计 | CUDA 导出、Vulkan 导入会被重复计费，误报 OOM |
@@ -247,7 +247,7 @@ Vulkan 层编进现有 `libvgpu-control.so`，不拆新库：
    - `VK_KHR_get_physical_device_properties2`（loader 对所有驱动都实现）；
    - `VK_KHR_external_memory_capabilities`，前提是确实被支持：用应用所用 loader 的 `vkEnumerateInstanceExtensionProperties` 查（`dlsym(RTLD_DEFAULT, ...)` 拿 loader 导出；在 `vkCreateInstance` 里调下一层 GIPA(NULL) 可能拿不到全局函数），查不到就不开（开了不支持的扩展会让实例创建失败）。
 
-   这两个扩展缺一个，`VkPhysicalDeviceIDProperties::deviceUUID` 就无效（读出全零）——这是"零 UUID"问题的根因。应用看到的扩展视图不变。
+   缺扩展时驱动**根本不写** `deviceUUID`（V0 实测：预填什么就读到什么），所以调用前必须把结构体清零、调用后全零即判 UNRESOLVED。V0 在 595.84 上测得只开 `properties2` 就能拿到有效 UUID；按规范 `VkPhysicalDeviceIDProperties` 属于 `external_memory_capabilities`，所以两个都开（后者仅在受支持时开）。应用看到的扩展视图不变。
 3. **先查 vendor**：用 1.0 的 `vkGetPhysicalDeviceProperties` 读 `vendorID`，不是 `0x10DE`（NVIDIA）就判定为"不受管"并缓存，不再调 Properties2（某些软件渲染器在实例没开扩展时调 Properties2 会崩）。
 4. NVIDIA 卡：`vkGetPhysicalDeviceProperties2`（或 KHR 名）+ `VkPhysicalDeviceIDProperties` 读 deviceUUID，格式化为 `GPU-%02x...` 后调 `get_host_device_index_by_uuid`。
 5. 结果三态：
@@ -274,7 +274,7 @@ Vulkan 层编进现有 `libvgpu-control.so`，不拆新库：
    - 已知代价：堆大小压低后 `heapBudget` 会大于堆大小，不符合扩展规范的 `heapBudget ≤ size` 约束。若 V6 真机证明主流引擎（含 PhysX）对压低 `heapBudget` 无问题，再改为同时压低 `heapBudget`（下限保留 1 MiB，规范要求非零）。这一决策点要在 V6 汇报中给出数据。
    - `heapUsage'` 的加法要防 `uint64` 溢出；非显存堆不动。
    - 报告路径**不持锁**（锁是给"检查+分配"串行化用的），NVML 查询失败时原样返回驱动值（C-5，报告不阻断）。
-3. 性能注意：某些分配器每帧或每 N 次分配就查一次预算。V3 要测这个钩子的单次耗时（NVML 进程枚举），写进 §9.4。**不加缓存**（显存查询缓存此前已被否决），若耗时不可接受，拿数据回来重新决策。
+3. 性能注意：某些分配器每帧或每 N 次分配就查一次预算。V3 要测这个钩子的单次耗时（NVML 进程枚举），写进 §9.4。**不加缓存**（显存查询缓存此前已被否决），若耗时不可接受，拿数据回来重新决策。V0 基准（G0-7）：耗时随卡上 GPU 进程数线性增长，约 85 µs/进程，32 个进程时单次 3～6 ms；V3 要据此和真实应用的查询频率给出结论。
 
 ### 6.5 分配执行（`hooks_alloc.c`）
 
@@ -318,7 +318,7 @@ Vulkan 层编进现有 `libvgpu-control.so`，不拆新库：
 | `VkExportMemoryAllocateInfo` | **不是**导入，是新分配，照常检查 |
 | `fd = -1` 或 `handleType = 0` 的伪导入 | 照常检查（防止变成探测预算的手段） |
 
-安全性：合法的导入句柄只能来自此前已经真实分配过的内存，且驱动会校验句柄类型、大小、权限；伪造导入会被驱动拒绝而不占显存。所以导入直通不会成为绕过限额的通道。
+安全性：合法的导入句柄只能来自此前已经真实分配过的内存，且驱动会校验句柄类型、大小、权限；伪造导入会被驱动拒绝而不占显存。单看导入这一步不新占显存，但 V0 发现：分配 → 导出 fd → 释放内存对象、只留 fd 时，显存仍被占用却**不记在任何进程名下**，之后再导入，进程用量可以超过限额；当前 main 的 CUDA 路径同样可以这样绕过。这需要应用刻意构造，处理方式见决策 D-8。
 
 #### 6.5.4 `vkFreeMemory` / `vkDestroyDevice`
 
@@ -445,7 +445,7 @@ NVML 模型成立依赖以下驱动行为。在写任何层代码之前，用独
 规则：
 
 - 每阶段一个分支（命名见表）、只做一件事；测试先行，**红测试单独提交，在绿实现之前**。
-- 提交前必跑：`make -C library check`、`make -C library test-nogpu`、`make -C library check-exports`、`make -C library test-sanitize`（涉及 Go 时再加 `make lint` 和相关 `go test`）。
+- 提交前必跑：`make -C library check`、`make -C library test-nogpu`、`make -C library check-exports`、`make -C library test-sanitize`（涉及 Go 时再加 `make lint` 和相关 `go test`）。`make -C library check` 里的 `cppcheck` 必须实际跑到；`check-struct-layout` 在比 `cuda-subset.h` 旧的 CUDA 工具链上失败属预期（构建时用 `-DVGPU_RUN_HOOK_CHECKS=OFF`），但要在汇报里写明工具链版本和失败条目，不能整条略过。
 - 汇报格式见附录 B。
 
 ### V0 门槛探针 —— 分支 `spike/vulkan-nvml-g0`
@@ -454,7 +454,7 @@ NVML 模型成立依赖以下驱动行为。在写任何层代码之前，用独
 - **产出**：G0-1 ~ G0-8 的数据写入 §9.4，给出是否进入 V1 的结论。
 - **验收**：每项都有原始输出；G0-2 至少覆盖 3 种块大小 × 4 个时间点；只在宿主机上测，不需要容器运行时或 k8s（容器内确认放到 V6）。环境只需：NVIDIA 驱动、Vulkan loader（libvulkan.so.1）、能编译探针的 Vulkan 头文件、NVIDIA Vulkan ICD 可用、CUDA（仅 G0-4/G0-5）。
 - **审计要点**：
-  - 探针是否真的没有 CUDA 上下文（NVML compute 列表里不应出现该 PID）；
+  - 探针是否真的没有 CUDA 上下文：**不能**用"compute 列表里没有该 PID"判断（V0 实测纯 Vulkan 进程建设备后也在 compute 列表）；改用不加载 NVML/CUDA 的进程，由另一进程外部观察，并检查进程映射里没有 libcuda；
   - 时间点采样是否在 `vkAllocateMemory` 返回后立即开始；
   - 是否附了对照组（不分配时的基线）。
 
@@ -625,7 +625,7 @@ V6 再加一次 lupine 远程冒烟（见 V6）。
 | P-3 | `vkCreateInstance` 后应用拿不到驱动扩展 | `vkEnumerateInstanceExtensionProperties(NULL)` 返回了 SUCCESS+0。应返回 `VK_ERROR_LAYER_NOT_PRESENT` |
 | P-4 | `vkCreateDevice` 扩展校验失败 | 设备扩展枚举没有转发给下一层 |
 | P-5 | 未登记句柄导致空指针段错误 | 驱动在 `vkCreateInstance` 里回调 GIPA、上层包装句柄。做法：pending（线程局部）+ 缓存回退 |
-| P-6 | deviceUUID 全零 | 1.0 实例没开 `properties2` / `external_memory_capabilities`。做法：补开扩展（§6.3），而不是猜卡 |
+| P-6 | deviceUUID 全零 | 1.0 实例没开 `properties2` 时驱动不写该字段（读到的是调用前的内容）。做法：补开扩展、调用前清零（§6.3），而不是猜卡 |
 | P-7 | 软件渲染器上调用 Properties2 崩溃 | 先用 1.0 接口查 vendor |
 | P-8 | 纯 Vulkan 进程访问 `g_vgpu_config` 段错误 | 没有 CUDA/NVML 钩子触发初始化。做法：`vkCreateInstance` 入口调 `load_necessary_data()` |
 | P-9 | 引擎读到未压低的堆大小 | 只拦了 `…Properties2`，引擎用 `…Properties2KHR`。做法：KHR 别名指向同一函数 |
@@ -638,6 +638,8 @@ V6 再加一次 lupine 远程冒烟（见 V6）。
 | P-16 | 旧版头文件编译失败 | `PFN_vkQueueSubmit2` 等只在 1.3+ 头文件里有。附带固定版本头文件后不再有这个问题 |
 | P-17 | 自维护计数器在导出/导入、dup2、跨进程回收上不断出漏洞 | 计数器模型的固有代价。本设计用 NVML 模型规避；后备方案也只记本进程新分配、导入不入账 |
 | P-18 | 每次 submit 扣 1 令牌的算力限流无效 | 一次 submit 的工作量不定。本期不做算力限流 |
+| P-19 | 纯 Vulkan 进程出现在 NVML compute 列表 | 驱动行为（V0，595.84）：建设备后两个列表都有、数值相同。按 PID 去重对每个 Vulkan 进程都是必需的；也不能拿 compute 列表判断"有没有 CUDA" |
+| P-20 | 显存占着卡却不记在任何进程名下 | 导出 fd 后释放内存对象、只留 fd（Vulkan 与 CUDA 相同）。见 D-8 |
 
 ---
 
@@ -654,6 +656,7 @@ V6 再加一次 lupine 远程冒烟（见 V6）。
 | D-5 | 物理判定是否计 `vmem_used` | 不计 |
 | D-6 | 单容器关闭方式 | `VGPU_VULKAN_DISABLE=1`（loader 闸门 + 层内运行时判断） |
 | D-7 | 是否改写 `NVIDIA_DRIVER_CAPABILITIES` | 不改写，写进用户文档 |
+| D-8 | 只剩导出 fd 的显存不记在任何进程名下（V0 发现 A，CUDA 与 Vulkan 同样可被利用来超限） | **待用户决策**。审计者推荐：接受为已知边界并写进文档，不在本期处理。理由：需要应用刻意构造；本库本来就不是针对恶意租户的安全边界（静态链接程序、直接调驱动 ioctl 同样能绕过）；正常的跨进程交接只在 fd 传递途中短暂出现，导入后即重新记账。可选的后续项：在 device-monitor 增加"设备总用量 − 已归属用量"的指标用于发现异常。不在 Vulkan 层单独修补，因为 CUDA 路径同样敞开 |
 
 ### 11.2 风险
 
@@ -666,6 +669,7 @@ V6 再加一次 lupine 远程冒烟（见 V6）。
 | 用户自设 `VK_LOADER_LAYERS_ENABLE` 与注入值冲突 | 低 | V5 实测并写进用户文档 |
 | 不支持 `VK_LOADER_LAYERS_ENABLE` 的旧 loader（< 1.3.234）遇到禁用隐式层的应用 | 低 | 用户文档说明；`enable_environment` 仍对普通应用生效 |
 | 设备组跨多卡 | 低 | 所有成员都检查，升序加锁 |
+| 卡上 GPU 进程多时 NVML 查询变慢（V0：约 85 µs/进程） | 中 | 分配路径与 CUDA 相同代价；预算报告路径在 V3 结合真实查询频率决策 |
 
 ---
 
