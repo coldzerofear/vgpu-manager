@@ -464,3 +464,50 @@ L-7（fork）：`test_orphan_registry` 里子进程在父进程已有实例后�
 **另记**：仓库 `include/nvml-subset.h` 里 `nvmlMemory_v2_t` 的注释称 `used` 包含 `reserved`，与 S0 在 595.84 上
 的实测相反（v1 `used` = v2 `used` + `reserved`）。按本方案优先取 v2；若某驱动的 v2 `used` 确实含 reserved，只是
 上限变松。注释未改。
+
+### O1 修正：检查方无副作用（同一分支追加）
+
+问题（O1 审计）：检查路径 `orphan_registry_active()`（由 `get_used_gpu_memory_by_device` 调用）会 `mkdir` 目录、
+`O_CREAT` 建文件、`ftruncate`，在只读目录或无写权限时每次查询都重试这些写操作；上面 O1 数据里"首次查询建目录、建并映射
+登记表"描述的就是这个旧行为。按 §3.3 修正：
+
+- 检查方只读打开登记表（`O_RDONLY`、`PROT_READ`），不建目录、不建文件、不截断；文件不存在或尚未初始化完（大小不足、
+  `magic == 0`）就当作没有孤儿，**不缓存**"不存在"；头部不匹配（别的布局或无关文件）记 WARNING 一次、不映射。
+- 映射成功后缓存只读映射；本进程之后成为导出方时另建可写映射，两个映射都保留到进程结束（不 `munmap`，避免与无锁读者竞争）。
+- 读方的文件读锁改用 `O_RDONLY` 打开，没有写权限也能加读锁。
+- R-6：导出方发现自己的 epoll 已不是自己的而新建实例时，记 WARNING（之前只有检查方记）。
+- 等锁上限维持原实现：200 次 × 0.5 ms ≈ 100 ms；读方超时不加锁读并记 WARNING，写方超时放弃本次登记并记 WARNING（R-2）。
+
+**测试方法**：新增 `test_orphan_checker`（独立进程，保证此前没有任何映射），五个场景：
+
+1. 删掉 vmem 目录后连续查询：目录仍不存在；
+2. 目录在、文件不在：目录条目数和 mtime 不变、登记表不存在、`fdinfo` 读取 0 次；
+3. 之后由子进程导出并释放：父进程下次查询能看到（`active == 1`，计 1 MiB）；
+4. 登记表 0444、目录 0555 时，新 fork 的检查进程仍能计到孤儿（以 root 运行时跳过：root 不受权限位限制）；
+5. 同尺寸的无关文件（全 0xFF）：不被当作登记表。
+
+**结果**
+
+| 项目 | 修正前 | 修正后 |
+|---|---|---|
+| `test_orphan_checker`（开发容器，非 root） | 40 项检查 3 项失败：检查方建了目录、建了文件，只读检查方计 0 | 43 项全过 |
+| 测试机（root）四个孤儿测试 | — | codec 28、registry 612、checker 34（只读场景按设计跳过）、accounting 17，全过 |
+
+**检查方系统调用**（测试机 `strace`，两次 `getppid()` 之间连续 1000 次 `orphan_registry_active()`）：
+
+| 状态 | 系统调用 |
+|---|---|
+| 登记表不存在 | 1000 次 `openat`（均为 `ENOENT`）+ 2 次 `futex`（首次调用的 `pthread_once`）；无任何写操作 |
+| 登记表已映射 | 0 |
+
+提交前检查（开发容器）：`check` 通过（cppcheck 实际分析了 `orphan.c`）；`test-nogpu` 26 通过；`check-exports`、
+`check-session-paths` 通过；`test-sanitize TEST_TIMEOUT=900` 26 通过、无 sanitizer 报告。
+
+**变异对照**（开发容器；未改与还原后全过）
+
+| 破坏 | 变红的检查 |
+|---|---|
+| 检查方用 `O_RDWR \| O_CREAT` 打开 | the checker left 1 entries / created the registry / a read-only checker did not count |
+| 缓存"不存在" | a registry created later is not seen |
+| 检查方不校验头部 | a foreign file was read as a registry |
+| 读锁仍用 `O_RDWR` 打开 | **不变红**：只读检查方拿不到锁时按设计不加锁读，计数相同，区别只在多一条 WARNING |
