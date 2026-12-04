@@ -262,6 +262,10 @@ devicePlugin:
         TopologyAwareGPUAllocation: true
         AllocationFailureReschedule: false
         HonorPreAllocatedDeviceIDs: true
+        # Hold Vulkan device memory to the vGPU memory limit (Alpha): mounts a Vulkan implicit layer
+        # manifest into vGPU containers. Workload images need libvulkan.so.1 and
+        # NVIDIA_DRIVER_CAPABILITIES including graphics. See docs/how_to_use_vulkan_workload.md.
+        VulkanMemoryLimit: false
       logLevel: 3
     # Device plugin container requests resources.
     # Resource size can be adjusted as needed, and guaranteed QoS can be used to improve operational performance.
