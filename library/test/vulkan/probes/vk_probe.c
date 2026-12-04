@@ -21,15 +21,22 @@
  *   vk_probe commit <size-MiB> <iterations> [gfx|compute]   G0-1, G0-2, G0-3, G0-6
  *   vk_probe burst  <size-MiB> <count>                      back-to-back allocations
  *   vk_probe fill   <size-MiB>                              allocate until refused
+ *   vk_probe fillgate <size-MiB>                            fill, started by a byte on stdin
+ *                                                           and held until stdin closes
  *   vk_probe types  <size-MiB>                              every memory type
  *   vk_probe uuid                                           G0-8
  *   vk_probe hold   <size-MiB>                              hold until stdin closes
  *   vk_probe vkonly <size-MiB> [gfx|compute]                like hold, but never loads
  *                                                           NVML; observe from outside
+ *   vk_probe hostfull <size-MiB>                            device memory until refused,
+ *                                                           then every host memory type
+ *   vk_probe threads <size-MiB> <threads>                   threads allocating at once
+ *                                                           until each is refused
  *   vk_probe budget [iterations]                            heaps and VK_EXT_memory_budget
  *                                                           as reported, then the latency
  *                                                           of that query
  */
+#include <pthread.h>
 #include <sys/wait.h>
 
 #include "probe_vk.h"
@@ -259,7 +266,7 @@ static int cmd_commit(uint64_t size, int iters, int compute_only) {
 
 /* The enforcement scenario: no pause between allocations, one query right after
  * each. With keep=1 the blocks are never bound or touched either. */
-static int cmd_burst(uint64_t size, int count, int until_refused) {
+static int cmd_burst(uint64_t size, int count, int until_refused, int gate) {
   probe_vk_t v;
   probe_nvml_t n;
   unsigned int self = bring_up(&v, &n, 0, 0, NULL, 0);
@@ -271,6 +278,11 @@ static int cmd_burst(uint64_t size, int count, int until_refused) {
   take(&n, self, probe_now_ns(), &base);
   printf("CONFIG size=%llu count=%d memory_type=%u base_gfx=%llu base_dev=%llu\n",
          (unsigned long long)size, count, type, base.gfx, base.dev);
+  char c;
+  if (gate) {
+    printf("READY pid=%d\n", (int)getpid());
+    if (read(0, &c, 1) != 1) DIE("no start byte");
+  }
   int done = 0, short_hits = 0;
   VkResult r = VK_SUCCESS;
   long long min_excess = INT64_MAX;
@@ -294,6 +306,8 @@ static int cmd_burst(uint64_t size, int count, int until_refused) {
          until_refused ? "FILL" : "BURST", (unsigned long long)size, done,
          (unsigned long long)(size * (uint64_t)done), r, (long long)(s.gfx - base.gfx), short_hits,
          done ? min_excess : 0, s.dev);
+  while (gate && read(0, &c, 1) > 0) {
+  }
   for (int i = 0; i < done; i++) v.vkFreeMemory(v.device, mem[i], NULL);
   usleep(200000);
   take(&n, self, probe_now_ns(), &s);
@@ -469,6 +483,88 @@ static int cmd_vkonly(uint64_t size, int compute_only) {
   return 0;
 }
 
+/* Device memory until refused, then each host (not device-local) type: the
+ * limit must not touch host memory however full the device is. */
+static int cmd_hostfull(uint64_t size) {
+  probe_vk_t v;
+  probe_vk_load(&v);
+  probe_vk_instance(&v);
+  probe_vk_device(&v, 0, NULL, 0);
+  uint32_t vram = (uint32_t)probe_vk_vram_type(&v);
+  static VkDeviceMemory mem[4096];
+  int held = 0;
+  VkResult r = VK_SUCCESS;
+  while (held < 4096 && (r = probe_vk_alloc(&v, vram, size, NULL, &mem[held])) == VK_SUCCESS) held++;
+  printf("RESULT HOSTFULL device_blocks=%d device_bytes=%llu refused_with=%d\n", held,
+         (unsigned long long)size * (unsigned long long)held, r);
+  int failures = 0;
+  for (uint32_t t = 0; t < v.mem.memoryTypeCount; t++) {
+    uint32_t heap = v.mem.memoryTypes[t].heapIndex;
+    if (v.mem.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) continue;
+    VkDeviceMemory h;
+    VkResult hr = probe_vk_alloc(&v, t, size, NULL, &h);
+    printf("RESULT HOSTFULL host_type=%u flags=0x%x size=%llu result=%d\n", t,
+           v.mem.memoryTypes[t].propertyFlags, (unsigned long long)size, hr);
+    failures += hr != VK_SUCCESS;
+    if (hr == VK_SUCCESS) v.vkFreeMemory(v.device, h, NULL);
+  }
+  for (int i = 0; i < held; i++) v.vkFreeMemory(v.device, mem[i], NULL);
+  probe_vk_close(&v);
+  return failures ? 1 : 0;
+}
+
+typedef struct {
+  const probe_vk_t *v;
+  uint32_t type;
+  uint64_t size;
+  pthread_barrier_t *start;
+  int blocks;
+  VkDeviceMemory mem[512];
+} thread_arg_t;
+
+static void *allocate_until_refused(void *p) {
+  thread_arg_t *a = p;
+  pthread_barrier_wait(a->start);
+  while (a->blocks < 512 && probe_vk_alloc(a->v, a->type, a->size, NULL, &a->mem[a->blocks]) == VK_SUCCESS) {
+    a->blocks++;
+  }
+  return NULL;
+}
+
+/* Several threads of one process racing for the same limit. */
+static int cmd_threads(uint64_t size, int nthreads) {
+  probe_vk_t v;
+  probe_nvml_t n;
+  unsigned int self = bring_up(&v, &n, 0, 0, NULL, 0);
+  if (self == 0) DIE("cannot identify own pid");
+  if (nthreads < 1 || nthreads > 64) DIE("1..64 threads");
+  uint32_t type = (uint32_t)probe_vk_vram_type(&v);
+  sample_t base, s;
+  take(&n, self, probe_now_ns(), &base);
+  static thread_arg_t args[64];
+  pthread_t tid[64];
+  pthread_barrier_t start;
+  pthread_barrier_init(&start, NULL, (unsigned)nthreads);
+  for (int i = 0; i < nthreads; i++) {
+    args[i] = (thread_arg_t){.v = &v, .type = type, .size = size, .start = &start};
+    pthread_create(&tid[i], NULL, allocate_until_refused, &args[i]);
+  }
+  int total = 0;
+  for (int i = 0; i < nthreads; i++) {
+    pthread_join(tid[i], NULL);
+    total += args[i].blocks;
+  }
+  take(&n, self, probe_now_ns(), &s);
+  printf("RESULT THREADS threads=%d size=%llu blocks=%d bytes=%llu base_gfx=%llu nvml_delta=%lld dev_used=%llu\n",
+         nthreads, (unsigned long long)size, total, (unsigned long long)size * (unsigned long long)total,
+         base.gfx, (long long)(s.gfx - base.gfx), s.dev);
+  for (int i = 0; i < nthreads; i++) {
+    for (int b = 0; b < args[i].blocks; b++) v.vkFreeMemory(v.device, args[i].mem[b], NULL);
+  }
+  probe_vk_close(&v);
+  return 0;
+}
+
 static int by_value(const void *a, const void *b) {
   uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
   return (x > y) - (x < y);
@@ -529,15 +625,18 @@ int main(int argc, char **argv) {
   if (strcmp(cmd, "commit") == 0 && argc > 3) {
     return cmd_commit(size, atoi(argv[3]), argc > 4 && strcmp(argv[4], "compute") == 0);
   }
-  if (strcmp(cmd, "burst") == 0 && argc > 3) return cmd_burst(size, atoi(argv[3]), 0);
-  if (strcmp(cmd, "fill") == 0 && argc > 2) return cmd_burst(size, 4096, 1);
+  if (strcmp(cmd, "burst") == 0 && argc > 3) return cmd_burst(size, atoi(argv[3]), 0, 0);
+  if (strcmp(cmd, "fill") == 0 && argc > 2) return cmd_burst(size, 4096, 1, 0);
+  if (strcmp(cmd, "fillgate") == 0 && argc > 2) return cmd_burst(size, 4096, 1, 1);
   if (strcmp(cmd, "types") == 0 && argc > 2) return cmd_types(size);
   if (strcmp(cmd, "hold") == 0 && argc > 2) return cmd_hold(size);
   if (strcmp(cmd, "budget") == 0) return cmd_budget(argc > 2 ? atoi(argv[2]) : 0);
+  if (strcmp(cmd, "hostfull") == 0 && argc > 2) return cmd_hostfull(size);
+  if (strcmp(cmd, "threads") == 0 && argc > 3) return cmd_threads(size, atoi(argv[3]));
   if (strcmp(cmd, "vkonly") == 0 && argc > 2) {
     return cmd_vkonly(size, argc > 3 && strcmp(argv[3], "compute") == 0);
   }
-  fprintf(stderr, "usage: %s icd|info|uuid|commit MiB N [compute]|burst MiB N|fill MiB|types MiB|hold MiB|vkonly MiB|budget [N]\n",
+  fprintf(stderr, "usage: %s icd|info|uuid|commit MiB N [compute]|burst MiB N|fill MiB|types MiB|hold MiB|vkonly MiB|budget [N]|hostfull MiB|threads MiB N\n",
           argv[0]);
   return 64;
 }

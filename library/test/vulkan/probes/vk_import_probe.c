@@ -110,13 +110,15 @@ static void run_same(uint64_t size) {
   probe_nvml_open(&n, NULL);
   probe_call(&a, OP_INIT, 0, -1, NULL);
   probe_obs_t base = probe_observe(&n, "device_ready(baseline)", &a, NULL, NULL);
-  probe_call(&a, OP_ALLOC_EXPORT, size, -1, NULL);
+  probe_msg_t exported = probe_call(&a, OP_ALLOC_EXPORT, size, -1, NULL);
   probe_observe(&n, "allocated_exportable", &a, NULL, &base);
   int fd = -1;
   probe_call(&a, OP_GET_FD, 0, -1, &fd);
-  probe_call(&a, OP_IMPORT, size, fd, NULL);
+  probe_msg_t imported = probe_call(&a, OP_IMPORT, size, fd, NULL);
   close(fd);
   probe_observe(&n, "imported_in_same_process", &a, NULL, &base);
+  printf("RESULT SAME size=%llu export_alloc=%d import=%d\n", (unsigned long long)size, exported.result,
+         imported.result);
   probe_call(&a, OP_FREE_EXPORT, 0, -1, NULL);
   probe_observe(&n, "original_freed_import_alive", &a, NULL, &base);
   probe_call(&a, OP_FREE_IMPORT, 0, -1, NULL);
