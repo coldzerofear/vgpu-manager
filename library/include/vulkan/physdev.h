@@ -22,6 +22,7 @@
 #ifndef VGPU_VULKAN_PHYSDEV_H
 #define VGPU_VULKAN_PHYSDEV_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include "include/vulkan/dispatch.h"
@@ -39,5 +40,8 @@ VGPU_VK_HIDDEN int vgpu_vk_physdev_host_index(VkPhysicalDevice physical);
 
 /* Drops everything cached for an instance, before its registration goes. */
 VGPU_VK_HIDDEN void vgpu_vk_physdev_forget(uint64_t instance_id);
+
+/* Number of cached devices, for the tests. */
+VGPU_VK_HIDDEN size_t vgpu_vk_physdev_cached(void);
 
 #endif /* VGPU_VULKAN_PHYSDEV_H */

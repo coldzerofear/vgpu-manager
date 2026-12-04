@@ -175,3 +175,13 @@ void vgpu_vk_physdev_forget(uint64_t instance_id) {
     gone = next;
   }
 }
+
+size_t vgpu_vk_physdev_cached(void) {
+  size_t n = 0;
+  vgpu_vk_dispatch_lock();
+  for (const cached_t *c = g_cache; c != NULL; c = c->next) {
+    n++;
+  }
+  vgpu_vk_dispatch_unlock();
+  return n;
+}

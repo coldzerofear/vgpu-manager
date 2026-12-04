@@ -194,7 +194,10 @@ static void managed_and_not(void) {
   create_with(VK_API_VERSION_1_1, 1, NULL, 0, VK_SUCCESS);
   h = vgpu_vk_physdev_host_index(MOCK_PHYS(&g_nv));
   CHECK(h == 1, "stale cache after destroy: %d", h);
+  CHECK(vgpu_vk_physdev_cached() == 1, "cached devices: %zu", vgpu_vk_physdev_cached());
   destroy();
+  CHECK(vgpu_vk_physdev_cached() == 0, "the instance's devices outlived it: %zu",
+        vgpu_vk_physdev_cached());
   h = vgpu_vk_physdev_host_index(MOCK_PHYS(&g_nv));
   CHECK(h == VGPU_VK_UNRESOLVED, "a device of no instance: %d", h);
 }
