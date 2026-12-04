@@ -116,6 +116,12 @@ func GetDevicePlugins(
 				return nil, err
 			}
 		} else {
+			// Written before the plugin registers, so no container can be
+			// allocated with a mount whose source does not exist yet. A
+			// failure fails the startup and the kubelet restarts us.
+			if err = vgpu.EnsureVulkanLayerManifest(devManager.GetFeatureGate(), vgpu.ContManagerDirectoryPath); err != nil {
+				return nil, fmt.Errorf("write vulkan layer manifest failed: %w", err)
+			}
 			socket := filepath.Join(nodeConfig.GetDevicePluginPath(), "nvidia-vgpu.sock")
 			plugin, err = vgpu.NewVNumberDevicePlugin(util.VGPUNumberResourceName,
 				socket, devManager, kubeClient, clusterManager.GetCache(), cdiHandler)

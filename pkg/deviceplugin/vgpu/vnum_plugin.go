@@ -812,6 +812,9 @@ func (m *vNumberDevicePlugin) Allocate(ctx context.Context, req *pluginapi.Alloc
 				ReadOnly:      true,
 			})
 		}
+		// Vulkan layer manifest + env, under the same opt-out as the preload:
+		// the layer is the preloaded library itself.
+		updateResponseForVulkanLayer(response, deviceManager.GetFeatureGate(), currentPod, contClaim.Name)
 
 		configDirPath := filepath.Join(contDir, util.Config)
 		configFilePath := filepath.Join(configDirPath, VGPUConfigFileName)
