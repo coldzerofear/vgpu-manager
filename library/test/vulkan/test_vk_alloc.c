@@ -19,6 +19,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#include "include/orphan.h"
 #include "include/vulkan/hooks_memory.h"
 #include "include/vulkan/physdev.h"
 #include "include/vulkan/vk_budget.h"
@@ -321,6 +322,94 @@ static void degenerate_calls(void) {
   teardown();
 }
 
+/* O3: exportable device memory is tracked, its fd exports watched and its
+ * release reported (docs/library_orphan_export_accounting_design.md 3.5). */
+static VkResult get_fd(VkExternalMemoryHandleTypeFlagBits type, int *fd) {
+  VkMemoryGetFdInfoKHR info = {.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+                               .memory = (VkDeviceMemory)(uintptr_t)0x1000,
+                               .handleType = type};
+  PFN_vkGetMemoryFdKHR f = (PFN_vkGetMemoryFdKHR)g_gdpa(MOCK_DEVICE(&g_device_one), "vkGetMemoryFdKHR");
+  REQUIRE(f != NULL, "GDPA(vkGetMemoryFdKHR) = NULL");
+  return f(MOCK_DEVICE(&g_device_one), &info, fd);
+}
+
+static void free_memory(void) {
+  PFN_vkFreeMemory f = (PFN_vkFreeMemory)g_gdpa(MOCK_DEVICE(&g_device_one), "vkFreeMemory");
+  REQUIRE(f != NULL, "GDPA(vkFreeMemory) = NULL");
+  f(MOCK_DEVICE(&g_device_one), (VkDeviceMemory)(uintptr_t)0x1000, NULL);
+}
+
+static void exportable_memory(void) {
+  setup();
+  device_on(&g_a, NULL);
+  PFN_vkVoidFunction f = g_gdpa(MOCK_DEVICE(&g_device_one), "vkGetMemoryFdKHR");
+  CHECK(f != SENTINEL(0) && f != SENTINEL(1), "vkGetMemoryFdKHR not hooked");
+  f = g_gdpa(MOCK_DEVICE(&g_device_one), "vkFreeMemory");
+  CHECK(f != SENTINEL(0) && f != SENTINEL(1), "vkFreeMemory not hooked");
+
+  VkExportMemoryAllocateInfo exp = {.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+                                    .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
+  VkResult r = allocate_next(TYPE_VRAM, 256 * MIB, &exp);
+  CHECK(r == VK_SUCCESS && g_stub.track_calls == 1, "exportable allocation not tracked: %d, %d", r,
+        g_stub.track_calls);
+  CHECK(g_stub.track_kind == ORPHAN_KIND_VULKAN && g_stub.track_object == 0x1000 && g_stub.track_host == 1 &&
+            g_stub.track_bytes == 256 * MIB,
+        "tracked kind %d object 0x%llx host %d bytes %llu", g_stub.track_kind,
+        (unsigned long long)g_stub.track_object, g_stub.track_host, (unsigned long long)g_stub.track_bytes);
+  exp.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+  allocate_next(TYPE_VRAM, MIB, &exp);
+  CHECK(g_stub.track_calls == 2, "dma-buf exportable not tracked");
+  allocate(TYPE_VRAM, MIB);
+  CHECK(g_stub.track_calls == 2, "plain allocation tracked");
+  exp.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+  allocate_next(TYPE_HOST, MIB, &exp);
+  CHECK(g_stub.track_calls == 2, "exportable host memory tracked");
+  g_stub.pod_used[1] = 2 * GIB;
+  r = allocate_next(TYPE_VRAM, MIB, &exp);
+  CHECK(r == VK_ERROR_OUT_OF_DEVICE_MEMORY && g_stub.track_calls == 2, "refused allocation tracked");
+  g_stub.pod_used[1] = 0;
+  g_chain[0].allocate_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+  allocate_next(TYPE_VRAM, MIB, &exp);
+  CHECK(g_stub.track_calls == 2, "allocation the driver failed tracked");
+  g_chain[0].allocate_result = VK_SUCCESS;
+
+  int fd = -1;
+  r = get_fd(VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, &fd);
+  CHECK(r == VK_SUCCESS && fd == 77 && g_chain[0].get_fd_calls == 1, "vkGetMemoryFdKHR not forwarded");
+  CHECK(g_stub.exported_calls == 1 && g_stub.exported_object == 0x1000 && g_stub.exported_fd == 77,
+        "export not watched: %d calls, fd %d", g_stub.exported_calls, g_stub.exported_fd);
+  get_fd(VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, &fd);
+  CHECK(g_stub.exported_calls == 2, "dma-buf export not watched");
+  g_chain[0].get_fd_result = VK_ERROR_TOO_MANY_OBJECTS;
+  r = get_fd(VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, &fd);
+  CHECK(r == VK_ERROR_TOO_MANY_OBJECTS && g_stub.exported_calls == 2, "failed export watched");
+  g_chain[0].get_fd_result = VK_SUCCESS;
+
+  free_memory();
+  CHECK(g_chain[0].free_calls == 1 && g_stub.released_calls == 1 && g_stub.released_object == 0x1000,
+        "release not reported: forwarded %d, reported %d", g_chain[0].free_calls, g_stub.released_calls);
+  teardown();
+
+  /* a device without VK_KHR_external_memory_fd: the command stays absent */
+  setup();
+  g_chain[0].no_get_fd = 1;
+  device_on(&g_a, NULL);
+  CHECK(g_gdpa(MOCK_DEVICE(&g_device_one), "vkGetMemoryFdKHR") == NULL,
+        "vkGetMemoryFdKHR offered on a device without the extension");
+  teardown();
+
+  /* unmanaged: nothing to charge it to */
+  setup();
+  g_stub.slot_active[1] = 0;
+  layer_destroy_instance(&g_instance_one);
+  VkInstance out;
+  REQUIRE(layer_create_instance(0, &g_instance_one, VK_SUCCESS, &out) == VK_SUCCESS, "create instance");
+  device_on(&g_a, NULL);
+  allocate_next(TYPE_VRAM, MIB, &exp);
+  CHECK(g_stub.track_calls == 0, "exportable memory of an unmanaged device tracked");
+  teardown();
+}
+
 int main(void) {
   layer_open();
   pure_functions();
@@ -332,5 +421,6 @@ int main(void) {
   device_group();
   disabled();
   degenerate_calls();
+  exportable_memory();
   return vk_test_report("test_vk_alloc");
 }

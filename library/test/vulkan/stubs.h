@@ -37,6 +37,9 @@ typedef struct {
   int used_calls, lock_calls, unlock_calls;
   int lock_order[8]; /* host indexes, in the order they were locked */
   int oom_calls, oom_host;
+  /* orphan.h, as the layer drives it */
+  int track_calls, track_kind, track_host, exported_calls, exported_fd, released_calls;
+  uint64_t track_object, track_bytes, exported_object, released_object;
 } stub_state_t;
 
 extern stub_state_t g_stub;
