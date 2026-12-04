@@ -253,40 +253,6 @@ static void epoll_closed_behind_our_back(void) {
   close(squatter);
 }
 
-/* One child registers a released orphan and either exits or waits. */
-static pid_t exporter_child(uint32_t host, int nondumpable, int *release) {
-  int up[2], down[2];
-  REQUIRE(pipe(up) == 0 && pipe(down) == 0, "pipe");
-  pid_t child = fork();
-  REQUIRE(child >= 0, "fork");
-  if (child == 0) {
-    close(up[0]);
-    close(down[1]);
-    uint32_t g = orphan_new_group();
-    int fd = eventfd(0, EFD_CLOEXEC);
-    if (orphan_export_register(fd, host, MIB, g) != 0) _exit(1);
-    orphan_export_released(g);
-    if (nondumpable && prctl(PR_SET_DUMPABLE, 0) != 0) _exit(1);
-    char c = 'r';
-    if (write(up[1], &c, 1) != 1) _exit(1);
-    if (read(down[0], &c, 1) < 0) _exit(1);
-    _exit(0);
-  }
-  close(up[1]);
-  close(down[0]);
-  char c;
-  REQUIRE(read(up[0], &c, 1) == 1, "exporter child failed");
-  close(up[0]);
-  *release = down[1];
-  return child;
-}
-
-static void reap(pid_t child, int release) {
-  close(release);
-  int status;
-  REQUIRE(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0, "child");
-}
-
 static void fork_and_slots(void) {
   uint32_t g = orphan_new_group();
   int fd = exported(12, 4 * MIB, g);
