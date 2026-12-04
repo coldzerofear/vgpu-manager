@@ -3896,12 +3896,6 @@ CUresult cuMemAddressFree(CUdeviceptr ptr, size_t size) {
     return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemAddressFree, ptr, size);
 }
 
-CUresult cuMemExportToShareableHandle(void *shareableHandle, CUmemGenericAllocationHandle handle,
-                                      CUmemAllocationHandleType handleType, unsigned long long flags) {
-    return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemExportToShareableHandle, shareableHandle, handle,
-                            handleType, flags);
-}
-
 CUresult cuMemGetAccess(unsigned long long *flags, const CUmemLocation *location, CUdeviceptr ptr) {
     return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemGetAccess, flags, location, ptr);
 }
@@ -3924,10 +3918,6 @@ CUresult cuMemImportFromShareableHandle(CUmemGenericAllocationHandle *handle,
 
 CUresult cuMemMapArrayAsync(CUarrayMapInfo *mapInfoList, unsigned int count, CUstream hStream) {
     return CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuMemMapArrayAsync), mapInfoList, count, hStream);
-}
-
-CUresult cuMemRelease(CUmemGenericAllocationHandle handle) {
-    return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemRelease, handle);
 }
 
 CUresult cuMemRetainAllocationHandle(CUmemGenericAllocationHandle *handle, void *addr) {

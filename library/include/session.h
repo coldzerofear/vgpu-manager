@@ -32,6 +32,8 @@
  *   <base>/<session>/.vgpu_lock           per-session GPU lock directory
  *   <base>/<session>/.vmem_node           per-session vmem ledger
  *   <base>/<session>/.sm_node             per-session SM bucket
+ *   <base>/<session>/.vmem_node/orphan_registry.config
+ *                                         per-session orphaned-export registry
  *   <base>/watcher/sm_util.config         shared by every session on the node
  */
 
@@ -67,6 +69,7 @@ typedef enum {
   SESSION_SM_FILE,
   SESSION_SM_LOCK,
   SESSION_SM_UTIL,     /* shared across sessions, hence <base>/watcher/  */
+  SESSION_ORPHAN_FILE, /* registry of exporting processes, in the vmem dir */
   SESSION_PATH_COUNT
 } session_path_id;
 

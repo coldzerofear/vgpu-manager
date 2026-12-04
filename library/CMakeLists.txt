@@ -127,6 +127,8 @@ add_library(vgpu-control SHARED
     src/util.c
     src/lock.c
     src/metrics.c
+    include/orphan.h
+    src/orphan.c
     ${VGPU_VULKAN_OBJECTS})
 target_link_libraries(vgpu-control ${STATIC_C_LIBRARIES})
 target_compile_options(vgpu-control PUBLIC $<$<COMPILE_LANGUAGE:CXX>:-std=c++11>)
@@ -337,7 +339,7 @@ find_package(Threads REQUIRED)
 # the session-config tool so neither has to restate the library's own file
 # handling (region layout, locking, path derivation).
 set(VGPU_NODRIVER_SRCS
-    src/session.c src/config_io.c src/util.c src/lock.c src/metrics.c)
+    src/session.c src/config_io.c src/util.c src/lock.c src/metrics.c src/orphan.c)
 
 option(BUILD_SM_NODE_TESTS "Build the GPU-less shared-region checks" OFF)
 if(BUILD_SM_NODE_TESTS)
@@ -398,6 +400,32 @@ if(BUILD_SM_NODE_TESTS)
         src/checkpoint_provider.c
         ${VGPU_NODRIVER_SRCS})
     target_include_directories(test_session_pids_concurrency PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+    # Orphaned export accounting (include/orphan.h): the data codec and fdinfo
+    # parser, the registry with real epolls over eventfds, and the accounting
+    # path of get_used_gpu_memory_by_device() over a faked NVML, which needs the
+    # whole library the way test_session_pids_concurrency does.
+    add_executable(test_orphan_codec test/nogpu/test_orphan_codec.c ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_orphan_codec PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_executable(test_orphan_registry test/nogpu/test_orphan_registry.c ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_orphan_registry PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_executable(test_orphan_checker test/nogpu/test_orphan_checker.c ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_orphan_checker PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_executable(test_orphan_accounting
+        test/nogpu/test_orphan_accounting.c
+        src/cuda_originals.c
+        src/nvml_originals.c
+        src/cuda_hook.c
+        src/nvml_hook.c
+        src/loader.c
+        src/register.c
+        src/checkpoint_provider.c
+        ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_orphan_accounting PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
     # Header-only: exercises the inline sm_delta_step directly, plus a frozen
@@ -561,7 +589,11 @@ foreach(vgpu_nogpu_test
         test_delta_gen_heavy_hard
         test_delta_transients_heavy
         test_delta_realload
-        test_dlsym_entry)
+        test_dlsym_entry
+        test_orphan_codec
+        test_orphan_registry
+        test_orphan_checker
+        test_orphan_accounting)
     if(TARGET ${vgpu_nogpu_test})
         target_link_libraries(${vgpu_nogpu_test} PRIVATE
                               Threads::Threads ${CMAKE_DL_LIBS})

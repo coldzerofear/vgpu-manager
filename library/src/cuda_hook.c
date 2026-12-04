@@ -39,6 +39,7 @@
 #include "include/cgroup_match.h"
 #include "include/slot_table.h"
 #include "include/graph_pool_sim.h"
+#include "include/orphan.h"
 
 #define DEVICE_BATCH_SIZE        4
 
@@ -673,6 +674,9 @@ CUresult cuMemAllocAsync(CUdeviceptr *dptr, size_t bytesize, CUstream hStream);
 CUresult cuMemAllocAsync_ptsz(CUdeviceptr *dptr, size_t bytesize, CUstream hStream);
 CUresult cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
                      const CUmemAllocationProp *prop, unsigned long long flags);
+CUresult cuMemExportToShareableHandle(void *shareableHandle, CUmemGenericAllocationHandle handle,
+                                      CUmemAllocationHandleType handleType, unsigned long long flags);
+CUresult cuMemRelease(CUmemGenericAllocationHandle handle);
 CUresult cuMemPoolCreate(CUmemoryPool *pool, const CUmemPoolProps *poolProps);
 CUresult cuMemPoolDestroy(CUmemoryPool pool);
 CUresult cuDeviceGetDefaultMemPool(CUmemoryPool *pool_out, CUdevice dev);
@@ -765,6 +769,8 @@ entry_t cuda_hooks_entry[] = {
     {.name = "cuMemAllocAsync", .fn_ptr = cuMemAllocAsync},
     {.name = "cuMemAllocAsync_ptsz", .fn_ptr = cuMemAllocAsync_ptsz},
     {.name = "cuMemCreate", .fn_ptr = cuMemCreate},
+    {.name = "cuMemExportToShareableHandle", .fn_ptr = cuMemExportToShareableHandle},
+    {.name = "cuMemRelease", .fn_ptr = cuMemRelease},
     {.name = "cuMemPoolCreate", .fn_ptr = cuMemPoolCreate},
     {.name = "cuMemPoolDestroy", .fn_ptr = cuMemPoolDestroy},
     {.name = "cuDeviceGetDefaultMemPool", .fn_ptr = cuDeviceGetDefaultMemPool},
@@ -3024,6 +3030,75 @@ static unsigned int drop_pids_present_in(nvmlProcessInfo_t *stale, unsigned int 
   return kept;
 }
 
+/* nvmlDeviceGetMemoryInfo_v2 wants its struct version filled in. */
+#define VGPU_NVML_MEMORY_V2 ((unsigned int)(sizeof(nvmlMemory_v2_t) | (2U << 24)))
+
+/* Device memory in use as NVML reports it, unhooked. _v2 leaves the driver's
+ * reserved memory out of `used`, which keeps the cap on orphans tight. */
+static int device_used_bytes(nvmlDevice_t device, uint64_t *used) {
+  nvmlMemory_v2_t v2;
+  memset(&v2, 0, sizeof(v2));
+  v2.version = VGPU_NVML_MEMORY_V2;
+  if (NVML_INTERNAL_CALL(nvml_library_entry, nvmlDeviceGetMemoryInfo_v2, device, &v2) ==
+      NVML_SUCCESS) {
+    *used = v2.used;
+    return 0;
+  }
+  nvmlMemory_t v1;
+  memset(&v1, 0, sizeof(v1));
+  nvmlReturn_t ret = NVML_INTERNAL_CALL(nvml_library_entry, nvmlDeviceGetMemoryInfo, device, &v1);
+  if (ret != NVML_SUCCESS) {
+    LOGGER(WARNING, "nvmlDeviceGetMemoryInfo call failed, return: %d, str: %s", ret,
+           NVML_ERROR(nvml_library_entry, ret));
+    return -1;
+  }
+  *used = v1.used;
+  return 0;
+}
+
+static uint64_t attributed_bytes(const nvmlProcessInfo_t *pids, unsigned int count) {
+  uint64_t sum = 0;
+  for (unsigned int i = 0; i < count; i++) {
+    /* all ones is NVML_VALUE_NOT_AVAILABLE */
+    if (pids[i].usedGpuMemory != ~0ULL) {
+      sum += pids[i].usedGpuMemory;
+    }
+  }
+  return sum;
+}
+
+/* Memory held only through exported fds is charged to no process by NVML, so it
+ * is added here, capped by what the device uses beyond all processes together
+ * (include/orphan.h). The two lists are the deduplicated device-wide ones, not
+ * filtered by ownership: the registry belongs to this accounting unit already,
+ * and NVML is only asked what nobody is charged for. */
+static void charge_orphaned_exports(size_t *used_memory, nvmlDevice_t device,
+                                    const nvmlProcessInfo_t *compute, unsigned int compute_count,
+                                    const nvmlProcessInfo_t *graphics, unsigned int graphics_count) {
+  if (likely(!orphan_registry_active())) {
+    return;
+  }
+  int host_index = get_host_device_index_by_nvml_device(device);
+  if (host_index < 0) {
+    return;
+  }
+  uint64_t orphan = orphan_released_bytes((uint32_t)host_index);
+  if (orphan == 0) {
+    return;
+  }
+  uint64_t device_used = 0, charge = orphan;
+  /* without a device figure there is no cap: charging all of it can only
+   * over-count */
+  if (device_used_bytes(device, &device_used) == 0) {
+    charge = orphan_cap(orphan, device_used,
+                        attributed_bytes(compute, compute_count) +
+                            attributed_bytes(graphics, graphics_count));
+  }
+  LOGGER(VERBOSE, "orphaned exports on host device %d: %llu bytes, charged %llu", host_index,
+         (unsigned long long)orphan, (unsigned long long)charge);
+  *used_memory += charge;
+}
+
 void get_used_gpu_memory_by_device(void *arg, nvmlDevice_t device) {
   size_t *used_memory = arg;
   nvmlProcessInfo_t compute_pids[MAX_PIDS];
@@ -3072,6 +3147,9 @@ void get_used_gpu_memory_by_device(void *arg, nvmlDevice_t device) {
    * against a snapshot older than the list itself and could miss it. */
   accumulate_used_memory(used_memory, compute_pids, compute_count, &container_pids);
   accumulate_used_memory(used_memory, graphic_pids, graphic_count, &container_pids);
+
+  charge_orphaned_exports(used_memory, device, compute_pids, compute_count, graphic_pids,
+                          graphic_count);
 
   LOGGER(VERBOSE, "total used memory: %zu", *used_memory);
 }
@@ -4352,8 +4430,37 @@ CALL:
   if (ret == CUDA_ERROR_OUT_OF_MEMORY) {
     metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
   }
+  /* Exportable as a POSIX fd: remembered, so that an export of it can be
+   * watched and its release can turn the live exports into orphans. Device
+   * memory only -- host_index is -1 on every other path to here. */
+  if (ret == CUDA_SUCCESS && host_index >= 0 &&
+      (prop->requestedHandleTypes & CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) != 0) {
+    (void)orphan_track(ORPHAN_KIND_CUDA, (uint64_t)*handle, (uint32_t)host_index, size);
+  }
 DONE:
   unlock_gpu_device(lock_fd);
+  return ret;
+}
+
+/* An export of tracked memory as a POSIX fd is watched (orphan.h). Its own
+ * result is the driver's whatever happens to the watch. */
+CUresult cuMemExportToShareableHandle(void *shareableHandle, CUmemGenericAllocationHandle handle,
+                                      CUmemAllocationHandleType handleType, unsigned long long flags) {
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemExportToShareableHandle, shareableHandle,
+                                  handle, handleType, flags);
+  if (ret == CUDA_SUCCESS && handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR &&
+      shareableHandle != NULL) {
+    (void)orphan_track_exported(ORPHAN_KIND_CUDA, (uint64_t)handle, *(int *)shareableHandle);
+  }
+  return ret;
+}
+
+/* Released: whatever was exported of it and is still open is an orphan now. */
+CUresult cuMemRelease(CUmemGenericAllocationHandle handle) {
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemRelease, handle);
+  if (ret == CUDA_SUCCESS) {
+    orphan_track_released(ORPHAN_KIND_CUDA, (uint64_t)handle);
+  }
   return ret;
 }
 
