@@ -15,13 +15,19 @@
 分配可导出显存 → 导出成 fd → 释放内存对象（vkFreeMemory / cuMemRelease），保留 fd
 ```
 
-此时显存仍被驱动占用（设备总用量上涨），但不在任何进程的 `usedGpuMemory` 里。导入这个 fd 后才重新记到导入进程名下；fd 全部关闭后才真正释放。
+此时显存仍被驱动占用（设备总用量上涨），但不在任何进程的 `usedGpuMemory` 里。即使别的进程导入这个 fd 并在使用，只要任何一份 fd 还开着，它仍不记在任何进程名下（S0 实测）；最后一份 fd 关闭后才记到导入方名下，没有导入方时才真正释放。
 
 **后果**：
 - 反复"分配、导出、释放"每次都能通过限额检查，最后再导入使用，实际占用可以超过限额。V0 在当前 main 的 CUDA 路径上实测：限额 1 GiB，申请了 8 块 256 MiB 共 2 GiB，全部成功。
 - 应用 bug（导入并释放后忘了关导出的 fd）会让显存在限额之外持续泄漏，挤占同卡的其他 Pod。
 
-V0 同时证实：只要还有任何进程持有内存对象（原分配方、导入方，或仍映射着它的进程），这块显存在 NVML 里**恰好记一次**。所以需要补的**只有**"所有内存对象都已释放、只剩 fd"这一个窗口。
+S0 实测更正了 V0 的结论（Vulkan 与 CUDA 四种组合结果相同）。NVML 的归属规则是：
+
+- 原分配进程还持有内存对象（含仍映射着）时，记在它名下，导入方不记；
+- 原分配进程释放后，**只要任何一份导出 fd 还开着**，这块显存就不记在任何进程名下，即使别的进程已经导入并在使用；
+- 最后一份 fd 关闭后，才记到仍持有导入对象的进程名下。
+
+所以要补的窗口是"原分配方已释放、任何一份 fd 仍存活"。这恰好就是本方案的判据：由原分配方所在的容器（会话）付费，直到最后一份 fd 关闭（"分配者付费"）。V0 看起来导入后立即记账，是因为那组场景里导入把唯一的 fd 关掉了。
 
 ## 2. 目标与非目标
 
@@ -53,10 +59,10 @@ V0 同时证实：只要还有任何进程持有内存对象（原分配方、�
 
 ```
 orphan_charge(dev) = min( Σ 已释放且 fd 仍活着的孤儿组大小 , unattributed(dev) )
-unattributed(dev)  = NVML 设备总用量 − Σ 该卡上所有进程的 usedGpuMemory（按 PID 去重）
+unattributed(dev)  = NVML 设备已用量（优先 nvmlDeviceGetMemoryInfo_v2 的 used，不含 reserved）− Σ 该卡上所有进程的 usedGpuMemory（按 PID 去重）
 ```
 
-- 内存对象释放后如果还被映射着（CUDA VMM 的常规写法是映射后立即 `cuMemRelease`），或已被同容器其他进程导入，它仍记在某个进程名下，不在 `unattributed` 里；封顶会把这部分重复计费压掉。
+- 内存对象释放后如果还被映射着（CUDA VMM 的常规写法是映射后立即 `cuMemRelease`），它仍记在分配进程名下，不在 `unattributed` 里，封顶会把这部分重复计费压掉（S0-4 实测增量为 0）。已被别的进程导入、fd 仍开着的内存**确实**在 `unattributed` 里，由分配方付费，不算重复。
 - 所以**不需要跟踪 CUDA 的映射、retain 引用计数**，也不需要知道导入方是谁。这是方案里省下的最大一块。
 - 代价：`unattributed` 还包含驱动开销和其他 Pod 的孤儿，在"标记为孤儿、实际仍被映射"时可能多计至多这么多。方向是多计，不会让限额失守。
 
@@ -98,13 +104,15 @@ if 登记表 active_slots == 0: 返回（零开销）
   live = 所有注册中 magic=1 且 host_index 匹配的 (group, pages)
   孤儿 = live 中 group ∈ released[]（overflow 时 = 全部 live），按 group 去重求和
 Σ孤儿 → orphan_bytes
-unattributed = 设备总用量（原始 nvmlDeviceGetMemoryInfo）− 本次已枚举到的全部进程用量之和
+unattributed = 设备已用量 − 本次已枚举到的全部进程用量之和
+    设备已用量优先取原始 nvmlDeviceGetMemoryInfo_v2 的 used（S0：无孤儿时底噪 13～64 MB）；
+    驱动没有 _v2 才退回 v1 的 used（含 reserved，S0 底噪 395～446 MB，其中 reserved 382 MB），封顶变松但仍受"已释放组大小"约束
 used += min(orphan_bytes, unattributed)
 ```
 
 - 本容器的进程集合复用 `accumulate_used_memory` 的归属判断（cgroup / client / SESSION 三种模式），不另写一套。
 - 枚举全部进程用量在现有函数里已经做了，求和几乎免费；`nvmlDeviceGetMemoryInfo` 原始调用只在有孤儿登记时才发生。
-- fdinfo 读不了（EACCES 等）时：本槽按 overflow 处理会多计，但我们读不到 live 集合也就算不出量。所以策略是**本槽跳过并记 ERROR 一次**，作为残余 R-3 写进文档，S0 要验证容器内同 uid 可读。
+- fdinfo 读不了（EACCES 等）时：本槽按 overflow 处理会多计，但我们读不到 live 集合也就算不出量。所以策略是**本槽跳过并记 ERROR 一次**，作为残余 R-3 写进文档，S0 实测：同 uid 和 root 可读；其他 uid、或导出方进程被设为不可 dump 时 `Permission denied`。容器内的验证留到 Vulkan V6。
 
 ### 3.5 钩子
 
@@ -136,7 +144,7 @@ used += min(orphan_bytes, unattributed)
 | fd 存活判断 | kcmp → `F_DUPFD_QUERY` → 状态标志试探 → 扫 `/proc/self/fd`，并有 dup2 竞态；后来改 epoll | 只用 epoll，内核自动删除注册 |
 | 跨进程回收 | 依赖导出方进程再次进入钩子，否则一直多计 | 任何进程直接读内核状态，没有"回收"这个动作 |
 | CUDA 映射引用 | 需要跟踪 | 用"未归属显存"封顶，不需要 |
-| 导入 | 需要证明"是同一次导出"才能共用计费 | 不处理（导入后 NVML 自动记账） |
+| 导入 | 需要证明"是同一次导出"才能共用计费 | 不处理：分配方释放后、fd 关闭前由分配方付费；之后 NVML 自动记到导入方名下 |
 
 ## 5. 硬约束核对
 
@@ -202,10 +210,10 @@ used += min(orphan_bytes, unattributed)
 
 | 编号 | 情况 | 结果 |
 |---|---|---|
-| R-1 | 导出方进程退出，fd 留在同容器其他进程里且从未导入 | 导出方的 epoll 随进程消失，这块孤儿不再计费。需要"导出、传 fd、导出方退出、接收方只持有不导入"，很罕见 |
+| R-1 | 原分配进程退出，而某份导出 fd 仍开着（在任何进程里，**不论是否已导入并在使用**） | 分配方的 epoll 随进程消失，这块显存不再计费，直到最后一份 fd 关闭后 NVML 才记到导入方名下。典型触发：生产者进程分配、导出、把 fd 交给消费者后退出，消费者用 `cuMemImportFromShareableHandle` 导入（该调用不关闭 fd）却一直不关 fd。能补救的做法是导入方也注册自己的 fd，但会带来跨租户的多计问题，本期不做；由方案 B 的指标兜底发现，视数据再决定 |
 | R-2 | 导出 fd 注册进 epoll 失败（fd 耗尽等） | 导出照常成功，这块内存不受保护，记 WARNING |
-| R-3 | 检查方读不了导出方的 fdinfo | 跳过该进程，记 ERROR 一次 |
-| R-4 | 内存仍被映射或被导入，同时被标记为孤儿 | `unattributed` 封顶，至多多计驱动开销加其他 Pod 的孤儿量 |
+| R-3 | 检查方读不了导出方的 fdinfo（不同 uid、导出方不可 dump；例如同一 Pod 内以不同 `runAsUser` 运行、共享 DRA 分区的多个容器） | 跳过该进程，记 ERROR 一次 |
+| R-4 | 已释放的内存仍被分配方映射着，同时被标记为孤儿 | `unattributed` 封顶，至多多计设备底噪（v2 约 13～64 MB）加其他 Pod 的孤儿量 |
 | R-5 | fd 被传给其他容器（Pod）的进程 | 仍计在导出方的容器（会话）头上，直到最后一个引用关闭 |
 
 ## 8. 风险
