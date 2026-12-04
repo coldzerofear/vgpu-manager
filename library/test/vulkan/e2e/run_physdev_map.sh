@@ -89,7 +89,8 @@ mapping 15_cuda_visible_devices_empty | sed "s/$UUID/<gpu>/g"
 expect 15_cuda_visible_devices_empty "$UUID => host device 0"
 
 # G0-8 from inside the layer: every instance flavour must end up identified.
-# Without a loader in the global scope only properties2 can be added.
+# The probe opens libvulkan RTLD_LOCAL by default (as volk does): the layer must
+# still find the loader -- through RTLD_NOLOAD -- and add both extensions.
 for scope in local global; do
   if [[ $scope == global ]]; then
     layered "20_g08_$scope" "$UUID" env PROBE_VK_GLOBAL=1 "$WORK/vk_probe" uuid
@@ -100,6 +101,7 @@ for scope in local global; do
   mapping "20_g08_$scope" | sed "s/$UUID/<gpu>/g"
   grep -h "^RESULT G0-8" "$OUT/20_g08_$scope.log" | sed "s/$UUID/<gpu>/g"
   [[ $(grep -c "=> host device 0" "$OUT/20_g08_$scope.log") -ge 5 ]] || { echo "FAIL: not all five instances mapped"; status=1; }
+  expect "20_g08_$scope" "also enabling.*VK_KHR_external_memory_capabilities"
   if grep -q "vulkan: no UUID" "$OUT/20_g08_$scope.log"; then
     echo "FAIL: an instance left the device unresolved"
     status=1

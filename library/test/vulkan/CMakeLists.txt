@@ -26,7 +26,14 @@ foreach(name test_vk_negotiate test_vk_dlsym)
     add_dependencies(${name} vgpu-control)
 endforeach()
 
+# libvulkan.so.1 by soname, so the layer can find it with RTLD_NOLOAD.
 add_library(fake_vulkan SHARED fake_vulkan.c)
+target_include_directories(fake_vulkan PRIVATE ${_vk_includes})
+set_target_properties(fake_vulkan PROPERTIES NO_SONAME ON
+    LINK_FLAGS "-Wl,-soname,libvulkan.so.1")
+target_compile_definitions(test_vk_physdev PRIVATE
+    VGPU_FAKE_VULKAN_PATH="$<TARGET_FILE:fake_vulkan>")
+add_dependencies(test_vk_physdev fake_vulkan)
 target_compile_definitions(test_vk_dlsym PRIVATE
     VGPU_FAKE_VULKAN_PATH="$<TARGET_FILE:fake_vulkan>")
 if(VGPU_SANITIZE)

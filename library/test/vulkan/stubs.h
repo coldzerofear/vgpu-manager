@@ -28,6 +28,7 @@ typedef struct {
   int slot_active[STUB_SLOTS];
   int loader_has_extcaps;
   int no_loader; /* dlsym(RTLD_DEFAULT) finds no loader */
+  int real_dlsym; /* get_real_dlsym() is the real dlsym: no stub loader at all */
 } stub_state_t;
 
 extern stub_state_t g_stub;

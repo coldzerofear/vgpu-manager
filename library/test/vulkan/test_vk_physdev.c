@@ -18,6 +18,8 @@
  * 6.3), over the mocked chain and stubbed library services. */
 #include "include/vulkan/physdev.h"
 
+#include <dlfcn.h>
+
 #include "mock_chain.h"
 
 #define NVIDIA 0x10DE
@@ -128,6 +130,36 @@ static void instance_extensions(void) {
   destroy();
 }
 
+/* An application that loads libvulkan RTLD_LOCAL (volk does): the loader is
+ * not in the global scope, the layer still finds it -- and never loads one. */
+static void local_loader(void) {
+  const char *enumerate = "vkEnumerateInstanceExtensionProperties";
+  reset();
+  g_stub.real_dlsym = 1;
+  REQUIRE(dlopen("libvulkan.so.1", RTLD_NOW | RTLD_NOLOAD) == NULL, "a loader is already loaded");
+  create_with(VK_API_VERSION_1_0, 1, NULL, 0, VK_SUCCESS);
+  CHECK(saw(&g_chain[0], PROPS2) == 1 && saw(&g_chain[0], EXTCAPS) == 0,
+        "no loader loaded: extcaps=%d", saw(&g_chain[0], EXTCAPS));
+  destroy();
+  CHECK(dlopen("libvulkan.so.1", RTLD_NOW | RTLD_NOLOAD) == NULL, "the layer loaded a loader");
+
+  void *loader = dlopen(VGPU_FAKE_VULKAN_PATH, RTLD_NOW | RTLD_LOCAL);
+  REQUIRE(loader != NULL, "dlopen: %s", dlerror());
+  REQUIRE(dlsym(RTLD_DEFAULT, enumerate) == NULL, "the RTLD_LOCAL loader is global");
+  int *calls = dlsym(loader, "fake_vulkan_enumerations");
+  REQUIRE(calls != NULL, "fake_vulkan_enumerations: %s", dlerror());
+  reset();
+  g_stub.real_dlsym = 1;
+  create_with(VK_API_VERSION_1_0, 1, NULL, 0, VK_SUCCESS);
+  CHECK(saw(&g_chain[0], PROPS2) == 1 && saw(&g_chain[0], EXTCAPS) == 1,
+        "RTLD_LOCAL loader: extcaps=%d", saw(&g_chain[0], EXTCAPS));
+  CHECK(*calls > 0, "the RTLD_LOCAL loader was not asked");
+  destroy();
+  dlclose(loader);
+  CHECK(dlopen("libvulkan.so.1", RTLD_NOW | RTLD_NOLOAD) == NULL,
+        "the layer kept a reference to the loader");
+}
+
 static void non_nvidia(void) {
   reset();
   g_chain[0].physical_count = 1;
@@ -221,6 +253,7 @@ int main(void) {
   layer_open();
   load_and_mapping_order();
   instance_extensions();
+  local_loader();
   non_nvidia();
   unresolved();
   managed_and_not();

@@ -61,6 +61,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL stub_loader_extensions(const char *layer, 
 }
 
 static void *stub_dlsym(void *handle, const char *name) {
+  if (g_stub.real_dlsym) {
+    return dlsym(handle, name);
+  }
   if (handle == RTLD_DEFAULT && !g_stub.no_loader &&
       strcmp(name, "vkEnumerateInstanceExtensionProperties") == 0) {
     return (void *)stub_loader_extensions;
