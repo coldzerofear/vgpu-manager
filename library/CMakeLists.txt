@@ -82,8 +82,10 @@ if(BUILD_VULKAN_LAYER)
     add_library(vgpu-vulkan OBJECT
         include/vulkan/layer.h
         include/vulkan/dispatch.h
+        include/vulkan/physdev.h
         src/vulkan/layer.c
-        src/vulkan/dispatch.c)
+        src/vulkan/dispatch.c
+        src/vulkan/physdev.c)
     set_target_properties(vgpu-vulkan PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_include_directories(vgpu-vulkan PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers)
