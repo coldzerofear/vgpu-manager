@@ -175,21 +175,33 @@ static void run_orphan(uint64_t size, int count) {
   probe_call(&a, OP_INIT, 0, -1, NULL);
   probe_obs_t base = probe_observe(&n, "device_ready(baseline)", &a, NULL, NULL);
   if (count > MAX_HELD) count = MAX_HELD;
+  int refused = 0, result = 0, held = count;
   for (int i = 0; i < count; i++) {
-    probe_call(&a, OP_ALLOC_EXPORT, size, -1, NULL);
+    probe_msg_t r = probe_call(&a, OP_ALLOC_EXPORT, size, -1, NULL);
+    if (r.result != 0) {
+      refused = i + 1;
+      result = r.result;
+      held = i;
+      break;
+    }
     char step[64];
     snprintf(step, sizeof(step), "round%d_alloc_export_free_keep_fd", i + 1);
     probe_observe(&n, step, &a, NULL, &base);
   }
+  printf("RESULT ORPHAN size=%llu refused_at_round=%d result=%d\n", (unsigned long long)size, refused, result);
   probe_call(&a, OP_IMPORT, size, -1, NULL);
   probe_observe(&n, "all_orphan_fds_imported", &a, NULL, &base);
   probe_call(&a, OP_FREE_IMPORT, 0, -1, NULL);
   probe_observe(&n, "imports_freed", &a, NULL, &base);
   /* second half: the same, released by closing the fds instead */
-  for (int i = 0; i < count; i++) probe_call(&a, OP_ALLOC_EXPORT, size, -1, NULL);
+  for (int i = 0; i < held; i++) probe_call(&a, OP_ALLOC_EXPORT, size, -1, NULL);
   probe_observe(&n, "orphans_again", &a, NULL, &base);
   probe_call(&a, OP_FD_CLOSE, 0, -1, NULL);
   probe_observe(&n, "orphan_fds_closed", &a, NULL, &base);
+  /* the room is back once the fds are closed */
+  probe_msg_t again = probe_call(&a, OP_ALLOC_EXPORT, size, -1, NULL);
+  printf("RESULT ORPHAN after_close alloc=%d\n", again.result);
+  probe_call(&a, OP_FD_CLOSE, 0, -1, NULL);
   probe_call(&a, OP_DESTROY, 0, -1, NULL);
   probe_finish(&a);
 }
