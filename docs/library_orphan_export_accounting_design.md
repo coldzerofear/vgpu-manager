@@ -511,3 +511,67 @@ L-7（fork）：`test_orphan_registry` 里子进程在父进程已有实例后�
 | 缓存"不存在" | a registry created later is not seen |
 | 检查方不校验头部 | a foreign file was read as a registry |
 | 读锁仍用 `O_RDWR` 打开 | **不变红**：只读检查方拿不到锁时按设计不加锁读，计数相同，区别只在多一条 WARNING |
+
+### O2 CUDA 钩子（分支 `feat/orphan-export-cuda`，从 O1 修正后的头拉出）
+
+**实现**
+
+- 孤儿模块新增"本进程可导出对象表"（`orphan_track` / `orphan_track_exported` / `orphan_track_released`），按 API 种类 +
+  句柄值作键，CUDA 与 O3 的 Vulkan 共用。组号在对象第一次导出时分配，同一对象的多次导出共用一个组号（只计一次）。
+  - 表为空时释放路径无锁、无系统调用（原子读计数）。
+  - fork 子进程清空该表（父进程的对象不归子进程释放）。
+- `cuMemCreate`（已有钩子）：转发成功、`host_index >= 0` 且 `requestedHandleTypes` 含 `POSIX_FILE_DESCRIPTOR` 时登记。
+- `cuMemExportToShareableHandle`（新钩子）：先转发；成功且类型为 POSIX fd 时注册返回的 fd。注册结果不影响返回值（R-2）。
+- `cuMemRelease`（新钩子）：先转发；成功后报告释放。
+- 6 处同步：
+  - 1、2 两处（真符号表 `cuda_library_entry[]` 和枚举）原本就有这两个名字。
+  - 3（覆盖表 `cuda_hooks_entry[]`）手工新增两行：
+    ```
+    {.name = "cuMemExportToShareableHandle", .fn_ptr = cuMemExportToShareableHandle},
+    {.name = "cuMemRelease", .fn_ptr = cuMemRelease},
+    ```
+  - 4：两个直通实现从 `cuda_originals.c` 移到 `cuda_hook.c`。
+  - 5：导出脚本按 `cu[A-Z]*` 通配，不用改。
+  - 6：两者都不是版本化家族，`check-abi-signatures` 需要真实 `<cuda.h>`，等测试机。
+  - `check-hook-consistency`：608 / 608 / 82 hook entries（原 80）/ 608 wrappers，0 警告。
+
+**单测**（`test_orphan_registry` 新增两组，开发容器）：
+
+- 两次导出只计一次，且要等释放后才计。
+- API 种类不混淆。
+- 未导出就释放不计、导出未登记的对象返回 `-ENOENT`。
+- 100 个对象一半释放计 50 MiB。
+- fork 子进程从空表开始。
+- 第二个导出的 fd 先关、第一个导出的 fd 仍在时继续计费。这条是写变异时发现原用例测不出“每次导出一个组号”后补的。
+
+红测试提交时这些检查失败；修复后 840 项全过。
+
+**变异对照**（开发容器）
+
+| 破坏 | 变红的检查 |
+|---|---|
+| 每次导出新分组号 | one fd left keeps the orphan（调整关闭顺序之后才变红） |
+| 释放后不删记录 | the record outlived the release |
+| 不区分种类 | kinds mixed up |
+| fork 不清表 | the child inherited the parent's objects |
+| 释放不报告 | two exports of one object: 0 MiB |
+
+**提交前检查**（开发容器）：
+
+- `check` 通过（cppcheck 分析了 `orphan.c`、`cuda_hook.c`、`cuda_originals.c`）。
+- `test-nogpu` 26 通过。另外有一次整轮出现一个 `rc=1`，那次日志只保留了计数，没能定位到用例；之后单独重跑多轮都全过，见下文“偶发失败”。
+- `check-exports`、`check-session-paths` 通过。
+- `test-sanitize TEST_TIMEOUT=900`：26 通过，无 sanitizer 报告。
+
+**真机验收：未执行（测试机不可用，待补跑）。** 已写好 GPU 测试 `library/test/test_orphan_export.c`，由 `make -C library test` 在预加载库的环境下运行，覆盖 O2 的 4 项验收：
+
+- [A] 孤儿与“保留句柄”的对照组在同一轮被拒；
+- [B] 关闭 fd 后额度恢复；
+- [C] 导出、映射后再释放只计一次；
+- [D] 经 `SCM_RIGHTS` 传给另一进程后，持有期间计费。
+
+补跑时要做：
+
+- 先在红测试提交 `1a1033e` 上跑一次，确认测试会失败；
+- 再在 `14f3bb3` 上跑；
+- 然后跑 `check-abi-signatures`、`make -C library test`、`test-gpu-sanitize`、`test-probes` 和 SESSION 回归。
