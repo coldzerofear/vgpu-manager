@@ -47,7 +47,8 @@ extern int pid_exist(int pid);
  * which is what lets the fork child get rid of an inherited one. */
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t g_atfork_once = PTHREAD_ONCE_INIT;
-static orphan_registry_t *g_map; /* the shared registry, mapped once */
+static orphan_registry_t *g_map;        /* the registry, mapped writable by an exporter */
+static const orphan_registry_t *g_view; /* the registry, mapped read-only by a checker */
 static int g_lock_fd = -1;       /* the registry lock descriptor, while held */
 static int g_epfd = -1;          /* our own epoll instance */
 static uint64_t g_sentinel;
@@ -71,6 +72,7 @@ static void child_after_fork_reset(void) {
   g_slot = -1;
   g_sentinel = 0;
   g_map = NULL;
+  g_view = NULL;
   g_map_failure_logged = 0;
   memset(g_reported, 0, sizeof(g_reported));
 }
@@ -217,9 +219,10 @@ static int read_epoll(int pid, int epfd, uint64_t sentinel, int host_index, live
 /* ---- the registry file ---------------------------------------------------- */
 
 /* Both with g_lock held. Bounded: a holder that stopped (SIGSTOP) must not hang
- * every allocation of the container. */
+ * every allocation of the container. A read lock needs no write access, so a
+ * checker that may only read the registry still takes it. */
 static int registry_file_lock(int type) {
-  int fd = open(ORPHAN_FILE_PATH, O_RDWR | O_CLOEXEC);
+  int fd = open(ORPHAN_FILE_PATH, (type == F_RDLCK ? O_RDONLY : O_RDWR) | O_CLOEXEC);
   if (fd < 0) {
     return -1;
   }
@@ -252,9 +255,21 @@ static void registry_file_unlock(void) {
   }
 }
 
-/* Creates the registry if need be, checks its header and maps it. The checking
- * side does this too: a mapping is what makes the "nothing was ever exported"
- * answer cost no system call afterwards. g_lock held. */
+static int header_ok(const orphan_registry_t *map) {
+  return map->magic == ORPHAN_REGISTRY_MAGIC && map->layout_version == ORPHAN_REGISTRY_VERSION &&
+         map->region_size == sizeof(*map) && map->slot_count == ORPHAN_SLOTS;
+}
+
+static void map_failed_once(void) {
+  if (!g_map_failure_logged) {
+    g_map_failure_logged = 1;
+    LOGGER(WARNING, "can't use the orphaned export registry %s: %s", ORPHAN_FILE_PATH,
+           strerror(errno));
+  }
+}
+
+/* Exporting side only: creates the registry if need be, checks its header and
+ * maps it writable. g_lock held. */
 static orphan_registry_t *registry_map_locked(void) {
   if (g_map != NULL) {
     return g_map;
@@ -289,8 +304,7 @@ static orphan_registry_t *registry_map_locked(void) {
     map->region_size = sizeof(*map);
     map->slot_count = ORPHAN_SLOTS;
     __atomic_store_n(&map->magic, ORPHAN_REGISTRY_MAGIC, __ATOMIC_RELEASE);
-  } else if (map->magic != ORPHAN_REGISTRY_MAGIC || map->layout_version != ORPHAN_REGISTRY_VERSION ||
-             map->region_size != sizeof(*map) || map->slot_count != ORPHAN_SLOTS) {
+  } else if (!header_ok(map)) {
     munmap(m, ORPHAN_REGISTRY_FILE_SIZE);
     map = NULL;
   }
@@ -298,24 +312,62 @@ UNLOCK:
   registry_file_unlock();
 FAILED:
   if (map == NULL) {
-    if (!g_map_failure_logged) {
-      g_map_failure_logged = 1;
-      LOGGER(WARNING, "can't use the orphaned export registry %s: %s", ORPHAN_FILE_PATH,
-             strerror(errno));
-    }
+    map_failed_once();
     return NULL;
   }
   __atomic_store_n(&g_map, map, __ATOMIC_RELEASE);
   return map;
 }
 
-static orphan_registry_t *registry_map(void) {
-  orphan_registry_t *map = __atomic_load_n(&g_map, __ATOMIC_ACQUIRE);
+/* Checking side: the registry as this process can see it, without side
+ * effects. Opened read-only, never created, truncated or locked for writing;
+ * a registry that does not exist yet -- or is still being set up -- is "no
+ * orphans" and is not remembered, so the next call looks again (one open). The
+ * mapping, once made, is kept: afterwards the answer costs no system call. */
+static const orphan_registry_t *registry_view(void) {
+  const orphan_registry_t *map = __atomic_load_n(&g_map, __ATOMIC_ACQUIRE);
+  if (likely(map != NULL)) {
+    return map;
+  }
+  map = __atomic_load_n(&g_view, __ATOMIC_ACQUIRE);
   if (likely(map != NULL)) {
     return map;
   }
   lock();
-  map = registry_map_locked();
+  map = g_map != NULL ? g_map : g_view;
+  if (map == NULL) {
+    void *m = MAP_FAILED;
+    int fd = open(ORPHAN_FILE_PATH, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+      if (errno != ENOENT) {
+        map_failed_once();
+      }
+    } else {
+      struct stat st;
+      if (fstat(fd, &st) != 0) {
+        map_failed_once();
+      } else if (st.st_size >= ORPHAN_REGISTRY_FILE_SIZE) { /* else still being sized */
+        m = mmap(NULL, ORPHAN_REGISTRY_FILE_SIZE, PROT_READ, MAP_SHARED, fd, 0);
+        if (m == MAP_FAILED) {
+          map_failed_once();
+        }
+      }
+      close(fd);
+    }
+    if (m != MAP_FAILED) {
+      const orphan_registry_t *candidate = m;
+      if (__atomic_load_n(&candidate->magic, __ATOMIC_ACQUIRE) == 0) {
+        munmap(m, ORPHAN_REGISTRY_FILE_SIZE); /* an exporter is setting it up */
+      } else if (!header_ok(candidate)) {
+        munmap(m, ORPHAN_REGISTRY_FILE_SIZE);
+        errno = EPROTO;
+        map_failed_once();
+      } else {
+        map = candidate;
+        __atomic_store_n(&g_view, map, __ATOMIC_RELEASE);
+      }
+    }
+  }
   unlock();
   return map;
 }
@@ -425,6 +477,11 @@ int orphan_export_register(int fd, uint32_t host_index, uint64_t bytes, uint32_t
   if (map == NULL) {
     result = -EIO;
   } else if (!instance_alive_locked(&live)) {
+    if (g_epfd >= 0) {
+      /* R-6: the application closed our epoll fd or reused its number */
+      LOGGER(WARNING, "export epoll fd %d is no longer ours, earlier exports are no longer charged",
+             g_epfd);
+    }
     result = instance_create_locked();
     if (result == 0) {
       result = slot_claim_locked(map);
@@ -525,7 +582,7 @@ void orphan_export_released(uint32_t group) {
 /* ---- accounting side ------------------------------------------------------ */
 
 int orphan_registry_active(void) {
-  orphan_registry_t *map = registry_map();
+  const orphan_registry_t *map = registry_view();
   return map != NULL && __atomic_load_n(&map->active_slots, __ATOMIC_ACQUIRE) != 0;
 }
 
@@ -600,7 +657,7 @@ uint64_t orphan_released_bytes(uint32_t host_index) {
   }
   /* copy out under the lock, read /proc without it */
   lock();
-  const orphan_registry_t *map = g_map;
+  const orphan_registry_t *map = g_map != NULL ? g_map : g_view;
   if (map == NULL) {
     unlock();
     free(slots);

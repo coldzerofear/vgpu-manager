@@ -101,6 +101,30 @@ static void read_only(void) {
   reap(exporter, release);
 }
 
+/* A file that is not a registry of this layout is not read as one. A process
+ * and a session of its own, so the checker opens it afresh. */
+static void foreign_file(void) {
+  pid_t child = fork();
+  REQUIRE(child >= 0, "fork");
+  if (child == 0) {
+    char base[] = "/tmp/vgpu_orphan_foreign.XXXXXX", session[64];
+    if (mkdtemp(base) == NULL) _exit(2);
+    snprintf(session, sizeof(session), "%s/sess", base);
+    if (session_make_dirs(session) != 0) _exit(2);
+    setenv(SESSION_PATH_ENV, session, 1);
+    session_paths_reset();
+    static unsigned char junk[ORPHAN_REGISTRY_FILE_SIZE];
+    memset(junk, 0xff, sizeof(junk));
+    FILE *f = fopen(session_path(SESSION_ORPHAN_FILE), "w");
+    if (f == NULL || fwrite(junk, 1, sizeof(junk), f) != sizeof(junk) || fclose(f) != 0) _exit(2);
+    _exit(orphan_registry_active() == 0 && orphan_released_bytes(0) == 0 ? 0 : 1);
+  }
+  int status;
+  REQUIRE(waitpid(child, &status, 0) == child, "waitpid");
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "a foreign file was read as a registry (%d)",
+        WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+}
+
 int main(void) {
   test_session();
   char session[512];
@@ -109,5 +133,6 @@ int main(void) {
   no_file();
   created_later();
   read_only();
+  foreign_file();
   return test_report("test_orphan_checker");
 }
