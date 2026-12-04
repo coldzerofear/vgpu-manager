@@ -87,34 +87,51 @@ static VkLayerDeviceCreateInfo *device_link(const VkDeviceCreateInfo *info) {
   return NULL;
 }
 
-/* Whether the application's loader offers an instance extension. Asked of the
- * loader's own export: inside vkCreateInstance the next layer's GIPA(NULL) need
- * not know the global commands. Without a loader to ask, the answer is no --
- * enabling an unsupported extension would fail the instance. */
-static int loader_supports(const char *name) {
+/* The loader's vkEnumerateInstanceExtensionProperties, from its own export:
+ * inside vkCreateInstance the next layer's GIPA(NULL) need not know the global
+ * commands. First the global scope; an application that opened libvulkan
+ * RTLD_LOCAL (volk does) keeps it out of there, so then the loader already in
+ * the process, taken with RTLD_NOLOAD -- which never loads one (L-3). *handle is
+ * that reference, for the caller to dlclose(), or NULL. */
+static PFN_vkEnumerateInstanceExtensionProperties loader_enumerate(void **handle) {
+  static const char *const name = "vkEnumerateInstanceExtensionProperties";
+  *handle = NULL;
   fp_dlsym real = get_real_dlsym();
   if (real == NULL) {
-    return 0;
+    return NULL;
   }
-  PFN_vkEnumerateInstanceExtensionProperties enumerate =
-      (PFN_vkEnumerateInstanceExtensionProperties)real(RTLD_DEFAULT,
-                                                       "vkEnumerateInstanceExtensionProperties");
-  uint32_t count = 0;
-  if (enumerate == NULL || enumerate(NULL, &count, NULL) != VK_SUCCESS || count == 0) {
-    return 0;
+  void *fn = real(RTLD_DEFAULT, name);
+  if (fn == NULL) {
+    *handle = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_NOLOAD);
+    if (*handle != NULL) {
+      fn = real(*handle, name);
+    }
   }
-  VkExtensionProperties *all = malloc(count * sizeof(*all));
-  if (all == NULL) {
-    return 0;
-  }
+  return (PFN_vkEnumerateInstanceExtensionProperties)fn;
+}
+
+/* Whether the application's loader offers an instance extension. Without a
+ * loader to ask, the answer is no -- enabling an unsupported extension would
+ * fail the instance. */
+static int loader_supports(const char *name) {
+  void *handle;
+  PFN_vkEnumerateInstanceExtensionProperties enumerate = loader_enumerate(&handle);
   int found = 0;
-  VkResult r = enumerate(NULL, &count, all);
-  if (r == VK_SUCCESS || r == VK_INCOMPLETE) {
-    for (uint32_t i = 0; i < count && !found; i++) {
-      found = strcmp(all[i].extensionName, name) == 0;
+  uint32_t count = 0;
+  VkExtensionProperties *all = NULL;
+  if (enumerate != NULL && enumerate(NULL, &count, NULL) == VK_SUCCESS && count != 0 &&
+      (all = malloc(count * sizeof(*all))) != NULL) {
+    VkResult r = enumerate(NULL, &count, all);
+    if (r == VK_SUCCESS || r == VK_INCOMPLETE) {
+      for (uint32_t i = 0; i < count && !found; i++) {
+        found = strcmp(all[i].extensionName, name) == 0;
+      }
     }
   }
   free(all);
+  if (handle != NULL) {
+    dlclose(handle);
+  }
   return found;
 }
 
