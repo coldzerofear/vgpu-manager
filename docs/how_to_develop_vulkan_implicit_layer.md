@@ -837,6 +837,112 @@ RESULT G0-7 mode=2 MEMINFO ret=0 total=9663676416 used=875560960    # N=32 = 32 
 
 **未覆盖**：容器内（按本阶段范围挪到 V6）；多卡；MIG；闭源内核模块和其他驱动版本；设备组。
 
+#### 2026-12-04　V1　构建与透传层骨架
+
+分支 `feat/vulkan-layer-skeleton`。对比基线是 `main` 的 `ca5a465`。
+
+**环境**：单测在无 GPU 的开发容器（16 核，gcc，cppcheck 2.13.0）；真机与产物对比在 V0 的宿主机（RTX 3080，驱动
+595.84，loader 1.3.275，CUDA 13.0 头文件）。附带头文件为 Vulkan-Headers `v1.4.370`。
+
+**红测试（实现之前）**：6 项全部失败，库产物里没有任何 Vulkan 代码。`test_vk_dlsym` 的 33 个检查里只有“库导出
+`vkNegotiate…`”这一条是红的，其余“`vk*` 名字不落到本库”是回归护栏，实现前后都应通过。
+
+**实现之后**：`make test-vulkan` 6 PASS / 0 SKIP / 0 FAIL。
+
+**变异对照**（测试机，逐个破坏实现再跑 `test-vulkan`；未改时与还原后均为 6 pass）：
+
+| 破坏 | 变红的测试与失败信息 |
+|---|---|
+| 不注册 atfork 重置 | `test_vk_fork`：child could not re-enter the layer（`SIGALRM`，死锁） |
+| 销毁后按句柄删除登记 | `test_vk_dispatch`：destroy removed the new instance with the old handle |
+| 先删登记再转发销毁 | `test_vk_dispatch`：instance entry removed before forwarding |
+| 不设线程局部 pending GIPA | `test_vk_fallback`：pending GIPA not used during create |
+| 不推进 `pLayerInfo` | `test_vk_dispatch`：pLayerInfo not advanced before forwarding |
+| 对别的层名返回 SUCCESS | `test_vk_enumerate`：NULL layer name = 0 |
+
+**产物对比**（测试机，同样的编译参数）：
+
+```
+== nm -D defined: main=944 layer=945 off=944
+main -> layer:
+> T vkNegotiateLoaderLayerInterfaceVersion
+main -> OFF:
+(identical)
+== undefined symbols main -> layer        （无差异）
+三者 NEEDED 均为：libc.so.6 ld-linux-x86-64.so.2
+lupinecr_cuda_symbol_v1、lupinecr_get_lupine_provider_v1、dlsym 仍在
+.init_array / .fini_array 大小与 main 相同（8 字节）
+```
+
+`check_exported_symbols.sh` 的开关分支两个方向都验证过会失败：ON 产物按 OFF 检查、OFF 产物按 ON 检查都报 FAIL。
+
+**真机加载**（`library/test/vulkan/e2e/run_layer_passthrough.sh`；清单写在临时目录，用 `VK_ADD_LAYER_PATH` +
+`VK_INSTANCE_LAYERS` 显式加载，没有写系统目录）：
+
+```
+INFO | LAYER:      Insert instance layer "VK_LAYER_VGPU_MANAGER_vgpu" (.../libvgpu-control.so)
+[vGPU VERBOSE(...|layer.c:133)]: vulkan layer: instance 0x5fbca77094d0 created
+INFO | LAYER:      Inserted device layer "VK_LAYER_VGPU_MANAGER_vgpu" (.../libvgpu-control.so)
+[vGPU VERBOSE(...|layer.c:201)]: vulkan layer: device 0x5fbca7f69410 created
+```
+
+四种配置：`baseline`（什么都不设）、`available`（能找到层但不启用）、`enabled`、`preloaded`（启用且同一个文件同时
+在 `LD_PRELOAD` 里，会话目录临时指定、不设限额）。
+
+| 比较 | `vulkaninfo --summary`（71 行） | `vulkaninfo` 全量（3108 行） | 探针 RESULT/MEM 行（59 行） |
+|---|---|---|---|
+| baseline → available | 只多层清单里的本层（及列宽） | 同左，另有下述 `usage` 一行 | 0 差异 |
+| available → enabled | **0 差异** | 仅 1 处 `usage` 数值 | **0 差异** |
+| available → preloaded | **0 差异** | 仅 1 处 `usage` 数值 | **0 差异** |
+
+那处 `usage` 属于 llvmpipe（CPU 设备，15.61 GiB 堆即主机内存）；不加载任何层连跑 4 次，它同样每次不同。探针覆盖
+`icd`、`info`、`uuid`、全部内存类型、64 MiB 提交 3 轮、连续分配 16 块。
+
+预加载与 loader `dlopen` 同一路径时只有一份映射（§3.3 的前提）：
+
+```
+executable mappings=1 distinct inodes=1
+```
+
+**静态检查**
+
+| 检查 | 结果 |
+|---|---|
+| `check-hook-consistency`、`check-session-paths`、`check-abi-signatures`（CUDA 13.0） | PASS |
+| `cppcheck`（开发容器和测试机各一次，含 `src/vulkan/` 两个文件） | 通过，零发现 |
+| `check-struct-layout`（CUDA 13.0 头文件，比 `cuda-subset.h` 旧，预期失败） | 4 项：`CUDA_EVENT_RECORD_NODE_PARAMS` 16/8、`CUDA_EXT_SEM_SIGNAL_NODE_PARAMS_v2` 32/24、`CUDA_EXT_SEM_WAIT_NODE_PARAMS_v2` 32/24、`CUDA_HOST_NODE_PARAMS_v2` 32/16 |
+| `check-exports`（含新增的 `NEEDED` 断言） | PASS |
+
+`check_session_paths.sh` 原来只扫 `src/*.c`，且预处理失败会静默通过；本阶段让它覆盖 `src/vulkan/` 并带上附带头
+文件的包含路径。对照：在 `src/vulkan/` 里临时放一个编译期拼接的路径，检查报 FAIL。
+
+**无 GPU 测试与 sanitizer**
+
+在开发容器上跑。`test-nogpu`、`test-sanitize` 里有几项纯仿真的 delta 测试（只依赖头文件，本分支没改它们及其依赖）
+本来就接近默认 120 s 的单项超时：空载单独运行 `test_delta_gen_campaign` 87 s、`test_delta_gen_hard` 88 s、
+`test_delta_transients_heavy` 33 s，且会占满全部核心。机器上有其他负载时它们以 `rc=124` 超时。
+
+| 命令 | 结果 |
+|---|---|
+| `test-nogpu`（默认超时，与另一套 ASan 构建并行） | 20 PASS / 2 FAIL（`gen_campaign`、`gen_hard` 超时） |
+| `test-nogpu`（默认超时，串行重跑） | **22 PASS / 0 SKIP / 0 FAIL** |
+| `test-sanitize`（默认超时） | 无 GPU 部分 20 PASS / 2 FAIL（同上两项超时），`make` 中断，Vulkan 部分未跑到 |
+| `test-sanitize TEST_TIMEOUT=900` | **27 PASS / 1 SKIP / 0 FAIL**（22 + 6；SKIP 为 `test_vk_dlsym`：插桩库不导出 `dlsym`） |
+| `check-exports` | PASS |
+| `BUILD_VULKAN_LAYER=OFF`：`check`、`check-exports`、`test-nogpu`（`TEST_TIMEOUT=900`） | PASS；`test-nogpu` 22 PASS；`test-vulkan` 打印 SKIP |
+
+`test-sanitize` 默认超时在这台容器上没有通过过一次完整运行，通过的是放宽单项超时的那次。
+
+**SESSION 回归（§9.3）**：`check-session-paths` PASS；`test_session_paths`、`test_session_pids_concurrency` PASS；
+两个 `lupinecr_*` 符号仍导出。
+
+**对 V0 记录的更正**：上面 V0 的 G0-5 结论“只要还有一个进程持有内存对象就恰好记一次”“原持有方释放后转到导入方”
+不成立。孤儿导出方案的 S0 spike（`library_orphan_export_accounting_design.md` §10 发现 A，分支
+`spike/orphan-export-epoll`）测得：原分配方放掉之后，只要还有任何导出 fd 拷贝开着，显存就不记在任何进程名下，
+即使已被导入；最后一个拷贝关闭后才记到持有者。V0 那组场景没有留下 fd 拷贝，所以看不出来。
+
+**未覆盖**：容器内；把层做成隐式层并用 `enable_environment` 启用（V5）；多卡、设备组。
+
 ---
 
 ## 10. 踩坑与边界经验
