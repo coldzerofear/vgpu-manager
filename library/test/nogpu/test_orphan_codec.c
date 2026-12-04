@@ -62,11 +62,11 @@ static void cap(void) {
   CHECK(orphan_cap(0, 1000, 0) == 0, "no orphan");
 }
 
+/* The local fallback itself is asserted in test_session_paths.c, the one test
+ * allowed to spell a historical path. */
 static void paths(void) {
   unsetenv(SESSION_PATH_ENV);
   session_paths_reset();
-  CHECK(strcmp(session_path(SESSION_ORPHAN_FILE), ORPHAN_FILE_PATH_LOCAL) == 0, "local file %s",
-        session_path(SESSION_ORPHAN_FILE));
   CHECK(strncmp(session_path(SESSION_ORPHAN_FILE), session_path(SESSION_VMEM_DIR),
                 strlen(session_path(SESSION_VMEM_DIR))) == 0,
         "not in the vmem directory: %s", session_path(SESSION_ORPHAN_FILE));
