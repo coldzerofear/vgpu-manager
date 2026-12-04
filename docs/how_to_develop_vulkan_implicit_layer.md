@@ -1145,6 +1145,82 @@ KHR 别名同一函数且 1.0 实例转发到下一层 KHR。红测试提交时 
 **未覆盖**：多卡、设备组、容器内；`get_used_gpu_memory_by_device` 内部某个进程列表枚举失败时只少算该列表（既有行为），
 报告路径无法区分，按部分用量计算。
 
+#### 2026-12-04　V4　分配执行
+
+分支 `feat/vulkan-alloc-limit`（从 V3 头拉出）。实现 §6.5、§6.6 的运行时退出开关、§6.8 的指标。
+
+- `vk_budget.h` 新增三个纯函数：`vgpu_vk_vram_types`（显存类型掩码，含 ReBAR）、`vgpu_vk_is_import`（导入分类全表，含伪导入）、
+  `vgpu_vk_over_limit`（不回绕的限额判定）。
+- `vkCreateDevice` 时在设备登记里记下：下一层 `vkAllocateMemory`、成员（设备组且包含创建者时为全部成员，否则只有创建者）、
+  显存类型掩码。掩码用下一层**原始**的 `vkGetPhysicalDeviceMemoryProperties` 计算，不受 V3 压堆影响；设备交给应用前就已设好。
+- `hooks_alloc.c`：按 §6.5.2 的顺序判定；受管成员按 `host_index` 升序、去重后逐个 `lock_gpu_device`，持锁查
+  `get_used_gpu_memory_by_host_index`（V3 新增的同一个封装）并判定，持锁转发，最后逆序解锁。
+  - 超限：`metrics_record_oom(…, METRICS_OOM_TOTAL_LIMIT)`，返回 `VK_ERROR_OUT_OF_DEVICE_MEMORY`。
+  - NVML 失败、UNRESOLVED：拒绝（C-5）。
+  - 不计 `vmem_used`（D-5）。
+  - 不维护任何每次分配的状态。
+- `VGPU_VULKAN_DISABLE=1`：每次 `vkCreateInstance` 读一次，原子保存；为 1 时分配与 V3 的属性报告都只转发（首次切换为 1 时记 WARNING）。
+- 取锁失败沿用 CUDA 路径的既有做法：`lock_gpu_device` 自己记 ERROR，判定照常进行，只是没有串行化（见下"偏离"）。
+
+**单测**（`test_vk_alloc`，153 项检查；红测试提交时 32 项失败）：纯函数（掩码 0x5 含 ReBAR、限额边界与两端回绕、导入全表含伪导入与链中靠后的导入、
+导出不是导入）；未超限持锁转发（驱动调用时持 1 把锁）、超限拒绝且锁全部释放并记 OOM 指标、驱动自身失败时锁释放；主机类型与未知类型直通、
+ReBAR 类型照查；导入直通、伪导入与可导出分配照查；NVML 失败拒绝且不调驱动；UNRESOLVED 拒绝（其主机内存不受影响）；未受管、无限额直通；
+设备组两成员按 0、1 升序加锁并都检查、任一成员满即拒、不含创建者的组只查创建者；`VGPU_VULKAN_DISABLE=1` 分配与属性都直通、
+去掉后再建实例恢复执行；`NULL` 参数转发、未知设备返回 `VK_ERROR_INITIALIZATION_FAILED`。
+
+**真机验收**（RTX 3080 / 595.84，宿主机；`MANAGER_COMPATIBILITY_MODE=0`，卡上所有进程都算；"同 Pod"用**同一个会话目录**模拟：
+同一份 `vgpu.config`、同一组设备锁文件；`run_alloc_limit.sh`）。进程自身的设备上下文约 10 MiB，宿主机另有一个 4.6 MiB 的图形进程，都计入用量。
+
+| # | 验收项 | 结果 |
+|---|---|---|
+| 1 | 2 GiB 限额，循环分配 256 MiB | 7 块（1792 MiB）成功，第 8 块 `VK_ERROR_OUT_OF_DEVICE_MEMORY`；NVML 进程用量随之增长 1792 MiB，被拒前进程用量约 1807 MiB |
+| 2a | 同 Pod 先用 CUDA（预加载库）占 1 GiB，再 Vulkan | Vulkan 只再分到 3 块（768 MiB）即被拒 |
+| 2b | 同 Pod 先 Vulkan 占 1 GiB，再 CUDA（`cuMemCreate`，256 MiB 一块） | CUDA 第 4 块被拒（`CUDA_ERROR_OUT_OF_MEMORY`） |
+| 3 | 显存分满后分配主机内存类型 | 三个主机类型（flags 0x0 / 0x6 / 0xe）各 256 MiB 全部成功 |
+| 4 | Vulkan 导出 + 同进程导入（1 GiB 限额，600 MiB） | 导出分配与导入都成功（若导入也计费，600 + 600 > 1024 会被拒） |
+| 5 | 8 线程同时以 64 MiB 分配直到被拒 | 共 31 块（1984 MiB），进程用量 1994 MiB ≤ 2048 |
+| 6 | 两个进程同一信号同时开始以 128 MiB 分配，分到的都保留到两者结束 | 6 + 9 块共 1920 MiB，连同两进程自身用量 1940 MiB；两者都持有时 NVML compute 列表合计 1940 MiB |
+
+**对照（第 6 项）**：同样的并发，两个进程用**不同**会话目录（不同的锁文件），用 64 MiB 块各跑三轮：
+
+| 锁 | 两进程同时持有（NVML compute 列表合计） |
+|---|---|
+| 共用（同一会话） | 2004 MiB，三轮相同 |
+| 不共用 | 2068 MiB，三轮相同（超限一块） |
+
+说明判定正确依赖跨进程共享的设备锁；同一 Pod 的容器共享同一 vGPU 的锁目录，这一前提在 k8s 下成立（集群验收在 V6）。
+
+**提交前检查**（开发容器）：`check` 通过（cppcheck 分析了 `hooks_alloc.c`、`layer.c`）；`test-nogpu` 22 通过；`check-exports` 开关 ON/OFF 都通过、
+`NEEDED` 不变；`test-sanitize TEST_TIMEOUT=900` 30 通过 / 1 跳过（`test_vk_dlsym`，插桩库按设计跳过）。
+
+**变异对照**（开发容器，`test_vk_alloc`，12 种全部变红）
+
+| 破坏 | 变红的检查 |
+|---|---|
+| 先解锁再调驱动 | lock not held across the driver call (0) |
+| 拒绝时不解锁 | a lock was left held |
+| NVML 失败放行 | allocated without knowing the usage |
+| 降序加锁 | lock order 1,0: not ascending host index |
+| 导入不直通 | import checked |
+| `fd = -1` 也算导入 | fd -1 is an import / fake import not checked |
+| 所有类型都算显存 | host memory checked |
+| UNRESOLVED 当未受管 | UNRESOLVED allowed |
+| 设备组只查创建者 | group: … 1 locks held / members checked 1 |
+| 忽略 `VGPU_VULKAN_DISABLE` | disabled layer checked / disabled layer cut a heap |
+| 不记 OOM 指标 | oom metric 0 on 0 |
+| 限额判定写成 `used + size > cap` | huge usage wrapped |
+
+**审计要点自查**：锁在驱动调用期间一直持有（变异 1）；每条返回路径都解锁——判定失败、NVML 失败、驱动失败都走同一个逆序解锁循环
+（变异 2、3 与驱动失败用例）；物理判定只用 `get_used_gpu_memory_by_host_index`，代码里没有 `get_used_gpu_virt_memory`（D-5）；
+没有每次分配的状态，`vkFreeMemory` 不拦截。
+
+**偏离与发现**：
+- 取锁失败（锁文件打不开或 10 s 超时）时与 CUDA 路径一致：继续判定、不串行化。严格按 C-5 应拒绝；此处选择沿用既有做法，未改 CUDA 路径。
+- 第 6 项第一版脚本两个进程实际没有重叠（实例创建约 1 s，分满只要几十毫秒，先完成的已释放），测出"合计 3840 MiB"是测试错误；改为同一信号开始、
+  持有到两者结束后才是真并发。
+
+**未覆盖**：多卡与真实设备组（单卡）、容器内。
+
 ---
 
 ## 10. 踩坑与边界经验
