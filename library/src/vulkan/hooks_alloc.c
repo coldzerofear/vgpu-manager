@@ -15,13 +15,77 @@
  */
 
 /* Device memory allocation under the container's limit (design 6.5). */
-#include "include/hook.h" /* lock_gpu_device, get_used_gpu_memory_by_host_index, LOGGER */
+#include <string.h>
+
+#include "include/hook.h" /* get_used_gpu_memory_by_host_index, LOGGER */
 #include "include/metrics.h"
 #include "include/vulkan/hooks_alloc.h"
 #include "include/vulkan/hooks_memory.h"
 #include "include/vulkan/layer.h"
 #include "include/vulkan/physdev.h"
 #include "include/vulkan/vk_budget.h"
+
+/* lock.c */
+extern int lock_gpu_device(int host_index);
+extern void unlock_gpu_device(int fd);
+
+typedef struct {
+  int host_index;
+  uint64_t cap;
+  int lock_fd;
+} limited_t;
+
+/* The members of d under a limit, ascending and distinct by host index: the
+ * order the device locks are taken in, so that two allocations over
+ * overlapping groups cannot deadlock. -1 when a member is NVIDIA but could not
+ * be identified (C-5: refused); otherwise the number of entries. */
+static int limited_members(const vgpu_vk_device_t *d, limited_t out[VGPU_VK_MAX_MEMBERS]) {
+  int n = 0;
+  for (uint32_t i = 0; i < d->member_count && i < VGPU_VK_MAX_MEMBERS; i++) {
+    int host_index = vgpu_vk_physdev_host_index(d->members[i]);
+    if (host_index == VGPU_VK_UNRESOLVED) {
+      LOGGER(ERROR, "vkAllocateMemory: physical device %p could not be identified, refused",
+             (void *)d->members[i]);
+      return -1;
+    }
+    uint64_t cap = vgpu_vk_memory_cap(host_index);
+    if (cap == 0) {
+      continue;
+    }
+    int at = n;
+    while (at > 0 && out[at - 1].host_index > host_index) {
+      at--;
+    }
+    if (at > 0 && out[at - 1].host_index == host_index) {
+      continue;
+    }
+    memmove(&out[at + 1], &out[at], (size_t)(n - at) * sizeof(out[0]));
+    out[at] = (limited_t){.host_index = host_index, .cap = cap, .lock_fd = -1};
+    n++;
+  }
+  return n;
+}
+
+/* Every member under the limit, with the locks held. */
+static VkResult check_members(limited_t *m, int n, VkDeviceSize size) {
+  for (int i = 0; i < n; i++) {
+    size_t used = 0;
+    if (get_used_gpu_memory_by_host_index(m[i].host_index, &used) != 0) {
+      LOGGER(ERROR, "vkAllocateMemory: usage of host device %d unknown, %llu bytes refused",
+             m[i].host_index, (unsigned long long)size);
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    if (vgpu_vk_over_limit(used, size, m[i].cap)) {
+      LOGGER(VERBOSE, "vkAllocateMemory: host device %d out of memory: used %zu + %llu > %llu",
+             m[i].host_index, used, (unsigned long long)size, (unsigned long long)m[i].cap);
+      metrics_record_oom(m[i].host_index, METRICS_OOM_TOTAL_LIMIT);
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    LOGGER(DETAIL, "vkAllocateMemory: host device %d used %zu + %llu <= %llu", m[i].host_index, used,
+           (unsigned long long)size, (unsigned long long)m[i].cap);
+  }
+  return VK_SUCCESS;
+}
 
 VKAPI_ATTR VkResult VKAPI_CALL vgpu_vk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *info,
                                                       const VkAllocationCallbacks *allocator,
@@ -31,5 +95,37 @@ VKAPI_ATTR VkResult VKAPI_CALL vgpu_vk_AllocateMemory(VkDevice device, const VkM
     LOGGER(ERROR, "vkAllocateMemory: unknown device %p", (void *)device);
     return VK_ERROR_INITIALIZATION_FAILED;
   }
-  return d.next_allocate(device, info, allocator, memory);
+  /* invalid calls are the driver's to reject; host memory is not ours */
+  if (info == NULL || memory == NULL || vgpu_vk_disabled() || info->memoryTypeIndex >= 32 ||
+      (d.vram_types & (1U << info->memoryTypeIndex)) == 0) {
+    return d.next_allocate(device, info, allocator, memory);
+  }
+  if (vgpu_vk_is_import(info->pNext)) {
+    LOGGER(DETAIL, "vkAllocateMemory: import of %llu bytes, no new device memory",
+           (unsigned long long)info->allocationSize);
+    return d.next_allocate(device, info, allocator, memory);
+  }
+  limited_t m[VGPU_VK_MAX_MEMBERS];
+  int n = limited_members(&d, m);
+  if (n < 0) {
+    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+  }
+  if (n == 0) {
+    return d.next_allocate(device, info, allocator, memory);
+  }
+  /* held across the driver call, so that no other allocation of the
+   * container checks against a usage this one is about to change. As on the
+   * CUDA path, a lock that cannot be had is logged by lock_gpu_device and the
+   * check goes on without it. */
+  for (int i = 0; i < n; i++) {
+    m[i].lock_fd = lock_gpu_device(m[i].host_index);
+  }
+  VkResult result = check_members(m, n, info->allocationSize);
+  if (result == VK_SUCCESS) {
+    result = d.next_allocate(device, info, allocator, memory);
+  }
+  for (int i = n - 1; i >= 0; i--) {
+    unlock_gpu_device(m[i].lock_fd);
+  }
+  return result;
 }
