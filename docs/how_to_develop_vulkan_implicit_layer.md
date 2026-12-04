@@ -245,9 +245,9 @@ Vulkan 层编进现有 `libvgpu-control.so`，不拆新库：
 1. `vkCreateInstance` 入口先调 `load_necessary_data()`（纯 Vulkan 进程不会经过任何 CUDA/NVML 钩子，不调就会解引用空的 `g_vgpu_config`）。
 2. **1.0 实例补开扩展**：应用 `apiVersion < 1.1` 时，在转发前的扩展列表里追加（应用没开才追加）：
    - `VK_KHR_get_physical_device_properties2`（loader 对所有驱动都实现）；
-   - `VK_KHR_external_memory_capabilities`，前提是确实被支持：用应用所用 loader 的 `vkEnumerateInstanceExtensionProperties` 查（`dlsym(RTLD_DEFAULT, ...)` 拿 loader 导出；在 `vkCreateInstance` 里调下一层 GIPA(NULL) 可能拿不到全局函数），查不到就不开（开了不支持的扩展会让实例创建失败）。
+   - `VK_KHR_external_memory_capabilities`，前提是确实被支持：用应用所用 loader 的 `vkEnumerateInstanceExtensionProperties` 查：先 `dlsym(RTLD_DEFAULT, ...)`；拿不到时（应用以 `RTLD_LOCAL` 打开 libvulkan，volk 等常见加载器就是这样）再用真实的 `dlopen("libvulkan.so.1", RTLD_NOW | RTLD_NOLOAD)` 取已加载 loader 的句柄，经真实 `dlsym` 查（`RTLD_NOLOAD` 不会新加载库，不违反 L-3）。在 `vkCreateInstance` 里调下一层 GIPA(NULL) 可能拿不到全局函数。都查不到就不开（开了不支持的扩展会让实例创建失败）。
 
-   缺扩展时驱动**根本不写** `deviceUUID`（V0 实测：预填什么就读到什么），所以调用前必须把结构体清零、调用后全零即判 UNRESOLVED。V0 在 595.84 上测得只开 `properties2` 就能拿到有效 UUID；按规范 `VkPhysicalDeviceIDProperties` 属于 `external_memory_capabilities`，所以两个都开（后者仅在受支持时开）。应用看到的扩展视图不变。
+   缺扩展时驱动**根本不写** `deviceUUID`（V0 实测：预填什么就读到什么），所以调用前必须把结构体清零、调用后全零即判 UNRESOLVED。V0 在 595.84 上测得只开 `properties2` 就能拿到有效 UUID；按规范 `VkPhysicalDeviceIDProperties` 属于 `external_memory_capabilities`，所以两个都开（后者仅在受支持时开）。补开的扩展对应用**可观察**（V2 实测：什么都不开的 1.0 实例，经层后 `vkGetPhysicalDeviceProperties2KHR` 可解析并写入 UUID），但不影响应用自己启用的扩展列表和行为，属可接受的副作用。
 3. **先查 vendor**：用 1.0 的 `vkGetPhysicalDeviceProperties` 读 `vendorID`，不是 `0x10DE`（NVIDIA）就判定为"不受管"并缓存，不再调 Properties2（某些软件渲染器在实例没开扩展时调 Properties2 会崩）。
 4. NVIDIA 卡：`vkGetPhysicalDeviceProperties2`（或 KHR 名）+ `VkPhysicalDeviceIDProperties` 读 deviceUUID，格式化为 `GPU-%02x...` 后调 `get_host_device_index_by_uuid`。
 5. 结果三态：
