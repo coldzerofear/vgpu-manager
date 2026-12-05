@@ -15,8 +15,9 @@
  */
 
 /* vkAllocateMemory under the container's limit (design 6.5): device-memory
- * allocations on a managed device are checked against real_memory and the
- * container's NVML usage, with the device lock held across the driver call. */
+ * allocations on a managed device are checked against total_memory, the
+ * container's NVML usage and its vmem, with the device lock held across the
+ * driver call (D-5, Q-27). */
 #ifndef VGPU_VULKAN_HOOKS_ALLOC_H
 #define VGPU_VULKAN_HOOKS_ALLOC_H
 

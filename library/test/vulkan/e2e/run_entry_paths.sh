@@ -96,6 +96,10 @@ for c in 42_loader_disable 43_disable_env 44_not_enabled 45_injected_enable_zero
   echo "$c: $(blocks "$c") blocks"
 done
 [[ "$(blocks 46_injected_disable)" == 16 ]] || fail "VGPU_VULKAN_DISABLE=1 under an injected enable: $(blocks 46_injected_disable) blocks"
+# the loader no longer consults enable_environment once the layer is forced on
+# by name: VGPU_VULKAN_ENABLE=0 does not take it out (the user guide says so)
+[[ "$(blocks 45_injected_enable_zero)" == "$ref" ]] ||
+  fail "VGPU_VULKAN_ENABLE=0 under an injected enable: $(blocks 45_injected_enable_zero) blocks, the reference $ref"
 [[ "$(blocks 40_implicit)" == "$ref" ]] || fail "implicit layer: $(blocks 40_implicit) blocks, the reference $ref"
 [[ "$(blocks 41_implicit_gipa)" == "$ref" ]] || fail "implicit layer, gipa: $(blocks 41_implicit_gipa) blocks"
 

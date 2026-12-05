@@ -81,9 +81,12 @@ ORPHAN_HIDDEN uint64_t orphan_cap(uint64_t orphan, uint64_t device_used, uint64_
  *
  * THIS STRUCT IS AN ABI: written to a file and mapped by several processes. */
 #define ORPHAN_REGISTRY_MAGIC 0x56474f52U /* "VGOR" */
-#define ORPHAN_REGISTRY_VERSION 1U
-#define ORPHAN_REGISTRY_FILE_SIZE 32768
-#define ORPHAN_SLOTS 64
+#define ORPHAN_REGISTRY_VERSION 2U /* also in ORPHAN_FILE_NAME (hook.h) */
+#define ORPHAN_REGISTRY_FILE_SIZE (288 * 1024) /* sparse: only pages written take room */
+/* one per exporting process, as many as the library counts per container
+ * (MAX_PIDS); fixed, like every shared region of the library: a mapped file
+ * shared by several processes cannot grow under them */
+#define ORPHAN_SLOTS 1024
 #define ORPHAN_RELEASED 64
 
 typedef struct {
@@ -104,7 +107,10 @@ typedef struct {
   /* slots ever claimed and not yet vacated; 0 means no process of this
    * container has exported anything, and the accounting path stops there */
   uint32_t active_slots;
-  uint32_t reserved[11];
+  /* one past the highest slot ever claimed: the checking side reads only
+   * [0, high_water). Never lowered; claims reuse low slots first. */
+  uint32_t high_water;
+  uint32_t reserved[10];
   orphan_slot_t slots[ORPHAN_SLOTS];
 } orphan_registry_t;
 
@@ -119,10 +125,24 @@ _Static_assert(sizeof(orphan_registry_t) <= ORPHAN_REGISTRY_FILE_SIZE,
  * same group, so it is counted once. */
 ORPHAN_HIDDEN uint32_t orphan_new_group(void);
 
-/* Watch a freshly exported fd. Returns 0, or -errno: the export itself still
- * succeeds, but that memory is not protected (logged as a warning). */
+/* Watch a freshly exported fd. Returns 0 when it is watched; ORPHAN_UNWATCHED
+ * when the registry itself could not take it -- not usable, its lock timed
+ * out, no slot left, no epoll instance -- which the caller lets pass (Q-28:
+ * logged as an ERROR once per reason and process, and counted); -errno when
+ * the fd itself could not be registered, which the hooks refuse (R-2). */
+#define ORPHAN_UNWATCHED 1
+enum {
+  ORPHAN_UNWATCHED_REGISTRY, /* the registry file could not be created or mapped */
+  ORPHAN_UNWATCHED_LOCK,     /* its lock was held past the bound */
+  ORPHAN_UNWATCHED_SLOTS,    /* every slot held by a live process */
+  ORPHAN_UNWATCHED_INSTANCE, /* no epoll instance could be built */
+  ORPHAN_UNWATCHED_REASONS
+};
 ORPHAN_HIDDEN int orphan_export_register(int fd, uint32_t host_index, uint64_t bytes,
                                          uint32_t group);
+
+/* How many registrations of this process went unwatched for `reason`. */
+ORPHAN_HIDDEN unsigned long orphan_unwatched_count(int reason);
 
 /* The process released the memory object of `group`: from now on its live
  * registrations are orphans. */
@@ -145,10 +165,11 @@ ORPHAN_HIDDEN int orphan_track(int kind, uint64_t object, uint32_t host_index, u
 ORPHAN_HIDDEN int orphan_track_exported(int kind, uint64_t object, int fd);
 
 /* An export the hook must refuse (R-2): fd was exported from a tracked object
- * and could not be watched. The fd is closed then, so that the memory cannot
- * be held through an fd nobody watches; the hook fails the export. 0 when the
- * export stands: watched, or of an object not tracked (imported, or created
- * before the library was there). */
+ * and the fd itself could not be watched (epoll refused it). The fd is closed
+ * then, and the hook fails the export. 0 when the export stands: watched; of
+ * an object not tracked (imported, or created before the library was there);
+ * or not watched because the registry could not take it (Q-28: let through,
+ * counted and logged by the registry). */
 ORPHAN_HIDDEN int orphan_export_refused(int kind, uint64_t object, int fd);
 
 /* The object was released. An exported one's group becomes released -- from

@@ -57,7 +57,7 @@ Vulkan 在不改应用的前提下唯一的通用拦截点是 **Vulkan implicit 
 
 - **SM 算力限流**：每次 `vkQueueSubmit` 扣固定令牌的做法在外部实测中无效（50%/25% 限额下进程 SM 占用仍为 98–99%），原因是一次 submit 内的 GPU 工作量无法用一个令牌约束。需要在当前 SM 限流器上单独设计并真机验证，本期不做。
 - **远程 GPU 模式下的 Vulkan 限额**：lupine 不转发 Vulkan，远程 Pod 里没有 NVIDIA 驱动，Vulkan 应用根本用不到 GPU（§5）。
-- **oversold（超卖）对 Vulkan 生效**：Vulkan 没有 UVA/managed memory 等价物，分配永远是物理的；Vulkan 只受物理切片约束（§6.5.4）。
+- **超卖对 Vulkan 的“转统一内存”**：Vulkan 没有 UVA/managed memory 等价物，分配永远是物理的。开超卖时 Vulkan 按 CUDA 不能转 UVA 的接口（`cuMemCreate`、`cuArray*`、graph 内存节点）同一口径处理（Q-27，用户拍板）：只查总额 `total_memory`，不查物理份额 `real_memory`；物理显存真不够时由驱动在卡真正用满时返回 OOM，层原样透传。这是超卖的已知缺陷（最后申请的容器 OOM），与 CUDA 那一类接口一致。
 - swapchain / 显示链路的预检：`vkCreateSwapchainKHR` 由驱动内部分配，不走 `vkAllocateMemory`，不做预检；其占用会被 NVML 用量自动计入，影响后续分配（§3.2）。
 - OpenGL / EGL / DirectX / OpenCL 拦截。
 - Windows / Android / Fuchsia 平台。
@@ -173,7 +173,7 @@ Vulkan 层编进现有 `libvgpu-control.so`，不拆新库：
 | C-2 | 除 `vkNegotiate…` 外所有 Vulkan 函数都是 `static` 或在版本脚本 `local: *` 下隐藏；不导出 v1 回退名（`vkGetInstanceProcAddr` / `vkGetDeviceProcAddr`）——否则任何预加载了本库又碰巧用 Vulkan 的进程会被动态链接器把这两个名字解析到我们这里，绕开 loader |
 | C-3 | 不使用 `-fvisibility=hidden`（会把 `cu*` / `nvml*` 钩子也藏掉，破坏预加载；见 `CMakeLists.txt` 的说明） |
 | C-4 | 配置只经 `get_device_snapshot()` 读；`vgpu.config` 只读，层不写任何配置 |
-| C-5 | 失败策略：限额相关的不确定状态一律**拒绝分配**（fail-closed），不放行；纯报告类路径（属性查询）失败时原样返回驱动结果。取设备锁失败（锁文件打不开或 10 s 超时）属于基础设施故障，按 CUDA 路径的既有做法处理（记 ERROR、照常判定），不归入“不确定一律拒绝”（Q-2 裁决）。对照数据：两个进程同时分配、不共用锁时合计 2068 MiB，超出 2 GiB 限额一块；共用锁时 2004 MiB（V4 一节） |
+| C-5 | 失败策略：限额相关的不确定状态一律**拒绝分配**（fail-closed），不放行；纯报告类路径（属性查询）失败时原样返回驱动结果。取设备锁失败（锁文件打不开或 10 s 超时）属于基础设施故障，按 CUDA 路径的既有做法处理（记 ERROR、照常判定），不归入“不确定一律拒绝”（Q-2 裁决）。孤儿登记表的基础设施故障（登记表不可用、锁超时、槽位满）同样例外：导出放行并记 ERROR，只有 fd 本身注册失败才拒绝（第五轮 Q-28；限额的定位是防应用无意超用，不值得为此让训练任务卡死）。对照数据：两个进程同时分配、不共用锁时合计 2068 MiB，超出 2 GiB 限额一块；共用锁时 2004 MiB（V4 一节） |
 | C-6 | 层的**限额策略**（映射、额度判定）不能让未受管的设备（非 NVIDIA、未分配给本 Pod、未设显存限额）的调用失败。层的**基础设施**失败（拿不到 loader 链信息、登记表内存分配失败）意味着无法转发，`vkCreateInstance` / `vkCreateDevice` 返回规范错误是唯一正确做法，不区分设备是否受管（V1 审计确认） |
 
 ---
@@ -268,11 +268,11 @@ Vulkan 层编进现有 `libvgpu-control.so`，不拆新库：
 
 先转发拿到驱动的原始结果，再修改：
 
-1. **堆大小**：对每个 `VK_MEMORY_HEAP_DEVICE_LOCAL_BIT` 堆，`size = min(size, cap_phys)`，其中 `cap_phys = 快照.real_memory`（oversold 关闭时 `total_memory == real_memory`，二者等价；oversold 开启时 Vulkan 只能看到物理切片）。非显存堆不动；`host_index < 0` 或 `memory_limit == 0` 时整个不动。
+1. **堆大小**：对每个 `VK_MEMORY_HEAP_DEVICE_LOCAL_BIT` 堆，`size = min(size, cap)`，其中 `cap = 快照.total_memory`（Q-27：开超卖时也取总额，与 CUDA 不能转 UVA 的接口同口径；驱动报告的堆大小本身就是整卡物理容量，所以实际效果是 `min(驱动值, total_memory)`；不开超卖时 `total_memory == real_memory`，与原来逐字相同）。非显存堆不动；`host_index < 0` 或 `memory_limit == 0` 时整个不动。
 2. **`VK_EXT_memory_budget`**（只在 `_2` / `_2KHR` 且 `pNext` 里带了该结构时）：
    - 按扩展规范的定义：`heapUsage` 是本进程在该堆上的用量，`heapBudget` 是本进程能用的量。
    - **D-4（第四轮改判，按规范）：只压低 `heapBudget`，`heapUsage` 保持驱动原值**：
-     `heapBudget' = max(floor, min(heapBudget, heap.size, cap_phys − others))`，`others = max(0, pod_used − self_used)`，
+     `heapBudget' = max(floor, min(heapBudget, heap.size, cap − others))`，`others = max(0, pod_used − self_used)`，
      `floor = min(1 MiB, heap.size)`。三条细则照上游 #465 / 8cfe450：
      1. 不超过该堆报告的大小（`heap.size` 是压低后的值）；
      2. 不为 0（规范要求非零）：其他进程已占满上限时报 1 MiB 下限，分配由 §6.5 的判定拒绝；
@@ -281,7 +281,7 @@ Vulkan 层编进现有 `libvgpu-control.so`，不拆新库：
         本地匹配）直接比 `getpid()`；否则 PID 是宿主机的，读 `.host_proc/<pid>/status` 的 `NSpid` 末项与 `getpid()` 比
         （`status_nspid_innermost`）。认不出时（内核低于 4.1 没有 `NSpid`、或没挂宿主机 `/proc`）`self_used = 0`，本进程用量被当成
         别人的，报出的预算偏小，方向安全。
-     引擎算出的可用量 `heapBudget' − heapUsage` 约等于 `min(驱动可用量, cap_phys − pod_used)`。
+     引擎算出的可用量 `heapBudget' − heapUsage` 约等于 `min(驱动可用量, cap − pod_used)`；驱动值本身反映整卡物理余量。
    - 改判理由：原 D-4（保持 `heapBudget`、调高 `heapUsage`）唯一的依据是"压低 `heapBudget` 会让 Isaac Sim 的 PhysX 插件死锁"，
      这条证据来自上游一个从未合入 main 的提交，未经核实；Blender 实测完全不查预算（§9.4）。上游 HAMi-core 合入的 Vulkan 层用的也是
      压低 `heapBudget` 的做法。所以不再为它偏离规范。Isaac Sim/PhysX 的 A/B 作为回归项留在待集群清单（§9.4），不阻塞。
@@ -314,17 +314,16 @@ Vulkan 层编进现有 `libvgpu-control.so`，不拆新库：
      pod_used + vmem_used + allocationSize > total_memory
        → vmem_used > 0 且 pod_used + allocationSize ≤ total_memory 时先清理已退出进程的 vmem 记录、重读一次（同 CUDA）
        → 仍超出：释放所有锁，metrics_record_oom(TOTAL_LIMIT)，返回 VK_ERROR_OUT_OF_DEVICE_MEMORY
-     pod_used + allocationSize > cap_phys → 同上拒绝（Vulkan 不能退到统一内存；原因也记 TOTAL_LIMIT，见 Q-13）
 9. 持锁转发给下一层 vkAllocateMemory
 10. 释放所有锁，返回下一层结果
 ```
 
-- `cap_phys = real_memory`（同 6.4）。
+- 不再有物理份额检查（Q-27）：开超卖时 `real_memory < pod_used + allocationSize ≤ total_memory` 的分配照常转发，卡真正用满时由驱动返回 OOM，层原样透传；OOM 原因只有 TOTAL_LIMIT 一种（Q-13 随之关闭）。
 - **D-5（第四轮改判，Q-10：对齐 CUDA）**：先核对了 CUDA 物理分配路径（`cuda_hook.c` 的 `prepare_allocation`）实际检查的量：
   所有分配都检查 `used + vmem_used + req ≤ total_memory`，超出时如果 `vmem_used` 是唯一障碍，先 `check_cleanup_vmem_nodes_by_device`
   清理已退出进程的记录再重读；`real_memory` 不用来拒绝，只在允许 UVA 的路径（`cuMemAlloc` 一类）上把 `used + req > real_memory`
   的分配转到统一内存（`cuMemCreate` 不允许 UVA，开超卖时最多可占到 `total_memory`）。Vulkan 照做同样的虚拟总额检查（含清理重读），
-  不多不少；另外因为 Vulkan 没有统一内存可退，物理份额 `used + req ≤ real_memory` 照旧检查，作用相当于 CUDA 路径转 UVA 的那道线。
+  不多不少。第四轮曾另保留物理份额检查 `used + req ≤ real_memory`（理由是 Vulkan 没有统一内存可退）；**第五轮 Q-27 取代了这一部分**：`cuMemCreate` 同样没有 UVA、同样是钉住的物理显存，却只查总额，这是有意的取舍（早期严查物理份额的版本，进程刚超物理份额就 OOM、远没到总额，容器起不来），Vulkan 改为同一口径，与 `allow_uva=0` 的分支完全一致。旧分支 `feat/vulkan` 的 `PHYSICAL` 模式只查物理份额、不查总额，正是 Q-10 发现的漏洞，不作依据。
   原 D-5（不计 `vmem_used`）的问题：开超卖时 Vulkan 分配能把容器用量推过虚拟总额，之后的 CUDA 分配被判 OOM。
   **注意（Q-16(1)，main 既有问题）**：`get_used_gpu_virt_memory` 不检查记录所属进程是否存活，清理只在上面的条件下发生；
   清理不掉的残留（例如进程号被复用）会让 Vulkan 分配和 CUDA 分配一样被多拒。审计另开工作线处理，本系列不改。
@@ -423,7 +422,7 @@ Vulkan 层编进现有 `libvgpu-control.so`，不拆新库：
 - 容器要求（Vulkan loader、`graphics` 能力）；
 - 单容器关闭方法（`VGPU_VULKAN_DISABLE=1`）；
 - `VK_LOADER_LAYERS_ENABLE` 的注意事项；
-- oversold 只对 CUDA 生效；
+- 开超卖时 Vulkan 与 CUDA 不能转 UVA 的接口同口径：报总额，物理显存不够时由驱动拒绝（Q-27）；
 - 远程 GPU 模式不支持 Vulkan；
 - 超限时应用会收到 `VK_ERROR_OUT_OF_DEVICE_MEMORY`；
 - 排查方法（`VK_LOADER_DEBUG=layer`、库日志级别）。
@@ -530,7 +529,7 @@ NVML 模型成立依赖以下驱动行为。在写任何层代码之前，用独
 - **红测试**：
   - 显存堆被压、非显存堆不动；
   - 未受管或无限额时不动；
-  - oversold 开启时压到 `real_memory`；
+  - oversold 开启时压到 `real_memory`；（第五轮 Q-27 取代：改为 `total_memory`）
   - 预算结构按公式压低 `heapBudget`、不动 `heapUsage`（第四轮改判，原为调高 `heapUsage`）；
   - 溢出保护；
   - 无预算结构时不碰 `pNext`；
@@ -565,7 +564,7 @@ NVML 模型成立依赖以下驱动行为。在写任何层代码之前，用独
 - **审计要点**：
   - 锁是否在驱动调用期间一直持有；
   - 每条返回路径是否都释放了锁（含 NVML 失败路径）；
-  - 虚拟总额检查是否与 CUDA 路径一致（含清理重读），物理份额检查是否保留（D-5，第四轮改判）；
+  - 虚拟总额检查是否与 CUDA 路径一致（含清理重读），物理份额检查是否保留（D-5，第四轮改判；第五轮 Q-27 取消了物理份额检查）；
   - 是否没有维护任何每次分配的状态（主方案不需要）。
 
 ### V5 部署注入 —— 分支 `feat/vulkan-deploy-inject`
@@ -1110,13 +1109,13 @@ vulkan physical device <gpu> => host device 0   (x5)
   第四轮按 Q-9 改判：后者换成 `vgpu_vk_budget`（压低 `heapBudget`，`heapUsage` 不动），见 §6.4 与本节末尾的第四轮记录。
 - `hooks_memory.c`：`vkGetPhysicalDeviceMemoryProperties`、`_2`、`_2KHR` 三个入口；KHR 别名与 core 名路由到同一函数。转发时，
   1.0 实例走下一层的 KHR 名，1.1 及以上走 core 名，与 `Properties2` 用同一个选择函数。
-- 上限取 `real_memory`；未受管、UNRESOLVED（报告不阻断，分配在 V4 拒绝）或 `memory_limit == 0` 时不改。
+- 上限取 `real_memory`（第五轮 Q-27 后改为 `total_memory`）；未受管、UNRESOLVED（报告不阻断，分配在 V4 拒绝）或 `memory_limit == 0` 时不改。
 - 只有链里带预算结构时才查 NVML；查询经新增的 `get_used_gpu_memory_by_host_index()`，它与 `get_used_gpu_memory()`
   共用"取 NVML 句柄"那一段，最终仍是 `get_used_gpu_memory_by_device()`；不加锁；取不到 NVML 句柄时原样返回驱动的预算值
   （堆大小照样压）。
 
 **单测**（`test_vk_memprops`，76 项检查）：纯函数（含 `uint64` 两端溢出、驱动可用量更小、超限归零）；1.0 入口与 `_2` 都压显存堆、
-主机堆和小于上限的显存堆不动；无限额、未受管不动且不查用量；oversold 压到 `real_memory`；预算公式、`heapBudget` 不变、
+主机堆和小于上限的显存堆不动；无限额、未受管不动且不查用量；oversold 压到 `real_memory`（第五轮 Q-27 后为 `total_memory`）；预算公式、`heapBudget` 不变、
 主机堆预算不变、只查一次用量、不加锁；NVML 失败时预算原样、堆照压；无预算结构时不碰 `pNext` 里的其他结构、不查用量；
 KHR 别名同一函数且 1.0 实例转发到下一层 KHR。红测试提交时 11 项失败。
 
@@ -1129,6 +1128,7 @@ KHR 别名同一函数且 1.0 实例转发到下一层 KHR。红测试提交时 
 | 层，无限额 | 10240 / 9849 / 0 / 9849（与不加载逐字相同） | 不变 |
 | 层，`CUDA_MEM_LIMIT=2g` | **2048** / 9849 / 7809 / **2039** | 不变（驱动可用 240 < 上限余量） |
 | 层，`4g` + `RATIO=2` + oversold | **2048**（`real_memory`）/ 9849 / 7809 / 2039 | 不变 |
+| ↑ 该行第五轮 Q-27 后不再成立 | 改为压到 `total_memory`（4096），预算按总额算；新数据见 §9.4 第五轮一节 | |
 | 层，`2g`，另一进程（不加载层）占 512 MiB | 2048 / … / 可用 **1517**（减少 522） | 不变 |
 
 `vulkaninfo`（`2g`）显示 `memoryHeaps[0]: size = 2.00 GiB, budget = 9.62 GiB, usage = 7.63 GiB`；llvmpipe 的堆不受影响。
@@ -1161,7 +1161,7 @@ KHR 别名同一函数且 1.0 实例转发到下一层 KHR。红测试提交时 
 | 同时压低 `heapBudget` | heapBudget changed (D-4) |
 | 报告路径加设备锁 | a report took the device lock |
 | NVML 失败仍改预算 | budget changed without usage |
-| 上限用 `total_memory` | oversold: 4294967296, not real_memory |
+| 上限用 `total_memory`（第四轮的变异；第五轮 Q-27 后这正是实现，此行不再是变异） | oversold: 4294967296, not real_memory |
 | 压所有堆 | host heap changed |
 | 无预算结构也查用量 | usage read without a budget structure |
 | 去掉驱动可用量下限 | driver's lower bound lost |
@@ -1704,11 +1704,12 @@ Blender 4.5.17，Vulkan/EEVEE，默认场景 10 帧，1 GiB 限额，各 3 次�
 | D-2 | gate 默认值 | Alpha 默认关，V6 通过后 Beta 默认开 |
 | D-3 | 映射不出的 NVIDIA 卡 | 拒绝分配，不猜卡 |
 | D-4 | 预算报告方式 | 第四轮改判（Q-9）：按规范压低 `heapBudget = min(驱动值, 上限 − 同 Pod 其他进程用量)`，`heapUsage` 保持驱动值；原做法（调高 `heapUsage`）的依据未经核实 |
-| D-5 | 物理判定是否计 `vmem_used` | 第四轮改判（Q-10）：与 CUDA 一致，检查 `used + vmem + size ≤ total_memory`（含清理重读），另保留物理份额检查；vmem 残留不清理的既有问题见 Q-16(1) |
+| D-5 | 物理判定是否计 `vmem_used` | 第四轮改判（Q-10）：与 CUDA 一致，检查 `used + vmem + size ≤ total_memory`（含清理重读）；第五轮 Q-27 取代“另保留物理份额检查”：开超卖时与 CUDA 不能转 UVA 的接口同口径，只查总额，物理不够由驱动拒绝；vmem 残留不清理的既有问题见 Q-16(1) |
 | D-6 | 单容器关闭方式 | `VGPU_VULKAN_DISABLE=1`（loader 闸门 + 层内运行时判断） |
 | D-7 | 是否改写 `NVIDIA_DRIVER_CAPABILITIES` | 不改写，写进用户文档 |
 | D-8 | 只剩导出 fd 的显存不记在任何进程名下（V0 发现 A，CUDA 与 Vulkan 同样可被利用来超限） | **待用户决策**。审计者推荐：接受为已知边界并写进文档，不在本期处理。理由：需要应用刻意构造；本库本来就不是针对恶意租户的安全边界（静态链接程序、直接调驱动 ioctl 同样能绕过）；正常的跨进程交接只在 fd 传递途中短暂出现，导入后即重新记账。可选的后续项：在 device-monitor 增加"设备总用量 − 已归属用量"的指标用于发现异常。不在 Vulkan 层单独修补，因为 CUDA 路径同样敞开 |
 | D-9 | 直接打开驱动的绕过（Q-18） | Q-21 方向一：修补挂起在 `fix/vulkan-direct-icd`，不并入；用户文档如实列出全部已知绕过方式。**未来选项（方向二，本次不做）**：在 ICD 边界对所有调用方生效、取代隐式层——即总是由预加载库把层接在驱动上，不依赖 loader 加载隐式层；可同时堵住环境开关与清单搜索路径之外的入口，但要重新设计与 loader 的协作（双层防护、调用方识别）和单容器关闭方式，属于架构调整 |
+| D-10 | 超卖时 Vulkan 的口径（Q-27，第五轮，用户拍板） | 与 CUDA 不能转 UVA 的接口（`cuMemCreate` 等）同口径：堆大小与 heapBudget 上限取 `total_memory`，分配只查 `used + vmem + size ≤ total_memory`，不查物理份额；物理显存真不够时由驱动返回 OOM、层原样透传（超卖的已知缺陷，最后申请的容器 OOM）。不开超卖时 `total == real`，行为逐字不变。取代 D-5 里“另保留物理份额检查”的部分；Q-13 随之关闭 |
 
 ### 11.2 风险
 
@@ -1752,7 +1753,7 @@ Blender 4.5.17，Vulkan/EEVEE，默认场景 10 帧，1 GiB 限额，各 3 次�
 | 未登记句柄回退 | 提交 `138e998` 及 `test_layer_fallback.c` | **可取**，测试思路尤其有价值 |
 | 四个 Enumerate | 提交 `bf75656` | **可取**（返回值语义已经过实测修正） |
 | 物理卡映射 | `physdev_index.c` | **参考**；去掉单卡零 UUID 回退，加补开扩展和 vendor 先行 |
-| 堆大小压低 | `hooks_memory.c` | **可取**；oversold 分支只是写法差异，统一用 `real_memory` 即可 |
+| 堆大小压低 | `hooks_memory.c` | **可取**；oversold 分支只是写法差异，统一用 `real_memory` 即可（第五轮 Q-27 改为 `total_memory`，见 D-5） |
 | 预算报告 `heapUsage` 调高 | 提交 `abd4481` | 原判**可取**；第四轮改判不再采用（D-4 改为压低 `heapBudget`），保留"扣除同 Pod 其他进程用量" |
 | 导入分类 | `hooks_alloc.c` 的 `vk_alloc_is_import` | **可取**（含伪导入防御），挪到 `vk_budget.h` |
 | 预算检查 `vgpu_check_alloc_budget` / `decide_path_with_used` | 旧分支 `cuda_hook.c` | **不可取**：依赖旧接口；按 §6.5 在当前 main 上新写 |

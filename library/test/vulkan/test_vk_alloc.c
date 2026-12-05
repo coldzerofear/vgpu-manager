@@ -183,8 +183,8 @@ static void within_and_over(void) {
 /* The same admission as the CUDA path's physical allocations (D-5): the
  * container's virtual total, used + vmem + size <= total_memory, with the vmem
  * of dead processes cleaned and read again when only it stands in the way;
- * and, since Vulkan has no managed-memory fallback, used + size <= the
- * physical slice. Over the total is the CUDA path's TOTAL_LIMIT. */
+ * nothing else (Q-27: no physical-slice check, as for cuMemCreate). Over the
+ * total is the CUDA path's TOTAL_LIMIT. */
 static void virtual_total(void) {
   setup();
   device_on(&g_a, NULL);
@@ -212,7 +212,9 @@ static void virtual_total(void) {
   teardown();
 }
 
-/* Oversold: the virtual total is 4 GiB, the physical slice 2 GiB. */
+/* Oversold: the virtual total is 4 GiB, the physical slice 2 GiB. Q-27: held
+ * to the total only, as CUDA's calls that cannot fall back to UVA are; the
+ * physical card's own limit is left to the driver. */
 static void oversold_admission(void) {
   setup();
   g_stub.memory_oversold[1] = 1;
@@ -223,10 +225,26 @@ static void oversold_admission(void) {
   g_stub.vmem_used[1] = g_stub.vmem_after_cleanup[1] = 1 * GIB;
   VkResult r = allocate(TYPE_VRAM, 512 * MIB);
   CHECK(r == VK_SUCCESS, "within the slice and the total: %d", r);
-  /* within the total, over the slice: refused, there is nothing to page to */
+  /* over the slice, within the total (1792 + 1024 vmem + 512 <= 4096): admitted */
   g_stub.pod_used[1] = 1792 * MIB;
+  int calls = g_chain[0].allocate_calls;
   r = allocate(TYPE_VRAM, 512 * MIB);
-  CHECK(r == VK_ERROR_OUT_OF_DEVICE_MEMORY, "over the physical slice: %d", r);
+  CHECK(r == VK_SUCCESS && g_chain[0].allocate_calls == calls + 1, "over the slice within the total refused: %d",
+        r);
+  /* the driver's own answer when the card is really full goes back as it is */
+  g_chain[0].allocate_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+  g_stub.oom_calls = 0;
+  r = allocate(TYPE_VRAM, 512 * MIB);
+  CHECK(r == VK_ERROR_OUT_OF_DEVICE_MEMORY && g_chain[0].allocate_calls == calls + 2,
+        "the driver's out-of-memory not passed through: %d", r);
+  g_chain[0].allocate_result = VK_SUCCESS;
+  /* over the total by the usage alone */
+  g_stub.pod_used[1] = 3840 * MIB;
+  g_stub.vmem_used[1] = g_stub.vmem_after_cleanup[1] = 0;
+  g_stub.oom_calls = 0;
+  r = allocate(TYPE_VRAM, 512 * MIB);
+  CHECK(r == VK_ERROR_OUT_OF_DEVICE_MEMORY && g_stub.oom_calls == 1 && g_stub.oom_reason == METRICS_OOM_TOTAL_LIMIT,
+        "over the total: %d, oom %d", r, g_stub.oom_calls);
   /* within the slice, over the total because of the vmem */
   g_stub.pod_used[1] = 1 * GIB;
   g_stub.vmem_used[1] = g_stub.vmem_after_cleanup[1] = 2816 * MIB;
