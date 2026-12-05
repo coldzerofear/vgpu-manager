@@ -951,6 +951,10 @@ void note_unhooked_symbol(const char *symbol);
  * Load library and initialize some data
  */
 void load_necessary_data();
+/* load_necessary_data() without the CUDA entry table, for the Vulkan layer:
+ * a container without libcuda (NVIDIA_DRIVER_CAPABILITIES=graphics,utility)
+ * has NVML and Vulkan but no CUDA, and the full load exits there. */
+void load_necessary_data_without_cuda(void);
 
 /**
  * Initialize device ID mapping relationship

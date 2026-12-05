@@ -23,6 +23,7 @@
 
 typedef struct {
   int load_calls, mapping_calls, uuid_lookups, loader_enumerations;
+  int full_load_calls; /* load_necessary_data(), which needs libcuda */
   char last_uuid[64];
   char slot_uuid[STUB_SLOTS][64];
   int slot_active[STUB_SLOTS];
