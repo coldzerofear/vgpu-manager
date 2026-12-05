@@ -775,3 +775,20 @@ max 两边都在毫秒级，是线程调度造成的，与锁无关。开发容�
 版本化家族 0 矛盾；`make test` 63 通过、0 失败、5 跳过（mxnet / torch / tensorflow 未安装），其中孤儿相关的 8 个用例
 （含新增的 `test_orphan_checker_lock`、`test_orphan_export_refusal`）全过。
 
+### 第四轮：Q-15 Vulkan 侧与 O3 复跑（同一分支追加）
+
+`vkGetMemoryFdKHR` 改走 `orphan_export_refused()`：可追踪内存导出的 fd 注册失败时，fd 由跟踪模块关掉，调用方拿到 -1 和
+`VK_ERROR_OUT_OF_HOST_MEMORY`（上游 Vulkan 层用的同一个错误码）。
+
+| 构建 | `test_vk_alloc` |
+|---|---|
+| 红（`499fd1d`，桩让 `orphan_export_refused` 回答“拒绝”） | 206 项 2 项失败：an unwatched export returned 0 / the caller got fd 77 |
+| 绿（`09a711a`） | 206 项全过 |
+
+同时 merge 了 V4 的第四轮改动（Q-9 预算、Q-10 虚拟总额、Q-11、P0 libcuda 缺失不退出），合并后 `test_vk_alloc` 244 项、
+孤儿与新增的 `test_cuda_absent`、`test_nspid_parse` 全过；提交前检查全过。
+
+**真机**（RTX 2080 Ti / 595.84，O3 `3019a05`）：`run_orphan_vulkan.sh` 3 项 rc=0——孤儿与对照组同在第 4 轮被拒（对照 3 块），
+不限额时不拒；关闭 fd 后分配恢复；CUDA 导入 Vulkan 导出的 OPAQUE_FD 成功。注册失败的拒绝路径真机上无法稳定制造（要让登记表
+不可用），由单测覆盖。
+
