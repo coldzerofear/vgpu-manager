@@ -90,15 +90,30 @@ env:
 
 ## 5. 自己设置 `VK_LOADER_LAYERS_ENABLE` 的注意事项
 
-插件会注入 `VK_LOADER_LAYERS_ENABLE=VK_LAYER_VGPU_MANAGER_vgpu`。如果 Pod 里也设置了这个变量，两个值只会有一个生效，
-哪个生效取决于运行时合并环境变量的顺序，**目前尚未在集群上实测**（第 8 节）。为避免本层被挤掉，自己设置时请把本层
-名一并列入，用逗号分隔，例如：
+插件会注入 `VK_LOADER_LAYERS_ENABLE=VK_LAYER_VGPU_MANAGER_vgpu`。Pod 里也设置了同名变量时，两种部署方式的结果相反：
+
+> 以下两点是**根据源码推断**的结论，**尚待集群验证**（第 8 节）。
+
+* **DRA（CDI 注入）：注入值覆盖 Pod 的值。** 注入的环境变量写在 CDI 规格里，容器运行时在生成容器规格时先放入 Pod 的环境变量，
+  再应用 CDI 编辑；CDI 库按变量名替换已有项（`container-device-interface` 的 `internal/ociedit/spec_editor.go` 中 `addEnv`：
+  同名就原位替换，没有才追加）。所以 Pod 里设置的值会被换成 `VK_LAYER_VGPU_MANAGER_vgpu`：用户通过这个变量强制开启的
+  **其他层不再被强制开启**（没有被应用关闭的隐式层照常加载）。NRI 模式也一样：这两个变量随 claim 的 CDI 规格注入，不经 NRI。
+  同理，在 Pod 里设 `VGPU_VULKAN_ENABLE=0` 也会被注入的 `1` 覆盖；DRA 下要关闭本层只能用第 4 节的 `VGPU_VULKAN_DISABLE=1`。
+* **classic（device-plugin）：Pod 的值覆盖注入值。** kubelet 生成容器参数时，先放入设备插件 `Allocate` 返回的环境变量，
+  再把 Pod spec 里的环境变量追加在后面；容器运行时处理同名变量时后出现的生效。所以 Pod 自己设置的值生效：值里没有列出本层时，
+  本层**失去强制开启**（应用关闭隐式层时就不会加载本层，限额被绕过）。同样，容器里设置 `VGPU_VULKAN_ENABLE=0` 或
+  `VGPU_VULKAN_DISABLE=1` 都会关掉本层。这与既有的 `DISABLE_VGPU_CONTROL` 容器环境变量是同一信任模型：能改 Pod spec 的人
+  本来就能让自己的容器不受 vGPU 控制，本项目不对此做额外防护。
+
+为避免本层被挤掉（classic），自己设置时请把本层名一并列入，用逗号分隔，例如：
 
 ```yaml
 env:
   - name: VK_LOADER_LAYERS_ENABLE
     value: "VK_LAYER_VGPU_MANAGER_vgpu,VK_LAYER_KHRONOS_validation"
 ```
+
+DRA 下这样写也无害，但其他层不会因此被强制开启（值会被覆盖）。
 
 `VK_LOADER_LAYERS_ENABLE` 需要 Vulkan loader 1.3.234 及以上。更旧的 loader 不认识它：普通应用仍靠
 `VGPU_VULKAN_ENABLE=1` 加载本层，但自行关闭隐式层的应用（如某些 DCC 软件）会绕过限额。
@@ -137,5 +152,6 @@ env:
 
 * 门控开启的 Pod 内能看到清单文件和两个环境变量；`VK_LOADER_DEBUG=layer vulkaninfo` 显示本层被加载。
 * CDI 模式下容器内存在 NVIDIA Vulkan ICD 文件。
-* Pod 自己设置 `VK_LOADER_LAYERS_ENABLE` 时与注入值的合并结果（第 5 节）。
+* Pod 自己设置 `VK_LOADER_LAYERS_ENABLE`（以及 `VGPU_VULKAN_ENABLE`）时与注入值的合并结果：DRA 应为注入值生效，classic 应为
+  Pod 的值生效（第 5 节，源码推断）。
 * 容器内进程只映射了一份 `libvgpu-control.so`（`/proc/<pid>/maps`）。

@@ -226,6 +226,7 @@ make -C library test-probes     # 需 GPU：表回收、fork、限流等长时�
 - `how_to_use_gpu_virtual_memory.md` — 显存缩放比实现虚拟显存超卖（英文）
 - `how_to_use_unified_memory_gpu.md` — 统一内存 GPU（如 GB10）手工指定显存（英文）
 - `how_to_use_vgpu_resource_quota.md` — 用 ResourceQuota 限制命名空间的 vGPU 用量（英文）
+- `how_to_use_vulkan_workload.md` — 用 `VulkanMemoryLimit` 让 Vulkan 显存受 vGPU 限额约束（Alpha，待集群验证）
 - `feature_gates.md` — 两套特性门注册表、默认值与开启方式（英文）
 
 **对照分析**
