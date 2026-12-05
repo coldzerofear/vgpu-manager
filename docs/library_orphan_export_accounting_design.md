@@ -226,7 +226,7 @@ used += min(orphan_bytes, unattributed)
 | R-5 | fd 被传给其他容器（Pod）的进程 | 仍计在导出方的容器（会话）头上，直到最后一个引用关闭 |
 | R-6 | 应用关掉了我们的 epoll fd（或其号被占用而哨兵不匹配） | 新建实例，旧注册随之失效，此前登记的孤儿不再计费；属于应用主动破坏，记 WARNING |
 | R-7 | 应用对同一句柄调过 `cuMemRetainAllocationHandle`（给句柄加引用），之后调 `cuMemRelease` 的次数多于一次 | 第一次 `cuMemRelease` 就被当作释放，这块内存从此按孤儿计费，而它其实还由剩余的引用持有、仍记在进程名下。多计的部分被 `unattributed` 封顶，影响只是底噪。不跟踪引用计数：要准确就得再拦截 `cuMemRetainAllocationHandle`，为这个少见用法付出的代价不值 |
-| R-8 | Vulkan 设备组（`VkDeviceGroupDeviceCreateInfo` 跨多张卡）上分配的可导出内存，释放后变成孤儿 | 孤儿只记到创建设备的成员（`members[0]`）那张卡上；分配时的限额检查覆盖所有成员，但孤儿阶段其他成员卡上的那份不计。上游给每个成员都记账。设备组跨卡在容器里很少见（第四轮 Q-12，只登记） |
+| R-8 | Vulkan 设备组（`VkDeviceGroupDeviceCreateInfo` 跨多张卡）上分配的可导出内存，释放后变成孤儿 | 孤儿只记到设备组列表里的第一个成员（`VkDeviceGroupDeviceCreateInfo::pPhysicalDevices[0]`，不一定是调用 `vkCreateDevice` 的那张物理卡）上（第五轮整体审查 L-7 更正措辞）；分配时的限额检查覆盖所有成员，但孤儿阶段其他成员卡上的那份不计。上游给每个成员都记账。设备组跨卡在容器里很少见（第四轮 Q-12，只登记） |
 
 ## 8. 风险
 
