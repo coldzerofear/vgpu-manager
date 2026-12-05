@@ -1,0 +1,19 @@
+#version 450
+// Busy compute kernel for the B1 measurements: each invocation runs `iters`
+// dependent FMA steps and writes one float, so the work per dispatch scales
+// with (workgroups x 256 x iters) and cannot be optimised away.
+// Rebuild the embedded SPIR-V with:
+//   glslangValidator -V --vn vk_sm_busy_spv -o vk_sm_busy_spv.h vk_sm_busy.comp
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Push { uint iters; } pc;
+layout(std430, binding = 0) buffer Out { float v[]; } outbuf;
+void main() {
+  uint id = gl_GlobalInvocationID.x;
+  float a = float(id & 255u) * 1.0e-3 + 1.0;
+  float b = 0.999;
+  for (uint i = 0u; i < pc.iters; i++) {
+    a = a * b + 1.0e-4;
+    b = b * a - 1.0e-4;
+  }
+  outbuf.v[id & 65535u] = a + b;
+}
