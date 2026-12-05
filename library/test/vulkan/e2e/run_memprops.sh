@@ -46,9 +46,14 @@ size0() { budget_line "$1" | sed -E 's/.*size_mib=([0-9]+).*/\1/'; }
 [[ $(size0 11_no_limit) == "$(size0 10_no_layer)" ]] || { echo "FAIL: heap changed without a limit"; status=1; }
 expect 12_limit_2g "^BUDGET heap=0 flags=0x1 size_mib=2048 "
 expect 13_oversold "^BUDGET heap=0 flags=0x1 size_mib=2048 "
-[[ $(budget_line 12_limit_2g | sed -E 's/.*budget_mib=([0-9]+).*/\1/') == \
-   "$(budget_line 10_no_layer | sed -E 's/.*budget_mib=([0-9]+).*/\1/')" ]] ||
-  echo "NOTE: heapBudget differs from the run without the layer (driver free memory moves between runs)"
+# D-4 as VK_EXT_memory_budget defines it: heapBudget is lowered to what the
+# container leaves this process, heapUsage stays this process's own usage.
+field() { budget_line "$1" | sed -E "s/.*$2=(-?[0-9]+).*/\\1/"; }
+for c in 12_limit_2g 13_oversold; do
+  (( $(field "$c" budget_mib) <= 2048 )) || { echo "FAIL: $c heapBudget $(field "$c" budget_mib) MiB above the 2 GiB slice"; status=1; }
+  (( $(field "$c" usage_mib) <= $(field 10_no_layer usage_mib) + 64 )) ||
+    { echo "FAIL: $c heapUsage $(field "$c" usage_mib) MiB raised (no layer: $(field 10_no_layer usage_mib))"; status=1; }
+done
 
 # Another process holds 512 MiB (no layer, so it is only seen through NVML):
 # what the container has left shrinks by about that much.

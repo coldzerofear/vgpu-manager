@@ -106,17 +106,20 @@ static void pure_functions(void) {
   CHECK(p.memoryHeaps[1].size == 32 * GIB, "host heap changed");
   CHECK(p.memoryHeaps[2].size == 1 * GIB, "a heap below the cap grew or shrank");
 
-  /* available = min(driver 8 GiB, 2 GiB - 512 MiB) */
-  CHECK(vgpu_vk_budget_usage(9 * GIB, 1 * GIB, 2 * GIB, 512 * MIB) == 9 * GIB - 1536 * MIB,
-        "usage %llu", (unsigned long long)vgpu_vk_budget_usage(9 * GIB, 1 * GIB, 2 * GIB, 512 * MIB));
-  /* the driver has less left than the container */
-  CHECK(vgpu_vk_budget_usage(9 * GIB, 8704 * MIB, 2 * GIB, 0) == 8704 * MIB, "driver's lower bound lost");
-  /* over the limit: nothing available, never negative */
-  CHECK(vgpu_vk_budget_usage(9 * GIB, 1 * GIB, 2 * GIB, 3 * GIB) == 9 * GIB, "over the limit");
+  /* heapBudget = min(driver 9 GiB, 2 GiB - the others' 512 MiB); this process uses 1 GiB */
+  CHECK(vgpu_vk_budget(9 * GIB, 1 * GIB, 2 * GIB, 1536 * MIB) == 1536 * MIB, "budget %llu",
+        (unsigned long long)vgpu_vk_budget(9 * GIB, 1 * GIB, 2 * GIB, 1536 * MIB));
+  /* nobody else: the whole cap */
+  CHECK(vgpu_vk_budget(9 * GIB, 1 * GIB, 2 * GIB, 1 * GIB) == 2 * GIB, "budget alone");
+  /* the driver has less to give than the container */
+  CHECK(vgpu_vk_budget(1200 * MIB, 1 * GIB, 2 * GIB, 1 * GIB) == 1200 * MIB, "driver's lower bound lost");
+  /* the others already hold the cap: nothing, never negative */
+  CHECK(vgpu_vk_budget(9 * GIB, 1 * GIB, 2 * GIB, 4 * GIB) == 0, "others over the limit");
+  /* usage seen before the container's figure catches up: no others, not negative ones */
+  CHECK(vgpu_vk_budget(9 * GIB, 1 * GIB, 2 * GIB, 512 * MIB) == 2 * GIB, "pod usage below the process's");
   /* no uint64 overflow at either end */
-  CHECK(vgpu_vk_budget_usage(UINT64_MAX, 0, 2 * GIB, 0) == UINT64_MAX - 2 * GIB, "huge budget");
-  CHECK(vgpu_vk_budget_usage(UINT64_MAX, UINT64_MAX - 1, UINT64_MAX, 0) == UINT64_MAX - 1, "huge usage");
-  CHECK(vgpu_vk_budget_usage(1 * GIB, 2 * GIB, 4 * GIB, 0) == 2 * GIB, "usage above budget changed");
+  CHECK(vgpu_vk_budget(UINT64_MAX, 0, UINT64_MAX, 0) == UINT64_MAX, "huge budget");
+  CHECK(vgpu_vk_budget(UINT64_MAX, UINT64_MAX, 2 * GIB, UINT64_MAX) == 2 * GIB, "huge usage");
 }
 
 static void heaps_cut(void) {
@@ -168,11 +171,12 @@ static void oversold(void) {
 
 static void budget(void) {
   setup(1);
-  g_stub.pod_used[1] = 512 * MIB;
+  g_stub.pod_used[1] = 1536 * MIB;
   query_t q;
   props2(&q, 1, "vkGetPhysicalDeviceMemoryProperties2");
-  CHECK(q.budget.heapBudget[0] == 9 * GIB, "heapBudget changed (D-4)");
-  CHECK(q.budget.heapUsage[0] == 9 * GIB - 1536 * MIB, "heapUsage %llu",
+  /* this process 1 GiB, the container 1.5 GiB: the others 512 MiB of the 2 GiB cap */
+  CHECK(q.budget.heapBudget[0] == 1536 * MIB, "heapBudget %llu", (unsigned long long)q.budget.heapBudget[0]);
+  CHECK(q.budget.heapUsage[0] == 1 * GIB, "heapUsage changed: %llu (D-4)",
         (unsigned long long)q.budget.heapUsage[0]);
   CHECK(q.budget.heapBudget[1] == 30 * GIB && q.budget.heapUsage[1] == 2 * GIB, "host heap budget changed");
   CHECK(q.budget.heapBudget[2] == 200 * MIB, "small heap budget changed");
@@ -206,10 +210,10 @@ static void khr_alias(void) {
   PFN_vkVoidFunction khr = g_gipa(MOCK_INSTANCE(&g_instance_one), "vkGetPhysicalDeviceMemoryProperties2KHR");
   CHECK(core != NULL && core == khr, "KHR alias is not the same function");
   CHECK(core != SENTINEL(0), "_2 not hooked");
-  g_stub.pod_used[1] = 512 * MIB;
+  g_stub.pod_used[1] = 1536 * MIB;
   query_t q;
   props2(&q, 1, "vkGetPhysicalDeviceMemoryProperties2KHR");
-  CHECK(q.budget.heapUsage[0] == 9 * GIB - 1536 * MIB, "KHR budget");
+  CHECK(q.budget.heapBudget[0] == 1536 * MIB && q.budget.heapUsage[0] == 1 * GIB, "KHR budget");
   /* a 1.0 instance: forwarded to the next layer's KHR entry */
   CHECK(g_chain[0].memory2_khr_calls == 1 && g_chain[0].memory2_calls == 0, "core=%d khr=%d",
         g_chain[0].memory2_calls, g_chain[0].memory2_khr_calls);
