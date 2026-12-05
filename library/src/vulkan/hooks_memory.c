@@ -23,15 +23,16 @@
 
 /* The container's cap on a device in bytes, 0 when none applies: a device
  * that is not the container's, one not resolved yet (allocation refuses those,
- * a report does not), or no memory limit. Vulkan cannot page, so with
- * oversold on it gets the physical slice, real_memory; without it the two
- * sizes are equal. */
+ * a report does not), or no memory limit. The total, oversold or not (Q-27):
+ * Vulkan memory cannot fall back to UVA, and is held as CUDA's calls that
+ * cannot are -- to total_memory, the physical card's own limit left to the
+ * driver. Without oversold total and real are equal. */
 uint64_t vgpu_vk_memory_cap(int host_index) {
   if (host_index < 0) {
     return 0;
   }
   device_t d = get_device_snapshot(host_index);
-  return d.memory_limit ? d.real_memory : 0;
+  return d.memory_limit ? d.total_memory : 0;
 }
 
 static VkPhysicalDeviceMemoryBudgetPropertiesEXT *budget_of(VkPhysicalDeviceMemoryProperties2 *p) {

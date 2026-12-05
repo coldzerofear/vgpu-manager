@@ -45,12 +45,14 @@ for c in 10_no_layer 11_no_limit 12_limit_2g 13_oversold; do echo "== $c"; grep 
 size0() { budget_line "$1" | sed -E 's/.*size_mib=([0-9]+).*/\1/'; }
 [[ $(size0 11_no_limit) == "$(size0 10_no_layer)" ]] || { echo "FAIL: heap changed without a limit"; status=1; }
 expect 12_limit_2g "^BUDGET heap=0 flags=0x1 size_mib=2048 "
-expect 13_oversold "^BUDGET heap=0 flags=0x1 size_mib=2048 "
+# Q-27: oversold, the heap is the total (4 GiB), not the physical slice
+expect 13_oversold "^BUDGET heap=0 flags=0x1 size_mib=4096 "
 # D-4 as VK_EXT_memory_budget defines it: heapBudget is lowered to what the
 # container leaves this process, heapUsage stays this process's own usage.
 field() { budget_line "$1" | sed -E "s/.*$2=(-?[0-9]+).*/\\1/"; }
-for c in 12_limit_2g 13_oversold; do
-  (( $(field "$c" budget_mib) <= 2048 )) || { echo "FAIL: $c heapBudget $(field "$c" budget_mib) MiB above the 2 GiB slice"; status=1; }
+for c in 12_limit_2g:2048 13_oversold:4096; do
+  cap=${c#*:} c=${c%%:*}
+  (( $(field "$c" budget_mib) <= cap )) || { echo "FAIL: $c heapBudget $(field "$c" budget_mib) MiB above the $cap MiB cap"; status=1; }
   (( $(field "$c" usage_mib) <= $(field 10_no_layer usage_mib) + 64 )) ||
     { echo "FAIL: $c heapUsage $(field "$c" usage_mib) MiB raised (no layer: $(field 10_no_layer usage_mib))"; status=1; }
 done
