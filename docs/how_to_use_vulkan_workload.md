@@ -113,8 +113,10 @@ env:
   同理，在 Pod 里设 `VGPU_VULKAN_ENABLE=0` 也会被注入的 `1` 覆盖；DRA 下要关闭本层只能用第 4 节的 `VGPU_VULKAN_DISABLE=1`。
 * **classic（device-plugin）：Pod 的值覆盖注入值。** kubelet 生成容器参数时，先放入设备插件 `Allocate` 返回的环境变量，
   再把 Pod spec 里的环境变量追加在后面；容器运行时处理同名变量时后出现的生效。所以 Pod 自己设置的值生效：值里没有列出本层时，
-  本层**失去强制开启**（应用关闭隐式层时就不会加载本层，限额被绕过）。同样，容器里设置 `VGPU_VULKAN_ENABLE=0` 或
-  `VGPU_VULKAN_DISABLE=1` 都会关掉本层。这与既有的 `DISABLE_VGPU_CONTROL` 容器环境变量是同一信任模型：能改 Pod spec 的人
+  本层**失去强制开启**（应用关闭隐式层时就不会加载本层，限额被绕过）。容器里设置 `VGPU_VULKAN_DISABLE=1` 会关掉本层；
+  只设 `VGPU_VULKAN_ENABLE=0` **关不掉**：注入的 `VK_LOADER_LAYERS_ENABLE` 按名字强制开启本层，loader 不再看清单的
+  `enable_environment`（实测，RTX 2080 Ti、loader 1.3.275：注入强制开启时 `VGPU_VULKAN_ENABLE=0` 下 2 GiB 限额照常在第 7 块拒绝，
+  `VGPU_VULKAN_DISABLE=1` 下分到 16 块上限）。只有 Pod 同时覆盖了 `VK_LOADER_LAYERS_ENABLE`、且值里没有本层时，`VGPU_VULKAN_ENABLE=0` 才会生效。这与既有的 `DISABLE_VGPU_CONTROL` 容器环境变量是同一信任模型：能改 Pod spec 的人
   本来就能让自己的容器不受 vGPU 控制，本项目不对此做额外防护。
 
 为避免本层被挤掉（classic），自己设置时请把本层名一并列入，用逗号分隔，例如：
@@ -162,7 +164,7 @@ DRA 下这样写也无害，但其他层不会因此被强制开启（值会被�
 
 | 方式 | 说明 |
 | --- | --- |
-| 环境开关 | 容器设 `VGPU_VULKAN_DISABLE=1`（设计上的单容器关闭方式，第 4 节）；classic 下 Pod 覆盖 `VK_LOADER_LAYERS_ENABLE` 而不列本层、同时由应用或环境设 `VK_LOADER_LAYERS_DISABLE`，或设 `VGPU_VULKAN_ENABLE=0`（第 5 节） |
+| 环境开关 | 容器设 `VGPU_VULKAN_DISABLE=1`（设计上的单容器关闭方式，第 4 节）；classic 下 Pod 覆盖 `VK_LOADER_LAYERS_ENABLE` 而不列本层，同时由应用或环境设 `VK_LOADER_LAYERS_DISABLE`、或设 `VGPU_VULKAN_ENABLE=0`（第 5 节；不覆盖 `VK_LOADER_LAYERS_ENABLE` 时单设 `VGPU_VULKAN_ENABLE=0` 关不掉本层，实测） |
 | 改写清单搜索路径 | 设 `VK_IMPLICIT_LAYER_PATH` 指向别的目录，loader 只在那里找隐式层清单，找不到本层。实测（RTX 2080 Ti）：loader 1.3.296 下 2 GiB 限额分到 4 GiB，同时注入 `VK_LOADER_LAYERS_ENABLE` 也一样（找不到清单就谈不上强制开启）；更旧的 loader 1.3.275 不认这个变量，不受影响 |
 | 直接打开驱动 | 程序不经 loader，自己 `dlopen` NVIDIA 驱动并从 `vk_icdGetInstanceProcAddr`（或驱动导出的 `vkGetInstanceProcAddr` / `vkCreateInstance`）开始调用：进程里没有 loader，也就没有本层。实测 2 GiB 限额下可分到 4 GiB。对应修补已做完但未并入（设计文档 L-5） |
 | 链接期直接链接驱动库 | 不经过 `dlsym` 直接调用驱动入口，同上 |
