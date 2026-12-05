@@ -54,6 +54,7 @@ device_t get_device_snapshot(int host_index) {
     d.memory_oversold = g_stub.memory_oversold[host_index];
     d.total_memory = g_stub.total_memory[host_index];
     d.real_memory = g_stub.real_memory[host_index];
+    d.core_limit = g_stub.core_limit[host_index];
   }
   return d;
 }
@@ -138,6 +139,16 @@ void check_cleanup_vmem_nodes_by_device(int host_index) {
 void unlock_gpu_device(int fd) {
   (void)fd;
   g_stub.unlock_calls++;
+}
+
+/* The real one starts the SM watcher; here it records the geometry it got and
+ * answers whether the slot limits cores. */
+int vgpu_sm_attach_host(int host_index, int sm_count, int threads_per_sm) {
+  g_stub.attach_calls++;
+  g_stub.attach_host = host_index;
+  g_stub.attach_sm_count = sm_count;
+  g_stub.attach_threads_per_sm = threads_per_sm;
+  return host_index >= 0 && host_index < STUB_SLOTS && g_stub.core_limit[host_index];
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL stub_loader_extensions(const char *layer, uint32_t *count,

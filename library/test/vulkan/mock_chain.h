@@ -86,7 +86,16 @@ typedef struct mock_chain {
   VkResult get_fd_result;
   int get_fd_calls, free_calls;
   int no_get_fd; /* the device has no VK_KHR_external_memory_fd */
+  /* VK_NV_shader_sm_builtins: listed as a device extension, and its
+   * properties filled, only when sm_builtins is set */
+  int sm_builtins;
+  uint32_t sm_count, warps_per_sm;
 } mock_chain_t;
+
+/* The next layer reports two device extensions (three with the SM builtins)
+ * and three device layers. */
+#define MOCK_DEVICE_EXTENSIONS 2
+#define MOCK_DEVICE_LAYERS 3
 
 static mock_chain_t g_chain[2];
 
@@ -142,6 +151,30 @@ static void mock_fill_properties2(mock_chain_t *c, VkPhysicalDevice p, VkPhysica
     c->uuid_was_zeroed = memcmp(id->deviceUUID, zero, VK_UUID_SIZE) == 0;
     if (i >= 0 && c->driver_writes_uuid[i]) memcpy(id->deviceUUID, c->uuid[i], VK_UUID_SIZE);
   }
+  for (VkBaseOutStructure *s = (VkBaseOutStructure *)out->pNext; s != NULL; s = s->pNext) {
+    if (s->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV || !c->sm_builtins) continue;
+    VkPhysicalDeviceShaderSMBuiltinsPropertiesNV *sm = (VkPhysicalDeviceShaderSMBuiltinsPropertiesNV *)s;
+    sm->shaderSMCount = c->sm_count;
+    sm->shaderWarpsPerSM = c->warps_per_sm;
+  }
+}
+
+/* The names behind mock_enum_extensions: two placeholders, then the SM
+ * builtins extension when the chain has it. */
+static VkResult mock_fill_extensions(const mock_chain_t *c, uint32_t *count, VkExtensionProperties *props) {
+  static const char *const names[] = {"VK_KHR_mock_a", "VK_KHR_mock_b", "VK_NV_shader_sm_builtins"};
+  uint32_t n = MOCK_DEVICE_EXTENSIONS + (c->sm_builtins ? 1 : 0);
+  if (props == NULL) {
+    *count = n;
+    return VK_SUCCESS;
+  }
+  uint32_t k = *count < n ? *count : n;
+  for (uint32_t i = 0; i < k; i++) {
+    memset(&props[i], 0, sizeof(props[i]));
+    snprintf(props[i].extensionName, sizeof(props[i].extensionName), "%s", names[i]);
+  }
+  *count = k;
+  return k < n ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
 static void mock_fill_memory2(mock_chain_t *c, VkPhysicalDeviceMemoryProperties2 *out) {
@@ -154,9 +187,6 @@ static void mock_fill_memory2(mock_chain_t *c, VkPhysicalDeviceMemoryProperties2
   }
 }
 
-/* The next layer reports two device extensions and three device layers. */
-#define MOCK_DEVICE_EXTENSIONS 2
-#define MOCK_DEVICE_LAYERS 3
 
 #define MOCK_CHAIN_FUNCS(N)                                                                      \
   static VKAPI_ATTR void VKAPI_CALL mock_sentinel_##N(void) {}                                   \
@@ -190,10 +220,8 @@ static void mock_fill_memory2(mock_chain_t *c, VkPhysicalDeviceMemoryProperties2
       VkPhysicalDevice p, const char *layer, uint32_t *count, VkExtensionProperties *props) {    \
     (void)p;                                                                                     \
     (void)layer;                                                                                 \
-    (void)props;                                                                                 \
     g_chain[N].enum_extension_calls++;                                                           \
-    *count = MOCK_DEVICE_EXTENSIONS;                                                             \
-    return VK_SUCCESS;                                                                           \
+    return mock_fill_extensions(&g_chain[N], count, props);                                      \
   }                                                                                              \
   static VKAPI_ATTR VkResult VKAPI_CALL mock_enum_layers_##N(VkPhysicalDevice p, uint32_t *count, \
                                                             VkLayerProperties *props) {          \

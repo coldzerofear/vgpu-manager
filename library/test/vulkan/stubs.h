@@ -50,6 +50,9 @@ typedef struct {
    * it once the entries of dead processes are cleaned */
   uint64_t vmem_used[STUB_SLOTS], vmem_after_cleanup[STUB_SLOTS];
   int vmem_calls, cleanup_calls;
+  /* vgpu_sm_attach_host: what the layer passed, and whether the slot limits cores */
+  int core_limit[STUB_SLOTS];
+  int attach_calls, attach_host, attach_sm_count, attach_threads_per_sm;
 } stub_state_t;
 
 extern stub_state_t g_stub;

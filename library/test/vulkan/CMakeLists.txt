@@ -6,7 +6,7 @@ set(_vk_includes ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/third_party/vulkan-head
 # The layer sources linked into the test, so it can drive them through a mock
 # chain and reach the registry.
 foreach(name test_vk_enumerate test_vk_fallback test_vk_dispatch test_vk_fork test_vk_physdev
-        test_vk_memprops test_vk_alloc)
+        test_vk_memprops test_vk_alloc test_vk_sm)
     add_executable(${name} ${name}.c stubs.c
         ${CMAKE_SOURCE_DIR}/src/vulkan/layer.c
         ${CMAKE_SOURCE_DIR}/src/vulkan/dispatch.c
