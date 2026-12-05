@@ -1172,30 +1172,58 @@ static void load_nvml_libraries() {
   dlclose(table);
 }
 
-static void load_cuda_single_library(int idx) {
-  void *table = NULL;
-  char cuda_filename[FILENAME_MAX];
+static pthread_once_t g_cuda_open_init = PTHREAD_ONCE_INIT;
+static void *g_cuda_table;                  /* libcuda; NULL when it cannot be opened */
+static char g_cuda_filename[FILENAME_MAX];
+static unsigned long g_cuda_open_attempts;
 
+/* libcuda.so.<driver version>, opened once per process and kept (it was
+ * opened RTLD_NODELETE anyway). One that cannot be opened -- a container with
+ * NVIDIA_DRIVER_CAPABILITIES=graphics,utility has NVML and the Vulkan driver
+ * but no libcuda -- is logged once and left out: the CUDA entries not found
+ * otherwise stay NULL and CUDA calls fail with CUDA_ERROR_NOT_FOUND, while
+ * NVML tools and the Vulkan layer, which need no CUDA, keep working. Exiting
+ * here took those processes down with it. Not reset in a fork child: the
+ * handle stays valid there. */
+static void open_cuda_library(void) {
+  snprintf(g_cuda_filename, sizeof(g_cuda_filename), "%s.%s", CUDA_LIBRARY_PREFIX, driver_version);
+  g_cuda_open_attempts++;
+  g_cuda_table = dlopen(g_cuda_filename, RTLD_NOW | RTLD_NODELETE);
+  if (unlikely(!g_cuda_table)) {
+    LOGGER(WARNING, "can't find library %s: CUDA calls will fail, NVML and Vulkan are not affected",
+           g_cuda_filename);
+  }
+}
+
+static void *cuda_library(void) {
+  pthread_once(&g_cuda_open_init, open_cuda_library);
+  return g_cuda_table;
+}
+
+unsigned long cuda_library_open_attempts(void) {
+  return __atomic_load_n(&g_cuda_open_attempts, __ATOMIC_RELAXED);
+}
+
+/* One CUDA entry from libcuda, else from whatever is next in the lookup
+ * order (a libcuda the application loaded under another name). */
+static void resolve_cuda_entry(void *table, int idx) {
+  if (likely(table != NULL)) {
+    cuda_library_entry[idx].fn_ptr = real_dlsym(table, cuda_library_entry[idx].name);
+  }
+  if (unlikely(!cuda_library_entry[idx].fn_ptr)) {
+    cuda_library_entry[idx].fn_ptr = real_dlsym(RTLD_NEXT, cuda_library_entry[idx].name);
+  }
+  if (unlikely(!cuda_library_entry[idx].fn_ptr)) {
+    LOGGER(VERBOSE, "can't find function %s in %s", cuda_library_entry[idx].name, g_cuda_filename);
+  }
+}
+
+static void load_cuda_single_library(int idx) {
   init_real_dlsym();
   if (likely(cuda_library_entry[idx].fn_ptr)) {
     return;
   }
-
-  snprintf(cuda_filename, FILENAME_MAX - 1, "%s.%s", CUDA_LIBRARY_PREFIX, driver_version);
-  cuda_filename[FILENAME_MAX - 1] = '\0';
-
-  table = dlopen(cuda_filename, RTLD_NOW | RTLD_NODELETE);
-  if (unlikely(!table)) {
-    LOGGER(FATAL, "can't find library %s", cuda_filename);
-  }
-
-  cuda_library_entry[idx].fn_ptr = real_dlsym(table, cuda_library_entry[idx].name);
-  if (unlikely(!cuda_library_entry[idx].fn_ptr)) {
-    LOGGER(VERBOSE, "can't find function %s in %s", cuda_library_entry[idx].name,
-           cuda_filename);
-  }
-
-  dlclose(table);
+  resolve_cuda_entry(cuda_library(), idx);
 }
 
 extern entry_t cuda_hooks_entry[];
@@ -1362,39 +1390,18 @@ void* lookup_cuda_hook_ptr(void *real_fn, const char *symbol, const char **name)
 }
 
 void load_cuda_libraries() {
-  void *table = NULL;
-  int i = 0;
-  char cuda_filename[FILENAME_MAX];
-
   init_real_dlsym();
-
-  snprintf(cuda_filename, FILENAME_MAX - 1, "%s.%s", CUDA_LIBRARY_PREFIX, driver_version);
-  cuda_filename[FILENAME_MAX - 1] = '\0';
-
-  table = dlopen(cuda_filename, RTLD_NOW | RTLD_NODELETE);
-  if (unlikely(!table)) {
-    LOGGER(FATAL, "can't find library %s", cuda_filename);
-  }
+  void *table = cuda_library();
   int entry_count = 0;
-  for (i = 0; i < CUDA_ENTRY_END; i++) {
-    if (unlikely(cuda_library_entry[i].fn_ptr)) {
-      entry_count++;
-      continue;
-    }
-    LOGGER(DETAIL, "loading %s:%d", cuda_library_entry[i].name, i);
-    cuda_library_entry[i].fn_ptr = real_dlsym(table, cuda_library_entry[i].name);
+  for (int i = 0; i < CUDA_ENTRY_END; i++) {
     if (unlikely(!cuda_library_entry[i].fn_ptr)) {
-      cuda_library_entry[i].fn_ptr = real_dlsym(RTLD_NEXT,cuda_library_entry[i].name);
-      if (unlikely(!cuda_library_entry[i].fn_ptr)) {
-        LOGGER(VERBOSE, "can't find function %s in %s", cuda_library_entry[i].name, cuda_filename);
-        continue;
-      }
+      LOGGER(DETAIL, "loading %s:%d", cuda_library_entry[i].name, i);
+      resolve_cuda_entry(table, i);
     }
-    entry_count++;
+    entry_count += cuda_library_entry[i].fn_ptr != NULL;
   }
 
   LOGGER(INFO, "loaded cuda libraries: %d entries", entry_count);
-  dlclose(table);
   build_driver_routes();
 }
 
@@ -3029,8 +3036,6 @@ void load_necessary_data() {
   pthread_once(&g_controller_config_init, load_controller_configuration);
   pthread_once(&g_reset_cuda_index_init, reset_cuda_index_mapping);
 }
-
-unsigned long cuda_library_open_attempts(void) { return 0; }
 
 void init_devices_mapping() {
   pthread_once(&init_nvml_host_index, init_nvml_to_host_device_index);
