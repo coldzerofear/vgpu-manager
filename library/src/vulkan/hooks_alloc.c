@@ -32,8 +32,7 @@ extern void unlock_gpu_device(int fd);
 
 typedef struct {
   int host_index;
-  uint64_t cap;   /* the physical slice, vgpu_vk_memory_cap() */
-  uint64_t total; /* the container's virtual total, total_memory */
+  uint64_t total; /* the container's total, total_memory */
   int lock_fd;
 } limited_t;
 
@@ -50,8 +49,7 @@ static int limited_members(const vgpu_vk_device_t *d, limited_t out[VGPU_VK_MAX_
              (void *)d->members[i]);
       return -1;
     }
-    uint64_t cap = vgpu_vk_memory_cap(host_index);
-    if (cap == 0) {
+    if (vgpu_vk_memory_cap(host_index) == 0) { /* not the container's, or no limit */
       continue;
     }
     int at = n;
@@ -63,7 +61,6 @@ static int limited_members(const vgpu_vk_device_t *d, limited_t out[VGPU_VK_MAX_
     }
     memmove(&out[at + 1], &out[at], (size_t)(n - at) * sizeof(out[0]));
     out[at] = (limited_t){.host_index = host_index,
-                          .cap = cap,
                           .total = get_device_snapshot(host_index).total_memory,
                           .lock_fd = -1};
     n++;
@@ -94,9 +91,10 @@ static int over_total(const limited_t *m, size_t used, VkDeviceSize size) {
   return 1;
 }
 
-/* Every member under the limit, with the locks held: the virtual total as
- * on the CUDA path (D-5), and the physical slice, since Vulkan memory cannot
- * be paged out to managed memory the way an oversold CUDA allocation is. */
+/* Every member under the limit, with the locks held: the total, as on the
+ * CUDA path for the calls that cannot fall back to UVA (D-5, Q-27). With
+ * oversold on, an allocation past the physical slice but within the total is
+ * the driver's to refuse when the card itself is full, as for cuMemCreate. */
 static VkResult check_members(limited_t *m, int n, VkDeviceSize size) {
   for (int i = 0; i < n; i++) {
     size_t used = 0;
@@ -109,16 +107,8 @@ static VkResult check_members(limited_t *m, int n, VkDeviceSize size) {
       metrics_record_oom(m[i].host_index, METRICS_OOM_TOTAL_LIMIT);
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
-    /* over the slice alone: CUDA would page it to managed memory and has
-     * no OOM reason of its own for it, so it is recorded as TOTAL_LIMIT too */
-    if (vgpu_vk_over_limit(used, size, m[i].cap)) {
-      LOGGER(VERBOSE, "vkAllocateMemory: host device %d out of memory: used %zu + %llu > %llu",
-             m[i].host_index, used, (unsigned long long)size, (unsigned long long)m[i].cap);
-      metrics_record_oom(m[i].host_index, METRICS_OOM_TOTAL_LIMIT);
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    }
-    LOGGER(DETAIL, "vkAllocateMemory: host device %d used %zu + %llu <= %llu", m[i].host_index, used,
-           (unsigned long long)size, (unsigned long long)m[i].cap);
+    LOGGER(DETAIL, "vkAllocateMemory: host device %d used %zu + %llu within total %llu", m[i].host_index,
+           used, (unsigned long long)size, (unsigned long long)m[i].total);
   }
   return VK_SUCCESS;
 }

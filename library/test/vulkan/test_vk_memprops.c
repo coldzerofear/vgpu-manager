@@ -166,14 +166,26 @@ static void unmanaged_or_unlimited(void) {
   teardown();
 }
 
+/* Q-27: with oversold on, Vulkan is held to the total, as CUDA's calls that
+ * cannot fall back to UVA are: the heap is cut to total_memory, not to the
+ * physical slice real_memory, and the budget is reckoned from the total. */
 static void oversold(void) {
   setup(1);
   g_stub.memory_oversold[1] = 1;
   g_stub.total_memory[1] = 4 * GIB;
-  g_stub.real_memory[1] = 3 * GIB;
+  g_stub.real_memory[1] = 2 * GIB;
   VkPhysicalDeviceMemoryProperties p = props1();
-  CHECK(p.memoryHeaps[0].size == 3 * GIB, "oversold: %llu, not real_memory",
-        (unsigned long long)p.memoryHeaps[0].size);
+  CHECK(p.memoryHeaps[0].size == 4 * GIB, "oversold heap %llu MiB, want total_memory (4096)",
+        (unsigned long long)p.memoryHeaps[0].size / MIB);
+  g_stub.pod_used[1] = 1 * GIB;
+  g_stub.pod_self[1] = 512 * MIB;
+  query_t q;
+  props2(&q, 1, "vkGetPhysicalDeviceMemoryProperties2");
+  CHECK(q.props.memoryProperties.memoryHeaps[0].size == 4 * GIB, "oversold heap (2) %llu MiB",
+        (unsigned long long)q.props.memoryProperties.memoryHeaps[0].size / MIB);
+  /* the others hold 512 MiB of the 4 GiB total: 3.5 GiB, past the 2 GiB slice */
+  CHECK(q.budget.heapBudget[0] == 3584 * MIB, "oversold heapBudget %llu MiB, want 3584 (total - others)",
+        (unsigned long long)q.budget.heapBudget[0] / MIB);
   teardown();
 }
 
