@@ -1515,6 +1515,86 @@ Blender 512 MiB 组同样在第 1 帧后段错误，峰值 507 MiB；预算查�
 
 ---
 
+#### 2026-12-05　第四轮：P0、预算与分配改判的真机复跑、入口路径、Q-20 实验
+
+RTX 2080 Ti / 595.84，宿主机，Ubuntu 24.04，内核 7.0；分支链 V2 → V3 → V4 → O3 → T8（T8 按 Q-21 改回以 O3 的头为基）。
+
+**1. P0：没有 libcuda 的纯图形容器**
+
+- 复现方法：`unshare -m` 起私有挂载命名空间，用空文件 `mount --bind` 盖住机器上全部 libcuda 实体文件（驱动的
+  `libcuda.so.595.84` 和 CUDA toolkit 的 stub），确认 `dlopen("libcuda.so.1")` 报 `file too short`；按节点形态（隐式清单 +
+  库预加载 + `VGPU_VULKAN_ENABLE=1`）跑 `vk_probe icd`。脚本 `p0repro.sh`、`p0ns.sh` 在日志目录。
+
+| 构建 | 不开层 | 开层 | 开层 + `VGPU_VULKAN_DISABLE=1` | 预加载库的 `nvidia-smi -L` |
+|---|---|---|---|---|
+| 修复前（V4 `b4a8803`） | rc=0 | **rc=1**，`FATAL can't find library libcuda.so.595.84` | rc=0 | **rc=1**（同一个 FATAL，main 上即如此） |
+| 修复后（O3 `3019a05`） | rc=0 | rc=0 | rc=0 | rc=0 |
+
+- 修法（用户拍板，不按“只改 Vulkan 入口”）：`loader.c` 里 libcuda 每进程只打开一次；打不开时记一条 WARNING、不再重试、不退出，
+  CUDA 入口仍按 `RTLD_NEXT` 再找一次（应用用别的文件名加载了 libcuda 时照样拿到真入口），找不到就保持 NULL，CUDA 调用返回
+  `CUDA_ERROR_NOT_FOUND`。这改变了 CUDA 路径在缺 libcuda 时的失败方式（退出 → 返回错误），NVML 工具和 Vulkan 层因此可用。
+  单测 `test_cuda_absent`（驱动版本设成不存在的值，所以有没有 GPU 结果都一样）：红提交上进程被 FATAL 结束，修复后 4 项全过。
+- 修复后同一命名空间里复跑 V4 各项（`NO_CUDA=1`：不构建 CUDA 工具，跳过需要 CUDA 的 2a/2b），与有 libcuda 时逐行一致：
+
+| 项 | 有 libcuda | 无 libcuda |
+|---|---|---|
+| 1. 256 MiB 块直到被拒 | 7 块，-2 | 7 块，-2 |
+| 2a / 2b | 3 块 / 第 4 轮被拒 | 跳过（无 CUDA） |
+| 3. 显存满时主机内存类型 | 显存 7 块后三种主机类型各 256 MiB 均成功 | 同左 |
+| 4. 同进程导出 + 导入 600 MiB | 都成功 | 同左 |
+| 5. 8 线程 64 MiB 块 | 31 块 | 31 块 |
+| 6. 两进程 128 MiB 块 | 6 + 9 块 | 6 + 9 块 |
+
+  无 libcuda 时每个进程只出现一条 `can't find library libcuda.so.595.84: CUDA calls will fail, NVML and Vulkan are not affected`。
+
+**2. Q-9 预算（V3 改判 + 补三点）真机**（`run_memprops.sh`，O3 `3019a05`；改判第一步 `4d2b1ef` 上也跑过一次，rc=0）：
+
+| 情况 | 堆 0 大小 | heapBudget | heapUsage | 可用量 |
+|---|---|---|---|---|
+| 不加载层 | 11264 MiB | 10808 MiB | 0 | 10808 MiB |
+| 2 GiB 限额 | 2048 MiB | 2043 MiB | 0（驱动值，不再调高） | 2043 MiB |
+| 超卖（4 GiB 虚拟 / 2 GiB 物理） | 2048 MiB | 2043 MiB | 0 | 2043 MiB |
+| 2 GiB 限额，另一进程占 512 MiB | — | — | — | 1522 MiB（降 521 MiB） |
+
+- heapBudget 比 2048 MiB 少的 5 MiB 是宿主机兼容模式下同卡其他进程的用量（“其他进程”= 同一次 NVML 枚举的容器总量减本进程那一项）。
+  ReBAR 小堆（246 MiB）的 heapBudget 241 MiB 不超过堆大小。所有 heapBudget 都不为 0、不超过堆大小。
+- 预算查询耗时 p50：不加载层 10.8 µs，层 + 1 进程 90.5 µs，层 + 9 进程 620.9 µs，与第三轮（88.4 / 632.8 µs）同一水平：
+  多出的本进程识别（宿主机兼容模式下直接比 `getpid()`）没有可见开销。
+
+**3. Q-10 / Q-11 / Q-13（V4）与 O3 真机**：`run_alloc_limit.sh` 6 项 rc=0（数值见上表“有 libcuda”一列，与第三轮相同）；
+`run_orphan_vulkan.sh` 3 项 rc=0（孤儿第 4 轮被拒、对照 3 块、不限额不拒；fd 关闭后分配恢复；CUDA 导入 Vulkan OPAQUE_FD 成功）。
+虚拟总额检查在没有 vmem 用量时与原来的物理份额检查结果相同，所以这几项的数值不变；带 vmem 的情形由单测覆盖（`test_vk_alloc`
+的 virtual_total / oversold_admission，4 种变异全部变红）。
+
+**4. 入口路径（第一节第 2 步）**：T8 `55acb5f` 的 `run_entry_paths.sh`，两个 loader：
+
+| 路径 | loader 1.3.275（系统） | loader 1.3.296（Blender 自带，`LD_LIBRARY_PATH`） |
+|---|---|---|
+| 不加载层（对照） | 16 | 16 |
+| 经 loader 的 5 种取法（GDPA、GIPA、GIPA→GDPA、导出符号、`RTLD_DEFAULT`） | 全部 7 | 全部 7 |
+| 直接打开驱动（未覆盖，L-5 / Q-21） | 16 | 16 |
+| 节点形态隐式层（GDPA / GIPA） | 7 / 7 | 7 / 7 |
+| `VK_LOADER_LAYERS_DISABLE=~implicit~` / `VGPU_VULKAN_DISABLE=1` / 不设 `VGPU_VULKAN_ENABLE` | 16 / 16 / 16 | 16 / 16 / 16 |
+| **`VK_IMPLICIT_LAYER_PATH` = 空目录** | 7（这个 loader 不认该变量） | **16（绕过）** |
+| 同上 + `VK_LOADER_LAYERS_ENABLE=本层名` | 7 | **16（绕过：找不到清单，强制开启无从谈起）** |
+| `VK_IMPLICIT_LAYER_PATH` = 只放本层清单的目录（对照：变量生效） | 7 | 7 |
+
+结论：较新的 loader 上，改写清单搜索路径和环境开关一样能关掉本层，写进用户文档“不覆盖的情况”。
+
+**5. Q-20 限时实验**（基于 T8 第三轮头 `cfab36f` 的三个实验构建，未提交到任何功能分支；补丁、脚本、9 份日志在日志目录）：
+Blender 4.5.17，Vulkan/EEVEE，默认场景 10 帧，1 GiB 限额，各 3 次：
+
+| 构建 | 结果 | 被拒次数 | 峰值 |
+|---|---|---|---|
+| 基线 | 3/3 段错误（139），1 帧 | 16 | 1019 MiB |
+| ① 不压堆大小、不改预算，只拦分配 | 3/3 段错误，1 帧 | 48 | 1019 MiB |
+| ② ReBAR 类型（DEVICE_LOCAL + HOST_VISIBLE）不参与判定 | 3/3 跑完 10 帧 | 161 | 1041 MiB（超限额 17 MiB） |
+
+崩溃与报告的堆大小无关，与 ReBAR 分配被拒有关；② 能消除崩溃，但 ReBAR 分配不再计入限额——这张卡没开 Resizable BAR，ReBAR 堆
+只有 246 MiB，开了的卡上就是整块显存，等于限额失效。登记为待拍板项，设计不变；用户文档维持“Blender 默认场景至少 1.25 GiB”。
+
+**6. 检查方锁外查找（Q-17）与导出拒绝（Q-15）**：数据在孤儿文档的第四轮各节。
+
 ## 10. 踩坑与边界经验
 
 来源：旧分支开发记录，以及外部同类实现在 RTX 6000 Ada / RTX 3090 / 驱动 580.142 上的实测。
