@@ -2,7 +2,7 @@
 
 本文说明如何让 Vulkan 应用（渲染、仿真、带 Vulkan 后端的推理框架等）申请的显存也受 vGPU 显存限额约束。
 
-> 状态：`VulkanMemoryLimit` 是 Alpha 功能，默认关闭。部署注入（清单生成、挂载、环境变量）已有单元测试覆盖，
+> 状态：`VulkanMemoryLimit` 是 Alpha 功能，默认关闭；第 8 节的集群验证完成之前保持 Alpha。部署注入（清单生成、挂载、环境变量）已有单元测试覆盖，
 > 端到端行为**尚未在集群上验证**，上线前请先在测试节点按第 8 节检查。设计见
 > [how_to_develop_vulkan_implicit_layer.md](./how_to_develop_vulkan_implicit_layer.md)。
 
