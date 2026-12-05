@@ -104,7 +104,10 @@ typedef struct {
   /* slots ever claimed and not yet vacated; 0 means no process of this
    * container has exported anything, and the accounting path stops there */
   uint32_t active_slots;
-  uint32_t reserved[11];
+  /* one past the highest slot ever claimed: the checking side reads only
+   * [0, high_water). Never lowered; claims reuse low slots first. */
+  uint32_t high_water;
+  uint32_t reserved[10];
   orphan_slot_t slots[ORPHAN_SLOTS];
 } orphan_registry_t;
 
@@ -119,10 +122,24 @@ _Static_assert(sizeof(orphan_registry_t) <= ORPHAN_REGISTRY_FILE_SIZE,
  * same group, so it is counted once. */
 ORPHAN_HIDDEN uint32_t orphan_new_group(void);
 
-/* Watch a freshly exported fd. Returns 0, or -errno: the export itself still
- * succeeds, but that memory is not protected (logged as a warning). */
+/* Watch a freshly exported fd. Returns 0 when it is watched; ORPHAN_UNWATCHED
+ * when the registry itself could not take it -- not usable, its lock timed
+ * out, no slot left, no epoll instance -- which the caller lets pass (Q-28:
+ * logged as an ERROR once per reason and process, and counted); -errno when
+ * the fd itself could not be registered, which the hooks refuse (R-2). */
+#define ORPHAN_UNWATCHED 1
+enum {
+  ORPHAN_UNWATCHED_REGISTRY, /* the registry file could not be created or mapped */
+  ORPHAN_UNWATCHED_LOCK,     /* its lock was held past the bound */
+  ORPHAN_UNWATCHED_SLOTS,    /* every slot held by a live process */
+  ORPHAN_UNWATCHED_INSTANCE, /* no epoll instance could be built */
+  ORPHAN_UNWATCHED_REASONS
+};
 ORPHAN_HIDDEN int orphan_export_register(int fd, uint32_t host_index, uint64_t bytes,
                                          uint32_t group);
+
+/* How many registrations of this process went unwatched for `reason`. */
+ORPHAN_HIDDEN unsigned long orphan_unwatched_count(int reason);
 
 /* The process released the memory object of `group`: from now on its live
  * registrations are orphans. */
