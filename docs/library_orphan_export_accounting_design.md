@@ -86,18 +86,23 @@ unattributed(dev)  = NVML 设备已用量（优先 nvmlDeviceGetMemoryInfo_v2 �
 **pid 用 `getpid()`（本 PID 命名空间里的号）**，存活判断用 `kill(pid, 0)`，这与 `vmem_node` 现有做法完全一致（`rm_vmem_node_by_non_existent_device_pid` + `pid_exist`）。读 fdinfo 用的也是本命名空间的 `/proc/<pid>`，号码对得上；NVML 的宿主机 pid 在这里完全不参与。SESSION 模式下 lupine-server 带 `hostPID: true`，`getpid()` 本身就是宿主机 pid，同样成立。
 
 ```
-header: magic, layout_version, active_slots
-slot[N]（N = 64，固定大小）:
+header: magic, layout_version, region_size, slot_count, active_slots, high_water
+slot[N]（N = 1024 = MAX_PIDS，固定大小；文件 288 KiB，稀疏，只占写过的页）:
   pid, epfd, sentinel_data,
   released[64] : 已释放内存对象的组号（环形，含 overflow 标志）
 ```
 
-- 进程第一次导出时占一个空槽（或 pid 已死的槽），写入 pid、epfd、哨兵数据。
+- 进程第一次导出时占一个空槽（或 pid 已死的槽，优先低号），写入 pid、epfd、哨兵数据，并把 `high_water`（用过的最高槽号 + 1）
+  只增不减地推高；检查方只复制、只遍历 `[0, high_water)`，所以它只随历史上的最大并发增长。
+- 槽位数与库认定的单容器进程上限一致（第五轮 Q-28：原 64 个槽，在一个容器同时有 64 个以上活着且导出过的进程时会满，例如 Ray
+  或大量 worker）。不像进程内哈希表那样满了扩容：登记表是多个进程共享映射的文件，结构本身就是 ABI，扩容要 ftruncate 并让每个
+  已映射的进程（包括锁外只读的检查方）重新映射，否则读越界；库里的共享区一律固定容量（`vmem_node` 320 KiB、`MAX_PIDS`）。
+- 布局版本号写进文件名（`orphan_registry.v2.config`）：将来升版时新旧版本各用各的文件，同一容器里混跑两个版本的库不会让导出全部失败（L-3）。
 - **释放**（`vkFreeMemory` / `cuMemRelease`）一个导出过的内存时，把它的组号写进本进程槽的 `released[]`。数组满了置 overflow，此时检查方把该进程所有活注册都当孤儿（多计，安全）。
 - 进程在自己的钩子里顺便压缩 `released[]`：注册已消失的组号可以移除。不做也只是浪费槽位，不影响正确性。
 - `active_slots == 0` 时检查路径直接跳过，满足 O-3。
 - **检查方没有副作用**：只有导出方（第一次导出时）创建目录和登记表文件。检查方只读打开、不带 `O_CREAT`、不 `mkdir`、不 `ftruncate`；文件不存在就当作没有孤儿。映射成功后缓存映射，之后零系统调用；文件尚不存在时每次查询只多一次 `open`（相对 NVML 进程枚举可忽略），且不会因为创建失败而反复重试写操作（O1 审计要求）。这次 `open`/`fstat`/`mmap` 不持模块锁，只有发布映射时取锁，多线程同时查询不会互相排队（Q-17）。
-- 登记表文件锁的等待有上限（约 100 ms），防止某个持锁进程被暂停后拖住整个容器的分配：读方超时后不加锁读（多读少读都只影响一次判定），写方超时放弃本次登记，按 R-2 处理并记 WARNING。
+- 登记表文件锁的等待有上限（约 100 ms），防止某个持锁进程被暂停后拖住整个容器的分配：读方超时后不加锁读（多读少读都只影响一次判定），写方超时放弃本次登记：属于基础设施故障，导出放行（第五轮 Q-28，见 R-2）。
 
 ### 3.4 检查方计算（接入点）
 

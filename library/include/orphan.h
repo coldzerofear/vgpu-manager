@@ -81,9 +81,12 @@ ORPHAN_HIDDEN uint64_t orphan_cap(uint64_t orphan, uint64_t device_used, uint64_
  *
  * THIS STRUCT IS AN ABI: written to a file and mapped by several processes. */
 #define ORPHAN_REGISTRY_MAGIC 0x56474f52U /* "VGOR" */
-#define ORPHAN_REGISTRY_VERSION 1U
-#define ORPHAN_REGISTRY_FILE_SIZE 32768
-#define ORPHAN_SLOTS 64
+#define ORPHAN_REGISTRY_VERSION 2U /* also in ORPHAN_FILE_NAME (hook.h) */
+#define ORPHAN_REGISTRY_FILE_SIZE (288 * 1024) /* sparse: only pages written take room */
+/* one per exporting process, as many as the library counts per container
+ * (MAX_PIDS); fixed, like every shared region of the library: a mapped file
+ * shared by several processes cannot grow under them */
+#define ORPHAN_SLOTS 1024
 #define ORPHAN_RELEASED 64
 
 typedef struct {

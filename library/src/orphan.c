@@ -56,6 +56,8 @@ static int g_slot = -1;
 static uint32_t g_last_group;
 static unsigned long g_fdinfo_reads;
 static int g_map_failure_logged;
+static unsigned long g_unwatched[ORPHAN_UNWATCHED_REASONS];
+static int g_unwatched_logged[ORPHAN_UNWATCHED_REASONS];
 static int g_reported[REPORTED_PIDS];
 
 /* The child shares the parent's epoll instance and slot and must use neither;
@@ -74,6 +76,8 @@ static void child_after_fork_reset(void) {
   g_map = NULL;
   g_view = NULL;
   g_map_failure_logged = 0;
+  memset(g_unwatched, 0, sizeof(g_unwatched));
+  memset(g_unwatched_logged, 0, sizeof(g_unwatched_logged));
   memset(g_reported, 0, sizeof(g_reported));
 }
 
@@ -270,7 +274,8 @@ static void map_failed_once(void) {
 
 /* Exporting side only: creates the registry if need be, checks its header and
  * maps it writable. g_lock held. */
-static orphan_registry_t *registry_map_locked(void) {
+static orphan_registry_t *registry_map_locked(int *reason) {
+  *reason = ORPHAN_UNWATCHED_REGISTRY;
   if (g_map != NULL) {
     return g_map;
   }
@@ -286,6 +291,7 @@ static orphan_registry_t *registry_map_locked(void) {
   relax_shared_file_mode(fd, ORPHAN_FILE_PATH);
   close(fd);
   if (registry_file_lock(F_WRLCK) != 0) {
+    *reason = ORPHAN_UNWATCHED_LOCK;
     goto FAILED;
   }
   struct stat st;
@@ -474,6 +480,10 @@ static int slot_claim_locked(orphan_registry_t *map) {
   if (s->pid == 0) {
     __atomic_add_fetch(&map->active_slots, 1, __ATOMIC_RELEASE);
   }
+  /* never lowered: the checking side reads [0, high_water) */
+  if ((uint32_t)index >= __atomic_load_n(&map->high_water, __ATOMIC_ACQUIRE)) {
+    __atomic_store_n(&map->high_water, (uint32_t)index + 1, __ATOMIC_RELEASE);
+  }
   __atomic_store_n(&s->pid, 0, __ATOMIC_RELEASE);
   s->epfd = g_epfd;
   s->sentinel = g_sentinel;
@@ -486,6 +496,32 @@ static int slot_claim_locked(orphan_registry_t *map) {
   return 0;
 }
 
+/* Q-28: the registry could not take the export, for a reason that is not the
+ * fd's. Let through -- the limit guards against accidental overuse, and a job
+ * that cannot share its memory gains nothing from that -- counted, and an
+ * ERROR once per reason and process so that it is seen without flooding. */
+static void unwatched(int reason) {
+  static const char *const what[ORPHAN_UNWATCHED_REASONS] = {
+      [ORPHAN_UNWATCHED_REGISTRY] = "the registry cannot be created or mapped",
+      [ORPHAN_UNWATCHED_LOCK] = "the registry lock is held by another process",
+      [ORPHAN_UNWATCHED_SLOTS] = "every registry slot is held by a live process",
+      [ORPHAN_UNWATCHED_INSTANCE] = "no epoll instance could be created",
+  };
+  __atomic_add_fetch(&g_unwatched[reason], 1, __ATOMIC_RELAXED);
+  if (__atomic_exchange_n(&g_unwatched_logged[reason], 1, __ATOMIC_RELAXED) == 0) {
+    LOGGER(ERROR, "exported memory not watched, export let through: %s (%s); "
+                  "released memory exported this way is not charged; further cases are only counted",
+           what[reason], ORPHAN_FILE_PATH);
+  }
+}
+
+unsigned long orphan_unwatched_count(int reason) {
+  if (reason < 0 || reason >= ORPHAN_UNWATCHED_REASONS) {
+    return 0;
+  }
+  return __atomic_load_n(&g_unwatched[reason], __ATOMIC_RELAXED);
+}
+
 int orphan_export_register(int fd, uint32_t host_index, uint64_t bytes, uint32_t group) {
   uint64_t data;
   if (orphan_encode(host_index, bytes, group, &data) != 0) {
@@ -494,12 +530,12 @@ int orphan_export_register(int fd, uint32_t host_index, uint64_t bytes, uint32_t
   if (fcntl(fd, F_GETFD) < 0) {
     return -errno;
   }
-  int result = 0;
+  int result = 0, reason = ORPHAN_UNWATCHED_REGISTRY;
   size_t live = 0;
   lock();
-  orphan_registry_t *map = registry_map_locked();
+  orphan_registry_t *map = registry_map_locked(&reason);
   if (map == NULL) {
-    result = -EIO;
+    result = ORPHAN_UNWATCHED;
   } else if (!instance_alive_locked(&live)) {
     if (g_epfd >= 0) {
       /* R-6: the application closed our epoll fd or reused its number */
@@ -507,8 +543,10 @@ int orphan_export_register(int fd, uint32_t host_index, uint64_t bytes, uint32_t
              g_epfd);
     }
     int sentinel_fd = -1;
-    result = instance_create_locked(&sentinel_fd);
-    if (result == 0) {
+    if (instance_create_locked(&sentinel_fd) != 0) {
+      result = ORPHAN_UNWATCHED;
+      reason = ORPHAN_UNWATCHED_INSTANCE;
+    } else {
       result = slot_claim_locked(map);
       if (result != 0) {
         /* unpublished: drop it, and build a fresh one next time */
@@ -524,7 +562,12 @@ int orphan_export_register(int fd, uint32_t host_index, uint64_t bytes, uint32_t
      * clean, or the memory about to be registered would count as released */
     result = slot_claim_locked(map);
   }
+  if (result == -EBUSY || result == -ENOSPC) {
+    reason = result == -EBUSY ? ORPHAN_UNWATCHED_LOCK : ORPHAN_UNWATCHED_SLOTS;
+    result = ORPHAN_UNWATCHED;
+  }
   if (result == 0) {
+    /* the fd's own registration: a failure here is the fd's, and refused */
     struct epoll_event e = {.events = 0, .data.u64 = data};
     if (epoll_ctl(g_epfd, EPOLL_CTL_ADD, fd, &e) != 0 &&
         (errno != EEXIST || epoll_ctl(g_epfd, EPOLL_CTL_MOD, fd, &e) != 0)) {
@@ -532,7 +575,9 @@ int orphan_export_register(int fd, uint32_t host_index, uint64_t bytes, uint32_t
     }
   }
   unlock();
-  if (result != 0) {
+  if (result == ORPHAN_UNWATCHED) {
+    unwatched(reason);
+  } else if (result != 0) {
     LOGGER(WARNING, "exported fd %d (%llu bytes on device %u) is not watched: %s", fd,
            (unsigned long long)bytes, host_index, strerror(-result));
   }
@@ -683,20 +728,25 @@ uint64_t orphan_released_bytes(uint32_t host_index) {
   if (!orphan_registry_active() || host_index > ORPHAN_MAX_HOST_INDEX) {
     return 0;
   }
-  orphan_slot_t *slots = malloc(sizeof(((orphan_registry_t *)0)->slots));
-  if (slots == NULL) {
-    return 0;
-  }
-  /* copy out under the lock, read /proc without it */
+  /* copy out under the lock, read /proc without it; only the slots ever
+   * claimed, [0, high_water): with 1024 slots the copy is on the hot path */
   lock();
   const orphan_registry_t *map = g_map != NULL ? g_map : g_view;
   if (map == NULL) {
     unlock();
-    free(slots);
+    return 0;
+  }
+  uint32_t used = __atomic_load_n(&map->high_water, __ATOMIC_ACQUIRE);
+  if (used > ORPHAN_SLOTS) {
+    used = ORPHAN_SLOTS;
+  }
+  orphan_slot_t *slots = used > 0 ? malloc(used * sizeof(*slots)) : NULL;
+  if (slots == NULL) {
+    unlock();
     return 0;
   }
   int locked = registry_file_lock(F_RDLCK) == 0;
-  memcpy(slots, map->slots, sizeof(map->slots));
+  memcpy(slots, map->slots, used * sizeof(*slots));
   if (locked) {
     registry_file_unlock();
   } else {
@@ -705,7 +755,7 @@ uint64_t orphan_released_bytes(uint32_t host_index) {
   unlock();
 
   uint64_t total = 0;
-  for (int i = 0; i < ORPHAN_SLOTS; i++) {
+  for (uint32_t i = 0; i < used; i++) {
     const orphan_slot_t *s = &slots[i];
     /* every slot is this accounting unit's; its pid is in our own namespace */
     if (s->pid <= 0 || pid_exist(s->pid) != 0) {
@@ -719,9 +769,4 @@ uint64_t orphan_released_bytes(uint32_t host_index) {
 
 unsigned long orphan_fdinfo_reads(void) {
   return __atomic_load_n(&g_fdinfo_reads, __ATOMIC_RELAXED);
-}
-
-unsigned long orphan_unwatched_count(int reason) {
-  (void)reason;
-  return 0;
 }
