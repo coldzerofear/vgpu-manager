@@ -2009,7 +2009,16 @@ FUNC_ATTR_HIDDEN void* vgpu_dlsym_target(void* handle, const char* symbol) {
  * with the real symbol, so a lookup made during our own init is the one case
  * we do not hook -- the WARNING below is how we would find out if that ever
  * happens in practice. */
-FUNC_ATTR_HIDDEN void* vgpu_dlsym_dispatch(void* handle, const char* symbol) {
+/* src/vulkan/icd_wrap.c: a Vulkan driver's entry points, looked up by an
+ * application rather than the loader, run the layer over the driver. Weak, so
+ * that a build without the Vulkan layer has none and keeps the real symbol. */
+extern void *vgpu_vk_icd_entry(const char *symbol, void *real, const void *caller,
+                               void *(*real_dlsym)(void *, const char *))
+    __attribute__((weak, visibility("hidden")));
+
+/* noinline: the caller's return address below must be the one the entry stub
+ * left, which only holds while this is a function of its own. */
+FUNC_ATTR_HIDDEN __attribute__((noinline)) void* vgpu_dlsym_dispatch(void* handle, const char* symbol) {
   static __thread int recursion_depth = 0;
   if (recursion_depth > 0) {
     LOGGER(WARNING, "recursion protection triggered for %s", symbol);
@@ -2038,6 +2047,14 @@ FUNC_ATTR_HIDDEN void* vgpu_dlsym_dispatch(void* handle, const char* symbol) {
     note_unhooked_symbol(symbol);
   }
   result = real_dlsym(handle, symbol);
+  /* The entry stub jumped here in place of dlsym, so the return address is
+   * the code that called dlsym: how the loader is told from an application. */
+  if (result != NULL && symbol != NULL && symbol[0] == 'v' && symbol[1] == 'k' && vgpu_vk_icd_entry != NULL) {
+    void *wrapped = vgpu_vk_icd_entry(symbol, result, __builtin_return_address(0), real_dlsym);
+    if (wrapped != NULL) {
+      result = wrapped;
+    }
+  }
 DONE:
   recursion_depth--;
   return result;
