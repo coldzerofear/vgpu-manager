@@ -754,3 +754,24 @@ Result: PASS
 结论：单线程不变；8 线程平均降到原来的约 1/4～1/8，p99 从约 300 µs 降到 10～20 µs，又回到"远小于一次 NVML 进程查询（p50 约 56 µs）"。
 max 两边都在毫秒级，是线程调度造成的，与锁无关。开发容器上（16 核，同时有构建在跑）的参考值方向相同：8 线程 p99 833 → 33 µs。
 
+### 第四轮：Q-15 导出注册失败即拒绝（CUDA 侧，同一分支追加）
+
+改法见 R-2 与 §3.5：新增 `orphan_export_refused()`（CUDA 和 Vulkan 钩子共用），可追踪对象的导出 fd 注册失败时记 ERROR、关掉
+这个 fd，钩子返回 `CUDA_ERROR_OPERATING_SYSTEM`、把调用方拿到的句柄置 -1；未跟踪的对象（导入的、库加载前建的）不受影响。
+
+**测试方法**：新增 `test_orphan_export_refusal`（链接全库，驱动的导出入口打桩为返回一个 eventfd）。让注册失败的办法是在
+登记表文件的位置先建一个同名目录：root 下也必然失败。四个场景：注册失败时导出被拒、fd 已关、调用方拿到 -1、对象仍被跟踪；
+未跟踪对象照常导出；登记表正常后导出成功并已登记；其他句柄类型不碰。
+
+| 构建 | 结果 |
+|---|---|
+| 红（`aad8aa6`） | 18 项检查 3 项失败：an unwatched export returned 0 / the unwatched fd was left open / the caller got fd 3 |
+| 绿（`c8403c4`） | 18 项全过 |
+
+提交前检查（开发容器）：`check`（cppcheck 实际运行）、`check-exports`、`test-nogpu`、`test-sanitize TEST_TIMEOUT=900` 全过，
+无 sanitizer 报告。
+
+**真机复跑**（RTX 2080 Ti / 595.84，宿主机，`ce51d06`）：`test_orphan_export` 的 [A]～[D] 全过；`check-abi-signatures` 85 个
+版本化家族 0 矛盾；`make test` 63 通过、0 失败、5 跳过（mxnet / torch / tensorflow 未安装），其中孤儿相关的 8 个用例
+（含新增的 `test_orphan_checker_lock`、`test_orphan_export_refusal`）全过。
+
