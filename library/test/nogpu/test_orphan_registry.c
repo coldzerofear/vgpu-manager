@@ -19,6 +19,7 @@
  * registration, which does not depend on what the file is. No GPU.
  *
  * Every scenario uses a host index of its own, so they do not add up. */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/eventfd.h>
@@ -62,6 +63,15 @@ static const orphan_slot_t *slot_of(const orphan_registry_t *r, int pid) {
 static int occupied(const orphan_registry_t *r) {
   int n = 0;
   for (int i = 0; i < ORPHAN_SLOTS; i++) n += r->slots[i].pid != 0;
+  return n;
+}
+
+static int open_fds(void) {
+  DIR *d = opendir("/proc/self/fd");
+  REQUIRE(d != NULL, "opendir /proc/self/fd");
+  int n = 0;
+  while (readdir(d) != NULL) n++;
+  closedir(d);
   return n;
 }
 
@@ -281,6 +291,84 @@ static void fork_and_slots(void) {
   close(fd);
 }
 
+/* A slot that has released nothing has no orphan to offer: the accounting side
+ * must not read its /proc fdinfo, which every memory query would otherwise pay
+ * for as long as anything of the container is exported. */
+static void nothing_released_reads_nothing(void) {
+  int up[2], down[2];
+  REQUIRE(pipe(up) == 0 && pipe(down) == 0, "pipe");
+  pid_t holder = fork(); /* exports and keeps it: a slot with nothing released */
+  REQUIRE(holder >= 0, "fork");
+  if (holder == 0) {
+    close(up[0]);
+    close(down[1]);
+    int fd = eventfd(0, EFD_CLOEXEC);
+    if (orphan_export_register(fd, 16, 8 * MIB, orphan_new_group()) != 0) _exit(1);
+    char c = 'r';
+    if (write(up[1], &c, 1) != 1 || read(down[0], &c, 1) < 0) _exit(1);
+    _exit(0);
+  }
+  close(up[1]);
+  close(down[0]);
+  char c;
+  REQUIRE(read(up[0], &c, 1) == 1, "holder child failed");
+  close(up[0]);
+  int release;
+  pid_t child = exporter_child(17, 0, &release); /* released one: must still be read */
+
+  const orphan_registry_t *r = registry();
+  CHECK(slot_of(r, holder) != NULL && slot_of(r, holder)->released_count == 0, "holder slot");
+  unsigned long want = 0;
+  for (int i = 0; i < ORPHAN_SLOTS; i++) {
+    const orphan_slot_t *s = &r->slots[i];
+    want += s->pid > 0 && kill(s->pid, 0) == 0 && (s->released_count > 0 || s->overflow);
+  }
+  unsigned long before = orphan_fdinfo_reads();
+  CHECK(counted(16) == 0, "an unreleased export counted");
+  CHECK(counted(17) == MIB, "the released orphan was missed: %llu", counted(17) / MIB);
+  unsigned long reads = orphan_fdinfo_reads() - before;
+  CHECK(reads == 2 * want, "%lu fdinfo reads for two queries, want %lu (slots with releases only)",
+        reads, 2 * want);
+  reap(child, release);
+  reap(holder, down[1]);
+}
+
+/* No slot to be had: every export fails, and none of them may leave the epoll
+ * and eventfd it built behind -- or a process refused 64 slots runs out of fds.
+ * In a child, with every free slot taken by a pid that stays alive. */
+static void full_registry_keeps_no_fds(void) {
+  pid_t child = fork();
+  REQUIRE(child >= 0, "fork");
+  if (child == 0) {
+    int f = open(session_path(SESSION_ORPHAN_FILE), O_RDWR);
+    if (f < 0) _exit(100);
+    orphan_registry_t *r = mmap(NULL, ORPHAN_REGISTRY_FILE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0);
+    close(f);
+    if (r == MAP_FAILED) _exit(101);
+    int filled[ORPHAN_SLOTS], n = 0;
+    for (int i = 0; i < ORPHAN_SLOTS; i++) {
+      if (r->slots[i].pid == 0 || kill(r->slots[i].pid, 0) != 0) {
+        r->slots[i].pid = 1; /* init: alive, never ours */
+        filled[n++] = i;
+      }
+    }
+    int base = open_fds(), refused = 0;
+    for (int i = 0; i < 5; i++) {
+      int fd = eventfd(0, EFD_CLOEXEC);
+      refused += orphan_export_register(fd, 18, MIB, orphan_new_group()) == -ENOSPC;
+      close(fd);
+    }
+    int leaked = open_fds() - base;
+    for (int i = 0; i < n; i++) r->slots[filled[i]].pid = 0;
+    _exit(refused != 5 ? 102 : leaked < 0 ? 103 : leaked > 99 ? 99 : leaked);
+  }
+  int status;
+  REQUIRE(waitpid(child, &status, 0) == child && WIFEXITED(status), "child");
+  int code = WEXITSTATUS(status);
+  CHECK(code < 100, "full registry child setup failed (%d)", code);
+  CHECK(code == 0, "%d fds left behind by 5 refused registrations", code);
+}
+
 /* R-3: an exporter whose fdinfo we may not read is skipped, not guessed at. */
 static void unreadable_exporter(void) {
   if (geteuid() == 0) {
@@ -369,6 +457,8 @@ int main(void) {
   refused();
   epoll_closed_behind_our_back();
   fork_and_slots();
+  nothing_released_reads_nothing();
+  full_registry_keeps_no_fds();
   unreadable_exporter();
   tracked_objects();
   tracked_after_fork();

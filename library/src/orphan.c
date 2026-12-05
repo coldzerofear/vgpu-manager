@@ -436,7 +436,9 @@ static int instance_alive_locked(size_t *live) {
   return r == 0 && set.has_sentinel;
 }
 
-static int instance_create_locked(void) {
+/* *sentinel_fd: the eventfd that carries the sentinel, which the instance keeps
+ * open for as long as it lives; the caller only needs it to undo a failure. */
+static int instance_create_locked(int *sentinel_fd) {
   int ep = epoll_create1(EPOLL_CLOEXEC);
   if (ep < 0) {
     return -errno;
@@ -461,6 +463,7 @@ static int instance_create_locked(void) {
   }
   g_epfd = ep;
   g_sentinel = sentinel;
+  *sentinel_fd = ev;
   return 0;
 }
 
@@ -520,11 +523,15 @@ int orphan_export_register(int fd, uint32_t host_index, uint64_t bytes, uint32_t
       LOGGER(WARNING, "export epoll fd %d is no longer ours, earlier exports are no longer charged",
              g_epfd);
     }
-    result = instance_create_locked();
+    int sentinel_fd = -1;
+    result = instance_create_locked(&sentinel_fd);
     if (result == 0) {
       result = slot_claim_locked(map);
       if (result != 0) {
-        g_epfd = -1; /* unpublished: build a fresh one next time */
+        /* unpublished: drop it, and build a fresh one next time */
+        close(sentinel_fd);
+        close(g_epfd);
+        g_epfd = -1;
       }
     }
   } else if (g_slot < 0 || map->slots[g_slot].pid != (int)getpid()) {
@@ -745,6 +752,10 @@ static int is_released(const orphan_slot_t *s, uint32_t group) {
 }
 
 static uint64_t slot_orphans(const orphan_slot_t *s, int host_index) {
+  /* nothing released, nothing that could be an orphan: spare the /proc read */
+  if (s->released_count == 0 && !s->overflow) {
+    return 0;
+  }
   live_set_t set = {0};
   uint64_t total = 0;
   int r = read_epoll(s->pid, s->epfd, s->sentinel, host_index, &set);

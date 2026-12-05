@@ -106,6 +106,7 @@ slot[N]（N = 64，固定大小）:
 ```
 if 登记表 active_slots == 0: 返回（零开销）
 对每个槽：kill(pid, 0) 判定已死 → 跳过（槽可回收）
+  槽内没有已释放的组（released_count = 0 且未 overflow）→ 跳过，不读 fdinfo（不可能有孤儿）
   读 /proc/<pid>/fdinfo/<epfd> → 必须含哨兵，否则跳过并记一次 WARNING
   live = 所有注册中 magic=1 且 host_index 匹配的 (group, pages)
   孤儿 = live 中 group ∈ released[]（overflow 时 = 全部 live），按 group 去重求和
@@ -116,6 +117,8 @@ unattributed = 设备已用量 − 本次已枚举到的全部进程用量之和
 used += min(orphan_bytes, unattributed)
 ```
 
+- 没有已释放组的槽不读 fdinfo（第五轮整体审查 L-8）：只要容器里有进程导出过（例如 NCCL 的多卡通信缓冲区），
+  `active_slots` 就不会回到 0，之前每次用量查询都要逐个读这些进程的 fdinfo，而它们在释放之前不可能贡献孤儿。
 - 不做进程归属判断：槽所在目录已经限定了记账单位（见 §3.3）。哨兵的作用是确认"读到的 epoll 确实是登记进程的那个"，同时兜住 pid 号被别的进程复用、或读到了另一个 PID 命名空间里同号进程的情况：哨兵不匹配就跳过该槽。
 - 枚举全部进程用量在现有函数里已经做了，求和几乎免费；`nvmlDeviceGetMemoryInfo` 原始调用只在有孤儿登记时才发生。
 - fdinfo 读不了（EACCES 等）时：本槽按 overflow 处理会多计，但我们读不到 live 集合也就算不出量。所以策略是**本槽跳过并记 ERROR 一次**，作为残余 R-3 写进文档，S0 实测：同 uid 和 root 可读；其他 uid、或导出方进程被设为不可 dump 时 `Permission denied`。容器内的验证留到 Vulkan V6。
@@ -124,7 +127,7 @@ used += min(orphan_bytes, unattributed)
 
 | API | 动作 |
 |---|---|
-| `cuMemCreate`（已拦截） | 只在 `prop->requestedHandleTypes` 含 `POSIX_FILE_DESCRIPTOR` 时，记录 handle → (size, host_index)。不可导出的分配不记 |
+| `cuMemCreate`（已拦截） | 只在 `prop->requestedHandleTypes` 含 `POSIX_FILE_DESCRIPTOR`、且该卡设了显存限额时，记录 handle → (size, host_index)。不可导出的分配、没有限额的卡上的分配不记（第五轮整体审查 L-1：没有限额就没有孤儿能绕过的东西，这些导出也就不必依赖登记表、不会因登记失败被拒） |
 | `cuMemExportToShareableHandle`（新拦截） | 转发成功、类型是 POSIX fd 时：分配组号（同一 handle 复用），`EPOLL_CTL_ADD` 注册返回的 fd。注册失败时**拒绝导出**（第四轮 Q-15，R-2）：关掉驱动刚返回的 fd，调用方拿到 -1 和 `CUDA_ERROR_OPERATING_SYSTEM`，记 ERROR。没被跟踪的 handle（导入的、库加载前建的）照常导出 |
 | `cuMemRelease`（新拦截） | **先标记、再转发**：若 handle 导出过，把组号写入 `released[]`、删除 handle 记录，然后才调驱动（第三轮 A4）。反过来的顺序在两步之间留了一个窗口：NVML 已不再把这块记在进程名下，登记表也还没把它算作孤儿，同容器另一线程或进程的分配在这时判定会少算这一块。先标记时，这块在短时间内既记在进程名下、又算作孤儿，多出的部分被 `unattributed` 封顶，方向安全。驱动返回失败时不撤销标记，理由相同 |
 | `vkAllocateMemory`（Vulkan 层，V4） | `pNext` 含 `VkExportMemoryAllocateInfo` 时记录 memory → (size, host_index) |

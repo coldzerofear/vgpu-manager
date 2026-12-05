@@ -33,6 +33,10 @@
 #include "orphan_test.h"
 
 extern entry_t cuda_library_entry[];
+extern resource_data_t *g_vgpu_config;
+void formatUuid(CUuuid uuid, char *uuid_str, int len);
+CUresult cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
+                     const CUmemAllocationProp *prop, unsigned long long flags); /* the hook */
 CUresult cuMemExportToShareableHandle(void *shareableHandle, CUmemGenericAllocationHandle handle,
                                       CUmemAllocationHandleType handleType,
                                       unsigned long long flags); /* the hook */
@@ -40,6 +44,7 @@ CUresult cuMemExportToShareableHandle(void *shareableHandle, CUmemGenericAllocat
 #define HOST 0
 #define TRACKED 0x1234ULL
 #define UNTRACKED 0x5678ULL
+#define UNLIMITED 0x9abcULL /* created on a device without a memory limit */
 #define BYTES (64 * MIB)
 
 static int g_driver_fd = -1;
@@ -55,6 +60,35 @@ static CUresult stub_export(void *shareableHandle, CUmemGenericAllocationHandle 
   REQUIRE(g_driver_fd >= 0, "eventfd");
   *(int *)shareableHandle = g_driver_fd;
   return CUDA_SUCCESS;
+}
+
+static CUuuid g_uuid = {{0x11, 0x22, 0x33, 0x44}};
+
+static CUresult stub_uuid(CUuuid *uuid, CUdevice dev) {
+  if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
+  *uuid = g_uuid;
+  return CUDA_SUCCESS;
+}
+
+static CUresult stub_create(CUmemGenericAllocationHandle *handle, size_t size,
+                            const CUmemAllocationProp *prop, unsigned long long flags) {
+  (void)size;
+  (void)prop;
+  (void)flags;
+  *handle = UNLIMITED;
+  return CUDA_SUCCESS;
+}
+
+/* Device 0 of the container, activated, with no memory limit. */
+static void install_unlimited_device(void) {
+  static resource_data_t config;
+  memset(&config, 0, sizeof(config));
+  config.devices[0].activate = 1;
+  config.devices[0].memory_limit = 0;
+  formatUuid(g_uuid, config.devices[0].uuid, sizeof(config.devices[0].uuid));
+  g_vgpu_config = &config;
+  cuda_library_entry[CUDA_ENTRY_ENUM(cuDeviceGetUuid_v2)].fn_ptr = (void *)stub_uuid;
+  cuda_library_entry[CUDA_ENTRY_ENUM(cuMemCreate)].fn_ptr = (void *)stub_create;
 }
 
 static int fd_open(int fd) { return fd >= 0 && fcntl(fd, F_GETFD) >= 0; }
@@ -94,6 +128,30 @@ static void unwatched_export_refused(void) {
   break_registry(0);
 }
 
+/* No memory limit on the device: there is nothing an orphan could get past, so
+ * the allocation is not tracked and its export never depends on the registry. */
+static void unlimited_device_not_watched(void) {
+  install_unlimited_device();
+  size_t tracked = orphan_tracked();
+  CUmemAllocationProp prop = {0};
+  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  prop.location.id = 0;
+  prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+  CUmemGenericAllocationHandle h = 0;
+  CUresult r = cuMemCreate(&h, BYTES, &prop, 0);
+  REQUIRE(r == CUDA_SUCCESS && h == UNLIMITED, "cuMemCreate returned %d", r);
+  CHECK(orphan_tracked() == tracked, "an allocation without a limit was tracked");
+
+  break_registry(1);
+  int fd;
+  r = export_of(UNLIMITED, &fd);
+  CHECK(r == CUDA_SUCCESS, "an export without a limit returned %d with the registry broken", r);
+  CHECK(fd == g_driver_fd && fd_open(fd), "an export without a limit lost its fd");
+  if (fd >= 0) close(fd);
+  break_registry(0);
+}
+
 static void watched_export_kept(void) {
   int fd;
   CUresult r = export_of(TRACKED, &fd);
@@ -115,6 +173,7 @@ int main(void) {
   REQUIRE(orphan_track(ORPHAN_KIND_CUDA, TRACKED, HOST, BYTES) == 0, "track");
 
   unwatched_export_refused();
+  unlimited_device_not_watched();
   watched_export_kept();
   other_handle_types_untouched();
   return test_report("test_orphan_export_refusal");
