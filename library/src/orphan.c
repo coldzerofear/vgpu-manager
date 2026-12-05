@@ -277,9 +277,9 @@ static int header_ok(const orphan_registry_t *map) {
          map->region_size == sizeof(*map) && map->slot_count == ORPHAN_SLOTS;
 }
 
+/* Also reached without g_lock, from the checking side. */
 static void map_failed_once(void) {
-  if (!g_map_failure_logged) {
-    g_map_failure_logged = 1;
+  if (__atomic_exchange_n(&g_map_failure_logged, 1, __ATOMIC_RELAXED) == 0) {
     LOGGER(WARNING, "can't use the orphaned export registry %s: %s", ORPHAN_FILE_PATH,
            strerror(errno));
   }
@@ -336,11 +336,53 @@ FAILED:
   return map;
 }
 
+/* Checking side: maps the registry read-only, or returns NULL when it does not
+ * exist yet, is still being set up, or is not one of this layout. Runs without
+ * g_lock, so that checkers looking for a registry nobody has created yet do
+ * not queue behind each other's open(). */
+static const orphan_registry_t *registry_map_readonly(void) {
+  int fd = open(ORPHAN_FILE_PATH, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    if (errno != ENOENT) {
+      map_failed_once();
+    }
+    return NULL;
+  }
+  void *m = MAP_FAILED;
+  struct stat st;
+  if (fstat(fd, &st) != 0) {
+    map_failed_once();
+  } else if (st.st_size >= ORPHAN_REGISTRY_FILE_SIZE) { /* else still being sized */
+    m = mmap(NULL, ORPHAN_REGISTRY_FILE_SIZE, PROT_READ, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) {
+      map_failed_once();
+    }
+  }
+  close(fd);
+  if (m == MAP_FAILED) {
+    return NULL;
+  }
+  const orphan_registry_t *candidate = m;
+  if (__atomic_load_n(&candidate->magic, __ATOMIC_ACQUIRE) == 0) {
+    munmap(m, ORPHAN_REGISTRY_FILE_SIZE); /* an exporter is setting it up */
+    return NULL;
+  }
+  if (!header_ok(candidate)) {
+    munmap(m, ORPHAN_REGISTRY_FILE_SIZE);
+    errno = EPROTO;
+    map_failed_once();
+    return NULL;
+  }
+  return candidate;
+}
+
 /* Checking side: the registry as this process can see it, without side
  * effects. Opened read-only, never created, truncated or locked for writing;
  * a registry that does not exist yet -- or is still being set up -- is "no
- * orphans" and is not remembered, so the next call looks again (one open). The
- * mapping, once made, is kept: afterwards the answer costs no system call. */
+ * orphans" and is not remembered, so the next call looks again (one open).
+ * The mapping, once made, is kept: afterwards the answer costs no system call.
+ * Only publishing it takes g_lock; a thread that lost the race to publish
+ * drops its own mapping and uses the winner's. */
 static const orphan_registry_t *registry_view(void) {
   const orphan_registry_t *map = __atomic_load_n(&g_map, __ATOMIC_ACQUIRE);
   if (likely(map != NULL)) {
@@ -350,42 +392,21 @@ static const orphan_registry_t *registry_view(void) {
   if (likely(map != NULL)) {
     return map;
   }
+  const orphan_registry_t *mine = registry_map_readonly();
+  if (mine == NULL) {
+    return NULL;
+  }
   lock();
   map = g_map != NULL ? g_map : g_view;
   if (map == NULL) {
-    void *m = MAP_FAILED;
-    int fd = open(ORPHAN_FILE_PATH, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-      if (errno != ENOENT) {
-        map_failed_once();
-      }
-    } else {
-      struct stat st;
-      if (fstat(fd, &st) != 0) {
-        map_failed_once();
-      } else if (st.st_size >= ORPHAN_REGISTRY_FILE_SIZE) { /* else still being sized */
-        m = mmap(NULL, ORPHAN_REGISTRY_FILE_SIZE, PROT_READ, MAP_SHARED, fd, 0);
-        if (m == MAP_FAILED) {
-          map_failed_once();
-        }
-      }
-      close(fd);
-    }
-    if (m != MAP_FAILED) {
-      const orphan_registry_t *candidate = m;
-      if (__atomic_load_n(&candidate->magic, __ATOMIC_ACQUIRE) == 0) {
-        munmap(m, ORPHAN_REGISTRY_FILE_SIZE); /* an exporter is setting it up */
-      } else if (!header_ok(candidate)) {
-        munmap(m, ORPHAN_REGISTRY_FILE_SIZE);
-        errno = EPROTO;
-        map_failed_once();
-      } else {
-        map = candidate;
-        __atomic_store_n(&g_view, map, __ATOMIC_RELEASE);
-      }
-    }
+    map = mine;
+    mine = NULL;
+    __atomic_store_n(&g_view, map, __ATOMIC_RELEASE);
   }
   unlock();
+  if (mine != NULL) {
+    munmap((void *)mine, ORPHAN_REGISTRY_FILE_SIZE);
+  }
   return map;
 }
 
@@ -652,6 +673,16 @@ int orphan_track_exported(int kind, uint64_t object, int fd) {
   tracked_t copy = *t;
   unlock();
   return orphan_export_register(fd, copy.host_index, copy.bytes, copy.group);
+}
+
+int orphan_export_refused(int kind, uint64_t object, int fd) {
+  int result = orphan_track_exported(kind, object, fd);
+  if (result == 0 || result == -ENOENT) {
+    return 0;
+  }
+  LOGGER(ERROR, "export of fd %d refused: it cannot be watched (%s)", fd, strerror(-result));
+  close(fd);
+  return 1;
 }
 
 void orphan_track_released(int kind, uint64_t object) {

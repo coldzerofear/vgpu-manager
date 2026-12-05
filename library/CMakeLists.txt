@@ -415,6 +415,10 @@ if(BUILD_SM_NODE_TESTS)
     add_executable(test_orphan_checker test/nogpu/test_orphan_checker.c ${VGPU_NODRIVER_SRCS})
     target_include_directories(test_orphan_checker PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    # Interposes open() over the library's sources linked into it.
+    add_executable(test_orphan_checker_lock test/nogpu/test_orphan_checker_lock.c ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_orphan_checker_lock PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_executable(test_orphan_accounting
         test/nogpu/test_orphan_accounting.c
         src/cuda_originals.c
@@ -440,6 +444,18 @@ if(BUILD_SM_NODE_TESTS)
         src/checkpoint_provider.c
         ${VGPU_NODRIVER_SRCS})
     target_include_directories(test_orphan_release_order PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_executable(test_orphan_export_refusal
+        test/nogpu/test_orphan_export_refusal.c
+        src/cuda_originals.c
+        src/nvml_originals.c
+        src/cuda_hook.c
+        src/nvml_hook.c
+        src/loader.c
+        src/register.c
+        src/checkpoint_provider.c
+        ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_orphan_export_refusal PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
     # Header-only: exercises the inline sm_delta_step directly, plus a frozen
@@ -607,8 +623,10 @@ foreach(vgpu_nogpu_test
         test_orphan_codec
         test_orphan_registry
         test_orphan_checker
+        test_orphan_checker_lock
         test_orphan_accounting
-        test_orphan_release_order)
+        test_orphan_release_order
+        test_orphan_export_refusal)
     if(TARGET ${vgpu_nogpu_test})
         target_link_libraries(${vgpu_nogpu_test} PRIVATE
                               Threads::Threads ${CMAKE_DL_LIBS})
