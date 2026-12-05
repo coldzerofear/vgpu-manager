@@ -34,19 +34,28 @@ static inline void vgpu_vk_clamp_heaps(VkPhysicalDeviceMemoryProperties *props, 
   }
 }
 
-/* VK_EXT_memory_budget for one device-local heap (D-4): heapBudget stays the
- * driver's, heapUsage is raised so that budget - usage, what an engine takes
- * for available, is min(driver's available, cap - pod_used, never below 0).
- * Returns the new heapUsage. */
-static inline VkDeviceSize vgpu_vk_budget_usage(VkDeviceSize budget, VkDeviceSize usage,
-                                                uint64_t cap, uint64_t pod_used) {
-  if (usage >= budget) {
-    return usage; /* the driver has nothing left: nothing to lower */
+/* The lowest heapBudget reported: the extension requires a non-zero budget,
+ * so a heap the rest of the container has filled still reports this much;
+ * the allocation check, not the report, refuses what does not fit. */
+#define VGPU_VK_BUDGET_FLOOR (1ULL << 20)
+
+/* VK_EXT_memory_budget for one device-local heap, as the extension defines it
+ * (heapUsage stays the driver's): heapBudget = min(driver's budget, the heap's
+ * reported size, cap - what the rest of the container uses), and not below
+ * VGPU_VK_BUDGET_FLOOR (nor above the heap size). pod_used and self_used come
+ * from one NVML enumeration: the container's usage of the device and this
+ * process's entry in it. Returns the new heapBudget. */
+static inline VkDeviceSize vgpu_vk_heap_budget(VkDeviceSize budget, VkDeviceSize heap_size, uint64_t cap,
+                                               uint64_t pod_used, uint64_t self_used) {
+  /* one enumeration: self is part of pod; if not, there are no others */
+  uint64_t others = pod_used > self_used ? pod_used - self_used : 0;
+  uint64_t ours = cap > others ? cap - others : 0;
+  uint64_t result = budget < heap_size ? budget : heap_size;
+  if (ours < result) {
+    result = ours;
   }
-  VkDeviceSize driver = budget - usage;
-  uint64_t ours = cap > pod_used ? cap - pod_used : 0;
-  /* available <= driver <= budget, so neither subtraction wraps */
-  return budget - (ours < driver ? ours : driver);
+  uint64_t floor = VGPU_VK_BUDGET_FLOOR < heap_size ? VGPU_VK_BUDGET_FLOOR : heap_size;
+  return result < floor ? floor : result;
 }
 
 /* Bit i set when memory type i draws from a device-local heap -- ReBAR's

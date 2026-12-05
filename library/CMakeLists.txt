@@ -377,6 +377,10 @@ if(BUILD_SM_NODE_TESTS)
     # Bounds checks for the cgroup line parser. It lives in util.c precisely so
     # it can be reached without the driver: the overflow it pins down survived
     # because the parser was buried in cuda_hook.c where nothing could test it.
+    # The NSpid parser that tells a process its own entry among host PIDs.
+    add_executable(test_nspid_parse test/nogpu/test_nspid_parse.c ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_nspid_parse PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_executable(test_cgroup_parse test/nogpu/test_cgroup_parse.c ${VGPU_NODRIVER_SRCS})
     target_include_directories(test_cgroup_parse PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -456,6 +460,20 @@ if(BUILD_SM_NODE_TESTS)
         src/checkpoint_provider.c
         ${VGPU_NODRIVER_SRCS})
     target_include_directories(test_orphan_export_refusal PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    # libcuda that cannot be opened (a graphics,utility container): the real
+    # loader, so the whole library the way test_session_pids_concurrency has it.
+    add_executable(test_cuda_absent
+        test/nogpu/test_cuda_absent.c
+        src/cuda_originals.c
+        src/nvml_originals.c
+        src/cuda_hook.c
+        src/nvml_hook.c
+        src/loader.c
+        src/register.c
+        src/checkpoint_provider.c
+        ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_cuda_absent PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
     # Header-only: exercises the inline sm_delta_step directly, plus a frozen
@@ -602,9 +620,11 @@ foreach(vgpu_nogpu_test
         test_vmem_region_concurrency
         test_session_paths
         test_session_pids_concurrency
+        test_cuda_absent
         test_cgroup_match
         test_container_pid
         test_cgroup_parse
+        test_nspid_parse
         test_shared_file_mode
         test_delta_step
         test_array_size

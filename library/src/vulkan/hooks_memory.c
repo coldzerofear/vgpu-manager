@@ -89,8 +89,8 @@ VKAPI_ATTR void VKAPI_CALL vgpu_vk_GetPhysicalDeviceMemoryProperties2(
     return;
   }
   /* no lock: this is a report, and the driver's own figures are unsynchronised too */
-  size_t pod_used = 0;
-  if (get_used_gpu_memory_by_host_index(host_index, &pod_used) != 0) {
+  size_t pod_used = 0, self_used = 0;
+  if (get_used_gpu_memory_and_self_by_host_index(host_index, &pod_used, &self_used) != 0) {
     LOGGER(VERBOSE, "memory budget of host device %d: container usage unknown, driver's figures kept",
            host_index);
     return;
@@ -100,10 +100,10 @@ VKAPI_ATTR void VKAPI_CALL vgpu_vk_GetPhysicalDeviceMemoryProperties2(
     if ((heaps->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0) {
       continue;
     }
-    VkDeviceSize usage = vgpu_vk_budget_usage(budget->heapBudget[i], budget->heapUsage[i], cap, pod_used);
-    LOGGER(DETAIL, "memory budget of host device %d heap %u: usage %llu -> %llu (budget %llu, cap %llu, used %zu)",
-           host_index, i, (unsigned long long)budget->heapUsage[i], (unsigned long long)usage,
-           (unsigned long long)budget->heapBudget[i], (unsigned long long)cap, pod_used);
-    budget->heapUsage[i] = usage;
+    VkDeviceSize ours = vgpu_vk_heap_budget(budget->heapBudget[i], heaps->memoryHeaps[i].size, cap, pod_used, self_used);
+    LOGGER(DETAIL, "memory budget of host device %d heap %u: budget %llu -> %llu (usage %llu, cap %llu, used %zu, own %zu)",
+           host_index, i, (unsigned long long)budget->heapBudget[i], (unsigned long long)ours,
+           (unsigned long long)budget->heapUsage[i], (unsigned long long)cap, pod_used, self_used);
+    budget->heapBudget[i] = ours;
   }
 }

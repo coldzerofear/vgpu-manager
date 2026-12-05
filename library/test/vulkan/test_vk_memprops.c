@@ -106,17 +106,28 @@ static void pure_functions(void) {
   CHECK(p.memoryHeaps[1].size == 32 * GIB, "host heap changed");
   CHECK(p.memoryHeaps[2].size == 1 * GIB, "a heap below the cap grew or shrank");
 
-  /* available = min(driver 8 GiB, 2 GiB - 512 MiB) */
-  CHECK(vgpu_vk_budget_usage(9 * GIB, 1 * GIB, 2 * GIB, 512 * MIB) == 9 * GIB - 1536 * MIB,
-        "usage %llu", (unsigned long long)vgpu_vk_budget_usage(9 * GIB, 1 * GIB, 2 * GIB, 512 * MIB));
-  /* the driver has less left than the container */
-  CHECK(vgpu_vk_budget_usage(9 * GIB, 8704 * MIB, 2 * GIB, 0) == 8704 * MIB, "driver's lower bound lost");
-  /* over the limit: nothing available, never negative */
-  CHECK(vgpu_vk_budget_usage(9 * GIB, 1 * GIB, 2 * GIB, 3 * GIB) == 9 * GIB, "over the limit");
+  /* heapBudget = min(driver 9 GiB, heap 10 GiB, 2 GiB - the others' 512 MiB); this process 1 GiB of 1.5 */
+  CHECK(vgpu_vk_heap_budget(9 * GIB, 10 * GIB, 2 * GIB, 1536 * MIB, 1 * GIB) == 1536 * MIB, "budget %llu",
+        (unsigned long long)vgpu_vk_heap_budget(9 * GIB, 10 * GIB, 2 * GIB, 1536 * MIB, 1 * GIB));
+  /* nobody else: the whole cap */
+  CHECK(vgpu_vk_heap_budget(9 * GIB, 10 * GIB, 2 * GIB, 1 * GIB, 1 * GIB) == 2 * GIB, "budget alone");
+  /* the driver has less to give than the container */
+  CHECK(vgpu_vk_heap_budget(1200 * MIB, 10 * GIB, 2 * GIB, 1 * GIB, 1 * GIB) == 1200 * MIB,
+        "driver's lower bound lost");
+  /* (1) never above the heap's size, even when the driver's budget is */
+  CHECK(vgpu_vk_heap_budget(300 * MIB, 256 * MIB, 2 * GIB, 0, 0) == 256 * MIB, "budget above the heap size");
+  /* (2) the others hold the cap: the non-zero floor, never 0 or negative */
+  CHECK(vgpu_vk_heap_budget(9 * GIB, 10 * GIB, 2 * GIB, 4 * GIB, 0) == VGPU_VK_BUDGET_FLOOR, "others over the limit");
+  CHECK(vgpu_vk_heap_budget(9 * GIB, 10 * GIB, 2 * GIB, 2 * GIB, 0) == VGPU_VK_BUDGET_FLOOR, "others at the limit");
+  /* ... and the floor itself is no larger than a tiny heap */
+  CHECK(vgpu_vk_heap_budget(9 * GIB, 512 * 1024, 2 * GIB, 4 * GIB, 0) == 512 * 1024, "floor above the heap size");
+  /* (3) the others are pod - self of one enumeration */
+  CHECK(vgpu_vk_heap_budget(9 * GIB, 10 * GIB, 2 * GIB, 1536 * MIB, 512 * MIB) == 1 * GIB, "others from the enumeration");
+  /* self above pod cannot happen in one enumeration; no others, not negative ones */
+  CHECK(vgpu_vk_heap_budget(9 * GIB, 10 * GIB, 2 * GIB, 512 * MIB, 1 * GIB) == 2 * GIB, "self above the pod");
   /* no uint64 overflow at either end */
-  CHECK(vgpu_vk_budget_usage(UINT64_MAX, 0, 2 * GIB, 0) == UINT64_MAX - 2 * GIB, "huge budget");
-  CHECK(vgpu_vk_budget_usage(UINT64_MAX, UINT64_MAX - 1, UINT64_MAX, 0) == UINT64_MAX - 1, "huge usage");
-  CHECK(vgpu_vk_budget_usage(1 * GIB, 2 * GIB, 4 * GIB, 0) == 2 * GIB, "usage above budget changed");
+  CHECK(vgpu_vk_heap_budget(UINT64_MAX, UINT64_MAX, UINT64_MAX, 0, 0) == UINT64_MAX, "huge budget");
+  CHECK(vgpu_vk_heap_budget(UINT64_MAX, UINT64_MAX, 2 * GIB, UINT64_MAX, UINT64_MAX) == 2 * GIB, "huge usage");
 }
 
 static void heaps_cut(void) {
@@ -168,16 +179,41 @@ static void oversold(void) {
 
 static void budget(void) {
   setup(1);
-  g_stub.pod_used[1] = 512 * MIB;
+  g_stub.pod_used[1] = 1536 * MIB;
+  g_stub.pod_self[1] = 1 * GIB;
   query_t q;
   props2(&q, 1, "vkGetPhysicalDeviceMemoryProperties2");
-  CHECK(q.budget.heapBudget[0] == 9 * GIB, "heapBudget changed (D-4)");
-  CHECK(q.budget.heapUsage[0] == 9 * GIB - 1536 * MIB, "heapUsage %llu",
+  /* this process 1 GiB, the container 1.5 GiB: the others 512 MiB of the 2 GiB cap */
+  CHECK(q.budget.heapBudget[0] == 1536 * MIB, "heapBudget %llu", (unsigned long long)q.budget.heapBudget[0]);
+  CHECK(q.budget.heapUsage[0] == 1 * GIB, "heapUsage changed: %llu (D-4)",
         (unsigned long long)q.budget.heapUsage[0]);
   CHECK(q.budget.heapBudget[1] == 30 * GIB && q.budget.heapUsage[1] == 2 * GIB, "host heap budget changed");
   CHECK(q.budget.heapBudget[2] == 200 * MIB, "small heap budget changed");
+
   CHECK(g_stub.used_calls == 1, "container usage read %d times", g_stub.used_calls);
   CHECK(g_stub.lock_calls == 0, "a report took the device lock");
+
+  /* (3) this process's share comes from the same enumeration as the pod's,
+   * not from the driver's heapUsage (1 GiB here): the others are 1 GiB */
+  g_stub.pod_self[1] = 512 * MIB;
+  props2(&q, 1, "vkGetPhysicalDeviceMemoryProperties2");
+  CHECK(q.budget.heapBudget[0] == 1 * GIB, "others taken from heapUsage: budget %llu",
+        (unsigned long long)q.budget.heapBudget[0]);
+  /* (2) the others fill the cap: the floor, not 0 */
+  g_stub.pod_used[1] = 3 * GIB;
+  g_stub.pod_self[1] = 0;
+  props2(&q, 1, "vkGetPhysicalDeviceMemoryProperties2");
+  CHECK(q.budget.heapBudget[0] == VGPU_VK_BUDGET_FLOOR, "budget %llu, want the floor",
+        (unsigned long long)q.budget.heapBudget[0]);
+  /* (1) a driver budget above the heap's size comes down to it */
+  g_stub.pod_used[1] = 0;
+  g_chain[0].heap_budget[2] = 300 * MIB;
+  props2(&q, 1, "vkGetPhysicalDeviceMemoryProperties2");
+  CHECK(q.budget.heapBudget[2] == 256 * MIB, "budget %llu above the 256 MiB heap",
+        (unsigned long long)q.budget.heapBudget[2]);
+  g_chain[0].heap_budget[2] = 200 * MIB;
+  g_stub.pod_used[1] = 1536 * MIB;
+  g_stub.pod_self[1] = 1 * GIB;
 
   /* NVML failed: the driver's figures, heaps still cut */
   g_stub.used_fails = 1;
@@ -206,10 +242,11 @@ static void khr_alias(void) {
   PFN_vkVoidFunction khr = g_gipa(MOCK_INSTANCE(&g_instance_one), "vkGetPhysicalDeviceMemoryProperties2KHR");
   CHECK(core != NULL && core == khr, "KHR alias is not the same function");
   CHECK(core != SENTINEL(0), "_2 not hooked");
-  g_stub.pod_used[1] = 512 * MIB;
+  g_stub.pod_used[1] = 1536 * MIB;
+  g_stub.pod_self[1] = 1 * GIB;
   query_t q;
   props2(&q, 1, "vkGetPhysicalDeviceMemoryProperties2KHR");
-  CHECK(q.budget.heapUsage[0] == 9 * GIB - 1536 * MIB, "KHR budget");
+  CHECK(q.budget.heapBudget[0] == 1536 * MIB && q.budget.heapUsage[0] == 1 * GIB, "KHR budget");
   /* a 1.0 instance: forwarded to the next layer's KHR entry */
   CHECK(g_chain[0].memory2_khr_calls == 1 && g_chain[0].memory2_calls == 0, "core=%d khr=%d",
         g_chain[0].memory2_calls, g_chain[0].memory2_khr_calls);

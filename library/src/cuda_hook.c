@@ -60,6 +60,7 @@ extern fp_dlsym real_dlsym;
 extern void *lib_control;
 
 extern int pid_exist(int pid);
+extern int status_nspid_innermost(FILE *fp, int *pid);
 extern int file_exist(const char *);
 extern int device_pid_in_same_container(unsigned int pid);
 extern int gpu_device_fd_in_process(unsigned int pid);
@@ -2838,7 +2839,40 @@ static const container_pid_cache_t *load_container_pids(container_pid_cache_t *c
   return cache;
 }
 
-void accumulate_used_memory(size_t *used_memory, nvmlProcessInfo_t *pids_on_device,
+/* 1 when device_pid, as NVML lists it, is this process. local: NVML lists
+ * pids of our own PID namespace on this path (host and session modes, the
+ * open-kernel match), so getpid() is the pid itself. Otherwise the pid is the
+ * host's, and its NSpid under the host's /proc ends in our own pid when it is
+ * us; that /proc missing leaves this process unrecognised, which reports its
+ * own usage as someone else's -- a smaller budget, never a larger one. */
+static int device_pid_is_self(unsigned int device_pid, int local) {
+  int me = (int)getpid();
+  if (local) {
+    return device_pid == (unsigned int)me;
+  }
+  char path[PATH_MAX];
+  snprintf(path, sizeof(path), "%s/%u/status", HOST_PROC_PATH, device_pid);
+  FILE *fp = fopen(path, "re");
+  if (fp == NULL) {
+    return 0;
+  }
+  int innermost = 0;
+  int found = status_nspid_innermost(fp, &innermost) == 0 && innermost == me;
+  fclose(fp);
+  return found;
+}
+
+/* One process's usage counted for the container, and for this process too
+ * when it is this process (self_used, when asked for). */
+static void charge_process(size_t *used_memory, size_t *self_used, const nvmlProcessInfo_t *p, int local) {
+  LOGGER(VERBOSE, "process id %d use gpu memory: %lld", p->pid, p->usedGpuMemory);
+  *used_memory += p->usedGpuMemory;
+  if (self_used != NULL && device_pid_is_self(p->pid, local)) {
+    *self_used += p->usedGpuMemory;
+  }
+}
+
+void accumulate_used_memory(size_t *used_memory, size_t *self_used, nvmlProcessInfo_t *pids_on_device,
                             unsigned int size_on_device, container_pid_cache_t *cache) {
   unsigned int i;
   int matchOpenKernel = 0;
@@ -2860,8 +2894,7 @@ void accumulate_used_memory(size_t *used_memory, nvmlProcessInfo_t *pids_on_devi
     const container_pid_cache_t *container = load_container_pids(cache);
     for (i = 0; i < size_on_device; i++) {
       if (check_device_pid_in_ordered_container_pids(pids_on_device[i].pid, container->pids, container->size) == 0) {
-        LOGGER(VERBOSE, "process id %d use gpu memory: %lld", pids_on_device[i].pid, pids_on_device[i].usedGpuMemory);
-        *used_memory += pids_on_device[i].usedGpuMemory;
+        charge_process(used_memory, self_used, &pids_on_device[i], 1);
       }
     }
   } else if ((g_vgpu_config->compatibility_mode & CLIENT_COMPATIBILITY_MODE) == CLIENT_COMPATIBILITY_MODE) {
@@ -2869,13 +2902,11 @@ void accumulate_used_memory(size_t *used_memory, nvmlProcessInfo_t *pids_on_devi
     int matchClientMode = 0;
     for (i = 0; i < size_on_device; i++) {
       if (!matchOpenKernel && check_device_pid_in_ordered_container_pids(pids_on_device[i].pid, container->pids, container->size) == 0) {
-        LOGGER(VERBOSE, "process id %d use gpu memory: %lld", pids_on_device[i].pid, pids_on_device[i].usedGpuMemory);
         matchClientMode = 1;
-        *used_memory += pids_on_device[i].usedGpuMemory;
+        charge_process(used_memory, self_used, &pids_on_device[i], 0);
       } else if (!matchClientMode && openKernelMode && check_device_pid_in_local_container_pid(pids_on_device[i].pid, &self_cg) == 0) {
-        LOGGER(VERBOSE, "process id %d use gpu memory: %lld", pids_on_device[i].pid, pids_on_device[i].usedGpuMemory);
         matchOpenKernel = 1;
-        *used_memory += pids_on_device[i].usedGpuMemory;
+        charge_process(used_memory, self_used, &pids_on_device[i], 1);
       }
     }
   } else if ((g_vgpu_config->compatibility_mode & CGROUPV2_COMPATIBILITY_MODE) == CGROUPV2_COMPATIBILITY_MODE ||
@@ -2883,28 +2914,24 @@ void accumulate_used_memory(size_t *used_memory, nvmlProcessInfo_t *pids_on_devi
     int matchCGroupMode = 0;
     for (i = 0; i < size_on_device; i++) {
       if (!matchOpenKernel && check_device_pid_in_host_cgroup_container(pids_on_device[i].pid, &self_cg) == 0) {
-        LOGGER(VERBOSE, "process id %d use gpu memory: %lld", pids_on_device[i].pid, pids_on_device[i].usedGpuMemory);
         matchCGroupMode = 1;
-        *used_memory += pids_on_device[i].usedGpuMemory;
+        charge_process(used_memory, self_used, &pids_on_device[i], 0);
       } else if (!matchCGroupMode && openKernelMode && check_device_pid_in_local_container_pid(pids_on_device[i].pid, &self_cg) == 0) {
-        LOGGER(VERBOSE, "process id %d use gpu memory: %lld", pids_on_device[i].pid, pids_on_device[i].usedGpuMemory);
         matchOpenKernel = 1;
-        *used_memory += pids_on_device[i].usedGpuMemory;
+        charge_process(used_memory, self_used, &pids_on_device[i], 1);
       }
     }
   } else if (openKernelMode) {
     for (i = 0; i < size_on_device; i++) {
       if (check_device_pid_in_local_container_pid(pids_on_device[i].pid, &self_cg) == 0) {
-        LOGGER(VERBOSE, "process id %d use gpu memory: %lld", pids_on_device[i].pid, pids_on_device[i].usedGpuMemory);
         matchOpenKernel = 1;
-        *used_memory += pids_on_device[i].usedGpuMemory;
+        charge_process(used_memory, self_used, &pids_on_device[i], 1);
       }
     }
   } else if (g_vgpu_config->compatibility_mode == HOST_COMPATIBILITY_MODE) {
     // Host Mode does not verify PID
     for (i = 0; i < size_on_device; i++) {
-      LOGGER(VERBOSE, "process id %d use gpu memory: %lld", pids_on_device[i].pid, pids_on_device[i].usedGpuMemory);
-      *used_memory += pids_on_device[i].usedGpuMemory;
+      charge_process(used_memory, self_used, &pids_on_device[i], 1);
     }
   } else {
     LOGGER(FATAL, "unsupported environment compatibility mode: %d", g_vgpu_config->compatibility_mode);
@@ -3099,8 +3126,9 @@ static void charge_orphaned_exports(size_t *used_memory, nvmlDevice_t device,
   *used_memory += charge;
 }
 
-void get_used_gpu_memory_by_device(void *arg, nvmlDevice_t device) {
-  size_t *used_memory = arg;
+/* The container's usage of the device, and this process's own entry of the
+ * same enumeration in *self_used when that is not NULL. */
+static void used_memory_of_device(nvmlDevice_t device, size_t *used_memory, size_t *self_used) {
   nvmlProcessInfo_t compute_pids[MAX_PIDS];
   nvmlProcessInfo_t graphic_pids[MAX_PIDS];
   unsigned int compute_count = MAX_PIDS;
@@ -3112,6 +3140,9 @@ void get_used_gpu_memory_by_device(void *arg, nvmlDevice_t device) {
   /* Set, not accumulate. Every caller asks for one device's total and starts
    * from zero, and the failure paths below have to leave a defined value. */
   *used_memory = 0;
+  if (self_used != NULL) {
+    *self_used = 0;
+  }
 
   nvmlReturn_t ret = _nvmlDeviceGetComputeRunningProcesses(device, &compute_count, compute_pids);
   if (unlikely(ret)) {
@@ -3145,8 +3176,8 @@ void get_used_gpu_memory_by_device(void *arg, nvmlDevice_t device) {
    * the snapshot that decides whether it is ours is newer than the list it
    * shows up in. Loading during the first pass would judge the second list
    * against a snapshot older than the list itself and could miss it. */
-  accumulate_used_memory(used_memory, compute_pids, compute_count, &container_pids);
-  accumulate_used_memory(used_memory, graphic_pids, graphic_count, &container_pids);
+  accumulate_used_memory(used_memory, self_used, compute_pids, compute_count, &container_pids);
+  accumulate_used_memory(used_memory, self_used, graphic_pids, graphic_count, &container_pids);
 
   charge_orphaned_exports(used_memory, device, compute_pids, compute_count, graphic_pids,
                           graphic_count);
@@ -3154,10 +3185,17 @@ void get_used_gpu_memory_by_device(void *arg, nvmlDevice_t device) {
   LOGGER(VERBOSE, "total used memory: %zu", *used_memory);
 }
 
+void get_used_gpu_memory_by_device(void *arg, nvmlDevice_t device) {
+  used_memory_of_device(device, (size_t *)arg, NULL);
+}
+
 /* The container's usage of the device NVML numbers nvml_index: 0, or -1 with
  * *used_memory 0 when NVML has no handle for it. */
-static int get_used_gpu_memory_by_nvml_index(int nvml_index, size_t *used_memory) {
+static int get_used_gpu_memory_by_nvml_index(int nvml_index, size_t *used_memory, size_t *self_used) {
   nvmlDevice_t dev;
+  if (self_used != NULL) {
+    *self_used = 0;
+  }
   nvmlReturn_t ret = _nvmlDeviceGetHandleByIndex(nvml_index, &dev);
   if (unlikely(ret)) {
     *used_memory = 0;
@@ -3166,7 +3204,7 @@ static int get_used_gpu_memory_by_nvml_index(int nvml_index, size_t *used_memory
     return -1;
   }
 
-  get_used_gpu_memory_by_device((void *)used_memory, dev);
+  used_memory_of_device(dev, used_memory, self_used);
   return 0;
 }
 
@@ -3179,18 +3217,25 @@ void get_used_gpu_memory(void *arg, CUdevice device) {
     LOGGER(ERROR, "cuda device %d cannot find the corresponding nvml devices", device);
     return;
   }
-  (void)get_used_gpu_memory_by_nvml_index(nvml_index, used_memory);
+  (void)get_used_gpu_memory_by_nvml_index(nvml_index, used_memory, NULL);
 }
 
 /* For the Vulkan layer, which knows a device by its slot only. */
-int get_used_gpu_memory_by_host_index(int host_index, size_t *used) {
+int get_used_gpu_memory_and_self_by_host_index(int host_index, size_t *used, size_t *self_used) {
   int nvml_index = get_nvml_device_index_by_host_index(host_index);
   if (nvml_index < 0) {
     *used = 0;
+    if (self_used != NULL) {
+      *self_used = 0;
+    }
     LOGGER(ERROR, "host device %d cannot find the corresponding nvml device", host_index);
     return -1;
   }
-  return get_used_gpu_memory_by_nvml_index(nvml_index, used);
+  return get_used_gpu_memory_by_nvml_index(nvml_index, used, self_used);
+}
+
+int get_used_gpu_memory_by_host_index(int host_index, size_t *used) {
+  return get_used_gpu_memory_and_self_by_host_index(host_index, used, NULL);
 }
 
 static nvmlReturn_t get_process_utilization_samples(

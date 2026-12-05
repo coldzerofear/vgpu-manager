@@ -19,6 +19,8 @@
 
 #include <vulkan/vulkan_core.h>
 
+#include "include/metrics.h"
+
 #define STUB_SLOTS 4
 
 typedef struct {
@@ -33,6 +35,7 @@ typedef struct {
   int memory_limit[STUB_SLOTS], memory_oversold[STUB_SLOTS];
   uint64_t total_memory[STUB_SLOTS], real_memory[STUB_SLOTS];
   uint64_t pod_used[STUB_SLOTS]; /* NVML usage of the container */
+  uint64_t pod_self[STUB_SLOTS]; /* this process's entry of the same enumeration */
   int used_fails;                /* get_used_gpu_memory_by_host_index fails */
   int used_calls, lock_calls, unlock_calls;
   int lock_order[8]; /* host indexes, in the order they were locked */
@@ -42,6 +45,11 @@ typedef struct {
   uint64_t track_object, track_bytes, exported_object, released_object;
   void (*on_released)(void); /* called from orphan_track_released, for ordering checks */
   int refuse_export;          /* orphan_export_refused() answers 1: the fd could not be watched */
+  metrics_oom_reason_t oom_reason;
+  /* the container's virtual memory (vmem_node) per slot, and what is left of
+   * it once the entries of dead processes are cleaned */
+  uint64_t vmem_used[STUB_SLOTS], vmem_after_cleanup[STUB_SLOTS];
+  int vmem_calls, cleanup_calls;
 } stub_state_t;
 
 extern stub_state_t g_stub;
