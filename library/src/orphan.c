@@ -729,7 +729,9 @@ int orphan_track_exported(int kind, uint64_t object, int fd) {
 
 int orphan_export_refused(int kind, uint64_t object, int fd) {
   int result = orphan_track_exported(kind, object, fd);
-  if (result == 0 || result == -ENOENT) {
+  /* watched; not ours to track; or let through for a reason that is not the
+   * fd's (Q-28: ORPHAN_UNWATCHED, already counted and logged) */
+  if (result >= 0 || result == -ENOENT) {
     return 0;
   }
   LOGGER(ERROR, "export of fd %d refused: it cannot be watched (%s)", fd, strerror(-result));

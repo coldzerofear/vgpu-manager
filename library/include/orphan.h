@@ -165,10 +165,11 @@ ORPHAN_HIDDEN int orphan_track(int kind, uint64_t object, uint32_t host_index, u
 ORPHAN_HIDDEN int orphan_track_exported(int kind, uint64_t object, int fd);
 
 /* An export the hook must refuse (R-2): fd was exported from a tracked object
- * and could not be watched. The fd is closed then, so that the memory cannot
- * be held through an fd nobody watches; the hook fails the export. 0 when the
- * export stands: watched, or of an object not tracked (imported, or created
- * before the library was there). */
+ * and the fd itself could not be watched (epoll refused it). The fd is closed
+ * then, and the hook fails the export. 0 when the export stands: watched; of
+ * an object not tracked (imported, or created before the library was there);
+ * or not watched because the registry could not take it (Q-28: let through,
+ * counted and logged by the registry). */
 ORPHAN_HIDDEN int orphan_export_refused(int kind, uint64_t object, int fd);
 
 /* The object was released. An exported one's group becomes released -- from

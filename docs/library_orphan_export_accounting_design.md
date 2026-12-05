@@ -133,7 +133,7 @@ used += min(orphan_bytes, unattributed)
 | API | 动作 |
 |---|---|
 | `cuMemCreate`（已拦截） | 只在 `prop->requestedHandleTypes` 含 `POSIX_FILE_DESCRIPTOR`、且该卡设了显存限额时，记录 handle → (size, host_index)。不可导出的分配、没有限额的卡上的分配不记（第五轮整体审查 L-1：没有限额就没有孤儿能绕过的东西，这些导出也就不必依赖登记表、不会因登记失败被拒） |
-| `cuMemExportToShareableHandle`（新拦截） | 转发成功、类型是 POSIX fd 时：分配组号（同一 handle 复用），`EPOLL_CTL_ADD` 注册返回的 fd。注册失败时**拒绝导出**（第四轮 Q-15，R-2）：关掉驱动刚返回的 fd，调用方拿到 -1 和 `CUDA_ERROR_OPERATING_SYSTEM`，记 ERROR。没被跟踪的 handle（导入的、库加载前建的）照常导出 |
+| `cuMemExportToShareableHandle`（新拦截） | 转发成功、类型是 POSIX fd 时：分配组号（同一 handle 复用），`EPOLL_CTL_ADD` 注册返回的 fd。fd 本身注册失败时**拒绝导出**（R-2 ①）：关掉驱动刚返回的 fd，调用方拿到 -1 和 `CUDA_ERROR_OPERATING_SYSTEM`，记 ERROR；登记表一侧的故障放行（R-2 ②，第五轮 Q-28）。没被跟踪的 handle（导入的、库加载前建的）照常导出 |
 | `cuMemRelease`（新拦截） | **先标记、再转发**：若 handle 导出过，把组号写入 `released[]`、删除 handle 记录，然后才调驱动（第三轮 A4）。反过来的顺序在两步之间留了一个窗口：NVML 已不再把这块记在进程名下，登记表也还没把它算作孤儿，同容器另一线程或进程的分配在这时判定会少算这一块。先标记时，这块在短时间内既记在进程名下、又算作孤儿，多出的部分被 `unattributed` 封顶，方向安全。驱动返回失败时不撤销标记，理由相同 |
 | `vkAllocateMemory`（Vulkan 层，V4） | `pNext` 含 `VkExportMemoryAllocateInfo` 时记录 memory → (size, host_index) |
 | `vkGetMemoryFdKHR`（Vulkan 层，新拦截） | OPAQUE_FD / DMA_BUF：同 `cuMemExportToShareableHandle` |
@@ -225,7 +225,7 @@ used += min(orphan_bytes, unattributed)
 | 编号 | 情况 | 结果 |
 |---|---|---|
 | R-1 | 原分配进程退出，而某份导出 fd 仍开着（在任何进程里，**不论是否已导入并在使用**） | 分配方的 epoll 随进程消失，这块显存不再计费，直到最后一份 fd 关闭后 NVML 才记到导入方名下。典型触发：生产者进程分配、导出、把 fd 交给消费者后退出，消费者用 `cuMemImportFromShareableHandle` 导入（该调用不关闭 fd）却一直不关 fd。能补救的做法是导入方也注册自己的 fd，但会带来跨租户的多计问题，本期不做；由方案 B 的指标兜底发现，视数据再决定 |
-| R-2 | 导出 fd 注册进 epoll 失败（fd 耗尽、登记表不可用、等锁超时等） | 第四轮改判（Q-15）：**拒绝这次导出**，关掉刚导出的 fd，返回导出失败（CUDA `CUDA_ERROR_OPERATING_SYSTEM`，Vulkan `VK_ERROR_OUT_OF_HOST_MEMORY`），记 ERROR，与 C-5"不确定一律拒绝"和上游 Vulkan 层一致。只针对可追踪的对象：导入的对象、库加载前就创建的对象（跟踪表里没有，`-ENOENT`）照常放行。原做法（导出成功、这块内存不受保护）只保留在历史记录里 |
+| R-2 | 导出的 fd 不能被监视 | **第五轮 Q-28 改判（修正第四轮 Q-15）**：分两类。① **fd 本身注册进 epoll 失败**（对象可追踪，但这个 fd 被 epoll 拒收）：拒绝这次导出，关掉刚导出的 fd，返回导出失败（CUDA `CUDA_ERROR_OPERATING_SYSTEM`，Vulkan `VK_ERROR_OUT_OF_HOST_MEMORY`），记 ERROR。② **基础设施故障**（登记表建不起来或映射不了、登记表锁被他人持有超过约 100 ms、1024 个槽都被活进程占着、epoll 实例建不起来）：**放行**，导出照常成功，这块内存不受保护；每种原因每个进程只记一次 ERROR，次数计数（`orphan_unwatched_count`）。理由：限额的定位是防应用无意超用，不值得为此让训练任务卡死——第五轮故障注入实测，按 Q-15 拒绝时 PyTorch 跨进程共享直接报错、对端挂起。导入的对象、库加载前就创建的对象（`-ENOENT`）照常放行 |
 | R-3 | 检查方读不了导出方的 fdinfo（同一记账单位内的进程以不同 uid 运行，或导出方进程被设为不可 dump） | 跳过该进程，记 ERROR 一次 |
 | R-4 | 已释放的内存仍被分配方映射着，同时被标记为孤儿 | `unattributed` 封顶，至多多计设备底噪（v2 约 13～64 MB）加其他 Pod 的孤儿量 |
 | R-5 | fd 被传给其他容器（Pod）的进程 | 仍计在导出方的容器（会话）头上，直到最后一个引用关闭 |
