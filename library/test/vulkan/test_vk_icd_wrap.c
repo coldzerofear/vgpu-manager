@@ -18,6 +18,11 @@
  * the mock plays the driver. An application that starts from the driver's
  * vk_icdGetInstanceProcAddr must meet the same limit as one that goes through
  * the loader; under a layer that is already there, nothing is layered twice. */
+#include <pthread.h>
+#include <semaphore.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include "include/vulkan/hooks_alloc.h"
 #include "include/vulkan/hooks_memory.h"
 #include "include/vulkan/icd_wrap.h"
@@ -204,6 +209,43 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL other_driver_2(VkInstance i, con
   return NULL;
 }
 
+/* fork() while another thread holds the lock the wrapper's tables share with
+ * the layer's registry: the child must still be able to wrap a driver and
+ * look an instance up (lupine-server forks per connection). */
+static sem_t g_held, g_release;
+
+static void *holder(void *arg) {
+  (void)arg;
+  vgpu_vk_dispatch_lock();
+  sem_post(&g_held);
+  sem_wait(&g_release);
+  vgpu_vk_dispatch_unlock();
+  return NULL;
+}
+
+static void fork_while_locked(void) {
+  REQUIRE(sem_init(&g_held, 0, 0) == 0 && sem_init(&g_release, 0, 0) == 0, "sem_init");
+  pthread_t t;
+  REQUIRE(pthread_create(&t, NULL, holder, NULL) == 0, "pthread_create");
+  sem_wait(&g_held);
+  fflush(NULL);
+  pid_t child = fork();
+  REQUIRE(child >= 0, "fork");
+  if (child == 0) {
+    alarm(10); /* stuck on the inherited lock: SIGALRM */
+    PFN_vkGetInstanceProcAddr gipa =
+        (PFN_vkGetInstanceProcAddr)vgpu_vk_icd_wrap("vk_icdGetInstanceProcAddr", mock_gipa(0), NULL);
+    int ok = gipa != NULL && gipa(MOCK_INSTANCE(&g_instance_two), "vkSomething") == SENTINEL(0);
+    _exit(ok ? 0 : 1);
+  }
+  sem_post(&g_release);
+  pthread_join(t, NULL);
+  int status = 0;
+  REQUIRE(waitpid(child, &status, 0) == child, "waitpid");
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "the child could not use the wrapper (status 0x%x%s)",
+        status, WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM ? ", deadlocked" : "");
+}
+
 /* After entry_points and the rest: mock 0 holds a slot already. */
 static void slots(void) {
   CHECK(vgpu_vk_icd_wrap("vk_icdGetInstanceProcAddr", other_driver_0, NULL) != NULL, "second driver");
@@ -220,6 +262,7 @@ int main(void) {
   entry_points();
   layered_over_driver();
   under_a_layer();
+  fork_while_locked();
   slots();
   return vk_test_report("test_vk_icd_wrap");
 }

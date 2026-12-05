@@ -35,7 +35,6 @@
 #define _GNU_SOURCE
 #endif
 #include <dlfcn.h>
-#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -50,9 +49,11 @@ typedef struct {
   PFN_GetPhysicalDeviceProcAddr gpdpa; /* the driver's; may be NULL */
 } slot_t;
 
+/* Under the layer's registry lock (dispatch.h), which a forked child gets
+ * back: lupine-server forks per connection. Never held while the registry is
+ * looked up -- it is not recursive. */
 static slot_t g_slots[SLOTS];
 static int g_slot_count;
-static pthread_mutex_t g_slots_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int is(const char *a, const char *b) { return strcmp(a, b) == 0; }
 
@@ -66,16 +67,16 @@ static int passthrough(VkInstance instance) {
     return 0;
   }
   int found = 0;
-  pthread_mutex_lock(&g_slots_lock);
+  vgpu_vk_dispatch_lock();
   for (int i = 0; i < PASSTHROUGH && !found; i++) {
     found = g_passthrough[i] == instance;
   }
-  pthread_mutex_unlock(&g_slots_lock);
+  vgpu_vk_dispatch_unlock();
   return found;
 }
 
 static void set_passthrough(VkInstance instance, int on) {
-  pthread_mutex_lock(&g_slots_lock);
+  vgpu_vk_dispatch_lock();
   int done = 0;
   for (int i = 0; i < PASSTHROUGH && !done; i++) {
     if (on ? g_passthrough[i] == VK_NULL_HANDLE : g_passthrough[i] == instance) {
@@ -83,7 +84,7 @@ static void set_passthrough(VkInstance instance, int on) {
       done = 1;
     }
   }
-  pthread_mutex_unlock(&g_slots_lock);
+  vgpu_vk_dispatch_unlock();
   if (on && !done) {
     LOGGER(WARNING, "vulkan: more than %d layered instances over a directly opened driver", PASSTHROUGH);
   }
@@ -238,7 +239,7 @@ void *vgpu_vk_icd_wrap(const char *symbol, PFN_vkGetInstanceProcAddr icd_gipa,
     return NULL;
   }
   int slot = -1;
-  pthread_mutex_lock(&g_slots_lock);
+  vgpu_vk_dispatch_lock();
   for (int i = 0; i < g_slot_count; i++) {
     if (g_slots[i].gipa == icd_gipa) {
       slot = i;
@@ -249,9 +250,9 @@ void *vgpu_vk_icd_wrap(const char *symbol, PFN_vkGetInstanceProcAddr icd_gipa,
     slot = g_slot_count;
     g_slots[slot].gipa = icd_gipa;
     g_slots[slot].gpdpa = icd_gpdpa;
-    __atomic_store_n(&g_slot_count, g_slot_count + 1, __ATOMIC_RELEASE);
+    g_slot_count++;
   }
-  pthread_mutex_unlock(&g_slots_lock);
+  vgpu_vk_dispatch_unlock();
   if (slot < 0) {
     LOGGER(WARNING, "vulkan: more than %d drivers opened directly, %s of another is not checked", SLOTS, symbol);
     return NULL;
