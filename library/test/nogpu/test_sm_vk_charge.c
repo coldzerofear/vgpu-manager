@@ -1,0 +1,140 @@
+/*
+ * Copyright 2026 coldzerofear
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The Vulkan submit charge (include/sm_vk_charge.h, design 6.1): the cost
+ * per submit from the process's own samples, and its price in tokens. */
+#include <stdint.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "include/sm_vk_charge.h"
+
+static int checks, failures;
+#define CHECK(cond, ...)                                                       \
+  do {                                                                         \
+    checks++;                                                                  \
+    if (!(cond)) {                                                             \
+      failures++;                                                              \
+      fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__);                     \
+      fprintf(stderr, __VA_ARGS__);                                            \
+      fprintf(stderr, "\n");                                                   \
+    }                                                                          \
+  } while (0)
+
+#define SEC 1000000ULL
+static double dabs(double x) { return x < 0 ? -x : x; }
+static int near(double a, double b) { return dabs(a - b) <= 1e-9 * (dabs(b) + 1.0); }
+
+/* The first sample only sets the baseline: its reading covers time before
+ * the counter's start. */
+static void first_sample_baselines(void) {
+  sm_vk_cost_t c;
+  memset(&c, 0, sizeof(c));
+  CHECK(sm_vk_cost_sample(&c, 10 * SEC, 40, 500) == 0, "first sample folded");
+  CHECK(sm_vk_cost(&c) == 0.0, "cost after one sample: %f", sm_vk_cost(&c));
+  CHECK(sm_vk_cost_sample(&c, 11 * SEC, 50, 600) == 1, "second sample not folded");
+  /* 50 points over 1000 ms, 100 submits: 500 point ms each */
+  CHECK(near(sm_vk_cost(&c), 500.0), "cost %f, want 500", sm_vk_cost(&c));
+}
+
+/* The window: the last three samples' sums, older ones drop out. */
+static void window_of_three(void) {
+  sm_vk_cost_t c;
+  memset(&c, 0, sizeof(c));
+  sm_vk_cost_sample(&c, 1 * SEC, 0, 0);
+  sm_vk_cost_sample(&c, 2 * SEC, 50, 100);  /* 50000 / 100 */
+  sm_vk_cost_sample(&c, 3 * SEC, 50, 300);  /* 50000 / 200 */
+  CHECK(near(sm_vk_cost(&c), 100000.0 / 300.0), "two samples: %f", sm_vk_cost(&c));
+  sm_vk_cost_sample(&c, 4 * SEC, 30, 400);  /* 30000 / 100 */
+  CHECK(near(sm_vk_cost(&c), 130000.0 / 400.0), "three samples: %f", sm_vk_cost(&c));
+  sm_vk_cost_sample(&c, 5 * SEC, 30, 500);  /* 30000 / 100; the first drops out */
+  CHECK(near(sm_vk_cost(&c), 110000.0 / 400.0), "window slid: %f", sm_vk_cost(&c));
+}
+
+/* The period is each sample's own (time since the previous one). */
+static void uneven_periods(void) {
+  sm_vk_cost_t c;
+  memset(&c, 0, sizeof(c));
+  sm_vk_cost_sample(&c, 1 * SEC, 0, 0);
+  sm_vk_cost_sample(&c, 1 * SEC + 500000, 40, 10); /* 40 x 500 ms / 10 */
+  CHECK(near(sm_vk_cost(&c), 2000.0), "half-second period: %f", sm_vk_cost(&c));
+}
+
+/* One long submit spanning a sample: no submit in that period, its time is
+ * still the submits' cost, and nothing divides by zero. */
+static void a_period_without_submits(void) {
+  sm_vk_cost_t c;
+  memset(&c, 0, sizeof(c));
+  sm_vk_cost_sample(&c, 1 * SEC, 0, 0);
+  CHECK(sm_vk_cost_sample(&c, 2 * SEC, 99, 0) == 1, "sample without submits not folded");
+  CHECK(sm_vk_cost(&c) == 0.0, "cost without any submit: %f", sm_vk_cost(&c));
+  sm_vk_cost_sample(&c, 3 * SEC, 99, 1);
+  CHECK(near(sm_vk_cost(&c), 198000.0), "cost over two periods, one submit: %f", sm_vk_cost(&c));
+}
+
+/* Old, repeated and long-gapped samples. */
+static void stale_and_gaps(void) {
+  sm_vk_cost_t c;
+  memset(&c, 0, sizeof(c));
+  sm_vk_cost_sample(&c, 10 * SEC, 0, 0);
+  sm_vk_cost_sample(&c, 11 * SEC, 50, 100);
+  double before = sm_vk_cost(&c);
+  CHECK(sm_vk_cost_sample(&c, 11 * SEC, 99, 900) == 0, "the same sample folded twice");
+  CHECK(sm_vk_cost_sample(&c, 10 * SEC, 99, 900) == 0, "an older sample folded");
+  CHECK(near(sm_vk_cost(&c), before), "cost moved on a stale sample");
+  /* idle 5 s: baselined again, the window kept */
+  CHECK(sm_vk_cost_sample(&c, 16 * SEC, 99, 2000) == 0, "a sample after a long gap folded");
+  CHECK(near(sm_vk_cost(&c), before), "cost moved over the gap");
+  CHECK(sm_vk_cost_sample(&c, 17 * SEC, 20, 2100) == 1, "the sample after the new baseline");
+  CHECK(near(sm_vk_cost(&c), 70000.0 / 200.0), "cost after the gap: %f", sm_vk_cost(&c));
+  /* a counter that went backwards (a forked child's fresh counter) baselines */
+  CHECK(sm_vk_cost_sample(&c, 18 * SEC, 20, 5) == 0, "a counter gone backwards folded");
+}
+
+/* The price: share tokens per 100 ms cycle buy the target. */
+static void tokens(void) {
+  /* 500 point ms per submit, share 3000 for target 50: 500 x 3000 / (50 x 100) */
+  CHECK(sm_vk_tokens(500.0, 3000, 50, 100) == 300, "tokens %lld, want 300",
+        (long long)sm_vk_tokens(500.0, 3000, 50, 100));
+  CHECK(sm_vk_tokens(0.0, 3000, 50, 100) == 0, "unknown cost charged");
+  CHECK(sm_vk_tokens(500.0, 0, 50, 100) == 0, "no share, charged");
+  CHECK(sm_vk_tokens(500.0, -5, 50, 100) == 0, "negative share, charged");
+  CHECK(sm_vk_tokens(500.0, 3000, 0, 100) == 0, "no target, charged");
+  CHECK(sm_vk_tokens(500.0, 3000, 50, 0) == 0, "no cycle, charged");
+  CHECK(sm_vk_tokens(0.001, 3000, 50, 100) == 1, "a tiny known cost is free");
+  /* never past a quarter of int64, however large the inputs */
+  int64_t big = sm_vk_tokens(1e12, INT64_MAX / 2, 1, 1);
+  CHECK(big > 0 && big <= INT64_MAX / 4, "huge charge %lld", (long long)big);
+  /* the pure-Vulkan fixed point: charges at k = share / target over a
+   * window reproduce share x reading / target per cycle */
+  double cost = 0.376 * 1000.0; /* 3.76 ms per submit at 100 points: 0.376 point s */
+  int64_t share = 40000;
+  int64_t per_cycle = sm_vk_tokens(cost, share, 30, 100) * 26; /* 263 submits/s, per 100 ms */
+  CHECK(llabs(per_cycle - share * 99 / 30) < share / 20, "per cycle %lld, want about %lld",
+        (long long)per_cycle, (long long)(share * 99 / 30));
+}
+
+int main(void) {
+  first_sample_baselines();
+  window_of_three();
+  uneven_periods();
+  a_period_without_submits();
+  stale_and_gaps();
+  tokens();
+  fprintf(stderr, "test_sm_vk_charge: %d checks, %d failures\n", checks, failures);
+  return failures == 0 ? 0 : 1;
+}

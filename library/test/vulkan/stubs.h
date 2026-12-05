@@ -53,6 +53,9 @@ typedef struct {
   /* vgpu_sm_attach_host: what the layer passed, and whether the slot limits cores */
   int core_limit[STUB_SLOTS];
   int attach_calls, attach_host, attach_sm_count, attach_threads_per_sm;
+  int attach_fails; /* the limiter could not attach (no NVML handle) */
+  /* vgpu_sm_vk_submit: one charge per submit, for this host */
+  int charge_calls, charge_host;
 } stub_state_t;
 
 extern stub_state_t g_stub;

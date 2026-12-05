@@ -90,6 +90,10 @@ typedef struct mock_chain {
    * properties filled, only when sm_builtins is set */
   int sm_builtins;
   uint32_t sm_count, warps_per_sm;
+  /* vkQueueSubmit, vkQueueSubmit2 (and its KHR alias): what they return, how
+   * often they ran, and how many SM charges had been made when they did */
+  VkResult submit_result;
+  int submit_calls, submit2_calls, charges_at_submit;
 } mock_chain_t;
 
 /* The next layer reports two device extensions (three with the SM builtins)
@@ -331,8 +335,31 @@ static void mock_fill_memory2(mock_chain_t *c, VkPhysicalDeviceMemoryProperties2
     (void)a;                                                                                     \
     g_chain[N].free_calls++;                                                                     \
   }                                                                                              \
+  static VKAPI_ATTR VkResult VKAPI_CALL mock_submit_##N(VkQueue q, uint32_t n, const VkSubmitInfo *s, \
+                                                       VkFence f) {                              \
+    (void)q;                                                                                     \
+    (void)n;                                                                                     \
+    (void)s;                                                                                     \
+    (void)f;                                                                                     \
+    g_chain[N].submit_calls++;                                                                   \
+    g_chain[N].charges_at_submit = g_stub.charge_calls;                                          \
+    return g_chain[N].submit_result;                                                             \
+  }                                                                                              \
+  static VKAPI_ATTR VkResult VKAPI_CALL mock_submit2_##N(VkQueue q, uint32_t n, const VkSubmitInfo2 *s, \
+                                                        VkFence f) {                             \
+    (void)q;                                                                                     \
+    (void)n;                                                                                     \
+    (void)s;                                                                                     \
+    (void)f;                                                                                     \
+    g_chain[N].submit2_calls++;                                                                  \
+    g_chain[N].charges_at_submit = g_stub.charge_calls;                                          \
+    return g_chain[N].submit_result;                                                             \
+  }                                                                                              \
   static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL mock_gdpa_##N(VkDevice d, const char *name) {  \
     (void)d;                                                                                     \
+    if (!strcmp(name, "vkQueueSubmit")) return (PFN_vkVoidFunction)mock_submit_##N;              \
+    if (!strcmp(name, "vkQueueSubmit2") || !strcmp(name, "vkQueueSubmit2KHR"))                  \
+      return (PFN_vkVoidFunction)mock_submit2_##N;                                               \
     if (!strcmp(name, "vkGetMemoryFdKHR"))                                                       \
       return g_chain[N].no_get_fd ? NULL : (PFN_vkVoidFunction)mock_get_fd_##N;                  \
     if (!strcmp(name, "vkFreeMemory")) return (PFN_vkVoidFunction)mock_free_##N;                 \

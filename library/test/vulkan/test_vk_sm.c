@@ -104,6 +104,67 @@ static void disabled(void) {
   unsetenv("VGPU_VULKAN_DISABLE");
 }
 
+/* The queues of a device share its dispatch key. */
+static mock_handle_t g_queue = {&g_key_one};
+
+static PFN_vkVoidFunction device_fn(const char *name) {
+  return g_gdpa(MOCK_DEVICE(&g_device_one), name);
+}
+
+/* A limited device: every submit is charged first, then forwarded, its
+ * result returned as is. */
+static void submits_charged(void) {
+  setup();
+  CHECK(device() == VK_SUCCESS, "create device");
+  g_chain[0].submit_result = VK_ERROR_DEVICE_LOST;
+  PFN_vkQueueSubmit submit = (PFN_vkQueueSubmit)device_fn("vkQueueSubmit");
+  CHECK(submit != NULL && submit != (PFN_vkQueueSubmit)mock_gdpa(0)(MOCK_DEVICE(&g_device_one), "vkQueueSubmit"),
+        "vkQueueSubmit of a limited device not hooked");
+  if (submit != NULL) {
+    VkResult r = submit((VkQueue)&g_queue, 0, NULL, VK_NULL_HANDLE);
+    CHECK(r == VK_ERROR_DEVICE_LOST, "result not forwarded: %d", r);
+    CHECK(g_chain[0].submit_calls == 1, "forwarded %d times", g_chain[0].submit_calls);
+    CHECK(g_stub.charge_calls == 1 && g_stub.charge_host == 2, "charged %d times, host %d",
+          g_stub.charge_calls, g_stub.charge_host);
+    CHECK(g_chain[0].charges_at_submit == 1, "forwarded before the charge");
+  }
+  const char *names[] = {"vkQueueSubmit2", "vkQueueSubmit2KHR"};
+  for (int i = 0; i < 2; i++) {
+    PFN_vkQueueSubmit2 submit2 = (PFN_vkQueueSubmit2)device_fn(names[i]);
+    CHECK(submit2 != NULL && submit2 != (PFN_vkQueueSubmit2)mock_gdpa(0)(MOCK_DEVICE(&g_device_one), names[i]),
+          "%s of a limited device not hooked", names[i]);
+    if (submit2 == NULL) continue;
+    int before = g_stub.charge_calls;
+    VkResult r = submit2((VkQueue)&g_queue, 0, NULL, VK_NULL_HANDLE);
+    CHECK(r == VK_ERROR_DEVICE_LOST && g_chain[0].submit2_calls == i + 1, "%s not forwarded: %d", names[i], r);
+    CHECK(g_stub.charge_calls == before + 1 && g_chain[0].charges_at_submit == before + 1,
+          "%s not charged first", names[i]);
+  }
+  teardown();
+}
+
+/* Not limited: the application gets the next layer's own function, so a
+ * submit costs nothing at all. */
+static void unlimited_untouched(void) {
+  setup();
+  g_stub.core_limit[2] = 0;
+  CHECK(device() == VK_SUCCESS, "create device");
+  const char *names[] = {"vkQueueSubmit", "vkQueueSubmit2", "vkQueueSubmit2KHR"};
+  for (int i = 0; i < 3; i++) {
+    CHECK(device_fn(names[i]) == mock_gdpa(0)(MOCK_DEVICE(&g_device_one), names[i]),
+          "%s hooked without a core limit", names[i]);
+  }
+  teardown();
+  setup();
+  g_stub.attach_fails = 1; /* limited, but the limiter could not attach */
+  CHECK(device() == VK_SUCCESS, "create device");
+  CHECK(device_fn("vkQueueSubmit") == mock_gdpa(0)(MOCK_DEVICE(&g_device_one), "vkQueueSubmit"),
+        "vkQueueSubmit hooked though the limiter did not attach");
+  teardown();
+  /* no device: nothing to forward to */
+  CHECK(g_gdpa(VK_NULL_HANDLE, "vkQueueSubmit") == NULL, "vkQueueSubmit offered without a device");
+}
+
 static void failed_create(void) {
   setup();
   VkDevice out;
@@ -122,5 +183,7 @@ int main(void) {
   unmanaged();
   disabled();
   failed_create();
+  submits_charged();
+  unlimited_untouched();
   return vk_test_report("test_vk_sm");
 }

@@ -148,7 +148,14 @@ int vgpu_sm_attach_host(int host_index, int sm_count, int threads_per_sm) {
   g_stub.attach_host = host_index;
   g_stub.attach_sm_count = sm_count;
   g_stub.attach_threads_per_sm = threads_per_sm;
-  return host_index >= 0 && host_index < STUB_SLOTS && g_stub.core_limit[host_index];
+  return !g_stub.attach_fails && host_index >= 0 && host_index < STUB_SLOTS &&
+         g_stub.core_limit[host_index];
+}
+
+/* The real one charges the submit to the bucket and may wait; here it counts. */
+void vgpu_sm_vk_submit(int host_index) {
+  g_stub.charge_calls++;
+  g_stub.charge_host = host_index;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL stub_loader_extensions(const char *layer, uint32_t *count,

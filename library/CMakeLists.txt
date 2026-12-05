@@ -482,6 +482,11 @@ if(BUILD_SM_NODE_TESTS)
     target_include_directories(test_delta_step PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
+    # Header-only: what a Vulkan submit is charged to the SM token bucket.
+    add_executable(test_sm_vk_charge test/nogpu/test_sm_vk_charge.c)
+    target_include_directories(test_sm_vk_charge PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
     # Header-only: the dptr -> record hash table that replaced the linked list
     # the virtual-memory records used to live on.
     add_executable(test_vmem_table test/nogpu/test_vmem_table.c)
@@ -627,6 +632,7 @@ foreach(vgpu_nogpu_test
         test_nspid_parse
         test_shared_file_mode
         test_delta_step
+        test_sm_vk_charge
         test_array_size
         test_vmem_table
         test_slot_table
