@@ -48,6 +48,7 @@ CUresult cuMemExportToShareableHandle(void *shareableHandle, CUmemGenericAllocat
 #define BYTES (64 * MIB)
 
 static int g_driver_fd = -1;
+static int g_export_regular_file; /* the stub hands out a fd epoll refuses */
 
 static CUresult stub_export(void *shareableHandle, CUmemGenericAllocationHandle handle,
                             CUmemAllocationHandleType handleType, unsigned long long flags) {
@@ -56,8 +57,8 @@ static CUresult stub_export(void *shareableHandle, CUmemGenericAllocationHandle 
   if (handleType != CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
     return CUDA_ERROR_NOT_SUPPORTED;
   }
-  g_driver_fd = eventfd(0, EFD_CLOEXEC);
-  REQUIRE(g_driver_fd >= 0, "eventfd");
+  g_driver_fd = g_export_regular_file ? open("/proc/self/status", O_RDONLY | O_CLOEXEC) : eventfd(0, EFD_CLOEXEC);
+  REQUIRE(g_driver_fd >= 0, "exported fd");
   *(int *)shareableHandle = g_driver_fd;
   return CUDA_SUCCESS;
 }
@@ -110,22 +111,62 @@ static CUresult export_of(CUmemGenericAllocationHandle handle, int *fd) {
   return cuMemExportToShareableHandle(fd, handle, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0);
 }
 
-/* Must run first: once the registry is mapped the process keeps the mapping. */
-static void unwatched_export_refused(void) {
+static int count_lines(FILE *f, const char *needle) {
+  char line[1024];
+  int n = 0;
+  rewind(f);
+  while (fgets(line, sizeof(line), f)) n += strstr(line, needle) != NULL;
+  return n;
+}
+
+/* Q-28: the registry cannot take the export (a directory where its file
+ * belongs) -- an infrastructure failure, not the fd's: the export is let
+ * through as the driver returned it, with one ERROR however often it happens.
+ * Must run first: once the registry is mapped the process keeps the mapping. */
+static void unwatched_export_let_through(void) {
   break_registry(1);
-  int fd;
-  CUresult r = export_of(TRACKED, &fd);
-  CHECK(r == CUDA_ERROR_OPERATING_SYSTEM, "an unwatched export returned %d", r);
-  CHECK(g_driver_fd >= 0 && !fd_open(g_driver_fd), "the unwatched fd %d was left open", g_driver_fd);
-  CHECK(fd == -1, "the caller got fd %d from a refused export", fd);
+  FILE *cap = tmpfile();
+  REQUIRE(cap != NULL, "tmpfile");
+  fflush(stderr);
+  int saved = dup(STDERR_FILENO);
+  dup2(fileno(cap), STDERR_FILENO);
+  int fd[2];
+  CUresult r[2];
+  for (int i = 0; i < 2; i++) r[i] = export_of(TRACKED, &fd[i]);
+  fflush(stderr);
+  dup2(saved, STDERR_FILENO);
+  close(saved);
+  for (int i = 0; i < 2; i++) {
+    CHECK(r[i] == CUDA_SUCCESS, "an export the registry could not take returned %d", r[i]);
+    CHECK(fd[i] >= 0 && fd_open(fd[i]), "the export lost its fd");
+    if (fd[i] >= 0) close(fd[i]);
+  }
+  CHECK(count_lines(cap, "vGPU ERROR") == 1, "%d ERROR lines for two unwatched exports, want 1",
+        count_lines(cap, "vGPU ERROR"));
+  CHECK(orphan_unwatched_count(ORPHAN_UNWATCHED_REGISTRY) == 2, "unwatched exports counted %lu times",
+        orphan_unwatched_count(ORPHAN_UNWATCHED_REGISTRY));
   CHECK(orphan_tracked() == 1, "the allocation is no longer tracked");
+  fclose(cap);
 
   /* Not ours to watch: exported as the driver returned it. */
-  r = export_of(UNTRACKED, &fd);
-  CHECK(r == CUDA_SUCCESS, "an untracked export returned %d", r);
-  CHECK(fd == g_driver_fd && fd_open(fd), "an untracked export lost its fd");
-  close(fd);
+  int ufd;
+  CUresult u = export_of(UNTRACKED, &ufd);
+  CHECK(u == CUDA_SUCCESS, "an untracked export returned %d", u);
+  CHECK(ufd == g_driver_fd && fd_open(ufd), "an untracked export lost its fd");
+  close(ufd);
   break_registry(0);
+}
+
+/* R-2: the fd itself cannot be watched (epoll refuses a regular file): the
+ * export is refused, its fd closed. */
+static void unwatchable_fd_refused(void) {
+  g_export_regular_file = 1;
+  int fd;
+  CUresult r = export_of(TRACKED, &fd);
+  g_export_regular_file = 0;
+  CHECK(r == CUDA_ERROR_OPERATING_SYSTEM, "an export of a fd epoll refuses returned %d", r);
+  CHECK(g_driver_fd >= 0 && !fd_open(g_driver_fd), "the refused fd %d was left open", g_driver_fd);
+  CHECK(fd == -1, "the caller got fd %d from a refused export", fd);
 }
 
 /* No memory limit on the device: there is nothing an orphan could get past, so
@@ -172,9 +213,10 @@ int main(void) {
   cuda_library_entry[CUDA_ENTRY_ENUM(cuMemExportToShareableHandle)].fn_ptr = (void *)stub_export;
   REQUIRE(orphan_track(ORPHAN_KIND_CUDA, TRACKED, HOST, BYTES) == 0, "track");
 
-  unwatched_export_refused();
+  unwatched_export_let_through();
   unlimited_device_not_watched();
   watched_export_kept();
+  unwatchable_fd_refused();
   other_handle_types_untouched();
   return test_report("test_orphan_export_refusal");
 }

@@ -26,6 +26,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 
 #include "include/hook.h"
@@ -73,6 +74,25 @@ static int open_fds(void) {
   while (readdir(d) != NULL) n++;
   closedir(d);
   return n;
+}
+
+static int count_lines(FILE *f, const char *needle) {
+  char line[1024];
+  int n = 0;
+  rewind(f);
+  while (fgets(line, sizeof(line), f)) n += strstr(line, needle) != NULL;
+  return n;
+}
+
+/* Runs fn in a child with this process's library state reset (fork); the
+ * child's exit status is fn's result. */
+static int in_child(int (*fn)(void)) {
+  pid_t child = fork();
+  REQUIRE(child >= 0, "fork");
+  if (child == 0) _exit(fn());
+  int status;
+  REQUIRE(waitpid(child, &status, 0) == child && WIFEXITED(status), "child");
+  return WEXITSTATUS(status);
 }
 
 static void empty_registry(void) {
@@ -352,21 +372,130 @@ static void full_registry_keeps_no_fds(void) {
         filled[n++] = i;
       }
     }
-    int base = open_fds(), refused = 0;
+    FILE *cap = tmpfile();
+    if (cap == NULL) _exit(106);
+    int saved = dup(STDERR_FILENO);
+    dup2(fileno(cap), STDERR_FILENO);
+    int base = open_fds(), unwatched = 0;
     for (int i = 0; i < 5; i++) {
       int fd = eventfd(0, EFD_CLOEXEC);
-      refused += orphan_export_register(fd, 18, MIB, orphan_new_group()) == -ENOSPC;
+      unwatched += orphan_export_register(fd, 18, MIB, orphan_new_group()) == ORPHAN_UNWATCHED;
       close(fd);
     }
     int leaked = open_fds() - base;
+    fflush(stderr);
+    dup2(saved, STDERR_FILENO);
     for (int i = 0; i < n; i++) r->slots[filled[i]].pid = 0;
-    _exit(refused != 5 ? 102 : leaked < 0 ? 103 : leaked > 99 ? 99 : leaked);
+    /* Q-28: let through, counted each time, an ERROR once */
+    int errors = count_lines(cap, "vGPU ERROR");
+    if (unwatched != 5) _exit(102);
+    if (orphan_unwatched_count(ORPHAN_UNWATCHED_SLOTS) != 5) _exit(104);
+    if (errors != 1) _exit(105);
+    _exit(leaked < 0 ? 103 : leaked > 99 ? 99 : leaked);
   }
   int status;
   REQUIRE(waitpid(child, &status, 0) == child && WIFEXITED(status), "child");
   int code = WEXITSTATUS(status);
-  CHECK(code < 100, "full registry child setup failed (%d)", code);
-  CHECK(code == 0, "%d fds left behind by 5 refused registrations", code);
+  CHECK(code != 102, "a full registry did not answer ORPHAN_UNWATCHED");
+  CHECK(code != 104, "slots-full registrations not counted 5 times");
+  CHECK(code != 105, "slots-full not logged as exactly one ERROR");
+  CHECK(code < 100 || code == 102 || code == 104 || code == 105, "full registry child setup failed (%d)", code);
+  CHECK(code >= 100 || code == 0, "%d fds left behind by 5 refused registrations", code);
+}
+
+/* Q-28: as many exporting processes as the library's process cap (MAX_PIDS),
+ * not 64. Each claims a slot; the high-water mark follows the highest one;
+ * a dead process's slot is reused before the mark grows. */
+static void many_exporters(void) {
+  enum { N = 200 };
+  int up[2], down[2];
+  REQUIRE(pipe(up) == 0 && pipe(down) == 0, "pipe");
+  pid_t kids[N];
+  for (int i = 0; i < N; i++) {
+    kids[i] = fork();
+    REQUIRE(kids[i] >= 0, "fork %d", i);
+    if (kids[i] == 0) {
+      close(up[0]);
+      close(down[1]);
+      int fd = eventfd(0, EFD_CLOEXEC);
+      char c = orphan_export_register(fd, 19, MIB, orphan_new_group()) == 0 ? 'y' : 'n';
+      if (write(up[1], &c, 1) != 1) _exit(1);
+      if (read(down[0], &c, 1) < 0) _exit(1);
+      _exit(0);
+    }
+  }
+  close(up[1]);
+  close(down[0]);
+  int ok = 0;
+  for (int i = 0; i < N; i++) {
+    char c;
+    REQUIRE(read(up[0], &c, 1) == 1, "exporter %d", i);
+    ok += c == 'y';
+  }
+  close(up[0]);
+  CHECK(ok == N, "%d of %d exporting processes registered", ok, N);
+  const orphan_registry_t *r = registry();
+  uint32_t high = 0;
+  for (uint32_t i = 0; i < ORPHAN_SLOTS; i++) {
+    if (r->slots[i].pid != 0) high = i + 1;
+  }
+  CHECK(r->high_water == high && high >= (uint32_t)N, "high water %u, highest slot in use %u", r->high_water, high);
+  close(down[1]);
+  for (int i = 0; i < N; i++) waitpid(kids[i], NULL, 0);
+
+  int release;
+  pid_t again = exporter_child(20, 0, &release);
+  const orphan_slot_t *mine = slot_of(r, again);
+  CHECK(mine != NULL && (uint32_t)(mine - r->slots) < high, "a dead process's slot was not reused");
+  CHECK(r->high_water == high, "high water moved from %u to %u", high, r->high_water);
+  reap(again, release);
+}
+
+/* Q-28: the registry lock held by another process past the bound: let
+ * through, counted under LOCK. */
+static int lock_held_child(void) {
+  int fd = eventfd(0, EFD_CLOEXEC);
+  int r = orphan_export_register(fd, 21, MIB, orphan_new_group());
+  return r == ORPHAN_UNWATCHED && orphan_unwatched_count(ORPHAN_UNWATCHED_LOCK) == 1 ? 0 : 1;
+}
+
+static void lock_held_unwatched(void) {
+  int f = open(session_path(SESSION_ORPHAN_FILE), O_RDWR);
+  REQUIRE(f >= 0, "open registry");
+  struct flock fl = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+  REQUIRE(fcntl(f, F_SETLK, &fl) == 0, "take the registry lock");
+  CHECK(in_child(lock_held_child) == 0, "a held registry lock refused the export or was not counted");
+  close(f); /* releases it */
+}
+
+/* Q-28: the registry cannot be created (a directory in its place): let
+ * through, counted under REGISTRY. */
+static int registry_unusable_child(void) {
+  static char base[] = "/tmp/vgpu_orphan_unusable.XXXXXX";
+  char session[sizeof(base) + 8];
+  if (mkdtemp(base) == NULL) return 2;
+  snprintf(session, sizeof(session), "%s/sess", base);
+  if (session_make_dirs(session) != 0) return 3;
+  setenv(SESSION_PATH_ENV, session, 1);
+  session_paths_reset();
+  if (mkdir(session_path(SESSION_ORPHAN_FILE), 0755) != 0) return 4;
+  int fd = eventfd(0, EFD_CLOEXEC);
+  int r = orphan_export_register(fd, 22, MIB, orphan_new_group());
+  return r == ORPHAN_UNWATCHED && orphan_unwatched_count(ORPHAN_UNWATCHED_REGISTRY) == 1 ? 0 : 1;
+}
+
+static void registry_unusable_unwatched(void) {
+  int code = in_child(registry_unusable_child);
+  CHECK(code == 0, "an unusable registry refused the export or was not counted (%d)", code);
+}
+
+/* The fd's own failure stays an error: a regular file cannot go into epoll. */
+static void fd_problem_is_an_error(void) {
+  int fd = open("/proc/self/status", O_RDONLY | O_CLOEXEC);
+  REQUIRE(fd >= 0, "open");
+  int r = orphan_export_register(fd, 23, MIB, orphan_new_group());
+  CHECK(r < 0, "a fd epoll refuses answered %d", r);
+  close(fd);
 }
 
 /* R-3: an exporter whose fdinfo we may not read is skipped, not guessed at. */
@@ -459,6 +588,10 @@ int main(void) {
   fork_and_slots();
   nothing_released_reads_nothing();
   full_registry_keeps_no_fds();
+  many_exporters();
+  lock_held_unwatched();
+  registry_unusable_unwatched();
+  fd_problem_is_an_error();
   unreadable_exporter();
   tracked_objects();
   tracked_after_fork();
