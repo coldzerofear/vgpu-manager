@@ -385,6 +385,20 @@ if(BUILD_SM_NODE_TESTS)
         ${VGPU_NODRIVER_SRCS})
     target_include_directories(test_orphan_accounting PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    # The release hooks mark an object released before the driver frees it:
+    # the hook runs for real, the driver entry is a stub that looks.
+    add_executable(test_orphan_release_order
+        test/nogpu/test_orphan_release_order.c
+        src/cuda_originals.c
+        src/nvml_originals.c
+        src/cuda_hook.c
+        src/nvml_hook.c
+        src/loader.c
+        src/register.c
+        src/checkpoint_provider.c
+        ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_orphan_release_order PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
     # Header-only: exercises the inline sm_delta_step directly, plus a frozen
     # replica of the removed formula for the MAE comparison.
@@ -547,7 +561,8 @@ foreach(vgpu_nogpu_test
         test_orphan_codec
         test_orphan_registry
         test_orphan_checker
-        test_orphan_accounting)
+        test_orphan_accounting
+        test_orphan_release_order)
     if(TARGET ${vgpu_nogpu_test})
         target_link_libraries(${vgpu_nogpu_test} PRIVATE
                               Threads::Threads ${CMAKE_DL_LIBS})
