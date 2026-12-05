@@ -126,10 +126,10 @@ used += min(orphan_bytes, unattributed)
 |---|---|
 | `cuMemCreate`（已拦截） | 只在 `prop->requestedHandleTypes` 含 `POSIX_FILE_DESCRIPTOR` 时，记录 handle → (size, host_index)。不可导出的分配不记 |
 | `cuMemExportToShareableHandle`（新拦截） | 转发成功、类型是 POSIX fd 时：分配组号（同一 handle 复用），`EPOLL_CTL_ADD` 注册返回的 fd。注册失败时导出照常返回成功、记 WARNING，这块内存不受保护（残余 R-2） |
-| `cuMemRelease`（新拦截） | 转发成功后，若 handle 导出过：把组号写入 `released[]`，删除 handle 记录 |
+| `cuMemRelease`（新拦截） | **先标记、再转发**：若 handle 导出过，把组号写入 `released[]`、删除 handle 记录，然后才调驱动（第三轮 A4）。反过来的顺序在两步之间留了一个窗口：NVML 已不再把这块记在进程名下，登记表也还没把它算作孤儿，同容器另一线程或进程的分配在这时判定会少算这一块。先标记时，这块在短时间内既记在进程名下、又算作孤儿，多出的部分被 `unattributed` 封顶，方向安全。驱动返回失败时不撤销标记，理由相同 |
 | `vkAllocateMemory`（Vulkan 层，V4） | `pNext` 含 `VkExportMemoryAllocateInfo` 时记录 memory → (size, host_index) |
 | `vkGetMemoryFdKHR`（Vulkan 层，新拦截） | OPAQUE_FD / DMA_BUF：同 `cuMemExportToShareableHandle` |
-| `vkFreeMemory`（Vulkan 层，V4 已有） | 同 `cuMemRelease` |
+| `vkFreeMemory`（Vulkan 层，V4 已有） | 同 `cuMemRelease`：先标记、再转发（`vkFreeMemory` 没有返回值） |
 | `cuIpcGetMemHandle` / `cuIpcOpenMemHandle` | 不处理：旧式 IPC 句柄是数据而不是 fd 引用，导出方释放后内存即释放，不会形成孤儿（S0 确认） |
 
 新增 CUDA 钩子按 AGENTS.md §4.3 同步 6 处，覆盖表必须登记，否则经 `cuGetProcAddress` 拿到的是直通实现。
@@ -222,6 +222,7 @@ used += min(orphan_bytes, unattributed)
 | R-4 | 已释放的内存仍被分配方映射着，同时被标记为孤儿 | `unattributed` 封顶，至多多计设备底噪（v2 约 13～64 MB）加其他 Pod 的孤儿量 |
 | R-5 | fd 被传给其他容器（Pod）的进程 | 仍计在导出方的容器（会话）头上，直到最后一个引用关闭 |
 | R-6 | 应用关掉了我们的 epoll fd（或其号被占用而哨兵不匹配） | 新建实例，旧注册随之失效，此前登记的孤儿不再计费；属于应用主动破坏，记 WARNING |
+| R-7 | 应用对同一句柄调过 `cuMemRetainAllocationHandle`（给句柄加引用），之后调 `cuMemRelease` 的次数多于一次 | 第一次 `cuMemRelease` 就被当作释放，这块内存从此按孤儿计费，而它其实还由剩余的引用持有、仍记在进程名下。多计的部分被 `unattributed` 封顶，影响只是底噪。不跟踪引用计数：要准确就得再拦截 `cuMemRetainAllocationHandle`，为这个少见用法付出的代价不值 |
 
 ## 8. 风险
 
@@ -577,3 +578,62 @@ L-7（fork）：`test_orphan_registry` 里子进程在父进程已有实例后�
 - 然后跑 `check-abi-signatures`、`make -C library test`、`test-gpu-sanitize`、`test-probes` 和 SESSION 回归。
 
 **偶发失败**：开发容器上 `test-nogpu` 整轮共出现过两次 `rc=1`：一次在 O2 修复后，一次在 O3 红测试阶段，两次都是与其他构建或测试并行、机器负载高的时候。两次都没有保留完整日志，所以不知道是哪个用例。之后单独整轮重跑 4 次都是 26/26 通过；孤儿相关的 4 个测试循环 5 次也全过。暂按“高负载下的偶发失败、用例未定位”登记，下次复现时保留完整日志再定位。另一类已知失败是负载高时 delta 仿真测试超时（`rc=124`），那是 main 上的既有问题。
+
+### 第三轮（2026-12-05）：先标记再释放、换卡复核、O2 真机补跑
+
+**A4 先标记、再交给驱动**（本分支追加）：`cuMemRelease` 原来先调驱动、再 `orphan_track_released`。两步之间，被释放的显存已不记在进程名下，
+又还没算作孤儿，同容器另一线程或进程的分配在这时判定会少算这一块。现在改为先标记再调驱动，驱动失败也不撤销标记（理由见 §3.5）。
+`cuMemRetainAllocationHandle` 造成的提前计费登记为 R-7。
+
+- 红测试 `test_orphan_release_order`（无 GPU）：把库的全部源码链进测试，把 `cuda_library_entry` 里 `cuMemRelease` 的入口换成桩，
+  桩被调用时检查孤儿状态（这时对象应已不在跟踪表里，字节已计入孤儿）；驱动成功和失败两种情况各测一次，共 20 项检查。
+  修复前失败：`driver succeeds: still tracked (1) when the driver released it`；修复后 20 项全过。
+
+**换卡复核**：测试机重置后换成 RTX 2080 Ti（11 GiB）/ 595.84（开源内核模块），Ubuntu 24.04.3，内核 7.0.0-28-generic，QEMU 虚拟机。
+`run_s0.sh` 整套重跑（rc=0）：S0-1～S0-3 与 3080 逐项相同。S0-4（2080 Ti / 595.84，单位字节）：
+
+| 状态 | 未归属（v1） | v1 增量 | 未归属（v2） |
+|---|---|---|---|
+| 空闲 | 469671936 | — | 4694016 |
+| 基线（两个工作进程就绪，6 次相同） | 473833472 | 0 | 8855552 |
+| Vulkan 1 GiB 存活 | 475930624 | +2097152 | 10952704 |
+| Vulkan 1 GiB 孤儿 | 1547575296 | **+1073741824** | 1082597376 |
+| CUDA 1 GiB 映射后立即 `cuMemRelease`（映射仍可读写） | 473833472 | **0** | 8855552 |
+| CUDA 1 GiB 孤儿（解除映射，只剩 fd） | 1547575296 | +1073741824 | 1082597376 |
+| 关闭 fd | 473833472 | 0 | 8855552 |
+
+结论与 3080 一致。底噪不同：v2 reserved 在 2080 Ti 上为 464977920（3080 为 381878272）；v1 底噪约 474 MB（3080 约 446 MB），
+v2 底噪约 9 MB（3080 约 64 MB）。发现 A（最后一个导出 fd 关闭时才重新记账）同样成立。S0-5（2080 Ti）：每次读 fdinfo 的 p50，
+2 / 17 / 257 条注册时分别为 14.7 / 28.5 / 481.6 µs。
+
+**O2 真机：红测试提交上的结果**（2080 Ti / 595.84，`1a1033e`，宿主机）。运行环境：会话目录 + `MANAGER_COMPATIBILITY_MODE=0` +
+`NVIDIA_VISIBLE_DEVICES=<该卡 UUID>` + `CUDA_MEM_LIMIT=4096m` + `LD_PRELOAD`。只设 `CUDA_MEM_LIMIT` 而没有会话配置时，
+库会以 `cuda device 0 cannot find the corresponding host device` 退出，测试根本没开始，那次结果不算。
+
+```
+each block 982 MiB, free view 3936 MiB
+[A] control (handles kept) refused at round 5; orphans (only fds kept) refused at round 11   FAIL
+[B] a block fits: with the fds no, after closing them yes (free view 3936 MiB)
+[C] mapped, exported and released: the free view dropped by 982 MiB for a 982 MiB block
+[D] exporter alive, fd held here: free view 3936 -> 3780 MiB; fd closed: 3780 MiB   FAIL
+```
+
+[A] 与 [D] 失败，符合预期（还没有钩子）。[C] 检查的是“不多计”，没有钩子时本来就成立。[B] 在红提交上“通过”不是记账生效：
+[A] 攒下的 10 个孤儿（约 9.6 GiB）几乎占满了 11 GiB 的物理卡，持有 fd 时是驱动自己分不出来。所以 [B] 只有在 [A] 按限额
+提前被拒时才有区分力，绿色结果要连同 [A] 一起看。
+
+**孤儿开销补测：没有登记表时检查方的额外开销**（2080 Ti 测试机，宿主机）。方法：会话目录为空（没有任何导出），在一个小程序里循环调用
+`orphan_registry_active()`（`get_used_gpu_memory_by_device` 每次记账都会先调它）N=100000 次，计每次的耗时；先单线程，再 8 线程同时调。
+这个程序链接的是库里与驱动无关的源码（`session.c`、`config_io.c`、`util.c`、`lock.c`、`metrics.c`、`orphan.c`），不在仓库里。
+每次调用都会在模块互斥锁内 `open()` 一次登记表路径，得到 ENOENT（“不存在”不缓存，见 O1 修正）。
+
+| 条件 | 均值 | p50 | p99 |
+|---|---|---|---|
+| 单线程（3 轮） | 2.3 µs | 2.2 µs | 2.5～3.3 µs |
+| 8 线程同时（3 轮） | 32～34 µs | 8.6～8.8 µs | 270～298 µs |
+| 对照：同机 NVML 进程列表查询（G0-7，卡上 1 个进程） | 77 µs | 56 µs | 187 µs |
+| 对照：`nvmlDeviceGetMemoryInfo` | 16 µs | 12 µs | 46 µs |
+
+单线程下，额外开销约为一次进程列表查询的 4%，远小于 NVML 查询。8 个线程同时查时，互斥锁把 `open()` 串行化了，
+均值升到约 33 µs，不再“远小于”。已登记待拍板（Q-17），本轮不改代码。可选的改法：`open` 和 `fstat` 放到锁外；或对“不存在”做短时缓存。
+实际场景中，CUDA 分配本来就在设备锁下串行判定，这部分开销会被设备锁掩盖。
