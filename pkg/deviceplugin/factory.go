@@ -40,6 +40,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrm "sigs.k8s.io/controller-runtime/pkg/manager"
 )
@@ -116,17 +117,10 @@ func GetDevicePlugins(
 				return nil, err
 			}
 		} else {
-			// Written before the plugin registers, so no container can be
-			// allocated with a mount whose source does not exist yet. A
-			// failure fails the startup and the kubelet restarts us.
-			if err = vgpu.EnsureVulkanLayerManifest(devManager.GetFeatureGate(), vgpu.ContManagerDirectoryPath); err != nil {
-				return nil, fmt.Errorf("write vulkan layer manifest failed: %w", err)
-			}
 			socket := filepath.Join(nodeConfig.GetDevicePluginPath(), "nvidia-vgpu.sock")
-			plugin, err = vgpu.NewVNumberDevicePlugin(util.VGPUNumberResourceName,
-				socket, devManager, kubeClient, clusterManager.GetCache(), cdiHandler)
-			if err != nil {
-				return nil, fmt.Errorf("create vnumber plugin failed: %v", err)
+			if plugin, err = newVNumberPlugin(devManager, vgpu.ContManagerDirectoryPath, socket,
+				kubeClient, clusterManager.GetCache(), cdiHandler); err != nil {
+				return nil, err
 			}
 		}
 		if plugin != nil {
@@ -181,6 +175,26 @@ func GetDevicePlugins(
 	}
 
 	return plugins, nil
+}
+
+// newVNumberPlugin builds the local vgpu-number plugin. With VulkanMemoryLimit
+// on, it first writes the Vulkan layer manifest under managerDir, the
+// plugin's own view of the host manager dir: before the plugin registers, so
+// no container can be allocated with a mount whose source does not exist
+// yet. A failure fails the startup and the kubelet restarts us.
+func newVNumberPlugin(
+	devManager *manager.DeviceManager, managerDir, socket string,
+	kubeClient *kubernetes.Clientset, kubeCache cache.Cache, cdiHandler cdi.Handler,
+) (base.DevicePlugin, error) {
+	if err := vgpu.EnsureVulkanLayerManifest(devManager.GetFeatureGate(), managerDir); err != nil {
+		return nil, fmt.Errorf("write vulkan layer manifest failed: %w", err)
+	}
+	plugin, err := vgpu.NewVNumberDevicePlugin(util.VGPUNumberResourceName,
+		socket, devManager, kubeClient, kubeCache, cdiHandler)
+	if err != nil {
+		return nil, fmt.Errorf("create vnumber plugin failed: %v", err)
+	}
+	return plugin, nil
 }
 
 const defaultDoneCount = 6

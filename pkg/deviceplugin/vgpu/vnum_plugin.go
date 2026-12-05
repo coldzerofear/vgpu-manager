@@ -953,8 +953,14 @@ func readJSONFile(path string, out any) error {
 	return json.Unmarshal(data, out)
 }
 
+// pluginManagerDirectoryPath is where Allocate and PreStartContainer create
+// the per-container directories: the plugin's own mount of the host manager
+// dir, which is ContManagerDirectoryPath. It is a variable only so that tests
+// can point it at a temporary directory.
+var pluginManagerDirectoryPath = ContManagerDirectoryPath
+
 func getContainerManagerPaths(podUID types.UID, contName string) (contDir, hostDir string) {
-	contDir = util.GetPodContainerManagerPath(ContManagerDirectoryPath, podUID, contName)
+	contDir = util.GetPodContainerManagerPath(pluginManagerDirectoryPath, podUID, contName)
 	hostDir = util.GetPodContainerManagerPath(HostManagerDirectoryPath, podUID, contName)
 	return
 }

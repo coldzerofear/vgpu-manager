@@ -18,6 +18,7 @@ package vgpu
 
 import (
 	"encoding/json"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -126,7 +127,8 @@ func TestUpdateResponseForVulkanLayer(t *testing.T) {
 }
 
 // The Vulkan items do not depend on how devices reach the container: every
-// device-list strategy, CDI ones included, carries the same mount and envs.
+// device-list strategy, CDI ones included, carries the same mount and envs
+// out of Allocate.
 func TestVulkanLayerWithEveryDeviceListStrategy(t *testing.T) {
 	for _, strategy := range []string{
 		util.DeviceListStrategyEnvvar,
@@ -135,18 +137,72 @@ func TestVulkanLayerWithEveryDeviceListStrategy(t *testing.T) {
 		util.DeviceListStrategyCDICRI,
 	} {
 		t.Run(strategy, func(t *testing.T) {
-			response := &pluginapi.ContainerAllocateResponse{Envs: map[string]string{}}
-			require.NoError(t, UpdateResponseForCDI(nil, response, util.DeviceListStrategies{strategy},
-				fakeCDIHandler{}, "GPU-1"))
+			plugin := newAllocateTestPlugin(t, allocateTestGate(t, true), []string{strategy}, allocatingLocalPod(t))
 
-			updateResponseForVulkanLayer(response, vulkanGate(t, true), vulkanTestPod(), "app")
+			response := allocateOneContainer(t, plugin)
 
 			mounts, envs := vulkanItems(response)
 			require.Len(t, mounts, 1)
 			assert.Equal(t, vulkanlayer.ContainerManifestPath, mounts[0].ContainerPath)
+			assert.Equal(t, HostVulkanManifestPath, mounts[0].HostPath)
 			assert.True(t, mounts[0].ReadOnly)
 			assert.Equal(t, "1", envs["VGPU_VULKAN_ENABLE"])
 			assert.Equal(t, "VK_LAYER_VGPU_MANAGER_vgpu", envs["VK_LOADER_LAYERS_ENABLE"])
+		})
+	}
+}
+
+// Allocate is what puts the Vulkan items into the container response: with
+// the gate on they are there, with it off or with vGPU control disabled for
+// the container they are not, and the rest of the response is built either
+// way (control: the preload mount follows the same opt-out).
+func TestAllocateInjectsVulkanLayer(t *testing.T) {
+	preloadMounted := func(response *pluginapi.ContainerAllocateResponse) bool {
+		for _, m := range response.Mounts {
+			if m.ContainerPath == ContPreLoadFilePath {
+				return true
+			}
+		}
+		return false
+	}
+	for _, tc := range []struct {
+		name    string
+		gate    bool
+		env     []corev1.EnvVar
+		inject  bool
+		preload bool
+	}{
+		{name: "gate on", gate: true, inject: true, preload: true},
+		{name: "gate off", preload: true},
+		{
+			name: "gate on, vGPU control disabled", gate: true,
+			env: []corev1.EnvVar{{Name: util.DisableVGPUEnv, Value: "true"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plugin := newAllocateTestPlugin(t, allocateTestGate(t, tc.gate),
+				[]string{util.DeviceListStrategyEnvvar}, allocatingLocalPod(t, tc.env...))
+
+			response := allocateOneContainer(t, plugin)
+
+			assert.Equal(t, allocateTestGPU, response.Envs["NVIDIA_VISIBLE_DEVICES"], "control: Allocate built the response")
+			assert.Equal(t, tc.preload, preloadMounted(response), "control: preload mount")
+			mounts, envs := vulkanItems(response)
+			if !tc.inject {
+				assert.Empty(t, mounts, "no Vulkan mount")
+				assert.Empty(t, envs, "no Vulkan env")
+				return
+			}
+			require.Len(t, mounts, 1)
+			assert.Equal(t, &pluginapi.Mount{
+				ContainerPath: vulkanlayer.ContainerManifestPath,
+				HostPath:      HostVulkanManifestPath,
+				ReadOnly:      true,
+			}, mounts[0])
+			assert.Equal(t, map[string]string{
+				"VGPU_VULKAN_ENABLE":      "1",
+				"VK_LOADER_LAYERS_ENABLE": "VK_LAYER_VGPU_MANAGER_vgpu",
+			}, envs)
 		})
 	}
 }
@@ -181,10 +237,21 @@ func TestEnsureVulkanLayerManifest(t *testing.T) {
 		// (the image writes ld.so.preload with this literal; see Dockerfile).
 		assert.Equal(t, ContVGPUControlFilePath, libraryPath)
 		assert.Equal(t, "/etc/vgpu-manager/driver/libvgpu-control.so", libraryPath)
-		// The file the plugin writes through its own view of the manager dir
-		// is the one Allocate mounts from the host side.
-		assert.Equal(t, vulkanlayer.ManifestPath(HostManagerDirectoryPath),
-			filepath.Join(HostManagerDirectoryPath, strings.TrimPrefix(path, managerDir)))
+		// The one file written under the plugin's own view of the manager dir
+		// sits where Allocate's mount source sits under the host manager dir.
+		var written []string
+		require.NoError(t, filepath.WalkDir(managerDir, func(p string, d fs.DirEntry, err error) error {
+			if err == nil && !d.IsDir() {
+				written = append(written, p)
+			}
+			return err
+		}))
+		require.Len(t, written, 1)
+		writtenRel, err := filepath.Rel(managerDir, written[0])
+		require.NoError(t, err)
+		mountedRel, err := filepath.Rel(HostManagerDirectoryPath, HostVulkanManifestPath)
+		require.NoError(t, err)
+		assert.Equal(t, mountedRel, writtenRel)
 	})
 
 	t.Run("gate on, unwritable target fails", func(t *testing.T) {

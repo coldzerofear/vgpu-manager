@@ -186,3 +186,55 @@ func TestVGPUManagerEnsureVulkanLayerManifest(t *testing.T) {
 		assert.Error(t, manager.EnsureVulkanLayerManifest())
 	})
 }
+
+// The vGPU manager NewDeviceState starts with exists only once the Vulkan
+// layer manifest is on disk, at the file its claim edits mount; a manifest
+// that cannot be written fails the startup instead of yielding a manager.
+func TestNewStartupVGPUManagerWritesVulkanLayerManifest(t *testing.T) {
+	newConfig := func(contRoot string) *Config {
+		return &Config{Flags: &Flags{
+			HostManagerDir:      "/host/manager",
+			ContainerManagerDir: contRoot,
+			DeviceCoresRatio:    100,
+			DeviceMemoryRatio:   100,
+		}}
+	}
+
+	t.Run("gate on writes the mounted manifest", func(t *testing.T) {
+		setDRAGate(t, featuregates.VulkanMemoryLimit, true)
+		contRoot := t.TempDir()
+
+		manager, err := newStartupVGPUManager(nil, newConfig(contRoot))
+		require.NoError(t, err)
+		require.NotNil(t, manager, "control: the manager was built")
+
+		written := filepath.Join(contRoot, "vulkan/implicit_layer.d/vgpu_manager_implicit_layer.json")
+		assert.Equal(t, filepath.Join(contRoot, "driver", "libvgpu-control.so"), manifestLibraryPath(t, written))
+		// The claim edits mount the host side of that same file.
+		edits := manager.GetClaimCommonContainerEdits(
+			&resourceapi.ResourceClaim{ObjectMeta: metav1.ObjectMeta{UID: types.UID("claim-vk")}}).ContainerEdits
+		mounts := vulkanMounts(edits.Mounts)
+		require.Len(t, mounts, 1)
+		assert.Equal(t, "/host/manager/vulkan/implicit_layer.d/vgpu_manager_implicit_layer.json", mounts[0].HostPath)
+	})
+
+	t.Run("gate off writes nothing", func(t *testing.T) {
+		setDRAGate(t, featuregates.VulkanMemoryLimit, false)
+		contRoot := t.TempDir()
+		manager, err := newStartupVGPUManager(nil, newConfig(contRoot))
+		require.NoError(t, err)
+		require.NotNil(t, manager)
+		_, err = os.Stat(filepath.Join(contRoot, "vulkan"))
+		assert.True(t, os.IsNotExist(err), "no manifest without the gate, got %v", err)
+	})
+
+	t.Run("gate on, unwritable target fails the startup", func(t *testing.T) {
+		setDRAGate(t, featuregates.VulkanMemoryLimit, true)
+		notADir := filepath.Join(t.TempDir(), "file")
+		require.NoError(t, os.WriteFile(notADir, nil, 0o644))
+		manager, err := newStartupVGPUManager(nil, newConfig(notADir))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "unable to write vulkan layer manifest")
+		assert.Nil(t, manager)
+	})
+}
