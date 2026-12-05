@@ -208,17 +208,26 @@ static void read_disable_switch(void) {
 
 /* The memory types of a device that draw from device-local heaps, from the
  * next layer's own answer: the application's is cut and must not be what the
- * check relies on. */
+ * check relies on. Types that cannot be told apart -- no answer, or no types
+ * in it -- are all checked (C-5): host memory is then refused over the limit
+ * too, rather than device memory let through as host memory. */
 static uint32_t vram_types_of(VkPhysicalDevice physical) {
   vgpu_vk_instance_t owner;
   if (physical == VK_NULL_HANDLE ||
       !vgpu_vk_instance_find_by_key(vgpu_vk_dispatch_key(physical), &owner) ||
       owner.next_memory_properties == NULL) {
-    return 0;
+    LOGGER(WARNING, "memory types of physical device %p unknown, every allocation is checked",
+           (void *)physical);
+    return UINT32_MAX;
   }
   VkPhysicalDeviceMemoryProperties props;
   memset(&props, 0, sizeof(props));
   owner.next_memory_properties(physical, &props);
+  if (props.memoryTypeCount == 0) {
+    LOGGER(WARNING, "physical device %p reports no memory types, every allocation is checked",
+           (void *)physical);
+    return UINT32_MAX;
+  }
   return vgpu_vk_vram_types(&props);
 }
 

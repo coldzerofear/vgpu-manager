@@ -17,7 +17,7 @@
 /* Device memory allocation under the container's limit (design 6.5). */
 #include <string.h>
 
-#include "include/hook.h" /* get_used_gpu_memory_by_host_index, LOGGER */
+#include "include/hook.h" /* get_used_gpu_memory_by_host_index, the vmem figures, LOGGER */
 #include "include/metrics.h"
 #include "include/vulkan/hooks_alloc.h"
 #include "include/vulkan/hooks_memory.h"
@@ -31,7 +31,8 @@ extern void unlock_gpu_device(int fd);
 
 typedef struct {
   int host_index;
-  uint64_t cap;
+  uint64_t cap;   /* the physical slice, vgpu_vk_memory_cap() */
+  uint64_t total; /* the container's virtual total, total_memory */
   int lock_fd;
 } limited_t;
 
@@ -60,13 +61,41 @@ static int limited_members(const vgpu_vk_device_t *d, limited_t out[VGPU_VK_MAX_
       continue;
     }
     memmove(&out[at + 1], &out[at], (size_t)(n - at) * sizeof(out[0]));
-    out[at] = (limited_t){.host_index = host_index, .cap = cap, .lock_fd = -1};
+    out[at] = (limited_t){.host_index = host_index,
+                          .cap = cap,
+                          .total = get_device_snapshot(host_index).total_memory,
+                          .lock_fd = -1};
     n++;
   }
   return n;
 }
 
-/* Every member under the limit, with the locks held. */
+/* used + vmem + size over the container's virtual total -- the check every
+ * CUDA allocation passes (prepare_allocation in cuda_hook.c), including its
+ * second look after the vmem entries of dead processes are cleaned, when the
+ * vmem alone stands in the way. */
+static int over_total(const limited_t *m, size_t used, VkDeviceSize size) {
+  size_t vmem = 0;
+  get_used_gpu_virt_memory(&vmem, m->host_index);
+  if (!vgpu_vk_over_limit(used, size, m->total) && !vgpu_vk_over_limit(vmem, used + size, m->total)) {
+    return 0;
+  }
+  if (vmem > 0 && !vgpu_vk_over_limit(used, size, m->total)) {
+    check_cleanup_vmem_nodes_by_device(m->host_index);
+    vmem = 0;
+    get_used_gpu_virt_memory(&vmem, m->host_index);
+    if (!vgpu_vk_over_limit(vmem, used + size, m->total)) {
+      return 0;
+    }
+  }
+  LOGGER(VERBOSE, "vkAllocateMemory: host device %d out of memory: used %zu + vmem %zu + %llu > total %llu",
+         m->host_index, used, vmem, (unsigned long long)size, (unsigned long long)m->total);
+  return 1;
+}
+
+/* Every member under the limit, with the locks held: the virtual total as
+ * on the CUDA path (D-5), and the physical slice, since Vulkan memory cannot
+ * be paged out to managed memory the way an oversold CUDA allocation is. */
 static VkResult check_members(limited_t *m, int n, VkDeviceSize size) {
   for (int i = 0; i < n; i++) {
     size_t used = 0;
@@ -75,6 +104,12 @@ static VkResult check_members(limited_t *m, int n, VkDeviceSize size) {
              m[i].host_index, (unsigned long long)size);
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
+    if (over_total(&m[i], used, size)) {
+      metrics_record_oom(m[i].host_index, METRICS_OOM_TOTAL_LIMIT);
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    /* over the slice alone: CUDA would page it to managed memory and has
+     * no OOM reason of its own for it, so it is recorded as TOTAL_LIMIT too */
     if (vgpu_vk_over_limit(used, size, m[i].cap)) {
       LOGGER(VERBOSE, "vkAllocateMemory: host device %d out of memory: used %zu + %llu > %llu",
              m[i].host_index, used, (unsigned long long)size, (unsigned long long)m[i].cap);
