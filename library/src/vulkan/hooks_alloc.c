@@ -167,9 +167,12 @@ VKAPI_ATTR VkResult VKAPI_CALL vgpu_vk_AllocateMemory(VkDevice device, const VkM
   }
   /* Exportable device memory of the container: remembered, so that an fd
    * taken of it can be watched and its release can turn the live fds into
-   * orphans. Charged to the device that created it. */
+   * orphans. Charged to the first member of the device group. Only where a
+   * memory limit applies: elsewhere no orphan could get past one, and the
+   * exports need not depend on the registry. */
   int host_index = d.member_count > 0 ? vgpu_vk_physdev_host_index(d.members[0]) : -1;
-  if (result == VK_SUCCESS && host_index >= 0 && vgpu_vk_exportable_fd(info->pNext)) {
+  if (result == VK_SUCCESS && host_index >= 0 && get_device_snapshot(host_index).memory_limit &&
+      vgpu_vk_exportable_fd(info->pNext)) {
     (void)orphan_track(ORPHAN_KIND_VULKAN, (uint64_t)(uintptr_t)*memory, (uint32_t)host_index,
                        info->allocationSize);
   }

@@ -4477,8 +4477,9 @@ CALL:
   }
   /* Exportable as a POSIX fd: remembered, so that an export of it can be
    * watched and its release can turn the live exports into orphans. Device
-   * memory only -- host_index is -1 on every other path to here. */
-  if (ret == CUDA_SUCCESS && host_index >= 0 &&
+   * memory only -- host_index is -1 on every other path to here -- and only
+   * where a memory limit applies: elsewhere no orphan could get past one. */
+  if (ret == CUDA_SUCCESS && host_index >= 0 && get_device_flag(host_index, memory_limit) &&
       (prop->requestedHandleTypes & CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) != 0) {
     (void)orphan_track(ORPHAN_KIND_CUDA, (uint64_t)*handle, (uint32_t)host_index, size);
   }
