@@ -204,7 +204,7 @@ make -C library test-probes     # 需 GPU：表回收、fork、限流等长时�
 - `library_cgroup_ownership_boundaries.md` — 以 k8s 容器为准的 cgroup 归属判据边界
 - `resource_data_seqlock_versioning_design.md` — resource_data_t 冻结区版本化 + 每设备 seqlock（已落地：`CONFIG_LAYOUT_VERSION`、
   `device_t.seq`、`get_device_snapshot()`；运行时改写接口 `ModifyDevice` 已就绪，目前没有调用方）
-- `how_to_develop_vulkan_implicit_layer.md` — 用 Vulkan 隐式层把 Vulkan 显存纳入限额（未开发）
+- `how_to_develop_vulkan_implicit_layer.md` — 用 Vulkan 隐式层把 Vulkan 显存纳入限额（已开发：层骨架、物理卡映射、显存属性与预算、分配限额、部署注入；Alpha，含真机数据）
 
 **拓扑调度**
 - `scheduler_strategy_topology_refactor_design.md` — binpack/spread 策略与 NUMA/NVLink 分配重构（已落地）
@@ -244,7 +244,8 @@ make -C library test-probes     # 需 GPU：表回收、fork、限流等长时�
   - operator + CRD 后置（`remote_gpu_k8s_integration_design.md` §8）。
 - SM 限流：下一代研究方向（kernel 切换卡顿、跨容器精度等）见 `sm_delta_validation.md` §12.17；GAP 节流的后续路线
   （BATCH 路径、多进程协同、反馈融合）见 `sm_core_limit_gap_throttle_design.md` §11。
-- 显存：Vulkan 隐式层未开发（`how_to_develop_vulkan_implicit_layer.md`）。
+- 显存：Vulkan 隐式层已开发，剩集群端到端验证（`how_to_develop_vulkan_implicit_layer.md` §9.4 待集群清单、
+  `how_to_use_vulkan_workload.md` 第 8 节）；定位是防应用无意超用，不是对抗恶意租户的隔离边界。
 - DRA：NRI 模式剩 Phase 2 清理与集群实测（`dra_nri_integration_design.md` §12.6）；DRA 动态 MIG 未做真机验证
   （`how_to_use_dra_dynamic_mig.md`、`dra_vgpu_dynamic_mig_coexistence_analysis.md` §6）。
 - 调度器扩展：CA dry-run 的真机端到端验证未做（`ca_extender_dryrun_filter_design.md`）。

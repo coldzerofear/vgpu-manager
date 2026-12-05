@@ -24,7 +24,8 @@
    | `VGPU_VULKAN_ENABLE` | `1` | 清单的 `enable_environment`，loader 只在它为 1 时加载本层 |
    | `VK_LOADER_LAYERS_ENABLE` | `VK_LAYER_VGPU_MANAGER_vgpu` | 应用自己关闭隐式层（如设置 `VK_LOADER_LAYERS_DISABLE=~implicit~`）时，把本层强制开回来 |
 
-3. 应用分配显存时，层按"本容器在该卡上的实际显存占用 + 本次申请 ≤ 限额"判定，超出就拒绝。
+3. 应用分配显存时，层按与 CUDA 物理分配相同的口径判定：本容器在该卡上的实际显存占用 + 虚拟显存用量 + 本次申请不超过
+   容器的显存总额；另外，因为 Vulkan 没有统一内存可退，实际占用 + 本次申请还不能超过物理份额。超出就拒绝。
 
 ## 2. 启用
 
@@ -57,6 +58,14 @@ kubeletPlugin:
 
 * 门控开启后，插件启动时写不出清单（例如管理目录不可写）会**启动失败**，由 Kubernetes 退避重启，不会静默退化为不限 Vulkan。
 * 只对门控开启**之后**创建的容器生效；已运行的容器要重建。
+* 以下组合会让插件**启动失败**并给出原因，而不是静默不生效：
+  * DRA：开了 `VulkanMemoryLimit` 却没开 `VGPUSupport`（`feature gate VulkanMemoryLimit requires VGPUSupport to also be enabled`）；
+  * DRA：`--plugin-mode=inject`（远程消费节点）开了 `VulkanMemoryLimit`
+    （`--plugin-mode=inject requires feature gate VulkanMemoryLimit to be disabled`）；
+  * classic：device-plugin 带 `--remote-server` 或 `--remote-consumer` 时开了 `VulkanMemoryLimit`
+    （`feature gate VulkanMemoryLimit cannot be used with --remote-server or --remote-consumer`）。
+* classic 下，节点上所有卡都处于 MIG 模式时不会建 `vgpu-number` 插件，也就不会注入本层；门控开着也不报错，这是已知行为
+  （MIG 实例按整份分配，不走 vGPU 显存限额）。
 * DRA 的 `--container-manager-dir` 改过时无需额外配置：清单按实际的容器内库路径生成。
 
 ## 3. 容器要求
@@ -122,7 +131,11 @@ DRA 下这样写也无害，但其他层不会因此被强制开启（值会被�
 
 * **超限返回 `VK_ERROR_OUT_OF_DEVICE_MEMORY`**：显存分配（`vkAllocateMemory`）超出限额时直接失败，应用按自己的 OOM
   处理逻辑应对（退出、降级纹理质量等）。主机内存类型的分配和导入外部内存不受影响。
-* **显存超卖（oversold）只对 CUDA 生效**：Vulkan 侧看到的、受限的都是物理显存份额（物理限额），不会使用虚拟显存。
+* **显存超卖（oversold）时两侧看到的大小不同**：CUDA 和 NVML 报告的是容器的虚拟显存总额；Vulkan 报告的显存堆大小和预算是
+  物理显存份额，因为 Vulkan 不能把超出部分放到统一内存。判定时 Vulkan 的分配同样计入虚拟总额（与 CUDA 一致），并且不能超过
+  物理份额。虚拟显存用量里如果有已退出进程的残留记录，判定前会先清理一次；清理不掉的残留会让分配被多拒（main 上既有行为）。
+* **显存预算（`VK_EXT_memory_budget`）按扩展规范报告**：`heapBudget` 压到"上限 − 本容器其他进程用量"以内，`heapUsage`
+  保持驱动报告的本进程用量。引擎用 `heapBudget − heapUsage` 得到的可用量就是容器的剩余额度。
 * **用量是整个容器合计**：同一容器内的 CUDA 和 Vulkan 进程共用同一份限额；驱动为 Vulkan 设备和分配记在进程名下的开销
   也会计入，限额要为此留出余量。
 * **远程 GPU 模式不支持 Vulkan**：远程 GPU（lupine）只转发 CUDA，远程 Pod 里没有 NVIDIA Vulkan 驱动，也不会注入本层清单
@@ -132,11 +145,24 @@ DRA 下这样写也无害，但其他层不会因此被强制开启（值会被�
   这类应用就不受限额约束（见第 5 节）。实测：RTX 2080 Ti 上 Blender 4.5，不注入时在 512 MiB 限额下仍用到约 2 GiB。
 * **限额要高于应用峰值并留出余量**：被拒绝后，应用能否继续运行取决于应用自身。实测 Blender 4.5（Vulkan 后端、EEVEE、
   默认场景）在 1.25 GiB 及以上的限额下能跑完，1 GiB 及以下会在分配失败后崩溃。
-* **绕过 loader 直接打开驱动的程序同样受限**（需要 `fix/vulkan-direct-icd` 合入）：程序自己 `dlopen` NVIDIA 驱动并从
-  `vk_icdGetInstanceProcAddr`（或驱动导出的 `vkGetInstanceProcAddr` / `vkCreateInstance`）开始调用时，预加载的库会把本层
-  接在驱动上。在链接期就直接链接驱动库、完全不经过 `dlsym` 的程序不在覆盖范围内。
 * **OpenGL、EGL、OpenCL 不在限额范围内**：这些 API 的显存分配不受本层约束；但它们占用的显存会计入进程用量，
   之后的 CUDA / Vulkan 分配会因此更早被拒。
+
+### 6.1 定位与不覆盖的情况
+
+**Vulkan 显存限额防的是应用无意中超用显存，不能作为对抗恶意租户的隔离边界。** 本层能不能插进应用的 Vulkan 调用链，
+由容器内的用户态 Vulkan loader 决定，而 loader 的行为由容器自己可控的环境变量和文件决定。已知的绕过方式如下，都已实测或核实：
+
+| 方式 | 说明 |
+| --- | --- |
+| 环境开关 | 容器设 `VGPU_VULKAN_DISABLE=1`（设计上的单容器关闭方式，第 4 节）；classic 下 Pod 覆盖 `VK_LOADER_LAYERS_ENABLE` 而不列本层、同时由应用或环境设 `VK_LOADER_LAYERS_DISABLE`，或设 `VGPU_VULKAN_ENABLE=0`（第 5 节） |
+| 改写清单搜索路径 | 用 loader 的环境变量改写隐式层清单的搜索路径（如 `VK_IMPLICIT_LAYER_PATH`），loader 就找不到本层清单；实测结果见设计文档 §9.4 |
+| 直接打开驱动 | 程序不经 loader，自己 `dlopen` NVIDIA 驱动并从 `vk_icdGetInstanceProcAddr`（或驱动导出的 `vkGetInstanceProcAddr` / `vkCreateInstance`）开始调用：进程里没有 loader，也就没有本层。实测 2 GiB 限额下可分到 4 GiB。对应修补已做完但未并入（设计文档 L-5） |
+| 链接期直接链接驱动库 | 不经过 `dlsym` 直接调用驱动入口，同上 |
+| 旧 loader | 1.3.234 之前的 loader 不认 `VK_LOADER_LAYERS_ENABLE`，自行关闭隐式层的应用会绕过（第 5 节） |
+
+这些方式和 CUDA 侧的 `DISABLE_VGPU_CONTROL` 属于同一信任模型：能改 Pod spec 或镜像的人本来就能让自己的容器不受 vGPU 控制。
+需要对抗恶意租户时，请用整卡、MIG 等硬件隔离手段。
 
 ## 7. 排查
 
