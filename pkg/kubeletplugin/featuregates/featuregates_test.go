@@ -535,6 +535,19 @@ func TestValidateFeatureGates(t *testing.T) {
 			errorMessage: "feature gate VGPUSupport is currently mutually exclusive with ConsumableShares",
 			description:  "should fail when both ConsumableShares and VGPUSupport are enabled",
 		},
+		{
+			name:         "VulkanMemoryLimit enabled without VGPUSupport",
+			fgMap:        map[featuregate.Feature]bool{VGPUSupport: false, VulkanMemoryLimit: true},
+			expectError:  true,
+			errorMessage: "feature gate VulkanMemoryLimit requires VGPUSupport to also be enabled",
+			description:  "should fail when VulkanMemoryLimit is enabled but VGPUSupport is not",
+		},
+		{
+			name:        "VulkanMemoryLimit enabled with VGPUSupport",
+			fgMap:       map[featuregate.Feature]bool{VGPUSupport: true, VulkanMemoryLimit: true},
+			expectError: false,
+			description: "should be valid when both VulkanMemoryLimit and VGPUSupport are enabled",
+		},
 	}
 
 	for _, tt := range tests {
