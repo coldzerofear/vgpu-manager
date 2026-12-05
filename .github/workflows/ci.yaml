@@ -140,6 +140,8 @@ jobs:
         run: make -C library check
       - name: GPU-less tests
         run: make -C library test-nogpu WITH_CUDA_TOOLS=OFF
+      - name: Vulkan layer tests
+        run: make -C library test-vulkan WITH_CUDA_TOOLS=OFF
       - name: Exported symbol surface
         run: make -C library check-exports WITH_CUDA_TOOLS=OFF
       - name: GPU-less tests under ASan + UBSan

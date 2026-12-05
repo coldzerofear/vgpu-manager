@@ -69,6 +69,35 @@ if(VGPU_SANITIZE)
     add_link_options(-fsanitize=address,undefined)
 endif()
 
+# Vulkan implicit layer (docs/how_to_develop_vulkan_implicit_layer.md), linked
+# into libvgpu-control.so: the loader dlopens the same file that is preloaded
+# and gets the same link map, so both sides share one copy of the library state.
+#
+# An OBJECT library because it needs its own flags: the vendored headers, and
+# VK_NO_PROTOTYPES so that nothing can reference a libvulkan symbol -- the
+# library must not grow a DT_NEEDED (hack/check_needed_libs.sh).
+option(BUILD_VULKAN_LAYER "Build the Vulkan implicit layer into libvgpu-control.so" ON)
+set(VGPU_VULKAN_OBJECTS "")
+if(BUILD_VULKAN_LAYER)
+    add_library(vgpu-vulkan OBJECT
+        include/vulkan/layer.h
+        include/vulkan/dispatch.h
+        include/vulkan/physdev.h
+        include/vulkan/hooks_memory.h
+        include/vulkan/vk_budget.h
+        include/vulkan/hooks_alloc.h
+        src/vulkan/layer.c
+        src/vulkan/dispatch.c
+        src/vulkan/physdev.c
+        src/vulkan/hooks_memory.c
+        src/vulkan/hooks_alloc.c)
+    set_target_properties(vgpu-vulkan PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(vgpu-vulkan PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers)
+    target_compile_definitions(vgpu-vulkan PRIVATE VK_NO_PROTOTYPES)
+    set(VGPU_VULKAN_OBJECTS $<TARGET_OBJECTS:vgpu-vulkan>)
+endif()
+
 # controller related
 add_library(vgpu-control SHARED
     include/hook.h
@@ -97,7 +126,10 @@ add_library(vgpu-control SHARED
     src/checkpoint_provider.c
     src/util.c
     src/lock.c
-    src/metrics.c)
+    src/metrics.c
+    include/orphan.h
+    src/orphan.c
+    ${VGPU_VULKAN_OBJECTS})
 target_link_libraries(vgpu-control ${STATIC_C_LIBRARIES})
 target_compile_options(vgpu-control PUBLIC $<$<COMPILE_LANGUAGE:CXX>:-std=c++11>)
 
@@ -121,7 +153,8 @@ target_compile_options(vgpu-control PUBLIC $<$<COMPILE_LANGUAGE:CXX>:-std=c++11>
 # Version-script-only is the standard approach: every symbol stays at
 # default visibility through compilation, and the linker's `local: *;`
 # below hides everything not matched by `global:`. This produces the
-# desired narrow .dynsym (only cu* + nvml* + dlsym + vkNegotiate) AND
+# desired narrow .dynsym (only cu* + nvml* + dlsym, the lupine provider
+# lookups, and vkNegotiate* when BUILD_VULKAN_LAYER is ON) AND
 # preserves the LD_PRELOAD intercept path.
 #
 # Applied only to the vgpu-control library — the mem_*_tool /
@@ -204,9 +237,20 @@ if(VGPU_RUN_HOOK_CHECKS)
     add_custom_command(TARGET vgpu-control POST_BUILD
         COMMAND bash
                 ${CMAKE_CURRENT_SOURCE_DIR}/hack/check_exported_symbols.sh
-                $<TARGET_FILE:vgpu-control>
+                $<TARGET_FILE:vgpu-control> ${BUILD_VULKAN_LAYER}
         COMMENT "[vgpu] check ABI-conflict symbol exports in libvgpu-control.so"
         VERBATIM)
+
+    # Post-build: no DT_NEEDED beyond the C library. A sanitized library links
+    # the sanitizer runtimes and is for testing only.
+    if(NOT VGPU_SANITIZE)
+        add_custom_command(TARGET vgpu-control POST_BUILD
+            COMMAND bash
+                    ${CMAKE_CURRENT_SOURCE_DIR}/hack/check_needed_libs.sh
+                    $<TARGET_FILE:vgpu-control>
+            COMMENT "[vgpu] check DT_NEEDED of libvgpu-control.so"
+            VERBATIM)
+    endif()
 
     # Pre-build: forbid __attribute__((constructor)) / ((destructor)) in
     # library/src/. .init_array entries run at .so load time inside every
@@ -295,7 +339,7 @@ find_package(Threads REQUIRED)
 # the session-config tool so neither has to restate the library's own file
 # handling (region layout, locking, path derivation).
 set(VGPU_NODRIVER_SRCS
-    src/session.c src/config_io.c src/util.c src/lock.c src/metrics.c)
+    src/session.c src/config_io.c src/util.c src/lock.c src/metrics.c src/orphan.c)
 
 option(BUILD_SM_NODE_TESTS "Build the GPU-less shared-region checks" OFF)
 if(BUILD_SM_NODE_TESTS)
@@ -333,6 +377,10 @@ if(BUILD_SM_NODE_TESTS)
     # Bounds checks for the cgroup line parser. It lives in util.c precisely so
     # it can be reached without the driver: the overflow it pins down survived
     # because the parser was buried in cuda_hook.c where nothing could test it.
+    # The NSpid parser that tells a process its own entry among host PIDs.
+    add_executable(test_nspid_parse test/nogpu/test_nspid_parse.c ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_nspid_parse PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_executable(test_cgroup_parse test/nogpu/test_cgroup_parse.c ${VGPU_NODRIVER_SRCS})
     target_include_directories(test_cgroup_parse PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -356,6 +404,76 @@ if(BUILD_SM_NODE_TESTS)
         src/checkpoint_provider.c
         ${VGPU_NODRIVER_SRCS})
     target_include_directories(test_session_pids_concurrency PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+    # Orphaned export accounting (include/orphan.h): the data codec and fdinfo
+    # parser, the registry with real epolls over eventfds, and the accounting
+    # path of get_used_gpu_memory_by_device() over a faked NVML, which needs the
+    # whole library the way test_session_pids_concurrency does.
+    add_executable(test_orphan_codec test/nogpu/test_orphan_codec.c ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_orphan_codec PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_executable(test_orphan_registry test/nogpu/test_orphan_registry.c ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_orphan_registry PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_executable(test_orphan_checker test/nogpu/test_orphan_checker.c ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_orphan_checker PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    # Interposes open() over the library's sources linked into it.
+    add_executable(test_orphan_checker_lock test/nogpu/test_orphan_checker_lock.c ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_orphan_checker_lock PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_executable(test_orphan_accounting
+        test/nogpu/test_orphan_accounting.c
+        src/cuda_originals.c
+        src/nvml_originals.c
+        src/cuda_hook.c
+        src/nvml_hook.c
+        src/loader.c
+        src/register.c
+        src/checkpoint_provider.c
+        ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_orphan_accounting PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    # The release hooks mark an object released before the driver frees it:
+    # the hook runs for real, the driver entry is a stub that looks.
+    add_executable(test_orphan_release_order
+        test/nogpu/test_orphan_release_order.c
+        src/cuda_originals.c
+        src/nvml_originals.c
+        src/cuda_hook.c
+        src/nvml_hook.c
+        src/loader.c
+        src/register.c
+        src/checkpoint_provider.c
+        ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_orphan_release_order PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_executable(test_orphan_export_refusal
+        test/nogpu/test_orphan_export_refusal.c
+        src/cuda_originals.c
+        src/nvml_originals.c
+        src/cuda_hook.c
+        src/nvml_hook.c
+        src/loader.c
+        src/register.c
+        src/checkpoint_provider.c
+        ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_orphan_export_refusal PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    # libcuda that cannot be opened (a graphics,utility container): the real
+    # loader, so the whole library the way test_session_pids_concurrency has it.
+    add_executable(test_cuda_absent
+        test/nogpu/test_cuda_absent.c
+        src/cuda_originals.c
+        src/nvml_originals.c
+        src/cuda_hook.c
+        src/nvml_hook.c
+        src/loader.c
+        src/register.c
+        src/checkpoint_provider.c
+        ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_cuda_absent PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
     # Header-only: exercises the inline sm_delta_step directly, plus a frozen
@@ -485,6 +603,10 @@ if(BUILD_SM_NODE_TESTS)
     endif()
 endif()
 
+if(BUILD_SM_NODE_TESTS AND BUILD_VULKAN_LAYER)
+    add_subdirectory(test/vulkan)
+endif()
+
 # The GPU-less tests compile library sources that call pthread_once and, in
 # loader.c / cuda_hook.c / checkpoint_provider.c, dlopen and dlvsym. glibc only
 # folded both sets of symbols into libc in 2.34; before that they live in
@@ -498,9 +620,11 @@ foreach(vgpu_nogpu_test
         test_vmem_region_concurrency
         test_session_paths
         test_session_pids_concurrency
+        test_cuda_absent
         test_cgroup_match
         test_container_pid
         test_cgroup_parse
+        test_nspid_parse
         test_shared_file_mode
         test_delta_step
         test_array_size
@@ -515,7 +639,14 @@ foreach(vgpu_nogpu_test
         test_delta_gen_heavy_hard
         test_delta_transients_heavy
         test_delta_realload
-        test_dlsym_entry)
+        test_dlsym_entry
+        test_orphan_codec
+        test_orphan_registry
+        test_orphan_checker
+        test_orphan_checker_lock
+        test_orphan_accounting
+        test_orphan_release_order
+        test_orphan_export_refusal)
     if(TARGET ${vgpu_nogpu_test})
         target_link_libraries(${vgpu_nogpu_test} PRIVATE
                               Threads::Threads ${CMAKE_DL_LIBS})

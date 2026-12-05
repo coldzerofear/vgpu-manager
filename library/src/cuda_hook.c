@@ -39,6 +39,7 @@
 #include "include/cgroup_match.h"
 #include "include/slot_table.h"
 #include "include/graph_pool_sim.h"
+#include "include/orphan.h"
 
 #define DEVICE_BATCH_SIZE        4
 
@@ -59,6 +60,7 @@ extern fp_dlsym real_dlsym;
 extern void *lib_control;
 
 extern int pid_exist(int pid);
+extern int status_nspid_innermost(FILE *fp, int *pid);
 extern int file_exist(const char *);
 extern int device_pid_in_same_container(unsigned int pid);
 extern int gpu_device_fd_in_process(unsigned int pid);
@@ -673,6 +675,9 @@ CUresult cuMemAllocAsync(CUdeviceptr *dptr, size_t bytesize, CUstream hStream);
 CUresult cuMemAllocAsync_ptsz(CUdeviceptr *dptr, size_t bytesize, CUstream hStream);
 CUresult cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
                      const CUmemAllocationProp *prop, unsigned long long flags);
+CUresult cuMemExportToShareableHandle(void *shareableHandle, CUmemGenericAllocationHandle handle,
+                                      CUmemAllocationHandleType handleType, unsigned long long flags);
+CUresult cuMemRelease(CUmemGenericAllocationHandle handle);
 CUresult cuMemPoolCreate(CUmemoryPool *pool, const CUmemPoolProps *poolProps);
 CUresult cuMemPoolDestroy(CUmemoryPool pool);
 CUresult cuDeviceGetDefaultMemPool(CUmemoryPool *pool_out, CUdevice dev);
@@ -765,6 +770,8 @@ entry_t cuda_hooks_entry[] = {
     {.name = "cuMemAllocAsync", .fn_ptr = cuMemAllocAsync},
     {.name = "cuMemAllocAsync_ptsz", .fn_ptr = cuMemAllocAsync_ptsz},
     {.name = "cuMemCreate", .fn_ptr = cuMemCreate},
+    {.name = "cuMemExportToShareableHandle", .fn_ptr = cuMemExportToShareableHandle},
+    {.name = "cuMemRelease", .fn_ptr = cuMemRelease},
     {.name = "cuMemPoolCreate", .fn_ptr = cuMemPoolCreate},
     {.name = "cuMemPoolDestroy", .fn_ptr = cuMemPoolDestroy},
     {.name = "cuDeviceGetDefaultMemPool", .fn_ptr = cuDeviceGetDefaultMemPool},
@@ -2472,6 +2479,7 @@ static void active_utilization_notifier(int batch_code) {
 }
 
 extern nvmlReturn_t _nvmlDeviceGetHandleByIndex(unsigned int index, nvmlDevice_t *device);
+extern int get_nvml_device_index_by_host_index(int host_index);
 
 static void init_device_cuda_cores(int *device_count) {
   CUresult ret = CUDA_INTERNAL_CALL(cuda_library_entry, cuDeviceGetCount, device_count);
@@ -2831,7 +2839,40 @@ static const container_pid_cache_t *load_container_pids(container_pid_cache_t *c
   return cache;
 }
 
-void accumulate_used_memory(size_t *used_memory, nvmlProcessInfo_t *pids_on_device,
+/* 1 when device_pid, as NVML lists it, is this process. local: NVML lists
+ * pids of our own PID namespace on this path (host and session modes, the
+ * open-kernel match), so getpid() is the pid itself. Otherwise the pid is the
+ * host's, and its NSpid under the host's /proc ends in our own pid when it is
+ * us; that /proc missing leaves this process unrecognised, which reports its
+ * own usage as someone else's -- a smaller budget, never a larger one. */
+static int device_pid_is_self(unsigned int device_pid, int local) {
+  int me = (int)getpid();
+  if (local) {
+    return device_pid == (unsigned int)me;
+  }
+  char path[PATH_MAX];
+  snprintf(path, sizeof(path), "%s/%u/status", HOST_PROC_PATH, device_pid);
+  FILE *fp = fopen(path, "re");
+  if (fp == NULL) {
+    return 0;
+  }
+  int innermost = 0;
+  int found = status_nspid_innermost(fp, &innermost) == 0 && innermost == me;
+  fclose(fp);
+  return found;
+}
+
+/* One process's usage counted for the container, and for this process too
+ * when it is this process (self_used, when asked for). */
+static void charge_process(size_t *used_memory, size_t *self_used, const nvmlProcessInfo_t *p, int local) {
+  LOGGER(VERBOSE, "process id %d use gpu memory: %lld", p->pid, p->usedGpuMemory);
+  *used_memory += p->usedGpuMemory;
+  if (self_used != NULL && device_pid_is_self(p->pid, local)) {
+    *self_used += p->usedGpuMemory;
+  }
+}
+
+void accumulate_used_memory(size_t *used_memory, size_t *self_used, nvmlProcessInfo_t *pids_on_device,
                             unsigned int size_on_device, container_pid_cache_t *cache) {
   unsigned int i;
   int matchOpenKernel = 0;
@@ -2853,8 +2894,7 @@ void accumulate_used_memory(size_t *used_memory, nvmlProcessInfo_t *pids_on_devi
     const container_pid_cache_t *container = load_container_pids(cache);
     for (i = 0; i < size_on_device; i++) {
       if (check_device_pid_in_ordered_container_pids(pids_on_device[i].pid, container->pids, container->size) == 0) {
-        LOGGER(VERBOSE, "process id %d use gpu memory: %lld", pids_on_device[i].pid, pids_on_device[i].usedGpuMemory);
-        *used_memory += pids_on_device[i].usedGpuMemory;
+        charge_process(used_memory, self_used, &pids_on_device[i], 1);
       }
     }
   } else if ((g_vgpu_config->compatibility_mode & CLIENT_COMPATIBILITY_MODE) == CLIENT_COMPATIBILITY_MODE) {
@@ -2862,13 +2902,11 @@ void accumulate_used_memory(size_t *used_memory, nvmlProcessInfo_t *pids_on_devi
     int matchClientMode = 0;
     for (i = 0; i < size_on_device; i++) {
       if (!matchOpenKernel && check_device_pid_in_ordered_container_pids(pids_on_device[i].pid, container->pids, container->size) == 0) {
-        LOGGER(VERBOSE, "process id %d use gpu memory: %lld", pids_on_device[i].pid, pids_on_device[i].usedGpuMemory);
         matchClientMode = 1;
-        *used_memory += pids_on_device[i].usedGpuMemory;
+        charge_process(used_memory, self_used, &pids_on_device[i], 0);
       } else if (!matchClientMode && openKernelMode && check_device_pid_in_local_container_pid(pids_on_device[i].pid, &self_cg) == 0) {
-        LOGGER(VERBOSE, "process id %d use gpu memory: %lld", pids_on_device[i].pid, pids_on_device[i].usedGpuMemory);
         matchOpenKernel = 1;
-        *used_memory += pids_on_device[i].usedGpuMemory;
+        charge_process(used_memory, self_used, &pids_on_device[i], 1);
       }
     }
   } else if ((g_vgpu_config->compatibility_mode & CGROUPV2_COMPATIBILITY_MODE) == CGROUPV2_COMPATIBILITY_MODE ||
@@ -2876,28 +2914,24 @@ void accumulate_used_memory(size_t *used_memory, nvmlProcessInfo_t *pids_on_devi
     int matchCGroupMode = 0;
     for (i = 0; i < size_on_device; i++) {
       if (!matchOpenKernel && check_device_pid_in_host_cgroup_container(pids_on_device[i].pid, &self_cg) == 0) {
-        LOGGER(VERBOSE, "process id %d use gpu memory: %lld", pids_on_device[i].pid, pids_on_device[i].usedGpuMemory);
         matchCGroupMode = 1;
-        *used_memory += pids_on_device[i].usedGpuMemory;
+        charge_process(used_memory, self_used, &pids_on_device[i], 0);
       } else if (!matchCGroupMode && openKernelMode && check_device_pid_in_local_container_pid(pids_on_device[i].pid, &self_cg) == 0) {
-        LOGGER(VERBOSE, "process id %d use gpu memory: %lld", pids_on_device[i].pid, pids_on_device[i].usedGpuMemory);
         matchOpenKernel = 1;
-        *used_memory += pids_on_device[i].usedGpuMemory;
+        charge_process(used_memory, self_used, &pids_on_device[i], 1);
       }
     }
   } else if (openKernelMode) {
     for (i = 0; i < size_on_device; i++) {
       if (check_device_pid_in_local_container_pid(pids_on_device[i].pid, &self_cg) == 0) {
-        LOGGER(VERBOSE, "process id %d use gpu memory: %lld", pids_on_device[i].pid, pids_on_device[i].usedGpuMemory);
         matchOpenKernel = 1;
-        *used_memory += pids_on_device[i].usedGpuMemory;
+        charge_process(used_memory, self_used, &pids_on_device[i], 1);
       }
     }
   } else if (g_vgpu_config->compatibility_mode == HOST_COMPATIBILITY_MODE) {
     // Host Mode does not verify PID
     for (i = 0; i < size_on_device; i++) {
-      LOGGER(VERBOSE, "process id %d use gpu memory: %lld", pids_on_device[i].pid, pids_on_device[i].usedGpuMemory);
-      *used_memory += pids_on_device[i].usedGpuMemory;
+      charge_process(used_memory, self_used, &pids_on_device[i], 1);
     }
   } else {
     LOGGER(FATAL, "unsupported environment compatibility mode: %d", g_vgpu_config->compatibility_mode);
@@ -3023,8 +3057,78 @@ static unsigned int drop_pids_present_in(nvmlProcessInfo_t *stale, unsigned int 
   return kept;
 }
 
-void get_used_gpu_memory_by_device(void *arg, nvmlDevice_t device) {
-  size_t *used_memory = arg;
+/* nvmlDeviceGetMemoryInfo_v2 wants its struct version filled in. */
+#define VGPU_NVML_MEMORY_V2 ((unsigned int)(sizeof(nvmlMemory_v2_t) | (2U << 24)))
+
+/* Device memory in use as NVML reports it, unhooked. _v2 leaves the driver's
+ * reserved memory out of `used`, which keeps the cap on orphans tight. */
+static int device_used_bytes(nvmlDevice_t device, uint64_t *used) {
+  nvmlMemory_v2_t v2;
+  memset(&v2, 0, sizeof(v2));
+  v2.version = VGPU_NVML_MEMORY_V2;
+  if (NVML_INTERNAL_CALL(nvml_library_entry, nvmlDeviceGetMemoryInfo_v2, device, &v2) ==
+      NVML_SUCCESS) {
+    *used = v2.used;
+    return 0;
+  }
+  nvmlMemory_t v1;
+  memset(&v1, 0, sizeof(v1));
+  nvmlReturn_t ret = NVML_INTERNAL_CALL(nvml_library_entry, nvmlDeviceGetMemoryInfo, device, &v1);
+  if (ret != NVML_SUCCESS) {
+    LOGGER(WARNING, "nvmlDeviceGetMemoryInfo call failed, return: %d, str: %s", ret,
+           NVML_ERROR(nvml_library_entry, ret));
+    return -1;
+  }
+  *used = v1.used;
+  return 0;
+}
+
+static uint64_t attributed_bytes(const nvmlProcessInfo_t *pids, unsigned int count) {
+  uint64_t sum = 0;
+  for (unsigned int i = 0; i < count; i++) {
+    /* all ones is NVML_VALUE_NOT_AVAILABLE */
+    if (pids[i].usedGpuMemory != ~0ULL) {
+      sum += pids[i].usedGpuMemory;
+    }
+  }
+  return sum;
+}
+
+/* Memory held only through exported fds is charged to no process by NVML, so it
+ * is added here, capped by what the device uses beyond all processes together
+ * (include/orphan.h). The two lists are the deduplicated device-wide ones, not
+ * filtered by ownership: the registry belongs to this accounting unit already,
+ * and NVML is only asked what nobody is charged for. */
+static void charge_orphaned_exports(size_t *used_memory, nvmlDevice_t device,
+                                    const nvmlProcessInfo_t *compute, unsigned int compute_count,
+                                    const nvmlProcessInfo_t *graphics, unsigned int graphics_count) {
+  if (likely(!orphan_registry_active())) {
+    return;
+  }
+  int host_index = get_host_device_index_by_nvml_device(device);
+  if (host_index < 0) {
+    return;
+  }
+  uint64_t orphan = orphan_released_bytes((uint32_t)host_index);
+  if (orphan == 0) {
+    return;
+  }
+  uint64_t device_used = 0, charge = orphan;
+  /* without a device figure there is no cap: charging all of it can only
+   * over-count */
+  if (device_used_bytes(device, &device_used) == 0) {
+    charge = orphan_cap(orphan, device_used,
+                        attributed_bytes(compute, compute_count) +
+                            attributed_bytes(graphics, graphics_count));
+  }
+  LOGGER(VERBOSE, "orphaned exports on host device %d: %llu bytes, charged %llu", host_index,
+         (unsigned long long)orphan, (unsigned long long)charge);
+  *used_memory += charge;
+}
+
+/* The container's usage of the device, and this process's own entry of the
+ * same enumeration in *self_used when that is not NULL. */
+static void used_memory_of_device(nvmlDevice_t device, size_t *used_memory, size_t *self_used) {
   nvmlProcessInfo_t compute_pids[MAX_PIDS];
   nvmlProcessInfo_t graphic_pids[MAX_PIDS];
   unsigned int compute_count = MAX_PIDS;
@@ -3036,6 +3140,9 @@ void get_used_gpu_memory_by_device(void *arg, nvmlDevice_t device) {
   /* Set, not accumulate. Every caller asks for one device's total and starts
    * from zero, and the failure paths below have to leave a defined value. */
   *used_memory = 0;
+  if (self_used != NULL) {
+    *self_used = 0;
+  }
 
   nvmlReturn_t ret = _nvmlDeviceGetComputeRunningProcesses(device, &compute_count, compute_pids);
   if (unlikely(ret)) {
@@ -3069,10 +3176,36 @@ void get_used_gpu_memory_by_device(void *arg, nvmlDevice_t device) {
    * the snapshot that decides whether it is ours is newer than the list it
    * shows up in. Loading during the first pass would judge the second list
    * against a snapshot older than the list itself and could miss it. */
-  accumulate_used_memory(used_memory, compute_pids, compute_count, &container_pids);
-  accumulate_used_memory(used_memory, graphic_pids, graphic_count, &container_pids);
+  accumulate_used_memory(used_memory, self_used, compute_pids, compute_count, &container_pids);
+  accumulate_used_memory(used_memory, self_used, graphic_pids, graphic_count, &container_pids);
+
+  charge_orphaned_exports(used_memory, device, compute_pids, compute_count, graphic_pids,
+                          graphic_count);
 
   LOGGER(VERBOSE, "total used memory: %zu", *used_memory);
+}
+
+void get_used_gpu_memory_by_device(void *arg, nvmlDevice_t device) {
+  used_memory_of_device(device, (size_t *)arg, NULL);
+}
+
+/* The container's usage of the device NVML numbers nvml_index: 0, or -1 with
+ * *used_memory 0 when NVML has no handle for it. */
+static int get_used_gpu_memory_by_nvml_index(int nvml_index, size_t *used_memory, size_t *self_used) {
+  nvmlDevice_t dev;
+  if (self_used != NULL) {
+    *self_used = 0;
+  }
+  nvmlReturn_t ret = _nvmlDeviceGetHandleByIndex(nvml_index, &dev);
+  if (unlikely(ret)) {
+    *used_memory = 0;
+    LOGGER(ERROR, "nvmlDeviceGetHandleByIndex call failed, nvml device: %d, return: %d, str: %s",
+                   nvml_index, ret, NVML_ERROR(nvml_library_entry, ret));
+    return -1;
+  }
+
+  used_memory_of_device(dev, used_memory, self_used);
+  return 0;
 }
 
 void get_used_gpu_memory(void *arg, CUdevice device) {
@@ -3084,17 +3217,25 @@ void get_used_gpu_memory(void *arg, CUdevice device) {
     LOGGER(ERROR, "cuda device %d cannot find the corresponding nvml devices", device);
     return;
   }
+  (void)get_used_gpu_memory_by_nvml_index(nvml_index, used_memory, NULL);
+}
 
-  nvmlDevice_t dev;
-  nvmlReturn_t ret = _nvmlDeviceGetHandleByIndex(nvml_index, &dev);
-  if (unlikely(ret)) {
-    *used_memory = 0;
-    LOGGER(ERROR, "nvmlDeviceGetHandleByIndex call failed, nvml device: %d, return: %d, str: %s",
-                   nvml_index, ret, NVML_ERROR(nvml_library_entry, ret));
-    return;
+/* For the Vulkan layer, which knows a device by its slot only. */
+int get_used_gpu_memory_and_self_by_host_index(int host_index, size_t *used, size_t *self_used) {
+  int nvml_index = get_nvml_device_index_by_host_index(host_index);
+  if (nvml_index < 0) {
+    *used = 0;
+    if (self_used != NULL) {
+      *self_used = 0;
+    }
+    LOGGER(ERROR, "host device %d cannot find the corresponding nvml device", host_index);
+    return -1;
   }
+  return get_used_gpu_memory_by_nvml_index(nvml_index, used, self_used);
+}
 
-  get_used_gpu_memory_by_device((void *)used_memory, dev);
+int get_used_gpu_memory_by_host_index(int host_index, size_t *used) {
+  return get_used_gpu_memory_and_self_by_host_index(host_index, used, NULL);
 }
 
 static nvmlReturn_t get_process_utilization_samples(
@@ -4334,9 +4475,45 @@ CALL:
   if (ret == CUDA_ERROR_OUT_OF_MEMORY) {
     metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
   }
+  /* Exportable as a POSIX fd: remembered, so that an export of it can be
+   * watched and its release can turn the live exports into orphans. Device
+   * memory only -- host_index is -1 on every other path to here -- and only
+   * where a memory limit applies: elsewhere no orphan could get past one. */
+  if (ret == CUDA_SUCCESS && host_index >= 0 && get_device_flag(host_index, memory_limit) &&
+      (prop->requestedHandleTypes & CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) != 0) {
+    (void)orphan_track(ORPHAN_KIND_CUDA, (uint64_t)*handle, (uint32_t)host_index, size);
+  }
 DONE:
   unlock_gpu_device(lock_fd);
   return ret;
+}
+
+/* An export of tracked memory as a POSIX fd is watched (orphan.h); one that
+ * cannot be watched is refused, its fd closed (R-2). */
+CUresult cuMemExportToShareableHandle(void *shareableHandle, CUmemGenericAllocationHandle handle,
+                                      CUmemAllocationHandleType handleType, unsigned long long flags) {
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemExportToShareableHandle, shareableHandle,
+                                  handle, handleType, flags);
+  if (ret == CUDA_SUCCESS && handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR &&
+      shareableHandle != NULL) {
+    if (orphan_export_refused(ORPHAN_KIND_CUDA, (uint64_t)handle, *(int *)shareableHandle)) {
+      *(int *)shareableHandle = -1;
+      ret = CUDA_ERROR_OPERATING_SYSTEM;
+    }
+  }
+  return ret;
+}
+
+/* Released: whatever was exported of it and is still open is an orphan now. */
+CUresult cuMemRelease(CUmemGenericAllocationHandle handle) {
+  /* Marked before the driver frees it: the other way round leaves a moment
+   * in which the memory is off the process (NVML) and not yet an orphan, and
+   * an allocation checked then misses it. Marked early it is counted twice
+   * for a moment, which the unattributed cap bounds. A failed release keeps
+   * the mark for the same reason: it costs at most that bounded excess, while
+   * unmarking would reopen the window for a release that did take effect. */
+  orphan_track_released(ORPHAN_KIND_CUDA, (uint64_t)handle);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemRelease, handle);
 }
 
 CUresult _cuDeviceTotalMem(size_t *bytes, CUdevice dev) {

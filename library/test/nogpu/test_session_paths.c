@@ -57,6 +57,7 @@ static void test_local_paths(void) {
   expect_str("pids", session_path(SESSION_PIDS), CONTAINER_PIDS_CONFIG_FILE_PATH_LOCAL);
   expect_str("lock dir", session_path(SESSION_LOCK_DIR), VGPU_LOCK_PATH_LOCAL);
   expect_str("vmem file", session_path(SESSION_VMEM_FILE), VMEMORY_NODE_FILE_PATH_LOCAL);
+  expect_str("orphan registry", session_path(SESSION_ORPHAN_FILE), ORPHAN_FILE_PATH_LOCAL);
   expect_str("sm file", session_path(SESSION_SM_FILE), SM_NODE_FILE_PATH_LOCAL);
   expect_str("sm lock", session_path(SESSION_SM_LOCK), SM_NODE_LOCK_PATH_LOCAL);
   expect_str("sm util", session_path(SESSION_SM_UTIL), CONTROLLER_SM_UTIL_FILE_PATH_LOCAL);

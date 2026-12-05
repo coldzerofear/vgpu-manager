@@ -82,5 +82,7 @@ jobs:
         # They need no GPU, but running them here too proves the CUDA build of
         # the same sources behaves.
         run: make -C library test-nogpu
+      - name: Vulkan layer tests
+        run: make -C library test-vulkan
       - name: Exported symbol surface
         run: make -C library check-exports

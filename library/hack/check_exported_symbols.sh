@@ -10,17 +10,28 @@
 # bypasses us for that caller.
 #
 # This script is intended to run at build time, after the .so is produced.
-# Usage:  check_exported_symbols.sh <path/to/libvgpu-control.so>
+# Usage:  check_exported_symbols.sh <path/to/libvgpu-control.so> [ON|OFF]
+#
+# The second argument is the BUILD_VULKAN_LAYER the .so was configured with
+# (default ON): the Vulkan loader entry point must be exported with it and
+# absent without it.
 
 set -o errexit
 set -o nounset
 set -o pipefail
 
 SO_PATH="${1:-}"
+VULKAN_LAYER="${2:-ON}"
 if [[ -z "${SO_PATH}" ]]; then
-  echo "usage: $0 <path/to/libvgpu-control.so>" >&2
+  echo "usage: $0 <path/to/libvgpu-control.so> [ON|OFF]" >&2
   exit 2
 fi
+# CMake booleans spell true and false in several ways.
+case "${VULKAN_LAYER^^}" in
+  ON|1|TRUE|YES|Y) VULKAN_LAYER=ON ;;
+  OFF|0|FALSE|NO|N) VULKAN_LAYER=OFF ;;
+  *) echo "[FAIL] unknown BUILD_VULKAN_LAYER value: ${VULKAN_LAYER}" >&2; exit 2 ;;
+esac
 if [[ ! -f "${SO_PATH}" ]]; then
   echo "[FAIL] .so not found: ${SO_PATH}" >&2
   exit 1
@@ -227,3 +238,17 @@ fi
 echo "[PASS] internal-symbol leak check: ${#FORBIDDEN_HELPERS[@]} known internal" \
      "helpers/tables absent from .dynsym; export surface confined to" \
      "cu[A-Z]* / cudbg* / nvml[A-Z]* / dlsym / vkNegotiateLoaderLayerInterfaceVersion."
+
+# The layer's one export, present exactly when the layer is built in. Without
+# it a built-in layer is listed by the loader and silently never called.
+if grep -qxF vkNegotiateLoaderLayerInterfaceVersion <<< "${EXPORTED}"; then
+  has_vulkan=ON
+else
+  has_vulkan=OFF
+fi
+if [[ "${has_vulkan}" != "${VULKAN_LAYER}" ]]; then
+  echo "[FAIL] vkNegotiateLoaderLayerInterfaceVersion exported: ${has_vulkan}," \
+       "but BUILD_VULKAN_LAYER=${VULKAN_LAYER}"
+  exit 1
+fi
+echo "[PASS] Vulkan layer entry point matches BUILD_VULKAN_LAYER=${VULKAN_LAYER}"
