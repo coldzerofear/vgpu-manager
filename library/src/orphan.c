@@ -770,3 +770,8 @@ uint64_t orphan_released_bytes(uint32_t host_index) {
 unsigned long orphan_fdinfo_reads(void) {
   return __atomic_load_n(&g_fdinfo_reads, __ATOMIC_RELAXED);
 }
+
+int orphan_epoll_error_is_fd(int err) {
+  (void)err;
+  return 1;
+}

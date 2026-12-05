@@ -410,28 +410,36 @@ static void many_exporters(void) {
   enum { N = 200 };
   int up[2], down[2];
   REQUIRE(pipe(up) == 0 && pipe(down) == 0, "pipe");
+  enum { WAVE = 25, RELEASING = 150 }; /* children from RELEASING on release their group */
   pid_t kids[N];
-  for (int i = 0; i < N; i++) {
-    kids[i] = fork();
-    REQUIRE(kids[i] >= 0, "fork %d", i);
-    if (kids[i] == 0) {
-      close(up[0]);
-      close(down[1]);
-      int fd = eventfd(0, EFD_CLOEXEC);
-      char c = orphan_export_register(fd, 19, MIB, orphan_new_group()) == 0 ? 'y' : 'n';
-      if (write(up[1], &c, 1) != 1) _exit(1);
-      if (read(down[0], &c, 1) < 0) _exit(1);
-      _exit(0);
+  int ok = 0;
+  /* in waves: concurrency is not what this case is about, and 200 children
+   * polling one lock at once could lose it past its bound on a loaded host --
+   * which Q-28 lets through as ORPHAN_UNWATCHED, a legitimate outcome */
+  for (int w = 0; w < N; w += WAVE) {
+    for (int i = w; i < w + WAVE; i++) {
+      kids[i] = fork();
+      REQUIRE(kids[i] >= 0, "fork %d", i);
+      if (kids[i] == 0) {
+        close(up[0]);
+        close(down[1]);
+        uint32_t g = orphan_new_group();
+        int fd = eventfd(0, EFD_CLOEXEC);
+        char c = orphan_export_register(fd, 19, MIB, g) == 0 ? 'y' : 'n';
+        if (i >= RELEASING) orphan_export_released(g);
+        if (write(up[1], &c, 1) != 1) _exit(1);
+        if (read(down[0], &c, 1) < 0) _exit(1);
+        _exit(0);
+      }
+    }
+    for (int i = w; i < w + WAVE; i++) {
+      char c;
+      REQUIRE(read(up[0], &c, 1) == 1, "exporter %d", i);
+      ok += c == 'y';
     }
   }
   close(up[1]);
   close(down[0]);
-  int ok = 0;
-  for (int i = 0; i < N; i++) {
-    char c;
-    REQUIRE(read(up[0], &c, 1) == 1, "exporter %d", i);
-    ok += c == 'y';
-  }
   close(up[0]);
   CHECK(ok == N, "%d of %d exporting processes registered", ok, N);
   const orphan_registry_t *r = registry();
@@ -440,6 +448,9 @@ static void many_exporters(void) {
     if (r->slots[i].pid != 0) high = i + 1;
   }
   CHECK(r->high_water == high && high >= (uint32_t)N, "high water %u, highest slot in use %u", r->high_water, high);
+  /* the orphans of the last 50, all in slots past the old 64, are counted */
+  CHECK(counted(19) == (unsigned long long)(N - RELEASING) * MIB, "orphans in high slots: %llu MiB, want %d",
+        counted(19) / MIB, N - RELEASING);
   close(down[1]);
   for (int i = 0; i < N; i++) waitpid(kids[i], NULL, 0);
 
@@ -479,14 +490,57 @@ static int registry_unusable_child(void) {
   setenv(SESSION_PATH_ENV, session, 1);
   session_paths_reset();
   if (mkdir(session_path(SESSION_ORPHAN_FILE), 0755) != 0) return 4;
+  FILE *cap = tmpfile();
+  if (cap == NULL) return 5;
+  int saved = dup(STDERR_FILENO);
+  dup2(fileno(cap), STDERR_FILENO);
   int fd = eventfd(0, EFD_CLOEXEC);
   int r = orphan_export_register(fd, 22, MIB, orphan_new_group());
-  return r == ORPHAN_UNWATCHED && orphan_unwatched_count(ORPHAN_UNWATCHED_REGISTRY) == 1 ? 0 : 1;
+  fflush(stderr);
+  dup2(saved, STDERR_FILENO);
+  char cmd[sizeof(base) + 16];
+  snprintf(cmd, sizeof(cmd), "rm -rf %s", base);
+  if (system(cmd) != 0) return 6;
+  if (r != ORPHAN_UNWATCHED || orphan_unwatched_count(ORPHAN_UNWATCHED_REGISTRY) != 1) return 1;
+  /* one cause, one line: the ERROR, no WARNING besides it */
+  return count_lines(cap, "vGPU ERROR") == 1 && count_lines(cap, "vGPU WARNING") == 0 ? 0 : 7;
 }
 
 static void registry_unusable_unwatched(void) {
   int code = in_child(registry_unusable_child);
   CHECK(code == 0, "an unusable registry refused the export or was not counted (%d)", code);
+}
+
+/* Q-28: the registry exists but this process may not open it (a permission
+ * problem, not lock contention): let through, counted under REGISTRY. */
+static int registry_unopenable_child(void) {
+  int fd = eventfd(0, EFD_CLOEXEC);
+  int r = orphan_export_register(fd, 24, MIB, orphan_new_group());
+  if (r != ORPHAN_UNWATCHED) return 1;
+  if (orphan_unwatched_count(ORPHAN_UNWATCHED_LOCK) != 0) return 2;
+  return orphan_unwatched_count(ORPHAN_UNWATCHED_REGISTRY) == 1 ? 0 : 3;
+}
+
+static void registry_unopenable_unwatched(void) {
+  if (geteuid() == 0) {
+    printf("  (registry not openable: not exercised as root)\n");
+    return;
+  }
+  const char *path = session_path(SESSION_ORPHAN_FILE);
+  REQUIRE(chmod(path, 0) == 0, "chmod %s", path);
+  int code = in_child(registry_unopenable_child);
+  REQUIRE(chmod(path, 0666) == 0, "chmod back");
+  CHECK(code == 0, "a registry that cannot be opened: %s (%d)",
+        code == 2 ? "counted as lock contention" : "not let through as REGISTRY", code);
+}
+
+/* EPOLL_CTL_ADD errors: the fd's own (refused) against the kernel's limits
+ * (let through) -- ENOSPC is fs.epoll.max_user_watches, shared by the uid. */
+static void epoll_errors_classified(void) {
+  CHECK(orphan_epoll_error_is_fd(EPERM), "EPERM (not pollable) not the fd's");
+  CHECK(orphan_epoll_error_is_fd(EBADF), "EBADF not the fd's");
+  CHECK(!orphan_epoll_error_is_fd(ENOSPC), "ENOSPC (watch limit) taken for the fd's");
+  CHECK(!orphan_epoll_error_is_fd(ENOMEM), "ENOMEM taken for the fd's");
 }
 
 /* The fd's own failure stays an error: a regular file cannot go into epoll. */
@@ -528,6 +582,8 @@ int main(void) {
   many_exporters();
   lock_held_unwatched();
   registry_unusable_unwatched();
+  registry_unopenable_unwatched();
+  epoll_errors_classified();
   fd_problem_is_an_error();
   unreadable_exporter();
   return test_report("test_orphan_registry");
