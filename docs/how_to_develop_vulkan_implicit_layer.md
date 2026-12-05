@@ -1619,6 +1619,75 @@ Blender 4.5.17，Vulkan/EEVEE，默认场景 10 帧，1 GiB 限额，各 3 次�
 不限时两者同跑，CUDA 吞吐不降反升（时钟提升），说明 GPU 本身没有被抢；限额 50% 时 CUDA 吞吐降到单独受限时的约 1/5，下降几乎全部
 来自限流：Vulkan 进程的利用率被算进容器总和，CUDA 替它“买单”，而 Vulkan 本身不受限。待审计决定是否另开工作线。
 
+#### 2026-12-06　第五轮：双卡新机器上的合入门槛验收
+
+**环境**：2× RTX 2080 Ti（同型，11264 MiB），PCIe（`nvidia-smi topo -m` 为 PHB，无 NVLink；`topo -p2p r` 为 CNS，两卡之间不支持 P2P），
+驱动 595.84（开源内核模块），CUDA 13.0 工具链，Vulkan loader 1.3.275，内核 7.0，Ubuntu 24.04。全部在宿主机上跑，
+库按生产方式预加载，Vulkan 门控关闭（除 Vulkan 用例外）。
+
+**记账前提复核**（`run_g0.sh`、`run_s0.sh` 整套重跑，rc 均为 0）：G0-2 在 64/256/1024 MiB 各 30 次都是“分配后立即可见、增量逐字节相等”，
+释放后 0.2～0.6 ms 消失；S0-4 的 1 GiB 孤儿精确表现为未归属量，关掉 fd 后回到 0。结论与 RTX 3080、单卡 2080 Ti 一致。
+
+**多卡默认 CUDA 路径（A1）**
+
+| 项 | 方法 | 结果 |
+|---|---|---|
+| nccl-tests | all_reduce / all_gather × cuMem 开/关 × 单进程双卡 / mpirun 一卡一进程 × 加载库/不加载 × 3 次，共 48 次 | 全部 rc=0；平均总线带宽两边都在 2.8～3.7 GB/s（SHM 上限，差异在噪声内），初始化 0.36～0.66 s，两边无差。**两卡无 P2P，NCCL 全程走 SHM，登记表从未生成，导出钩子没有被触发**（强制 `NCCL_P2P_LEVEL=SYS`、`NCCL_P2P_USE_CUDA_MEMCPY=1` 也一样）；“NCCL 经过导出钩子”需要 NVLink 或支持 P2P 的 PCIe 机器，列入待集群清单（Q-26） |
+| PyTorch DDP | torchrun 双卡、8 层 4096 MLP、200 步 × 3 | 每秒步数：加载库 6.68～6.78，不加载 6.61～6.72；初始化 0.79～0.86 s，loss 一致 |
+| 跨进程共享张量 | `torch.multiprocessing` spawn，两卡各 256 MiB × 20 轮 | `expandable_segments:True` 时**确认经过导出钩子**（登记表 1 个槽、26 个被监视的 fd、两卡各 260 MiB），20/20 正确，用时与不加载库相当；不开 expandable_segments 时走 cudaIpc，没有导出 |
+| vLLM 0.34.0 TP=2 | Qwen2.5-0.5B-Instruct、fp16、enforce_eager（Turing 用 TRITON_ATTN），64 条提示 × 128 token | 库在部署路径 `/etc/vgpu-manager/driver/` 时：加载库 1313.6 / 1342.6 tok/s，不加载 1345.6 / 1335.3 tok/s，初始化约 58 s，输出逐字相同；库不在部署路径时加载库就起不来（Q-29，修复后正常，见下） |
+| 双卡映射与限额 | 两卡限额 1 GiB / 2 GiB，256 MiB 块 | CUDA 与 Vulkan 都是 3 / 7 块；配置顺序反过来时按 UUID 跟着走；`CUDA_VISIBLE_DEVICES=1` 时 CUDA 设备 0 = 第二张卡（7 块），Vulkan 不受影响；容器只有第二张卡时，Vulkan 的第一张卡不受管；第二张卡上的 1 GiB 孤儿只记在第二张卡（3 / 7），反过来同理。两卡不组成 Vulkan 设备组（每组 1 个设备），设备组跨卡在这台机器上无法实测 |
+| 开销 | 2000 个 2 MiB 可导出分配：创建、导出、释放 | 本系列新增每次导出约 +26 µs（82 → 108 µs）、每次释放已导出对象约 +50 µs（22 → 71 µs）；`cuMemCreate` 270～540 µs 与 main 完全相同（main 既有的限额检查，随分配数增长）；2000 个句柄下导出、释放耗时持平，跟踪表线性查找看不出影响 |
+
+**故障注入（A1.4）**，负载为 expandable_segments 跨进程共享张量：
+
+| 情况 | Q-28 之前（拒绝导出） | Q-28 之后（基础设施故障放行） |
+|---|---|---|
+| 64 / 1024 个槽被活进程占满 | `RuntimeError: CUDA driver error: OS call failed`，接收端挂起至超时 | 10/10 正确，ERROR 一条 |
+| 登记表锁被他人持有超过 100 ms | 同上 | 10/10 正确（每次导出等满锁上限，38 s） |
+| 目录 root 0755、非 root 导出 | 同上 | 10/10 正确，ERROR 一条（`ptrace_scope=0` 下） |
+| 登记表被改成 0644、非 root 导出 | 同上 | 10/10 正确，ERROR 一条（`ptrace_scope=0` 下） |
+| root 在 umask 077 下先建、非 root 后导出 | 正常（库把目录放宽成 0777、文件 0666） | 正常 |
+
+非 root 导出需要 `kernel.yama.ptrace_scope=0`：这是 PyTorch 用 `pidfd_getfd` 传 fd 的要求，不加载库时同样失败，与本系列无关；测试时临时改为 0，测完恢复 1。
+
+**远程路径（A2）**：lupine v2.2.2 static server 进程级预加载库、远程模式；client 在盖住宿主 libcuda 的挂载命名空间里只能用 lupine 的 shim。
+main 与本系列逐行一致：会话 2048 / 3072 MiB → 256 MiB 块 7 / 11；1024 MiB + 不限 → 3 / 41；没有配额的会话 fail-closed。最终头复跑一致。
+
+**超卖（Q-27，`run_oversold.sh`，4g + RATIO=2 对照 2g）**
+
+| 用例 | 超卖 4g/2 | 对照 2g |
+|---|---|---|
+| 256 MiB 填充 | 15 块，到总额才拒绝 | 7 块 |
+| 堆大小 / heapBudget（MiB） | 4096 / 4091 | 2048 / 2043 |
+| CUDA 先 `cuMemAlloc` 3 GiB（全部进了 vmem，NVML 只见 156 MiB），再 Vulkan 填充 | 3 块后拒绝：`used 982949888 + vmem 3221225472 + 268435456 > total 4294967296`，总额没有被突破 | — |
+| 不加载层的进程占住约 9 GiB，超卖总额远大于整卡（32g/4） | 6 块后驱动返回 OOM，层拒绝 0 次、原样透传，进程正常退出 | — |
+| Blender 默认场景 10 帧，各 3 次 | `2g + RATIO=2`：3/3 跑完 10 帧，层拒绝 0 次 | 1g：3/3 段错误、1 帧、层拒绝 16 次（与第四轮 Q-20 一致） |
+
+注：第一版脚本的 Blender 部分没把层加载进去（层实例 0），那组数据作废；改用 `run_v6_host.sh` 的部署写法后重跑，以上为有效数据。
+
+**入口路径补测（G-2）**：注入 `VK_LOADER_LAYERS_ENABLE` 按名字强制开启本层时，容器设 `VGPU_VULKAN_ENABLE=0` 关不掉本层（7 块，仍受限），
+设 `VGPU_VULKAN_DISABLE=1` 能关（16 块）。用户文档原先写“`VGPU_VULKAN_ENABLE=0` 也能关”，已更正；脚本对 45 号用例加了断言。
+
+**Q-29（main 既有问题，本系列修）**：库不在部署路径时，劫持的 `dlsym` 返回正确指针却残留 `dlerror()`
+（库按部署路径 dlopen 自己失败留下的），Triton 先清 dlerror、dlsym、再查 dlerror，把成功当失败，在未持 GIL 处设异常而段错误，
+vLLM 起不来；main 的库同样复现。修复后（`fix/dlsym-stale-dlerror`）：`test_dlsym_dlerror` 11 项 0 败（修复前 5 败），
+Triton 最小用例两卡正常，vLLM TP=2 在库离开部署路径与在部署路径时都能起来。
+
+**最终复跑**（T8 527c83c，含 Q-27、Q-29、Q-28 第一版；部署路径用指向被测构建的符号链接）：入口路径、分配限额、Vulkan 孤儿、物理卡映射、
+显存属性、层直通、v6（含 Blender）、超卖、无 libcuda 命名空间、`make test`（35 通过 / 0 失败 / 5 跳过）、`test-gpu-sanitize`、ABI 检查、
+A2、A1.4 故障注入、Q-29（dlerror、Triton、vLLM 离开/在部署路径）、`test-probes`（这次带上 torch，“多个活 torch graph”一项不再跳过）全部 rc=0。
+
+**第二次补充审查修复后的补跑**（T8 35ea3b4：登记表失败的分类细化、检查方拿锁后读高水位）：Vulkan 孤儿 e2e、`make test`（35 / 0 / 5）、
+A1.4 故障注入（root 与非 root 全部用例，数字见上表）全部 rc=0。其余项目不涉及这次改动的代码，沿用 527c83c 的结果。
+
+两个否定结果和环境教训，也记在这里：
+- 这一遍里 Q-29 的两次 vLLM 只有 80～82 tok/s。紧接着在同一台机器上对照：最终库 1332 / 1294 tok/s，不加载库 1286 tok/s，与 A1.3 一致。
+  当时慢的原因没查到，无法复现；那段时间断网前的旧会话还在工作，是否有并行负载无法确认。结论：最终库没有吞吐回归。
+- 把库**复制**到部署路径会让进程里出现两份库：库按部署路径 dlopen 自己，得到 inode 不同的第二份副本。passthrough 的映射检查因此失败，
+  probes 的捕获期查询结果也变了。容器里预加载路径就是部署路径，不会这样；宿主机测试要用符号链接。
+- 双卡宿主机上 CUDA 会看到配置之外的第二张卡，库按 main 既有行为直接 FATAL。e2e 的 `common.sh` 改为设置 `CUDA_VISIBLE_DEVICES=<配置的卡>`，模拟容器运行时。
+
 ## 10. 踩坑与边界经验
 
 来源：旧分支开发记录，以及外部同类实现在 RTX 6000 Ada / RTX 3090 / 驱动 580.142 上的实测。
