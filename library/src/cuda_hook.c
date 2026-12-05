@@ -4457,11 +4457,14 @@ CUresult cuMemExportToShareableHandle(void *shareableHandle, CUmemGenericAllocat
 
 /* Released: whatever was exported of it and is still open is an orphan now. */
 CUresult cuMemRelease(CUmemGenericAllocationHandle handle) {
-  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemRelease, handle);
-  if (ret == CUDA_SUCCESS) {
-    orphan_track_released(ORPHAN_KIND_CUDA, (uint64_t)handle);
-  }
-  return ret;
+  /* Marked before the driver frees it: the other way round leaves a moment
+   * in which the memory is off the process (NVML) and not yet an orphan, and
+   * an allocation checked then misses it. Marked early it is counted twice
+   * for a moment, which the unattributed cap bounds. A failed release keeps
+   * the mark for the same reason: it costs at most that bounded excess, while
+   * unmarking would reopen the window for a release that did take effect. */
+  orphan_track_released(ORPHAN_KIND_CUDA, (uint64_t)handle);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemRelease, handle);
 }
 
 CUresult _cuDeviceTotalMem(size_t *bytes, CUdevice dev) {
