@@ -388,6 +388,15 @@ static void exportable_memory(void) {
   r = get_fd(VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, &fd);
   CHECK(r == VK_ERROR_TOO_MANY_OBJECTS && g_stub.exported_calls == 2, "failed export watched");
   g_chain[0].get_fd_result = VK_SUCCESS;
+  /* R-2: an fd that cannot be watched is refused -- closed by the tracker,
+   * the export failed with the error the upstream layer uses */
+  g_stub.refuse_export = 1;
+  fd = 5;
+  r = get_fd(VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, &fd);
+  CHECK(r == VK_ERROR_OUT_OF_HOST_MEMORY, "an unwatched export returned %d", r);
+  CHECK(fd == -1, "the caller got fd %d from a refused export", fd);
+  CHECK(g_stub.exported_calls == 3 && g_stub.exported_fd == 77, "the refused export was not offered for watching");
+  g_stub.refuse_export = 0;
 
   g_stub.on_released = note_frees;
   free_memory();

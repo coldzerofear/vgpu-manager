@@ -93,6 +93,12 @@ int orphan_track_exported(int kind, uint64_t object, int fd) {
   return 0;
 }
 
+/* Watches as orphan_track_exported does; the real one also closes a refused fd. */
+int orphan_export_refused(int kind, uint64_t object, int fd) {
+  (void)orphan_track_exported(kind, object, fd);
+  return g_stub.refuse_export;
+}
+
 void orphan_track_released(int kind, uint64_t object) {
   (void)kind;
   g_stub.released_calls++;
