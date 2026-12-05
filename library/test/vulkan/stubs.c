@@ -77,9 +77,21 @@ int lock_gpu_device(int host_index) {
 }
 
 void metrics_record_oom(int host_index, metrics_oom_reason_t reason) {
-  (void)reason;
   g_stub.oom_calls++;
   g_stub.oom_host = host_index;
+  g_stub.oom_reason = reason;
+}
+
+void get_used_gpu_virt_memory(void *arg, int host_index) {
+  g_stub.vmem_calls++;
+  *(size_t *)arg = host_index >= 0 && host_index < STUB_SLOTS ? g_stub.vmem_used[host_index] : 0;
+}
+
+void check_cleanup_vmem_nodes_by_device(int host_index) {
+  g_stub.cleanup_calls++;
+  if (host_index >= 0 && host_index < STUB_SLOTS) {
+    g_stub.vmem_used[host_index] = g_stub.vmem_after_cleanup[host_index];
+  }
 }
 
 void unlock_gpu_device(int fd) {

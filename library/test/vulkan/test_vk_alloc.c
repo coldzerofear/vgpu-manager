@@ -179,6 +179,77 @@ static void within_and_over(void) {
   teardown();
 }
 
+/* The same admission as the CUDA path's physical allocations (D-5): the
+ * container's virtual total, used + vmem + size <= total_memory, with the vmem
+ * of dead processes cleaned and read again when only it stands in the way;
+ * and, since Vulkan has no managed-memory fallback, used + size <= the
+ * physical slice. Over the total is the CUDA path's TOTAL_LIMIT. */
+static void virtual_total(void) {
+  setup();
+  device_on(&g_a, NULL);
+  /* not oversold: total == real == 2 GiB; another process's vmem fills it */
+  g_stub.pod_used[1] = 1 * GIB;
+  g_stub.vmem_used[1] = g_stub.vmem_after_cleanup[1] = 768 * MIB;
+  VkResult r = allocate(TYPE_VRAM, 512 * MIB);
+  CHECK(r == VK_ERROR_OUT_OF_DEVICE_MEMORY, "over the virtual total: %d", r);
+  CHECK(g_stub.cleanup_calls == 1, "stale vmem not cleaned before refusing (%d)", g_stub.cleanup_calls);
+  CHECK(g_stub.oom_calls == 1 && g_stub.oom_reason == METRICS_OOM_TOTAL_LIMIT, "oom %d reason %d",
+        g_stub.oom_calls, (int)g_stub.oom_reason);
+  CHECK(g_chain[0].allocate_calls == 0 && locks_balanced(), "the driver was asked anyway");
+
+  /* the vmem belonged to a dead process: cleaned, read again, admitted */
+  g_stub.vmem_after_cleanup[1] = 0;
+  r = allocate(TYPE_VRAM, 512 * MIB);
+  CHECK(r == VK_SUCCESS && g_chain[0].allocate_calls == 1, "admitted after the cleanup: %d", r);
+  CHECK(g_stub.cleanup_calls == 2, "cleanup calls %d", g_stub.cleanup_calls);
+
+  /* the vmem alone is no reason to clean: within the total, nothing read twice */
+  g_stub.vmem_used[1] = 256 * MIB;
+  int cleanups = g_stub.cleanup_calls;
+  r = allocate(TYPE_VRAM, 512 * MIB);
+  CHECK(r == VK_SUCCESS && g_stub.cleanup_calls == cleanups, "cleaned within the total: %d", r);
+  teardown();
+}
+
+/* Oversold: the virtual total is 4 GiB, the physical slice 2 GiB. */
+static void oversold_admission(void) {
+  setup();
+  g_stub.memory_oversold[1] = 1;
+  g_stub.total_memory[1] = 4 * GIB;
+  device_on(&g_a, NULL);
+  /* within both */
+  g_stub.pod_used[1] = 1 * GIB;
+  g_stub.vmem_used[1] = g_stub.vmem_after_cleanup[1] = 1 * GIB;
+  VkResult r = allocate(TYPE_VRAM, 512 * MIB);
+  CHECK(r == VK_SUCCESS, "within the slice and the total: %d", r);
+  /* within the total, over the slice: refused, there is nothing to page to */
+  g_stub.pod_used[1] = 1792 * MIB;
+  r = allocate(TYPE_VRAM, 512 * MIB);
+  CHECK(r == VK_ERROR_OUT_OF_DEVICE_MEMORY, "over the physical slice: %d", r);
+  /* within the slice, over the total because of the vmem */
+  g_stub.pod_used[1] = 1 * GIB;
+  g_stub.vmem_used[1] = g_stub.vmem_after_cleanup[1] = 2816 * MIB;
+  g_stub.oom_calls = 0;
+  r = allocate(TYPE_VRAM, 512 * MIB);
+  CHECK(r == VK_ERROR_OUT_OF_DEVICE_MEMORY, "over the virtual total: %d", r);
+  CHECK(g_stub.oom_calls == 1 && g_stub.oom_reason == METRICS_OOM_TOTAL_LIMIT, "oom %d reason %d",
+        g_stub.oom_calls, (int)g_stub.oom_reason);
+  teardown();
+}
+
+/* Q-11: memory types the next layer does not report (none at all) cannot be
+ * told apart, so all of them are checked (C-5), host types included. */
+static void types_unknown(void) {
+  setup();
+  g_chain[0].memory.memoryTypeCount = 0;
+  device_on(&g_a, NULL);
+  g_stub.pod_used[1] = 2 * GIB;
+  VkResult r = allocate(TYPE_HOST, 64 * MIB);
+  CHECK(r == VK_ERROR_OUT_OF_DEVICE_MEMORY, "unknown memory types let through: %d", r);
+  CHECK(g_stub.used_calls == 1, "not checked (%d usage reads)", g_stub.used_calls);
+  teardown();
+}
+
 static void memory_types(void) {
   setup();
   device_on(&g_a, NULL);
@@ -328,6 +399,9 @@ int main(void) {
   memory_types();
   imports();
   usage_unknown();
+  virtual_total();
+  oversold_admission();
+  types_unknown();
   unresolved_and_unmanaged();
   device_group();
   disabled();
