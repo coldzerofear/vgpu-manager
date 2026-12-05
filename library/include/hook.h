@@ -212,7 +212,10 @@ void relax_shared_dir_mode(const char *dir_path);
 
 /* The orphaned-export registry (orphan.h), next to the vmem ledger: that
  * directory is private to one accounting unit. */
-#define ORPHAN_FILE_NAME "orphan_registry.config"
+/* The layout version is part of the name (Q-28): processes of one container
+ * running two library versions each use their own file instead of refusing
+ * the other's layout. Change it with ORPHAN_REGISTRY_VERSION (orphan.h). */
+#define ORPHAN_FILE_NAME "orphan_registry.v2.config"
 #define ORPHAN_FILE_PATH_LOCAL (TMP_DIR VMEMORY_NODE_DIR "/" ORPHAN_FILE_NAME)
 
 /* Every path above is the LOCAL-mode location. What the code actually uses is
