@@ -40,6 +40,7 @@ typedef struct {
   /* orphan.h, as the layer drives it */
   int track_calls, track_kind, track_host, exported_calls, exported_fd, released_calls;
   uint64_t track_object, track_bytes, exported_object, released_object;
+  void (*on_released)(void); /* called from orphan_track_released, for ordering checks */
 } stub_state_t;
 
 extern stub_state_t g_stub;

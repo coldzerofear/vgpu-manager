@@ -339,6 +339,10 @@ static void free_memory(void) {
   f(MOCK_DEVICE(&g_device_one), (VkDeviceMemory)(uintptr_t)0x1000, NULL);
 }
 
+/* How many times the driver had freed memory when the release was reported. */
+static int g_frees_at_release = -1;
+static void note_frees(void) { g_frees_at_release = g_chain[0].free_calls; }
+
 static void exportable_memory(void) {
   setup();
   device_on(&g_a, NULL);
@@ -385,9 +389,14 @@ static void exportable_memory(void) {
   CHECK(r == VK_ERROR_TOO_MANY_OBJECTS && g_stub.exported_calls == 2, "failed export watched");
   g_chain[0].get_fd_result = VK_SUCCESS;
 
+  g_stub.on_released = note_frees;
   free_memory();
   CHECK(g_chain[0].free_calls == 1 && g_stub.released_calls == 1 && g_stub.released_object == 0x1000,
         "release not reported: forwarded %d, reported %d", g_chain[0].free_calls, g_stub.released_calls);
+  /* marked before the driver frees it, or an allocation checked in between
+   * misses the memory (docs/library_orphan_export_accounting_design.md 3.5) */
+  CHECK(g_frees_at_release == 0, "release reported after the driver freed the memory (%d frees before)",
+        g_frees_at_release);
   teardown();
 
   /* a device without VK_KHR_external_memory_fd: the command stays absent */

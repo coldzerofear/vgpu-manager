@@ -97,6 +97,9 @@ void orphan_track_released(int kind, uint64_t object) {
   (void)kind;
   g_stub.released_calls++;
   g_stub.released_object = object;
+  if (g_stub.on_released != NULL) {
+    g_stub.on_released();
+  }
 }
 
 void metrics_record_oom(int host_index, metrics_oom_reason_t reason) {
