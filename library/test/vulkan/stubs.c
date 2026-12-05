@@ -68,6 +68,15 @@ int get_used_gpu_memory_by_host_index(int host_index, size_t *used) {
   return 0;
 }
 
+int get_used_gpu_memory_and_self_by_host_index(int host_index, size_t *used, size_t *self_used) {
+  *self_used = 0;
+  int r = get_used_gpu_memory_by_host_index(host_index, used);
+  if (r == 0) {
+    *self_used = g_stub.pod_self[host_index];
+  }
+  return r;
+}
+
 int lock_gpu_device(int host_index) {
   if (g_stub.lock_calls < 8) {
     g_stub.lock_order[g_stub.lock_calls] = host_index;
