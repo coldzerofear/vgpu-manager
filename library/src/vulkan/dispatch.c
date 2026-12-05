@@ -125,6 +125,20 @@ int vgpu_vk_device_find(VkDevice device, vgpu_vk_device_t *out) {
   return found;
 }
 
+int vgpu_vk_device_find_by_key(const void *key, vgpu_vk_device_t *out) {
+  int found = 0;
+  vgpu_vk_dispatch_lock();
+  for (const device_node_t *n = g_devices; n != NULL; n = n->next) {
+    if (n->entry.key == key) {
+      *out = n->entry;
+      found = 1;
+      break;
+    }
+  }
+  vgpu_vk_dispatch_unlock();
+  return found;
+}
+
 void vgpu_vk_instance_remove(uint64_t id) {
   instance_node_t *gone = NULL;
   vgpu_vk_dispatch_lock();

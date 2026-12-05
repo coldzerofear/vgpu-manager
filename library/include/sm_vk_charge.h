@@ -47,30 +47,68 @@ typedef struct {
 } sm_vk_cost_t;
 
 /* A sample of this process: its reading at ts_us, and the submit counter when
- * the sample was seen. Returns 1 when the sample went into the window. */
+ * the sample was seen. Returns 1 when the sample went into the window. The
+ * first sample, one after a long gap, and a counter that went backwards (a
+ * forked child counts afresh) only set the baseline: the submits since then
+ * cannot be set against the reading. Older and repeated samples are ignored. */
 static inline int sm_vk_cost_sample(sm_vk_cost_t *c, uint64_t ts_us, int reading,
                                     uint64_t submits_now) {
-  (void)c;
-  (void)ts_us;
-  (void)reading;
-  (void)submits_now;
-  return 0;
+  if (ts_us <= c->last_ts_us) {
+    return 0;
+  }
+  uint64_t gap = ts_us - c->last_ts_us;
+  int fold = c->last_ts_us != 0 && gap <= SM_VK_COST_MAX_GAP_US && submits_now >= c->submits_at_last;
+  if (fold) {
+    uint32_t k = c->head % SM_VK_COST_WINDOW;
+    c->point_ms[k] = (int64_t)(reading < 0 ? 0 : reading) * (int64_t)(gap / 1000ULL);
+    c->submits[k] = (int64_t)(submits_now - c->submits_at_last);
+    c->head++;
+  }
+  c->last_ts_us = ts_us;
+  c->submits_at_last = submits_now;
+  return fold;
 }
 
 /* Utilization point milliseconds per submit; 0 while unknown. */
 static inline double sm_vk_cost(const sm_vk_cost_t *c) {
-  (void)c;
-  return 0.0;
+  uint32_t n = c->head < SM_VK_COST_WINDOW ? c->head : SM_VK_COST_WINDOW;
+  int64_t points = 0, submits = 0;
+  for (uint32_t i = 0; i < n; i++) {
+    points += c->point_ms[i];
+    submits += c->submits[i];
+  }
+  return submits > 0 ? (double)points / (double)submits : 0.0;
 }
 
 /* Tokens one submit is charged: cost x share / (target x cycle_ms), at least 1
- * for a known cost, 0 for an unknown one or a controller with nothing to say. */
-static inline int64_t sm_vk_tokens(double cost, int64_t share, int target, int cycle_ms) {
-  (void)cost;
-  (void)share;
-  (void)target;
-  (void)cycle_ms;
-  return 0;
+ * for a known cost, 0 for an unknown one. Bounded at a quarter of int64 so the
+ * bucket's arithmetic cannot overflow.
+ *
+ * Without a share (none yet, or the controller cut it to 0) a point is priced
+ * at the device's pool per cycle buying 100 points. A pure Vulkan process
+ * charges nothing before its first samples, so the controller's first
+ * estimate is 0; priced at that, the submits would stay free for good. Priced
+ * at the pool, they hand the controller a consumption, and the share it then
+ * estimates prices a submit the same. */
+static inline int64_t sm_vk_tokens(double cost, int64_t share, int target, int cycle_ms,
+                                   int64_t pool) {
+  if (!(cost > 0.0) || target <= 0 || cycle_ms <= 0) {
+    return 0;
+  }
+  double t;
+  if (share > 0) {
+    t = cost * (double)share / ((double)target * (double)cycle_ms);
+  } else if (pool > 0) {
+    t = cost * (double)pool / (100.0 * (double)cycle_ms);
+  } else {
+    return 0;
+  }
+  const double cap = (double)(INT64_MAX / 4);
+  if (t >= cap) {
+    return INT64_MAX / 4;
+  }
+  int64_t tokens = (int64_t)(t + 0.5);
+  return tokens < 1 ? 1 : tokens;
 }
 
 #endif /* VGPU_SM_VK_CHARGE_H */

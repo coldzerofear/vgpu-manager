@@ -1083,6 +1083,12 @@ int get_host_device_index_by_cuda_device(CUdevice device);
  * 0 otherwise. Not exported (the export map takes cu* and nvml* only). */
 int vgpu_sm_attach_host(int host_index, int sm_count, int threads_per_sm);
 
+/* A Vulkan submit on host device host_index, attached by vgpu_sm_attach_host:
+ * charged to the SM token bucket before it is made, waiting while the bucket
+ * is overdrawn (docs/vulkan_sm_limit_design.md 6.1). Never holds a lock of the
+ * caller's while it waits. */
+void vgpu_sm_vk_submit(int host_index);
+
 int get_host_device_index_by_nvml_device(nvmlDevice_t device);
 
 void register_to_remote_with_data(const char* pod_uid, const char* container, const char* reg_uuid);

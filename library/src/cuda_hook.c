@@ -35,6 +35,7 @@
 #include "include/metrics.h"
 #include "include/nvml-helper.h"
 #include "include/sm_delta.h"
+#include "include/sm_vk_charge.h"
 #include "include/array_size.h"
 #include "include/cgroup_match.h"
 #include "include/slot_table.h"
@@ -193,6 +194,21 @@ static int sm_watch_claim(int host_index) {
 static pthread_mutex_t g_sm_setup_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_sm_setup_done = 0;
 
+/* ---- Vulkan submits on the SM token bucket (docs/vulkan_sm_limit_design.md 6.1) ----
+ * Per host device, in this process. g_vk_active: vgpu_sm_attach_host succeeded,
+ * so the watcher keeps the price below current. g_vk_submits: submits made, for
+ * the cost estimate. g_vk_tokens: what one submit is charged now. The cost
+ * state is the watcher thread's own (each watcher owns its devices). */
+#define SM_VK_CYCLE_MS 100            /* one refill per device per watcher cycle */
+#define SM_VK_SELF_QUERY_NS (500LL * 1000000LL) /* half the slowest sample period */
+static int32_t g_vk_active[MAX_DEVICE_COUNT] = {0};
+static uint64_t g_vk_submits[MAX_DEVICE_COUNT] = {0};
+static int64_t g_vk_tokens[MAX_DEVICE_COUNT] = {0};
+static sm_vk_cost_t g_vk_cost[MAX_DEVICE_COUNT];
+static int64_t g_vk_self_query_ns[MAX_DEVICE_COUNT] = {0};
+static int g_vk_self_missing[MAX_DEVICE_COUNT] = {0};
+
+
 static inline int64_t monotonic_ns(void);
 
 /* Hot path. One predictable branch, no validation: the region was checked once
@@ -338,6 +354,14 @@ void child_after_fork(void) {
    * above). The lock may have been held by a parent thread at the fork. */
   memset(g_sm_watched, 0, sizeof(g_sm_watched));
   g_sm_setup_done = 0;
+  /* Vulkan objects do not cross fork; a child that attaches again starts its
+   * cost estimate afresh. */
+  memset(g_vk_active, 0, sizeof(g_vk_active));
+  memset(g_vk_submits, 0, sizeof(g_vk_submits));
+  memset(g_vk_tokens, 0, sizeof(g_vk_tokens));
+  memset(g_vk_cost, 0, sizeof(g_vk_cost));
+  memset(g_vk_self_query_ns, 0, sizeof(g_vk_self_query_ns));
+  memset(g_vk_self_missing, 0, sizeof(g_vk_self_missing));
   pthread_mutex_init(&g_sm_setup_lock, NULL);
   for (int i = 0; i < MAX_DEVICE_COUNT; i++) {
     g_gap_evt_ready[i]  = 0;
@@ -1606,6 +1630,76 @@ static int sm_load_published_sample(int host_index) {
   return 1;
 }
 
+
+static int device_pid_is_self(unsigned int device_pid, int local);
+
+void vgpu_sm_vk_submit(int host_index) {
+  if (host_index < 0 || host_index >= MAX_DEVICE_COUNT) {
+    return;
+  }
+  __atomic_add_fetch(&g_vk_submits[host_index], 1, __ATOMIC_RELAXED);
+  rate_limiter(__atomic_load_n(&g_vk_tokens[host_index], __ATOMIC_RELAXED), host_index);
+}
+
+/* This process's own utilization sample on the device, folded into the cost
+ * once per new sample. NVML lists pids of our own namespace in host and
+ * session modes; otherwise the host's, recognised through the host's /proc
+ * (the same rule the memory accounting uses for its own usage). */
+static void sm_vk_self_sample(int host_index, nvmlDevice_t dev) {
+  int64_t now = monotonic_ns();
+  if (now - g_vk_self_query_ns[host_index] < SM_VK_SELF_QUERY_NS) {
+    return;
+  }
+  g_vk_self_query_ns[host_index] = now;
+  nvmlProcessUtilizationSample_t samples[MAX_PIDS];
+  unsigned int count = MAX_PIDS;
+  struct timeval tv;
+  gettimeofday(&tv, NULL);
+  uint64_t since = (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec - 1500000ULL;
+  if (get_process_utilization_samples(dev, samples, &count, since) != NVML_SUCCESS) {
+    return;
+  }
+  int mode = g_vgpu_config->compatibility_mode;
+  int local = mode == HOST_COMPATIBILITY_MODE ||
+              (mode & SESSION_COMPATIBILITY_MODE) == SESSION_COMPATIBILITY_MODE;
+  uint64_t submits = __atomic_load_n(&g_vk_submits[host_index], __ATOMIC_RELAXED);
+  int found = 0;
+  for (unsigned int i = 0; i < count; i++) {
+    if (!device_pid_is_self(samples[i].pid, local)) {
+      continue;
+    }
+    found = 1;
+    (void)sm_vk_cost_sample(&g_vk_cost[host_index], samples[i].timeStamp,
+                            (int)GET_VALID_VALUE(samples[i].smUtil), submits);
+  }
+  /* Submitting for a while and never in the samples: the cost stays unknown
+   * and the submits go uncharged. Say so once. */
+  if (!found && submits > 0 && ++g_vk_self_missing[host_index] == 10) {
+    LOGGER(WARNING, "host device %d: this process is not in the NVML utilization samples; "
+                    "its Vulkan submits are not charged", host_index);
+  }
+}
+
+/* The price of one submit for this cycle: the cost at the container's
+ * current tokens per point -- the published share for the target the
+ * controller works to (hard_core, or the soft path's up_limit). */
+static void sm_vk_reprice(int host_index, const device_t *dcfg) {
+  int64_t share;
+  int up_limit;
+  if (g_sm_node != NULL) {
+    share = __atomic_load_n(&g_sm_node->devices[host_index].share, __ATOMIC_ACQUIRE);
+    up_limit = g_sm_node->devices[host_index].up_limit;
+  } else {
+    share = shares[host_index];
+    up_limit = up_limits[host_index];
+  }
+  int target = dcfg->hard_limit ? dcfg->hard_core : up_limit;
+  __atomic_store_n(&g_vk_tokens[host_index],
+                   sm_vk_tokens(sm_vk_cost(&g_vk_cost[host_index]), share, target, SM_VK_CYCLE_MS,
+                                g_total_cuda_cores[host_index]),
+                   __ATOMIC_RELAXED);
+}
+
 static void *utilization_watcher(void *arg) {
   batch_t *batch = (batch_t *)arg;
   LOGGER(VERBOSE, "start %s batch code %d", __FUNCTION__, batch->batch_code);
@@ -1749,6 +1843,13 @@ static void *utilization_watcher(void *arg) {
           g_sample_seen_ns[host_index] == 0) {
         g_sample_seen_ts[host_index] = top_results[host_index].sample_ts;
         g_sample_seen_ns[host_index] = mono;
+      }
+
+      /* Vulkan submits of this process: keep their cost and price current.
+       * Every process prices its own, winner of the refill or not. */
+      if (__atomic_load_n(&g_vk_active[host_index], __ATOMIC_RELAXED)) {
+        sm_vk_self_sample(host_index, nvml_devices[host_index]);
+        sm_vk_reprice(host_index, &dcfg);
       }
 
       /* Sampling above happens in every process (metrics and logs want it);
@@ -2727,6 +2828,7 @@ int vgpu_sm_attach_host(int host_index, int sm_count, int threads_per_sm) {
     active_utilization_notifier(&g_vk_batches[host_index]);
   }
   pthread_mutex_unlock(&g_sm_setup_lock);
+  __atomic_store_n(&g_vk_active[host_index], 1, __ATOMIC_RELEASE);
   LOGGER(VERBOSE, "host device %d attached to the SM limiter without CUDA (%d SMs x %d threads)",
          host_index, sm_count, threads_per_sm);
   return 1;
