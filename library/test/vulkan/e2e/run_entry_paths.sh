@@ -85,6 +85,17 @@ run 42_loader_disable implicit i2 env VGPU_VULKAN_ENABLE=1 VK_LOADER_LAYERS_DISA
   "$WORK/vk_entry_probe" fill gdpa 256 16
 run 43_disable_env implicit i3 env VGPU_VULKAN_ENABLE=1 VGPU_VULKAN_DISABLE=1 "$WORK/vk_entry_probe" fill gdpa 256 16
 run 44_not_enabled implicit i4 "$WORK/vk_entry_probe" fill gdpa 256 16
+# as the plugin injects it: the layer forced on by name. Does a container's
+# VGPU_VULKAN_ENABLE=0 still take it out (the classic path lets the pod
+# override the injected 1)? VGPU_VULKAN_DISABLE=1 is read by the layer itself.
+run 45_injected_enable_zero implicit i5 env VK_LOADER_LAYERS_ENABLE="$LAYER" VGPU_VULKAN_ENABLE=0 \
+  "$WORK/vk_entry_probe" fill gdpa 256 16
+run 46_injected_disable implicit i6 env VK_LOADER_LAYERS_ENABLE="$LAYER" VGPU_VULKAN_ENABLE=1 VGPU_VULKAN_DISABLE=1 \
+  "$WORK/vk_entry_probe" fill gdpa 256 16
+for c in 42_loader_disable 43_disable_env 44_not_enabled 45_injected_enable_zero 46_injected_disable; do
+  echo "$c: $(blocks "$c") blocks"
+done
+[[ "$(blocks 46_injected_disable)" == 16 ]] || fail "VGPU_VULKAN_DISABLE=1 under an injected enable: $(blocks 46_injected_disable) blocks"
 [[ "$(blocks 40_implicit)" == "$ref" ]] || fail "implicit layer: $(blocks 40_implicit) blocks, the reference $ref"
 [[ "$(blocks 41_implicit_gipa)" == "$ref" ]] || fail "implicit layer, gipa: $(blocks 41_implicit_gipa) blocks"
 
