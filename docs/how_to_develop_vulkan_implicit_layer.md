@@ -268,11 +268,17 @@ Vulkan 层编进现有 `libvgpu-control.so`，不拆新库：
 
 1. **堆大小**：对每个 `VK_MEMORY_HEAP_DEVICE_LOCAL_BIT` 堆，`size = min(size, cap_phys)`，其中 `cap_phys = 快照.real_memory`（oversold 关闭时 `total_memory == real_memory`，二者等价；oversold 开启时 Vulkan 只能看到物理切片）。非显存堆不动；`host_index < 0` 或 `memory_limit == 0` 时整个不动。
 2. **`VK_EXT_memory_budget`**（只在 `_2` / `_2KHR` 且 `pNext` 里带了该结构时）：
-   - 目标：引擎用 `heapBudget − heapUsage` 算出的"可用量" = `min(驱动可用量, max(0, cap_phys − pod_used))`，其中 `pod_used` 是本容器（会话）在该卡上的 NVML 用量（含本进程）。
-   - **D-4（推荐）：保持 `heapBudget` 为驱动原值，只调高 `heapUsage`**：`heapUsage' = heapBudget − min(heapBudget − heapUsage, avail)`。
-   - 理由：外部实测记录过，把 `heapBudget` 压到驱动值以下会让 Isaac Sim 的 `omni.physx.tensors` 在插件初始化时死锁；`heapUsage` 没有这类消费者。
-   - 已知代价：堆大小压低后 `heapBudget` 会大于堆大小，不符合扩展规范的 `heapBudget ≤ size` 约束。若 V6 真机证明主流引擎（含 PhysX）对压低 `heapBudget` 无问题，再改为同时压低 `heapBudget`（下限保留 1 MiB，规范要求非零）。这一决策点要在 V6 汇报中给出数据。
-   - `heapUsage'` 的加法要防 `uint64` 溢出；非显存堆不动。
+   - 按扩展规范的定义：`heapUsage` 是本进程在该堆上的用量，`heapBudget` 是本进程能用的量。
+   - **D-4（第四轮改判，按规范）：只压低 `heapBudget`，`heapUsage` 保持驱动原值**：
+     `heapBudget' = min(heapBudget, max(0, cap_phys − others))`，`others = max(0, pod_used − heapUsage)`，
+     其中 `pod_used` 是本容器（会话）在该卡上的 NVML 用量（含本进程）。引擎算出的可用量 `heapBudget' − heapUsage`
+     就是 `min(驱动可用量, cap_phys − pod_used)`；`pod_used` 还没跟上本进程用量时按"没有其他进程"算，不出现负数。
+   - 改判理由：原 D-4（保持 `heapBudget`、调高 `heapUsage`）唯一的依据是"压低 `heapBudget` 会让 Isaac Sim 的 PhysX 插件死锁"，
+     这条证据来自上游一个从未合入 main 的提交，未经核实；Blender 实测完全不查预算（§9.4）。上游 HAMi-core 合入的 Vulkan 层用的也是
+     压低 `heapBudget` 的做法。所以不再为它偏离规范。Isaac Sim/PhysX 的 A/B 作为回归项留在待集群清单（§9.4），不阻塞。
+   - 压低后 `heapBudget ≤ cap_phys ≤` 压低后的堆大小，满足规范的 `heapBudget ≤ size`。`heapBudget` 可能为 0（其他进程已占满上限），
+     这是如实的"没有余量"。
+   - 计算要防 `uint64` 溢出；非显存堆不动。
    - 报告路径**不持锁**（锁是给"检查+分配"串行化用的），NVML 查询失败时原样返回驱动值（C-5，报告不阻断）。
 3. 性能注意：某些分配器每帧或每 N 次分配就查一次预算。V3 要测这个钩子的单次耗时（NVML 进程枚举），写进 §9.4。**不加缓存**（显存查询缓存此前已被否决），若耗时不可接受，拿数据回来重新决策。V0 基准（G0-7）：耗时随卡上 GPU 进程数线性增长，约 85 µs/进程，32 个进程时单次 3～6 ms；V3 要据此和真实应用的查询频率给出结论。
 
@@ -507,7 +513,7 @@ NVML 模型成立依赖以下驱动行为。在写任何层代码之前，用独
   - 显存堆被压、非显存堆不动；
   - 未受管或无限额时不动；
   - oversold 开启时压到 `real_memory`；
-  - 预算结构按公式调整 `heapUsage`；
+  - 预算结构按公式压低 `heapBudget`、不动 `heapUsage`（第四轮改判，原为调高 `heapUsage`）；
   - 溢出保护；
   - 无预算结构时不碰 `pNext`；
   - KHR 别名走同一函数。
@@ -515,7 +521,7 @@ NVML 模型成立依赖以下驱动行为。在写任何层代码之前，用独
 - **审计要点**：
   - 报告路径是否没有持锁；
   - NVML 失败时是否原样返回；
-  - `heapBudget` 是否保持驱动原值（D-4）。
+  - `heapUsage` 是否保持驱动原值（D-4，第四轮改判）。
 
 ### V4 分配执行 —— 分支 `feat/vulkan-alloc-limit`
 
@@ -573,7 +579,7 @@ NVML 模型成立依赖以下驱动行为。在写任何层代码之前，用独
   - V4 的六项真机验收在集群里各跑一遍（device-plugin 一组、DRA 一组）；
   - 至少一个真实应用（Blender EEVEE 无头渲染或同类 Vulkan 计算负载）：无限额峰值 vs 有限额峰值、被拒次数、应用是否完成；
   - 被 `VK_LOADER_LAYERS_DISABLE=~implicit~` 关层的应用确认能被 `VK_LOADER_LAYERS_ENABLE` 开回；
-  - 有条件时跑 Isaac Sim，验证 D-4（PhysX 不死锁）；
+  - 有条件时跑 Isaac Sim，作为 D-4 改判后的回归项（压低 `heapBudget` 时 PhysX 不死锁）；
   - CUDA 全量回归（`library/test` GPU 套件 + probes），确认纯 CUDA 行为不变；
   - **lupine 远程冒烟**：用新 .so 部署远程 GPU 服务端，跑一次远程 CUDA 样例，确认会话限额照常生效、provider 正常 `restore`。
 - **产出**：全部数据写入 §9.4；给出 gate 提升 Beta 的建议。
@@ -1083,6 +1089,7 @@ vulkan physical device <gpu> => host device 0   (x5)
 分支 `feat/vulkan-memprops`（从 V2 修正后的头拉出）。实现 §6.4。
 
 - `vk_budget.h`：两个纯函数，`vgpu_vk_clamp_heaps`（每个显存堆不超过上限）和 `vgpu_vk_budget_usage`（D-4 公式，无溢出）。
+  第四轮按 Q-9 改判：后者换成 `vgpu_vk_budget`（压低 `heapBudget`，`heapUsage` 不动），见 §6.4 与本节末尾的第四轮记录。
 - `hooks_memory.c`：`vkGetPhysicalDeviceMemoryProperties`、`_2`、`_2KHR` 三个入口；KHR 别名与 core 名路由到同一函数。转发时，
   1.0 实例走下一层的 KHR 名，1.1 及以上走 core 名，与 `Properties2` 用同一个选择函数。
 - 上限取 `real_memory`；未受管、UNRESOLVED（报告不阻断，分配在 V4 拒绝）或 `memory_limit == 0` 时不改。
@@ -1162,7 +1169,7 @@ KHR 别名同一函数且 1.0 实例转发到下一层 KHR。红测试提交时 
 | P-7 | 软件渲染器上调用 Properties2 崩溃 | 先用 1.0 接口查 vendor |
 | P-8 | 纯 Vulkan 进程访问 `g_vgpu_config` 段错误 | 没有 CUDA/NVML 钩子触发初始化。做法：`vkCreateInstance` 入口调 `load_necessary_data()` |
 | P-9 | 引擎读到未压低的堆大小 | 只拦了 `…Properties2`，引擎用 `…Properties2KHR`。做法：KHR 别名指向同一函数 |
-| P-10 | 压低 `heapBudget` 后 Isaac Sim PhysX 插件初始化死锁 | 保持 `heapBudget`、调高 `heapUsage`（D-4） |
+| P-10 | 压低 `heapBudget` 后 Isaac Sim PhysX 插件初始化死锁 | 原做法：保持 `heapBudget`、调高 `heapUsage`。**第四轮核实**：该证据来自上游未合入 main 的提交，未经复现；D-4 已改回按规范压低 `heapBudget`，PhysX 的 A/B 留作待集群回归项 |
 | P-11 | 显存被拒后应用改用主机内存，结果主机内存也被拒 | 主机内存类型被当显存检查。做法：显存类型掩码（§6.5.1） |
 | P-12 | 层完全不生效 | 应用自己设了 `VK_LOADER_LAYERS_DISABLE=~implicit~`（Blender）。做法：注入 `VK_LOADER_LAYERS_ENABLE` |
 | P-13 | OBJECT 库并入共享库时链接失败 | 没开 PIC。做法：`POSITION_INDEPENDENT_CODE ON` |
@@ -1185,7 +1192,7 @@ KHR 别名同一函数且 1.0 实例转发到下一层 KHR。红测试提交时 
 | D-1 | Vulkan 头文件来源与默认编译 | 附带固定版本头文件，默认 ON |
 | D-2 | gate 默认值 | Alpha 默认关，V6 通过后 Beta 默认开 |
 | D-3 | 映射不出的 NVIDIA 卡 | 拒绝分配，不猜卡 |
-| D-4 | 预算报告方式 | 保持 `heapBudget`、调高 `heapUsage`，V6 用数据复核 |
+| D-4 | 预算报告方式 | 第四轮改判（Q-9）：按规范压低 `heapBudget = min(驱动值, 上限 − 同 Pod 其他进程用量)`，`heapUsage` 保持驱动值；原做法（调高 `heapUsage`）的依据未经核实 |
 | D-5 | 物理判定是否计 `vmem_used` | 不计 |
 | D-6 | 单容器关闭方式 | `VGPU_VULKAN_DISABLE=1`（loader 闸门 + 层内运行时判断） |
 | D-7 | 是否改写 `NVIDIA_DRIVER_CAPABILITIES` | 不改写，写进用户文档 |
@@ -1234,7 +1241,7 @@ KHR 别名同一函数且 1.0 实例转发到下一层 KHR。红测试提交时 
 | 四个 Enumerate | 提交 `bf75656` | **可取**（返回值语义已经过实测修正） |
 | 物理卡映射 | `physdev_index.c` | **参考**；去掉单卡零 UUID 回退，加补开扩展和 vendor 先行 |
 | 堆大小压低 | `hooks_memory.c` | **可取**；oversold 分支只是写法差异，统一用 `real_memory` 即可 |
-| 预算报告 `heapUsage` 调高 | 提交 `abd4481` | **可取**，补上"扣除同 Pod 其他进程用量" |
+| 预算报告 `heapUsage` 调高 | 提交 `abd4481` | 原判**可取**；第四轮改判不再采用（D-4 改为压低 `heapBudget`），保留"扣除同 Pod 其他进程用量" |
 | 导入分类 | `hooks_alloc.c` 的 `vk_alloc_is_import` | **可取**（含伪导入防御），挪到 `vk_budget.h` |
 | 预算检查 `vgpu_check_alloc_budget` / `decide_path_with_used` | 旧分支 `cuda_hook.c` | **不可取**：依赖旧接口；按 §6.5 在当前 main 上新写 |
 | 显存类型过滤 | 无 | 旧分支缺失（P-11），新写 |
