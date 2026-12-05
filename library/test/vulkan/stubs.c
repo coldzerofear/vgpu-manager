@@ -27,11 +27,7 @@ stub_state_t g_stub;
 
 void stub_reset(void) { memset(&g_stub, 0, sizeof(g_stub)); }
 
-void load_necessary_data(void) {
-  g_stub.load_calls++;
-  g_stub.full_load_calls++;
-}
-void load_necessary_data_without_cuda(void) { g_stub.load_calls++; }
+void load_necessary_data(void) { g_stub.load_calls++; }
 void init_devices_mapping(void) { g_stub.mapping_calls++; }
 
 /* Like the real one: only activated slots, and the result untouched when the

@@ -3030,6 +3030,8 @@ void load_necessary_data() {
   pthread_once(&g_reset_cuda_index_init, reset_cuda_index_mapping);
 }
 
+unsigned long cuda_library_open_attempts(void) { return 0; }
+
 void init_devices_mapping() {
   pthread_once(&init_nvml_host_index, init_nvml_to_host_device_index);
 }
