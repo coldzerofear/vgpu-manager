@@ -55,12 +55,15 @@ int main(int argc, char **argv) {
   unsigned int pids[64] = {0};
   unsigned long long last_ts[64] = {0};
   unsigned int npids = 0;
-  unsigned long long cursor = wall_us() - 1000000ULL, next_dev = 0;
+  unsigned long long next_dev = 0;
   unsigned long long end = wall_us() + seconds * 1000000ULL;
   nvmlProcessUtilizationSample_t s[MAX_SAMPLES];
   while (wall_us() < end) {
     unsigned int count = MAX_SAMPLES;
-    nvmlReturn_t r = procutil(n.dev, s, &count, cursor);
+    /* Every poll looks back 1.5 s, past one sample period of the slowest
+     * part: a cursor at the newest sample seen would hide another process
+     * whose sample is a little older. New samples are told apart per pid. */
+    nvmlReturn_t r = procutil(n.dev, s, &count, wall_us() - 1500000ULL);
     unsigned long long seen = wall_us();
     if (r == NVML_SUCCESS) {
       for (unsigned int i = 0; i < count; i++) {
@@ -75,7 +78,6 @@ int main(int argc, char **argv) {
                s[i].smUtil, s[i].timeStamp, seen, (double)(seen - s[i].timeStamp) / 1000.0,
                last_ts[k] ? (double)(s[i].timeStamp - last_ts[k]) / 1000.0 : 0.0);
         last_ts[k] = s[i].timeStamp;
-        if (s[i].timeStamp > cursor) cursor = s[i].timeStamp;
       }
     }
     if (seen >= next_dev) {
