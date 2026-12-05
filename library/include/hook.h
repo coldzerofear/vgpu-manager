@@ -293,6 +293,10 @@ typedef struct {
   int start_index;
   int end_index;
   int batch_code;
+  /* -1: the batch is the CUDA devices [start_index, end_index). Otherwise one
+   * host device attached without CUDA (vgpu_sm_attach_host, the Vulkan
+   * layer): start_index 0, end_index 1. */
+  int vk_host;
 } batch_t;
 
 typedef struct {
@@ -1071,6 +1075,13 @@ int get_gpu_virt_memory_type(CUdeviceptr dptr);
 int get_nvml_device_index_by_cuda_device(CUdevice device);
 
 int get_host_device_index_by_cuda_device(CUdevice device);
+
+/* SM limiting without CUDA (docs/vulkan_sm_limit_design.md 2.1): attach this
+ * process to the SM limiter of host device host_index, whose geometry is
+ * sm_count SMs of threads_per_sm threads, and start its watcher unless one
+ * already runs. Returns 1 when the device limits cores and the watcher runs,
+ * 0 otherwise. Not exported (the export map takes cu* and nvml* only). */
+int vgpu_sm_attach_host(int host_index, int sm_count, int threads_per_sm);
 
 int get_host_device_index_by_nvml_device(nvmlDevice_t device);
 

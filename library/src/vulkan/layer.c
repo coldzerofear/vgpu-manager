@@ -366,6 +366,68 @@ static VKAPI_ATTR void VKAPI_CALL layer_DestroyInstance(VkInstance instance,
   vgpu_vk_instance_remove(entry.id);
 }
 
+/* The card's geometry for the SM limiter: VK_NV_shader_sm_builtins gives the
+ * SM count and warps per SM, the threads per SM CUDA reports being 32 per
+ * warp (68 x 32 x 32 = 68 x 1024 on a 2080 Ti, measured). 0 without the
+ * extension: the limiter's pool must be the CUDA one, so nothing is guessed. */
+static int sm_geometry(const vgpu_vk_instance_t *owner, VkPhysicalDevice physical, int *sm_count,
+                       int *threads_per_sm) {
+  if (owner->next_enumerate_device_extensions == NULL || owner->next_properties2 == NULL) {
+    return 0;
+  }
+  uint32_t count = 0;
+  if (owner->next_enumerate_device_extensions(physical, NULL, &count, NULL) != VK_SUCCESS || count == 0) {
+    return 0;
+  }
+  VkExtensionProperties *props = calloc(count, sizeof(*props));
+  if (props == NULL) {
+    return 0;
+  }
+  int found = 0;
+  VkResult r = owner->next_enumerate_device_extensions(physical, NULL, &count, props);
+  for (uint32_t i = 0; (r == VK_SUCCESS || r == VK_INCOMPLETE) && i < count && !found; i++) {
+    found = strcmp(props[i].extensionName, VK_NV_SHADER_SM_BUILTINS_EXTENSION_NAME) == 0;
+  }
+  free(props);
+  if (!found) {
+    return 0;
+  }
+  VkPhysicalDeviceShaderSMBuiltinsPropertiesNV sm = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV};
+  VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                                    .pNext = &sm};
+  owner->next_properties2(physical, &p2);
+  if (sm.shaderSMCount == 0 || sm.shaderWarpsPerSM == 0) {
+    return 0;
+  }
+  *sm_count = (int)sm.shaderSMCount;
+  *threads_per_sm = (int)sm.shaderWarpsPerSM * 32;
+  return 1;
+}
+
+/* SM limiting for the cards a new device runs on (docs/vulkan_sm_limit_design.md
+ * 2.1): a card whose slot limits cores attaches this process to the limiter,
+ * which starts its watcher -- the only way a process without cuInit gets one.
+ * Nothing at all, not even the extension query, without a core limit. */
+static void sm_attach_members(const vgpu_vk_instance_t *owner, const vgpu_vk_device_t *entry) {
+  if (vgpu_vk_disabled()) {
+    return;
+  }
+  for (uint32_t i = 0; i < entry->member_count; i++) {
+    int host_index = vgpu_vk_physdev_host_index(entry->members[i]);
+    if (host_index < 0 || !get_device_snapshot(host_index).core_limit) {
+      continue;
+    }
+    int sm_count = 0, threads_per_sm = 0;
+    if (!sm_geometry(owner, entry->members[i], &sm_count, &threads_per_sm)) {
+      LOGGER(WARNING, "host device %d: no VK_NV_shader_sm_builtins geometry, "
+                      "its Vulkan work is not SM limited", host_index);
+      continue;
+    }
+    (void)vgpu_sm_attach_host(host_index, sm_count, threads_per_sm);
+  }
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(VkPhysicalDevice physical,
                                                          const VkDeviceCreateInfo *info,
                                                          const VkAllocationCallbacks *allocator,
@@ -382,9 +444,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(VkPhysicalDevice physic
 
   vgpu_vk_instance_t owner;
   VkInstance instance = VK_NULL_HANDLE;
+  int have_owner = 0;
   if (physical != VK_NULL_HANDLE &&
       vgpu_vk_instance_find_by_key(vgpu_vk_dispatch_key(physical), &owner)) {
     instance = owner.instance;
+    have_owner = 1;
   }
   PFN_vkCreateDevice next_create = (PFN_vkCreateDevice)next_gipa(instance, "vkCreateDevice");
   if (next_create == NULL) {
@@ -423,6 +487,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(VkPhysicalDevice physic
   PFN_vkGetDeviceProcAddr unset = NULL;
   __atomic_compare_exchange_n(&g_first_gdpa, &unset, next_gdpa, 0, __ATOMIC_ACQ_REL,
                               __ATOMIC_ACQUIRE);
+  if (have_owner) {
+    sm_attach_members(&owner, &entry);
+  }
   LOGGER(VERBOSE, "vulkan layer: device %p created", (void *)*device);
   return VK_SUCCESS;
 }

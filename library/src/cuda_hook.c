@@ -168,6 +168,31 @@ static int64_t g_sm_ident_checked_ns;
  * the stamp CAS. */
 static int g_sm_ident_warned;
 
+/* Per host device: does a watcher of this process watch it? Claimed by CAS
+ * when a watcher starts, so CUDA (initialization) and the Vulkan layer
+ * (vgpu_sm_attach_host) never both run a controller for one device. Cleared
+ * in a forked child, which has no watcher threads. */
+static int32_t g_sm_watched[MAX_DEVICE_COUNT] = {0};
+
+/* 1 when the caller now watches host_index. An invalid index is left to the
+ * caller as before (initialization FATALs on it first). */
+static int sm_watch_claim(int host_index) {
+  if (host_index < 0 || host_index >= MAX_DEVICE_COUNT) {
+    return 1;
+  }
+  int32_t unset = 0;
+  return __atomic_compare_exchange_n(&g_sm_watched[host_index], &unset, 1, 0, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_ACQUIRE);
+}
+
+/* The process-wide part of SM limiting -- controller tunables, the shared
+ * bucket, the sampling lock -- set up once, before any watcher starts,
+ * whichever of CUDA and the Vulkan layer gets there first. Reset in a forked
+ * child, which sets it up again on its next entry, as initialization() always
+ * did. */
+static pthread_mutex_t g_sm_setup_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_sm_setup_done = 0;
+
 static inline int64_t monotonic_ns(void);
 
 /* Hot path. One predictable branch, no validation: the region was checked once
@@ -308,6 +333,12 @@ void child_after_fork(void) {
   }
   memset(g_sm_sampling_mine, 0, sizeof(g_sm_sampling_mine));
   memset(g_sm_last_publish_ns, 0, sizeof(g_sm_last_publish_ns));
+  /* No watcher thread crosses fork: the child claims its devices again, and
+   * sets up again (the mapping it keeps, as before; the lock fd is closed
+   * above). The lock may have been held by a parent thread at the fork. */
+  memset(g_sm_watched, 0, sizeof(g_sm_watched));
+  g_sm_setup_done = 0;
+  pthread_mutex_init(&g_sm_setup_lock, NULL);
   for (int i = 0; i < MAX_DEVICE_COUNT; i++) {
     g_gap_evt_ready[i]  = 0;
     g_gap_start[i]      = NULL;
@@ -564,7 +595,7 @@ static void note_unsized_array(const char *api, int format, int sized) {
 
 /** internal function definition */
 
-static void active_utilization_notifier(int);
+static void active_utilization_notifier(batch_t *);
 
 static void *utilization_watcher(void *);
 
@@ -572,7 +603,7 @@ static nvmlReturn_t get_process_utilization_samples(nvmlDevice_t, nvmlProcessUti
 
 static nvmlReturn_t get_gpu_process_from_external_watcher(utilization_t *, nvmlProcessUtilizationSample_t *, unsigned int *, int, int, nvmlDevice_t);
 
-static nvmlReturn_t get_gpu_process_from_local_nvml_driver(utilization_t *, nvmlProcessUtilizationSample_t *, unsigned int *, int, nvmlDevice_t);
+static nvmlReturn_t get_gpu_process_from_local_nvml_driver(utilization_t *, nvmlProcessUtilizationSample_t *, unsigned int *, int, int, nvmlDevice_t);
 
 static void get_used_gpu_utilization(void *, int, int, nvmlDevice_t);
 
@@ -1581,11 +1612,23 @@ static void *utilization_watcher(void *arg) {
   LOGGER(VERBOSE, "batch code %d, start index %d, end index %d", batch->batch_code, batch->start_index, batch->end_index);
 
   int host_indexes[MAX_DEVICE_COUNT] = {0};
+  /* Devices of this batch whose watching this thread claimed: a device that
+   * another watcher of this process already watches (CUDA and the Vulkan
+   * layer can both reach it) is left to that one, or two controllers would
+   * refill one bucket. */
+  int watched[MAX_DEVICE_COUNT] = {0};
+  int watched_count = 0;
 
   int host_index, cuda_index;
   for (cuda_index = batch->start_index; cuda_index < batch->end_index; cuda_index++) {
-    host_index = get_host_device_index_by_cuda_device(cuda_index);
+    host_index = batch->vk_host >= 0 ? batch->vk_host : get_host_device_index_by_cuda_device(cuda_index);
     host_indexes[cuda_index] = host_index;
+    if (!sm_watch_claim(host_index)) {
+      LOGGER(VERBOSE, "batch code %d: host device %d already watched", batch->batch_code, host_index);
+      continue;
+    }
+    watched[cuda_index] = 1;
+    watched_count++;
 
     is[host_index] = 0;
     shares[host_index] = 0;
@@ -1604,6 +1647,9 @@ static void *utilization_watcher(void *arg) {
     top_results[host_index].sys_process_num = 0;
     top_results[host_index].external_process_num = 0;
     top_results[host_index].sample_ts = 0;
+  }
+  if (watched_count == 0) {
+    return NULL;
   }
   int dev_count = batch->end_index - batch->start_index;
   struct timespec wait = {
@@ -1649,6 +1695,9 @@ static void *utilization_watcher(void *arg) {
         }
       }
       host_index = host_indexes[cuda_index];
+      if (unlikely(!watched[cuda_index])) continue;
+      /* For logs only: -1 for a device attached without CUDA. */
+      int log_cuda_index = batch->vk_host >= 0 ? -1 : cuda_index;
       /* One tear-free config snapshot per device per cycle: every core_limit /
        * hard_limit / hard_core / soft_core read in this loop body uses it, so a
        * concurrent Go ModifyDevice can never split this cycle's decisions across
@@ -1674,7 +1723,7 @@ static void *utilization_watcher(void *arg) {
        * -- which is the point: N processes polling nvmlDeviceGetProcessUtilization
        * every ~100ms is exactly the call pattern the driver handles worst. */
       if (sm_sampling_claim(host_index)) {
-        get_used_gpu_utilization((void *)&top_results[host_index], cuda_index, host_index, nvml_devices[host_index]);
+        get_used_gpu_utilization((void *)&top_results[host_index], log_cuda_index, host_index, nvml_devices[host_index]);
         if (unlikely(!top_results[host_index].valid)) {
           if (!sm_waiting_for_tokens(host_index)) continue;
         } else {
@@ -1685,7 +1734,7 @@ static void *utilization_watcher(void *arg) {
          * which the lock cannot express. Sample for ourselves so the bucket
          * keeps being replenished. Refill stays gated by the CAS below, so
          * this cannot double-supply even if several standbys do it at once. */
-        get_used_gpu_utilization((void *)&top_results[host_index], cuda_index, host_index, nvml_devices[host_index]);
+        get_used_gpu_utilization((void *)&top_results[host_index], log_cuda_index, host_index, nvml_devices[host_index]);
         if (unlikely(!top_results[host_index].valid) && !sm_waiting_for_tokens(host_index)) continue;
       }
 
@@ -1886,7 +1935,7 @@ static void *utilization_watcher(void *arg) {
       sm_ctl_publish(host_index);
       if ((g_share_log_tick[host_index]++ % WATCHER_UTIL_LOG_STRIDE) == 0) {
         g_share_log_tick[host_index] = 1;
-        LOGGER(DETAIL, "cuda device: %d, host device: %d, user util: %d, up_limit: %d, share: %ld, curr core: %ld (1/%d sampled)", cuda_index, host_index,
+        LOGGER(DETAIL, "cuda device: %d, host device: %d, user util: %d, up_limit: %d, share: %ld, curr core: %ld (1/%d sampled)", log_cuda_index, host_index,
                top_results[host_index].user_current, up_limits[host_index], shares[host_index], *sm_bucket_of(host_index), WATCHER_UTIL_LOG_STRIDE);
       }
     }
@@ -2451,17 +2500,17 @@ static int graph_gap_begin(int host_index, CUstream stream, int on_current_devic
 
 static batch_t batches[MAX_DEVICE_COUNT / DEVICE_BATCH_SIZE] = {};
 
-static void active_utilization_notifier(int batch_code) {
+static void active_utilization_notifier(batch_t *batch) {
   pthread_t tid;
   /* If pthread_create fails (typical case: glibc 2.35+ rseq registration
    * blocked by container seccomp profile) the watcher silently never runs,
    * tokens are never replenished, every rate_limiter() goes to sleep, and
    * the symptom looks like "vgpu hangs all CUDA calls". Surface it. */
-  int rc = pthread_create(&tid, NULL, utilization_watcher, &batches[batch_code]);
+  int rc = pthread_create(&tid, NULL, utilization_watcher, batch);
   if (unlikely(rc != 0)) {
     LOGGER(ERROR, "failed to spawn SM watcher for batch %d: %s -- "
                   "compute isolation will not work for devices in this batch",
-                  batches[batch_code].batch_code, strerror(rc));
+                  batch->batch_code, strerror(rc));
     return;
   }
   /* The kernel caps a thread name at 16 bytes including the NUL, and the old
@@ -2469,8 +2518,11 @@ static void active_utilization_notifier(int batch_code) {
    * the limit and setname failed with ERANGE, silently leaving the watchers
    * unnamed in exactly the multi-batch case where telling them apart matters. */
   char thread_name[16] = {0};
-  snprintf(thread_name, sizeof(thread_name), "watch_bt_%d",
-           batches[batch_code].batch_code);
+  if (batch->vk_host >= 0) {
+    snprintf(thread_name, sizeof(thread_name), "watch_bt_vk%d", batch->vk_host);
+  } else {
+    snprintf(thread_name, sizeof(thread_name), "watch_bt_%d", batch->batch_code);
+  }
 #ifdef __APPLE__
   pthread_setname_np(thread_name);
 #else
@@ -2548,35 +2600,31 @@ static void balance_batches(int device_count) {
     batches[i].start_index = current_index;
     batches[i].end_index = current_index + current_size;
     batches[i].batch_code = i;
+    batches[i].vk_host = -1;
     current_index += current_size;
-    active_utilization_notifier(i);
+    active_utilization_notifier(&batches[i]);
   }
 }
 
-static void initialization() {
-  int ret;
-  ret = CUDA_INTERNAL_CALL(cuda_library_entry, cuInit, 0);
-  if (unlikely(ret)) {
-    LOGGER(ERROR, "cuInit error %s", CUDA_ERROR(cuda_library_entry, (CUresult)ret));
-    LOGGER(ERROR, "initialization of sm watcher failed");
+/* Everything SM limiting needs process-wide, before any watcher starts: the
+ * controller tunables, the container-wide bucket, the sampling lock. Called by
+ * initialization() (CUDA) and vgpu_sm_attach_host() (the Vulkan layer),
+ * whichever comes first; the second finds it done. A forked child clears the
+ * flag (child_after_fork) and runs it again, as initialization() did. */
+static void sm_shared_setup(void) {
+  pthread_mutex_lock(&g_sm_setup_lock);
+  if (g_sm_setup_done) {
+    pthread_mutex_unlock(&g_sm_setup_lock);
     return;
   }
-  /* Note: pthread_atfork(child_after_fork) is no longer registered here.
-   * It moved to loader.c's load_necessary_data() so that NVML-only and
-   * dlsym-only entry paths also register the handler -- covering parent
-   * processes that fork before any cuLaunchKernel*. See the block comment
-   * above child_after_fork() in this file for the full rationale. */
-  int device_count;
-  init_device_cuda_cores(&device_count);
-  /* Load the SM controller's tunables before watcher threads start. Safe to
-   * run on every initialization() call because pthread_once guards the whole
-   * function. */
+  /* Load the SM controller's tunables before watcher threads start. */
   sm_controller_init();
 
   /* Attach the container-wide bucket, if enabled. Deliberately placed after
    * g_total_cuda_cores and the controller tunables are known, but before
-   * balance_batches spawns any watcher, so g_sm_node is final before
-   * anything can observe it and needs no synchronisation.
+   * any watcher starts (balance_batches, vgpu_sm_attach_host) and before any
+   * launch or submit is let through, so g_sm_node is final before anything
+   * can observe it and needs no synchronisation.
    *
    * Guarded on NULL because a forked child re-runs this function but
    * inherits the MAP_SHARED mapping across fork -- exactly the one it
@@ -2628,6 +2676,78 @@ static void initialization() {
     }
   }
 
+  g_sm_setup_done = 1;
+  pthread_mutex_unlock(&g_sm_setup_lock);
+}
+
+/* One single-device batch per host device attached without CUDA. */
+static batch_t g_vk_batches[MAX_DEVICE_COUNT] = {};
+
+int vgpu_sm_attach_host(int host_index, int sm_count, int threads_per_sm) {
+  if (host_index < 0 || host_index >= MAX_DEVICE_COUNT || sm_count <= 0 || threads_per_sm <= 0) {
+    return 0;
+  }
+  if (!get_device_snapshot(host_index).core_limit) {
+    return 0;
+  }
+  /* The device's NVML handle and geometry, as init_device_cuda_cores() sets
+   * them for a CUDA device; a process that also uses CUDA may have set them
+   * already, to the same values. The geometry must be the CUDA one: the
+   * bucket and the controller state are shared with the container's CUDA
+   * processes, and the pool-relative constants derive from it. */
+  pthread_mutex_lock(&g_sm_setup_lock);
+  if (nvml_devices[host_index] == NULL) {
+    int nvml_index = get_nvml_device_index_by_host_index(host_index);
+    nvmlReturn_t rt = nvml_index < 0 ? NVML_ERROR_NOT_FOUND
+                                     : _nvmlDeviceGetHandleByIndex((unsigned int)nvml_index,
+                                                                   &nvml_devices[host_index]);
+    if (unlikely(rt != NVML_SUCCESS)) {
+      nvml_devices[host_index] = NULL;
+      pthread_mutex_unlock(&g_sm_setup_lock);
+      LOGGER(WARNING, "host device %d: no NVML handle (nvml index %d, return %d): "
+                      "its Vulkan work is not SM limited", host_index, nvml_index, rt);
+      return 0;
+    }
+  }
+  if (g_total_cuda_cores[host_index] == 0) {
+    g_sm_num[host_index] = sm_count;
+    g_max_thread_per_sm[host_index] = threads_per_sm;
+    g_total_cuda_cores[host_index] = (int64_t)threads_per_sm * (int64_t)sm_count * FACTOR;
+  }
+  pthread_mutex_unlock(&g_sm_setup_lock);
+  sm_shared_setup();
+  /* A watcher already running for the device -- CUDA's, or an earlier
+   * attach -- claimed it. Should one start between this check and the
+   * claim, this batch finds the claim taken and exits at once. Under the
+   * lock so two attaches never write the same batch. */
+  pthread_mutex_lock(&g_sm_setup_lock);
+  if (__atomic_load_n(&g_sm_watched[host_index], __ATOMIC_ACQUIRE) == 0) {
+    g_vk_batches[host_index] = (batch_t){.start_index = 0, .end_index = 1,
+                                         .batch_code = host_index, .vk_host = host_index};
+    active_utilization_notifier(&g_vk_batches[host_index]);
+  }
+  pthread_mutex_unlock(&g_sm_setup_lock);
+  LOGGER(VERBOSE, "host device %d attached to the SM limiter without CUDA (%d SMs x %d threads)",
+         host_index, sm_count, threads_per_sm);
+  return 1;
+}
+
+static void initialization() {
+  int ret;
+  ret = CUDA_INTERNAL_CALL(cuda_library_entry, cuInit, 0);
+  if (unlikely(ret)) {
+    LOGGER(ERROR, "cuInit error %s", CUDA_ERROR(cuda_library_entry, (CUresult)ret));
+    LOGGER(ERROR, "initialization of sm watcher failed");
+    return;
+  }
+  /* Note: pthread_atfork(child_after_fork) is no longer registered here.
+   * It moved to loader.c's load_necessary_data() so that NVML-only and
+   * dlsym-only entry paths also register the handler -- covering parent
+   * processes that fork before any cuLaunchKernel*. See the block comment
+   * above child_after_fork() in this file for the full rationale. */
+  int device_count;
+  init_device_cuda_cores(&device_count);
+  sm_shared_setup();
   balance_batches(device_count);
 }
 
@@ -3290,13 +3410,13 @@ static nvmlReturn_t get_process_utilization_samples(
   return NVML_SUCCESS;
 }
 
+/* cuda_index is for logs only (-1 for a device attached without CUDA). */
 static nvmlReturn_t get_gpu_process_from_local_nvml_driver(
   utilization_t *top_result, nvmlProcessUtilizationSample_t *processes_sample,
-  unsigned int *processes_size, int cuda_index, nvmlDevice_t dev) {
+  unsigned int *processes_size, int cuda_index, int host_index, nvmlDevice_t dev) {
   struct timeval cur, prev;
   nvmlProcessInfo_t pids_on_device[MAX_PIDS];
   unsigned int running_processes = MAX_PIDS;
-  int host_index = get_host_device_index_by_cuda_device(cuda_index);
 
   // Only when the external SM watcher is enabled, will the nvml rollback log be output.
   if (g_vgpu_config->sm_watcher && g_device_util != NULL) {
@@ -3365,7 +3485,7 @@ static nvmlReturn_t get_gpu_process_from_external_watcher(
   if (fd < 0) {
     metrics_record_watcher_miss(host_index, METRICS_WATCHER_LOCK_MISS);
     LOGGER(WARNING, "failed to acquire read lock for host device %d, fallback to nvml driver", host_index);
-    return get_gpu_process_from_local_nvml_driver(top_result, processes_sample, processes_size, cuda_index, dev);
+    return get_gpu_process_from_local_nvml_driver(top_result, processes_sample, processes_size, cuda_index, host_index, dev);
   }
   int expired = is_expired(g_device_util->devices[host_index].lastSeenTimeStamp);
   if (expired) {
@@ -3393,7 +3513,7 @@ DONE:
      if ((g_util_log_tick[host_index] % WATCHER_UTIL_LOG_STRIDE) == 0) {
        LOGGER(WARNING, "host device %d process utilization time window timeout detected, fallback to nvml driver", host_index);
      }
-     return get_gpu_process_from_local_nvml_driver(top_result, processes_sample, processes_size, cuda_index, dev);
+     return get_gpu_process_from_local_nvml_driver(top_result, processes_sample, processes_size, cuda_index, host_index, dev);
   }
   return NVML_SUCCESS;
 }
@@ -3407,7 +3527,7 @@ static void get_used_gpu_utilization(void *arg, int cuda_index, int host_index, 
   if (g_vgpu_config->sm_watcher && g_device_util != NULL) {
     ret = get_gpu_process_from_external_watcher(top_result, processes_sample, &processes_num, cuda_index, host_index, dev);
   } else {
-    ret = get_gpu_process_from_local_nvml_driver(top_result, processes_sample, &processes_num, cuda_index, dev);
+    ret = get_gpu_process_from_local_nvml_driver(top_result, processes_sample, &processes_num, cuda_index, host_index, dev);
   }
   if (unlikely(ret)) return;
 
