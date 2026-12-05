@@ -4489,7 +4489,8 @@ DONE:
 }
 
 /* An export of tracked memory as a POSIX fd is watched (orphan.h); one that
- * cannot be watched is refused, its fd closed (R-2). */
+ * cannot be watched is refused, its fd closed, when the fd itself is the
+ * problem; when the registry is, it is let through (R-2, Q-28). */
 CUresult cuMemExportToShareableHandle(void *shareableHandle, CUmemGenericAllocationHandle handle,
                                       CUmemAllocationHandleType handleType, unsigned long long flags) {
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemExportToShareableHandle, shareableHandle,
