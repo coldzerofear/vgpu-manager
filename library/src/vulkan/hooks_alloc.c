@@ -163,8 +163,12 @@ VKAPI_ATTR void VKAPI_CALL vgpu_vk_FreeMemory(VkDevice device, VkDeviceMemory me
     LOGGER(ERROR, "vkFreeMemory: unknown device %p", (void *)device);
     return;
   }
-  d.next_free(device, memory, allocator);
+  /* Reported before the driver frees it, as cuMemRelease does: the other
+   * order leaves a moment in which the memory is off the process (NVML) and
+   * not yet an orphan, and an allocation checked then misses it. Early, it
+   * is counted twice for a moment, which the unattributed cap bounds. */
   if (memory != VK_NULL_HANDLE) {
     orphan_track_released(ORPHAN_KIND_VULKAN, (uint64_t)(uintptr_t)memory);
   }
+  d.next_free(device, memory, allocator);
 }

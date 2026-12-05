@@ -590,7 +590,7 @@ L-7（fork）：`test_orphan_registry` 里子进程在父进程已有实例后�
   - 驱动分配成功后，满足以下条件时登记：创建设备是本容器的卡（`host_index >= 0`），并且 `VkExportMemoryAllocateInfo.handleTypes` 含 OPAQUE_FD 或 DMA_BUF。
   - 被拒、驱动失败、主机内存类型、未受管设备、层被关闭时都不登记。
 - `vkGetMemoryFdKHR`（新钩子）：先转发；成功且类型为 OPAQUE_FD 或 DMA_BUF 时，按内存对象注册返回的 fd。
-- `vkFreeMemory`（新钩子）：先转发，再报告释放。
+- `vkFreeMemory`（新钩子）：先转发，再报告释放。（第三轮 A4 改为先报告、再转发，见下文“第三轮”。）
 - 设备登记新增下一层的 `vkFreeMemory`、`vkGetMemoryFdKHR`。
 - 下一层没有 `vkGetMemoryFdKHR` 时（设备没开 `VK_KHR_external_memory_fd`），GDPA 对它返回 NULL，不能让应用以为扩展可用。
 
@@ -629,6 +629,9 @@ L-7（fork）：`test_orphan_registry` 里子进程在父进程已有实例后�
 **A4 先标记、再交给驱动**（本分支追加）：`cuMemRelease` 原来先调驱动、再 `orphan_track_released`。两步之间，被释放的显存已不记在进程名下，
 又还没算作孤儿，同容器另一线程或进程的分配在这时判定会少算这一块。现在改为先标记再调驱动，驱动失败也不撤销标记（理由见 §3.5）。
 `cuMemRetainAllocationHandle` 造成的提前计费登记为 R-7。
+- O3 分支先 `merge --no-ff feat/orphan-export-cuda`（文档冲突只因两边都在 O1 一节后追加了数据，按 O2、O3、第三轮的顺序保留两边），
+  再对 `vkFreeMemory` 做同样的修改。红测试：桩的 `orphan_track_released` 带回调，`test_vk_alloc` 记下报告释放时驱动已 free 的次数，
+  必须为 0；修复前为 1（`release reported after the driver freed the memory (1 frees before)`），修复后 202 项全过。
 
 - 红测试 `test_orphan_release_order`（无 GPU）：把库的全部源码链进测试，把 `cuda_library_entry` 里 `cuMemRelease` 的入口换成桩，
   桩被调用时检查孤儿状态（这时对象应已不在跟踪表里，字节已计入孤儿）；驱动成功和失败两种情况各测一次，共 20 项检查。
