@@ -637,3 +637,27 @@ each block 982 MiB, free view 3936 MiB
 单线程下，额外开销约为一次进程列表查询的 4%，远小于 NVML 查询。8 个线程同时查时，互斥锁把 `open()` 串行化了，
 均值升到约 33 µs，不再“远小于”。已登记待拍板（Q-17），本轮不改代码。可选的改法：`open` 和 `fstat` 放到锁外；或对“不存在”做短时缓存。
 实际场景中，CUDA 分配本来就在设备锁下串行判定，这部分开销会被设备锁掩盖。
+
+**O2 真机：A4 之后的 O2 头**（2080 Ti / 595.84，`66f6fb2`，宿主机，运行环境同上）：
+
+```
+each block 982 MiB, free view 3936 MiB
+[A] control (handles kept) refused at round 5; orphans (only fds kept) refused at round 5
+[B] a block fits: with the fds no, after closing them yes (free view 3936 MiB)
+[C] mapped, exported and released: the free view dropped by 989 MiB for a 982 MiB block
+[D] exporter alive, fd held here: free view 3936 -> 2798 MiB; fd closed: 3780 MiB (block 982 MiB)
+Result: PASS
+```
+
+4 项全过：[A] 孤儿与保留句柄的对照组在同一轮（第 5 轮）被拒，红提交上是第 11 轮；[D] 另一进程导出后传过来的 fd 被持有期间，
+可用视图少了 1138 MiB（一块 982 MiB 加上导出方进程自身的上下文 156 MiB），关闭 fd 后回到 3780 MiB（剩下的 156 MiB 就是仍在运行的导出方的上下文）；[C] 只计一次（多出的 7 MiB 是映射本身的开销）。
+
+**回归**（同一台机器、同一提交）：
+
+| 检查 | 结果 |
+|---|---|
+| `check-abi-signatures`（真实 `cuda.h`，CUDA 13.0） | 通过：85 个版本化家族，0 冲突，0 未分类 |
+| `make -C library test` | 61 通过、0 失败；5 个 Python 框架用例跳过（机器上没有 torch / tensorflow / mxnet） |
+| `test-gpu-sanitize` | 7 个用例全部通过，无 sanitizer 报告 |
+| `test-probes` | 通过：表回收、fork、限流、捕获期查询、SESSION 记账下的隐式内存池回收 |
+| 以会话路径环境跑 `make test` | 5 个异步分配/捕获记账用例失败。用 `main` 在同样环境下做对照，同样的用例失败（逐个单独跑：两边都是 3 个失败、2 个通过）。原因是这个环境没有用 `vgpu-session-config` 写会话配额，测试进程也没有登记进 `pids.config`，不是有效的 SESSION 记账配置，不算回归；有效的 SESSION 记账回归是上面 `test-probes` 里的那一项 |
