@@ -106,26 +106,52 @@ static void stale_and_gaps(void) {
 }
 
 /* The price: share tokens per 100 ms cycle buy the target. */
+#define POOL (68LL * 1024LL * 32LL) /* a 2080 Ti's pool */
 static void tokens(void) {
   /* 500 point ms per submit, share 3000 for target 50: 500 x 3000 / (50 x 100) */
-  CHECK(sm_vk_tokens(500.0, 3000, 50, 100) == 300, "tokens %lld, want 300",
-        (long long)sm_vk_tokens(500.0, 3000, 50, 100));
-  CHECK(sm_vk_tokens(0.0, 3000, 50, 100) == 0, "unknown cost charged");
-  CHECK(sm_vk_tokens(500.0, 0, 50, 100) == 0, "no share, charged");
-  CHECK(sm_vk_tokens(500.0, -5, 50, 100) == 0, "negative share, charged");
-  CHECK(sm_vk_tokens(500.0, 3000, 0, 100) == 0, "no target, charged");
-  CHECK(sm_vk_tokens(500.0, 3000, 50, 0) == 0, "no cycle, charged");
-  CHECK(sm_vk_tokens(0.001, 3000, 50, 100) == 1, "a tiny known cost is free");
+  CHECK(sm_vk_tokens(500.0, 3000, 50, 100, POOL) == 300, "tokens %lld, want 300",
+        (long long)sm_vk_tokens(500.0, 3000, 50, 100, POOL));
+  CHECK(sm_vk_tokens(0.0, 3000, 50, 100, POOL) == 0, "unknown cost charged");
+  CHECK(sm_vk_tokens(500.0, 3000, 0, 100, POOL) == 0, "no target, charged");
+  CHECK(sm_vk_tokens(500.0, 3000, 50, 0, POOL) == 0, "no cycle, charged");
+  CHECK(sm_vk_tokens(0.001, 3000, 50, 100, POOL) == 1, "a tiny known cost is free");
   /* never past a quarter of int64, however large the inputs */
-  int64_t big = sm_vk_tokens(1e12, INT64_MAX / 2, 1, 1);
+  int64_t big = sm_vk_tokens(1e12, INT64_MAX / 2, 1, 1, POOL);
   CHECK(big > 0 && big <= INT64_MAX / 4, "huge charge %lld", (long long)big);
   /* the pure-Vulkan fixed point: charges at k = share / target over a
    * window reproduce share x reading / target per cycle */
   double cost = 0.376 * 1000.0; /* 3.76 ms per submit at 100 points: 0.376 point s */
   int64_t share = 40000;
-  int64_t per_cycle = sm_vk_tokens(cost, share, 30, 100) * 26; /* 263 submits/s, per 100 ms */
+  int64_t per_cycle = sm_vk_tokens(cost, share, 30, 100, POOL) * 26; /* 263 submits/s, per 100 ms */
   CHECK(llabs(per_cycle - share * 99 / 30) < share / 20, "per cycle %lld, want about %lld",
         (long long)per_cycle, (long long)(share * 99 / 30));
+}
+
+/* No share yet. A pure Vulkan process's submits cost nothing until its first
+ * samples, so the controller's first estimate is 0 (consumption 0 against a
+ * reading of 99), and priced at that share they would stay free for good --
+ * hard 30 read 99 on a 2080 Ti. Without a share a point is priced at a full
+ * pool per cycle buying 100 points; the charges then give the controller a
+ * consumption to estimate from. */
+static void no_share_yet(void) {
+  /* 500 x POOL / (100 x 100) */
+  int64_t want = (int64_t)(500.0 * (double)POOL / 10000.0 + 0.5);
+  CHECK(sm_vk_tokens(500.0, 0, 50, 100, POOL) == want, "share 0: %lld, want %lld",
+        (long long)sm_vk_tokens(500.0, 0, 50, 100, POOL), (long long)want);
+  CHECK(sm_vk_tokens(500.0, -5, 50, 100, POOL) == want, "negative share: %lld",
+        (long long)sm_vk_tokens(500.0, -5, 50, 100, POOL));
+  CHECK(sm_vk_tokens(500.0, 0, 50, 100, 0) == 0, "no share and no pool, charged");
+  /* the controller's next estimate from those charges, C x u / m with C the
+   * process's charges per cycle and m its reading, is a positive share whose
+   * price equals the fallback's: no jump at the switch */
+  double c = 376.0;
+  int reading = 99, target = 30, n_per_cycle = 26;
+  int64_t charged = sm_vk_tokens(c, 0, target, 100, POOL) * n_per_cycle;
+  int64_t est_share = charged * target / reading;
+  int64_t again = sm_vk_tokens(c, est_share, target, 100, POOL);
+  int64_t first = sm_vk_tokens(c, 0, target, 100, POOL);
+  CHECK(est_share > 0 && llabs(again - first) <= first / 20 + 1, "price %lld after the first estimate, %lld before",
+        (long long)again, (long long)first);
 }
 
 int main(void) {
@@ -135,6 +161,7 @@ int main(void) {
   a_period_without_submits();
   stale_and_gaps();
   tokens();
+  no_share_yet();
   fprintf(stderr, "test_sm_vk_charge: %d checks, %d failures\n", checks, failures);
   return failures == 0 ? 0 : 1;
 }
