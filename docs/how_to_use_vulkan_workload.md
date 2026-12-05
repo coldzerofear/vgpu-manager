@@ -127,6 +127,16 @@ DRA 下这样写也无害，但其他层不会因此被强制开启（值会被�
   也会计入，限额要为此留出余量。
 * **远程 GPU 模式不支持 Vulkan**：远程 GPU（lupine）只转发 CUDA，远程 Pod 里没有 NVIDIA Vulkan 驱动，也不会注入本层清单
   和环境变量。远程 Pod 里的 Vulkan 应用最多落到镜像自带的软件渲染器，不占用 GPU 显存。
+* **有些应用会自己关掉隐式层**：例如 Blender 会在进程里设置 `VK_LOADER_LAYERS_DISABLE`。部署时注入的
+  `VK_LOADER_LAYERS_ENABLE=VK_LAYER_VGPU_MANAGER_vgpu` 会把本层重新打开；如果 Pod 里覆盖了这个变量又没列出本层，
+  这类应用就不受限额约束（见第 5 节）。实测：RTX 2080 Ti 上 Blender 4.5，不注入时在 512 MiB 限额下仍用到约 2 GiB。
+* **限额要高于应用峰值并留出余量**：被拒绝后，应用能否继续运行取决于应用自身。实测 Blender 4.5（Vulkan 后端、EEVEE、
+  默认场景）在 1.25 GiB 及以上的限额下能跑完，1 GiB 及以下会在分配失败后崩溃。
+* **绕过 loader 直接打开驱动的程序同样受限**（需要 `fix/vulkan-direct-icd` 合入）：程序自己 `dlopen` NVIDIA 驱动并从
+  `vk_icdGetInstanceProcAddr`（或驱动导出的 `vkGetInstanceProcAddr` / `vkCreateInstance`）开始调用时，预加载的库会把本层
+  接在驱动上。在链接期就直接链接驱动库、完全不经过 `dlsym` 的程序不在覆盖范围内。
+* **OpenGL、EGL、OpenCL 不在限额范围内**：这些 API 的显存分配不受本层约束；但它们占用的显存会计入进程用量，
+  之后的 CUDA / Vulkan 分配会因此更早被拒。
 
 ## 7. 排查
 
