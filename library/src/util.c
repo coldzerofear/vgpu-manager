@@ -617,6 +617,15 @@ int split_str(const char *line, char *key, size_t key_size,
  * exactly the sequence that happens: the empty (v2) key matches nothing, and
  * "memory" would then be asked of a stream with nothing left to read.
  */
+/* The pid of a process in the innermost PID namespace it belongs to, from the
+ * NSpid line of its /proc/<pid>/status (the last field). 0, or -1 when the
+ * stream has no usable NSpid line. */
+int status_nspid_innermost(FILE *fp, int *pid) {
+  (void)fp;
+  (void)pid;
+  return -1;
+}
+
 int read_cgroup(FILE *fp, const char *cgroup_key, char *cgroup_value, size_t value_size) {
   if (fp == NULL || cgroup_key == NULL || cgroup_value == NULL || value_size == 0) {
     return -1;

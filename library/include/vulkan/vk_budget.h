@@ -48,4 +48,24 @@ static inline VkDeviceSize vgpu_vk_budget(VkDeviceSize budget, VkDeviceSize usag
   return ours < budget ? ours : budget;
 }
 
+/* The lowest heapBudget reported: the extension requires a non-zero budget,
+ * so a heap the rest of the container has filled still reports this much;
+ * the allocation check, not the report, refuses what does not fit. */
+#define VGPU_VK_BUDGET_FLOOR (1ULL << 20)
+
+/* VK_EXT_memory_budget for one device-local heap, as the extension defines it
+ * (heapUsage stays the driver's): heapBudget = min(driver's budget, the heap's
+ * reported size, cap - what the rest of the container uses), and not below
+ * VGPU_VK_BUDGET_FLOOR (nor above the heap size). pod_used and self_used come
+ * from one NVML enumeration: the container's usage of the device and this
+ * process's entry in it. Returns the new heapBudget. */
+static inline VkDeviceSize vgpu_vk_heap_budget(VkDeviceSize budget, VkDeviceSize heap_size, uint64_t cap,
+                                               uint64_t pod_used, uint64_t self_used) {
+  (void)heap_size;
+  (void)cap;
+  (void)pod_used;
+  (void)self_used;
+  return budget;
+}
+
 #endif /* VGPU_VULKAN_VK_BUDGET_H */

@@ -3104,6 +3104,11 @@ void get_used_gpu_memory(void *arg, CUdevice device) {
   (void)get_used_gpu_memory_by_nvml_index(nvml_index, used_memory);
 }
 
+int get_used_gpu_memory_and_self_by_host_index(int host_index, size_t *used, size_t *self_used) {
+  *self_used = 0;
+  return get_used_gpu_memory_by_host_index(host_index, used);
+}
+
 /* For the Vulkan layer, which knows a device by its slot only. */
 int get_used_gpu_memory_by_host_index(int host_index, size_t *used) {
   int nvml_index = get_nvml_device_index_by_host_index(host_index);

@@ -33,6 +33,7 @@ typedef struct {
   int memory_limit[STUB_SLOTS], memory_oversold[STUB_SLOTS];
   uint64_t total_memory[STUB_SLOTS], real_memory[STUB_SLOTS];
   uint64_t pod_used[STUB_SLOTS]; /* NVML usage of the container */
+  uint64_t pod_self[STUB_SLOTS]; /* this process's entry of the same enumeration */
   int used_fails;                /* get_used_gpu_memory_by_host_index fails */
   int used_calls, lock_calls, unlock_calls;
 } stub_state_t;
