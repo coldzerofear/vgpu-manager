@@ -4424,15 +4424,18 @@ DONE:
   return ret;
 }
 
-/* An export of tracked memory as a POSIX fd is watched (orphan.h). Its own
- * result is the driver's whatever happens to the watch. */
+/* An export of tracked memory as a POSIX fd is watched (orphan.h); one that
+ * cannot be watched is refused, its fd closed (R-2). */
 CUresult cuMemExportToShareableHandle(void *shareableHandle, CUmemGenericAllocationHandle handle,
                                       CUmemAllocationHandleType handleType, unsigned long long flags) {
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemExportToShareableHandle, shareableHandle,
                                   handle, handleType, flags);
   if (ret == CUDA_SUCCESS && handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR &&
       shareableHandle != NULL) {
-    (void)orphan_track_exported(ORPHAN_KIND_CUDA, (uint64_t)handle, *(int *)shareableHandle);
+    if (orphan_export_refused(ORPHAN_KIND_CUDA, (uint64_t)handle, *(int *)shareableHandle)) {
+      *(int *)shareableHandle = -1;
+      ret = CUDA_ERROR_OPERATING_SYSTEM;
+    }
   }
   return ret;
 }

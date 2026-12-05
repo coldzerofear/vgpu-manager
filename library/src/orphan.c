@@ -675,6 +675,16 @@ int orphan_track_exported(int kind, uint64_t object, int fd) {
   return orphan_export_register(fd, copy.host_index, copy.bytes, copy.group);
 }
 
+int orphan_export_refused(int kind, uint64_t object, int fd) {
+  int result = orphan_track_exported(kind, object, fd);
+  if (result == 0 || result == -ENOENT) {
+    return 0;
+  }
+  LOGGER(ERROR, "export of fd %d refused: it cannot be watched (%s)", fd, strerror(-result));
+  close(fd);
+  return 1;
+}
+
 void orphan_track_released(int kind, uint64_t object) {
   if (__atomic_load_n(&g_tracked_live, __ATOMIC_ACQUIRE) == 0) {
     return;
