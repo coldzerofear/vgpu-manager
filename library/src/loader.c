@@ -1077,6 +1077,15 @@ static pthread_mutex_t g_memory_node_lock = PTHREAD_MUTEX_INITIALIZER;
 device_vmemory_t* g_device_vmem = NULL;
 char driver_version[FILENAME_MAX] = "1";
 
+/* What dlerror() reports must be the caller's own last dl* result. The
+ * library's internal dlopen/dlvsym calls can fail without that being an
+ * error -- its own deployment path absent on a host, older glibc symbol
+ * versions probed -- and POSIX keeps such an error until dlerror() is called.
+ * A caller that clears dlerror(), looks a symbol up and then checks dlerror()
+ * (Triton does) would read our failure as its own. Called after internal
+ * loading, before the lookup made on the caller's behalf. */
+static void clear_own_dlerror(void) { (void)dlerror(); }
+
 /* Resolve glibc's dlsym into real_dlsym. Split out of init_real_dlsym()
  * because the RTLD_NEXT fast path in vgpu_dlsym_target() needs the pointer
  * but must not trigger the dlopen() below it. */
@@ -1121,6 +1130,9 @@ static void resolve_real_dlsym(void) {
         LOGGER(FATAL, "unable to find the real dlsym");
       }
     }
+    /* The versions probed before the one found each left an error; it is not
+     * the caller's (see clear_own_dlerror). */
+    clear_own_dlerror();
   }
 }
 
@@ -2020,6 +2032,7 @@ FUNC_ATTR_HIDDEN void* vgpu_dlsym_dispatch(void* handle, const char* symbol) {
   static __thread int recursion_depth = 0;
   if (recursion_depth > 0) {
     LOGGER(WARNING, "recursion protection triggered for %s", symbol);
+    clear_own_dlerror();
     return real_dlsym ? real_dlsym(handle, symbol) : NULL;
   }
   recursion_depth++;
@@ -2033,6 +2046,7 @@ FUNC_ATTR_HIDDEN void* vgpu_dlsym_dispatch(void* handle, const char* symbol) {
     if (likely(result)) {
       LOGGER(DETAIL, "search found cuda hook %s", symbol);
       load_necessary_data();
+      clear_own_dlerror(); /* found: no error is the caller's answer */
       goto DONE;
     }
     note_unhooked_symbol(symbol);
@@ -2040,10 +2054,12 @@ FUNC_ATTR_HIDDEN void* vgpu_dlsym_dispatch(void* handle, const char* symbol) {
     result = resolve_local_hook(symbol, nvml_hooks_entry, nvml_hook_nums);
     if (likely(result)) {
       LOGGER(DETAIL, "search found nvml hook %s", symbol);
+      clear_own_dlerror();
       goto DONE;
     }
     note_unhooked_symbol(symbol);
   }
+  clear_own_dlerror(); /* the lookup below is the last dl* call the caller sees */
   result = real_dlsym(handle, symbol);
 DONE:
   recursion_depth--;
