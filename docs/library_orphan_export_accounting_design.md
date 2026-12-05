@@ -97,7 +97,7 @@ slot[N]（N = 64，固定大小）:
 - 进程在自己的钩子里顺便压缩 `released[]`：注册已消失的组号可以移除。不做也只是浪费槽位，不影响正确性。
 - `active_slots == 0` 时检查路径直接跳过，满足 O-3。
 - **检查方没有副作用**：只有导出方（第一次导出时）创建目录和登记表文件。检查方只读打开、不带 `O_CREAT`、不 `mkdir`、不 `ftruncate`；文件不存在就当作没有孤儿。映射成功后缓存映射，之后零系统调用；文件尚不存在时每次查询只多一次 `open`（相对 NVML 进程枚举可忽略），且不会因为创建失败而反复重试写操作（O1 审计要求）。这次 `open`/`fstat`/`mmap` 不持模块锁，只有发布映射时取锁，多线程同时查询不会互相排队（Q-17）。
-- 登记表文件锁的等待有上限（约 100 ms），防止某个持锁进程被暂停后拖住整个容器的分配：读方超时后不加锁读（多读少读都只影响一次判定），写方超时放弃本次登记，按 R-2 处理并记 WARNING。
+- 登记表文件锁的等待有上限（约 100 ms），防止某个持锁进程被暂停后拖住整个容器的分配：读方超时后不加锁读（多读少读都只影响一次判定），写方超时放弃本次登记，按 R-2 处理（第四轮起：拒绝这次导出）。
 
 ### 3.4 检查方计算（接入点）
 
@@ -125,7 +125,7 @@ used += min(orphan_bytes, unattributed)
 | API | 动作 |
 |---|---|
 | `cuMemCreate`（已拦截） | 只在 `prop->requestedHandleTypes` 含 `POSIX_FILE_DESCRIPTOR` 时，记录 handle → (size, host_index)。不可导出的分配不记 |
-| `cuMemExportToShareableHandle`（新拦截） | 转发成功、类型是 POSIX fd 时：分配组号（同一 handle 复用），`EPOLL_CTL_ADD` 注册返回的 fd。注册失败时导出照常返回成功、记 WARNING，这块内存不受保护（残余 R-2） |
+| `cuMemExportToShareableHandle`（新拦截） | 转发成功、类型是 POSIX fd 时：分配组号（同一 handle 复用），`EPOLL_CTL_ADD` 注册返回的 fd。注册失败时**拒绝导出**（第四轮 Q-15，R-2）：关掉驱动刚返回的 fd，调用方拿到 -1 和 `CUDA_ERROR_OPERATING_SYSTEM`，记 ERROR。没被跟踪的 handle（导入的、库加载前建的）照常导出 |
 | `cuMemRelease`（新拦截） | **先标记、再转发**：若 handle 导出过，把组号写入 `released[]`、删除 handle 记录，然后才调驱动（第三轮 A4）。反过来的顺序在两步之间留了一个窗口：NVML 已不再把这块记在进程名下，登记表也还没把它算作孤儿，同容器另一线程或进程的分配在这时判定会少算这一块。先标记时，这块在短时间内既记在进程名下、又算作孤儿，多出的部分被 `unattributed` 封顶，方向安全。驱动返回失败时不撤销标记，理由相同 |
 | `vkAllocateMemory`（Vulkan 层，V4） | `pNext` 含 `VkExportMemoryAllocateInfo` 时记录 memory → (size, host_index) |
 | `vkGetMemoryFdKHR`（Vulkan 层，新拦截） | OPAQUE_FD / DMA_BUF：同 `cuMemExportToShareableHandle` |
@@ -217,7 +217,7 @@ used += min(orphan_bytes, unattributed)
 | 编号 | 情况 | 结果 |
 |---|---|---|
 | R-1 | 原分配进程退出，而某份导出 fd 仍开着（在任何进程里，**不论是否已导入并在使用**） | 分配方的 epoll 随进程消失，这块显存不再计费，直到最后一份 fd 关闭后 NVML 才记到导入方名下。典型触发：生产者进程分配、导出、把 fd 交给消费者后退出，消费者用 `cuMemImportFromShareableHandle` 导入（该调用不关闭 fd）却一直不关 fd。能补救的做法是导入方也注册自己的 fd，但会带来跨租户的多计问题，本期不做；由方案 B 的指标兜底发现，视数据再决定 |
-| R-2 | 导出 fd 注册进 epoll 失败（fd 耗尽等） | 导出照常成功，这块内存不受保护，记 WARNING |
+| R-2 | 导出 fd 注册进 epoll 失败（fd 耗尽、登记表不可用、等锁超时等） | 第四轮改判（Q-15）：**拒绝这次导出**，关掉刚导出的 fd，返回导出失败（CUDA `CUDA_ERROR_OPERATING_SYSTEM`，Vulkan `VK_ERROR_OUT_OF_HOST_MEMORY`），记 ERROR，与 C-5"不确定一律拒绝"和上游 Vulkan 层一致。只针对可追踪的对象：导入的对象、库加载前就创建的对象（跟踪表里没有，`-ENOENT`）照常放行。原做法（导出成功、这块内存不受保护）只保留在历史记录里 |
 | R-3 | 检查方读不了导出方的 fdinfo（同一记账单位内的进程以不同 uid 运行，或导出方进程被设为不可 dump） | 跳过该进程，记 ERROR 一次 |
 | R-4 | 已释放的内存仍被分配方映射着，同时被标记为孤儿 | `unattributed` 封顶，至多多计设备底噪（v2 约 13～64 MB）加其他 Pod 的孤儿量 |
 | R-5 | fd 被传给其他容器（Pod）的进程 | 仍计在导出方的容器（会话）头上，直到最后一个引用关闭 |
@@ -522,7 +522,7 @@ L-7（fork）：`test_orphan_registry` 里子进程在父进程已有实例后�
   - 表为空时释放路径无锁、无系统调用（原子读计数）。
   - fork 子进程清空该表（父进程的对象不归子进程释放）。
 - `cuMemCreate`（已有钩子）：转发成功、`host_index >= 0` 且 `requestedHandleTypes` 含 `POSIX_FILE_DESCRIPTOR` 时登记。
-- `cuMemExportToShareableHandle`（新钩子）：先转发；成功且类型为 POSIX fd 时注册返回的 fd。注册结果不影响返回值（R-2）。
+- `cuMemExportToShareableHandle`（新钩子）：先转发；成功且类型为 POSIX fd 时注册返回的 fd。注册结果不影响返回值（R-2；第四轮已改为注册失败即拒绝导出，见 R-2 与第四轮记录）。
 - `cuMemRelease`（新钩子）：先转发；成功后报告释放。
 - 6 处同步：
   - 1、2 两处（真符号表 `cuda_library_entry[]` 和枚举）原本就有这两个名字。
