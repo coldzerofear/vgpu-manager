@@ -15,8 +15,8 @@ does not know it is a fatal error — the process exits at flag-parse time with
 | Core | `device-plugin`, `scheduler-extender`, `device-monitor` | [pkg/util/consts.go](../pkg/util/consts.go) |
 | DRA driver | `kubelet-plugin` | [pkg/kubeletplugin/featuregates](../pkg/kubeletplugin/featuregates/featuregates.go) |
 
-Three names appear in both registries — `SharedSMUtilizationWatcher`, `DevicePluginClientMode` and
-`VulkanMemoryLimit` — because both halves of the project implement the same behaviour. They are still registered
+Four names appear in both registries — `SharedSMUtilizationWatcher`, `DevicePluginClientMode`,
+`RemoteGPUSupport` and `VulkanMemoryLimit` — because both halves of the project implement the same behaviour. They are still registered
 separately, so each component needs its own copy of the setting.
 
 `device-monitor` deserves a special note: it is deployed as a sidecar in both the device-plugin

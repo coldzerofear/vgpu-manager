@@ -44,7 +44,10 @@ const (
 	// the container.
 	ManifestFileName = "vgpu_manager_implicit_layer.json"
 	// ManifestDir is where the manifest lives, relative to the manager dir.
-	ManifestDir = "vulkan/implicit_layer.d"
+	ManifestDir = TopDir + "/implicit_layer.d"
+	// TopDir is ManifestDir's directory directly under the manager dir, which
+	// the metrics garbage collector must leave alone.
+	TopDir = "vulkan"
 	// ContainerManifestPath is where the manifest is mounted in a workload
 	// container: one of the loader's system implicit layer directories.
 	ContainerManifestPath = "/etc/vulkan/implicit_layer.d/" + ManifestFileName
