@@ -270,14 +270,20 @@ Vulkan 层编进现有 `libvgpu-control.so`，不拆新库：
 2. **`VK_EXT_memory_budget`**（只在 `_2` / `_2KHR` 且 `pNext` 里带了该结构时）：
    - 按扩展规范的定义：`heapUsage` 是本进程在该堆上的用量，`heapBudget` 是本进程能用的量。
    - **D-4（第四轮改判，按规范）：只压低 `heapBudget`，`heapUsage` 保持驱动原值**：
-     `heapBudget' = min(heapBudget, max(0, cap_phys − others))`，`others = max(0, pod_used − heapUsage)`，
-     其中 `pod_used` 是本容器（会话）在该卡上的 NVML 用量（含本进程）。引擎算出的可用量 `heapBudget' − heapUsage`
-     就是 `min(驱动可用量, cap_phys − pod_used)`；`pod_used` 还没跟上本进程用量时按"没有其他进程"算，不出现负数。
+     `heapBudget' = max(floor, min(heapBudget, heap.size, cap_phys − others))`，`others = max(0, pod_used − self_used)`，
+     `floor = min(1 MiB, heap.size)`。三条细则照上游 #465 / 8cfe450：
+     1. 不超过该堆报告的大小（`heap.size` 是压低后的值）；
+     2. 不为 0（规范要求非零）：其他进程已占满上限时报 1 MiB 下限，分配由 §6.5 的判定拒绝；
+     3. `pod_used` 与 `self_used` 来自**同一次** NVML 进程枚举：容器总用量，以及其中本进程那一项。不拿驱动的 `heapUsage` 去减，
+        两个来源的口径、时刻都不同。本进程那一项的认法：NVML 列出的 PID 就在本命名空间时（host、SESSION 模式、open-kernel
+        本地匹配）直接比 `getpid()`；否则 PID 是宿主机的，读 `.host_proc/<pid>/status` 的 `NSpid` 末项与 `getpid()` 比
+        （`status_nspid_innermost`）。认不出时（内核低于 4.1 没有 `NSpid`、或没挂宿主机 `/proc`）`self_used = 0`，本进程用量被当成
+        别人的，报出的预算偏小，方向安全。
+     引擎算出的可用量 `heapBudget' − heapUsage` 约等于 `min(驱动可用量, cap_phys − pod_used)`。
    - 改判理由：原 D-4（保持 `heapBudget`、调高 `heapUsage`）唯一的依据是"压低 `heapBudget` 会让 Isaac Sim 的 PhysX 插件死锁"，
      这条证据来自上游一个从未合入 main 的提交，未经核实；Blender 实测完全不查预算（§9.4）。上游 HAMi-core 合入的 Vulkan 层用的也是
      压低 `heapBudget` 的做法。所以不再为它偏离规范。Isaac Sim/PhysX 的 A/B 作为回归项留在待集群清单（§9.4），不阻塞。
-   - 压低后 `heapBudget ≤ cap_phys ≤` 压低后的堆大小，满足规范的 `heapBudget ≤ size`。`heapBudget` 可能为 0（其他进程已占满上限），
-     这是如实的"没有余量"。
+   - 满足规范的 `0 < heapBudget ≤ size`。
    - 计算要防 `uint64` 溢出；非显存堆不动。
    - 报告路径**不持锁**（锁是给"检查+分配"串行化用的），NVML 查询失败时原样返回驱动值（C-5，报告不阻断）。
 3. 性能注意：某些分配器每帧或每 N 次分配就查一次预算。V3 要测这个钩子的单次耗时（NVML 进程枚举），写进 §9.4。**不加缓存**（显存查询缓存此前已被否决），若耗时不可接受，拿数据回来重新决策。V0 基准（G0-7）：耗时随卡上 GPU 进程数线性增长，约 85 µs/进程，32 个进程时单次 3～6 ms；V3 要据此和真实应用的查询频率给出结论。
