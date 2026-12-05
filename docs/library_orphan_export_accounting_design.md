@@ -106,6 +106,7 @@ slot[N]（N = 64，固定大小）:
 ```
 if 登记表 active_slots == 0: 返回（零开销）
 对每个槽：kill(pid, 0) 判定已死 → 跳过（槽可回收）
+  槽内没有已释放的组（released_count = 0 且未 overflow）→ 跳过，不读 fdinfo（不可能有孤儿）
   读 /proc/<pid>/fdinfo/<epfd> → 必须含哨兵，否则跳过并记一次 WARNING
   live = 所有注册中 magic=1 且 host_index 匹配的 (group, pages)
   孤儿 = live 中 group ∈ released[]（overflow 时 = 全部 live），按 group 去重求和
@@ -116,6 +117,8 @@ unattributed = 设备已用量 − 本次已枚举到的全部进程用量之和
 used += min(orphan_bytes, unattributed)
 ```
 
+- 没有已释放组的槽不读 fdinfo（第五轮整体审查 L-8）：只要容器里有进程导出过（例如 NCCL 的多卡通信缓冲区），
+  `active_slots` 就不会回到 0，之前每次用量查询都要逐个读这些进程的 fdinfo，而它们在释放之前不可能贡献孤儿。
 - 不做进程归属判断：槽所在目录已经限定了记账单位（见 §3.3）。哨兵的作用是确认"读到的 epoll 确实是登记进程的那个"，同时兜住 pid 号被别的进程复用、或读到了另一个 PID 命名空间里同号进程的情况：哨兵不匹配就跳过该槽。
 - 枚举全部进程用量在现有函数里已经做了，求和几乎免费；`nvmlDeviceGetMemoryInfo` 原始调用只在有孤儿登记时才发生。
 - fdinfo 读不了（EACCES 等）时：本槽按 overflow 处理会多计，但我们读不到 live 集合也就算不出量。所以策略是**本槽跳过并记 ERROR 一次**，作为残余 R-3 写进文档，S0 实测：同 uid 和 root 可读；其他 uid、或导出方进程被设为不可 dump 时 `Permission denied`。容器内的验证留到 Vulkan V6。
