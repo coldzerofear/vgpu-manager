@@ -257,6 +257,12 @@ func (o *Options) Validate() error {
 		if !o.FeatureGate.Enabled(RemoteGPUSupport) {
 			return fmt.Errorf("--remote-server and --remote-consumer require the %s feature gate", RemoteGPUSupport)
 		}
+		// A remote role builds no local vgpu-number plugin, and a remote
+		// consumer container has no libvgpu-control.so: the Vulkan layer
+		// would have nothing to act on.
+		if o.FeatureGate.Enabled(VulkanMemoryLimit) {
+			return fmt.Errorf("feature gate %s cannot be used with --remote-server or --remote-consumer", VulkanMemoryLimit)
+		}
 		// Consumer no need to set up agent communication endpoints
 		if o.RemoteServer {
 			if _, err := remotegpu.ParseAgentEndpoint(o.RemoteAgentEndpoint); err != nil {

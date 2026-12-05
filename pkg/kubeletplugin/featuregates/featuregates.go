@@ -370,6 +370,9 @@ func ValidateFeatureGates() error {
 	if Enabled(NRISupport) && !Enabled(VGPUSupport) {
 		return fmt.Errorf("feature gate %s requires %s to also be enabled", NRISupport, VGPUSupport)
 	}
+	if Enabled(VulkanMemoryLimit) && !Enabled(VGPUSupport) {
+		return fmt.Errorf("feature gate %s requires %s to also be enabled", VulkanMemoryLimit, VGPUSupport)
+	}
 	if Enabled(RemoteGPUSupport) && Enabled(DevicePluginClientMode) {
 		return fmt.Errorf("feature gate %s is currently mutually exclusive with %s", RemoteGPUSupport, DevicePluginClientMode)
 	}

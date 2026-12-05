@@ -120,6 +120,7 @@ The rules it enforces:
 * `SharedSMUtilizationWatcher` → `VGPUSupport`
 * `DevicePluginClientMode` → `VGPUSupport`
 * `NRISupport` → `VGPUSupport`
+* `VulkanMemoryLimit` → `VGPUSupport`
 * `DeviceMetadata` → `PassthroughSupport`
 
 **Mutually exclusive**
@@ -134,6 +135,12 @@ The rules it enforces:
 
 `--plugin-mode=inject` additionally refuses `SharedSMUtilizationWatcher` and
 `TopologyDeviceAttributes`: an inject process publishes no devices.
+It also refuses `VulkanMemoryLimit`: a remote consumer container has no `libvgpu-control.so` for the
+layer manifest to point at.
+
+The device-plugin refuses `VulkanMemoryLimit` together with `--remote-server` or `--remote-consumer`
+for the same reason: a remote role builds no local vgpu-number plugin, and a remote consumer container
+has no `libvgpu-control.so`.
 
 > Note: `DeviceMetadata` requires `PassthroughSupport`, which is mutually exclusive with
 > `VGPUSupport`. Since `VGPUSupport` is on by default, enabling `DeviceMetadata` also means turning
@@ -495,7 +502,9 @@ stay visible) and the environment variables `VGPU_VULKAN_ENABLE=1` and
 * A device-plugin container with `DISABLE_VGPU_CONTROL` set gets none of it.
 * A single container opts out with `VGPU_VULKAN_DISABLE=1`.
 * Remote GPU containers (`--remote-consumer`, `--plugin-mode=inject`) never get it: they have no
-  `libvgpu-control.so`, and lupine forwards CUDA only.
+  `libvgpu-control.so`, and lupine forwards CUDA only. Turning the gate on in inject mode or with a
+  remote role (`--remote-server`, `--remote-consumer`) stops the plugin from starting.
+* kubelet-plugin: requires `VGPUSupport`.
 * The workload image needs its own Vulkan loader (`libvulkan.so.1`) and
   `NVIDIA_DRIVER_CAPABILITIES` including `graphics` (or `all`); the plugin does not change it.
 
