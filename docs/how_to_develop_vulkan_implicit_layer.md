@@ -1502,6 +1502,11 @@ Blender 用官方 4.5.17 LTS 二进制包：Ubuntu 24.04 自带的 Blender 4.0.2
 **3. 预算查询频率（Q-1）**：2 GiB 限额、`LOGGER_LEVEL=5`，10 帧共 5.6 s：层加载（2 个实例），带预算结构的
 `vkGetPhysicalDeviceMemoryProperties2` 查询 **0 次**。Blender 4.5 不查询预算，Q-1 担心的“每帧查一次”在它身上不存在。
 
+**rebase 后的最终头复跑**：分支 rebase 到含包装锁改动的修补头之后，重新构建并复跑 `run_entry_paths.sh`、`run_alloc_limit.sh`、
+`run_orphan_vulkan.sh`、`run_physdev_map.sh`、`run_memprops.sh` 和本脚本，rc 全为 0，结论与上面相同（直接打开驱动 7 块、未设开关 16 块；
+Blender 512 MiB 组同样在第 1 帧后段错误，峰值 507 MiB；预算查询 0 次）。峰值读数波动较大：不设限额的组三次分别是 1165、2053、2063 MiB，
+2 GiB 组两次是 1141、2019 MiB；峰值取自 `nvidia-smi` 每 0.2 s 的采样，只作参考，判定以被拒次数和层日志为准。
+
 **4. CUDA 全量回归**（同一提交）：`make -C library test` 72 通过、0 失败、5 跳过（机器上没有 torch / tensorflow / mxnet）；`test-gpu-sanitize` 7 通过；`check-abi-signatures` 通过（85 个家族，0 冲突）；`test-probes` 通过。
 
 ---
