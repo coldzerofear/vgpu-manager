@@ -402,6 +402,21 @@ if(BUILD_SM_NODE_TESTS)
     target_include_directories(test_session_pids_concurrency PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
+    # libcuda that cannot be opened (a graphics,utility container): the real
+    # loader, so the whole library the way test_session_pids_concurrency has it.
+    add_executable(test_cuda_absent
+        test/nogpu/test_cuda_absent.c
+        src/cuda_originals.c
+        src/nvml_originals.c
+        src/cuda_hook.c
+        src/nvml_hook.c
+        src/loader.c
+        src/register.c
+        src/checkpoint_provider.c
+        ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_cuda_absent PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
     # Header-only: exercises the inline sm_delta_step directly, plus a frozen
     # replica of the removed formula for the MAE comparison.
     add_executable(test_delta_step test/nogpu/test_delta_step.c)
@@ -546,6 +561,7 @@ foreach(vgpu_nogpu_test
         test_vmem_region_concurrency
         test_session_paths
         test_session_pids_concurrency
+        test_cuda_absent
         test_cgroup_match
         test_container_pid
         test_cgroup_parse

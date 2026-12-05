@@ -951,6 +951,9 @@ void note_unhooked_symbol(const char *symbol);
  * Load library and initialize some data
  */
 void load_necessary_data();
+/* How many times the library tried to open libcuda, for the tests: once per
+ * process, whether it was there or not. */
+unsigned long cuda_library_open_attempts(void);
 
 /**
  * Initialize device ID mapping relationship
