@@ -71,6 +71,9 @@ kubeletPlugin:
 ## 3. 容器要求
 
 * **镜像自带 Vulkan loader**（`libvulkan.so.1`）。本项目不注入 loader。
+* **不需要 `compute` 能力**：`NVIDIA_DRIVER_CAPABILITIES=graphics,utility` 的容器里没有 `libcuda.so.1`，库在这种容器里
+  只记一条 `can't find library libcuda...` 的 WARNING，Vulkan 限额和 NVML 工具（`nvidia-smi` 等）照常工作，CUDA 调用返回
+  `CUDA_ERROR_NOT_FOUND`。实测：这种条件下限额判定与有 libcuda 时逐项一致。
 * **驱动能力包含 `graphics`**：容器的 `NVIDIA_DRIVER_CAPABILITIES` 要包含 `graphics` 或设为 `all`，否则容器里没有
   NVIDIA Vulkan 驱动（ICD），应用看不到 NVIDIA 卡。常见的 CUDA 基础镜像默认是 `compute,utility`，**不含 graphics**。
   本项目不改写这个变量（它属于镜像和 Pod 的选择），需要在镜像或 Pod 里自行设置，例如：
@@ -156,7 +159,7 @@ DRA 下这样写也无害，但其他层不会因此被强制开启（值会被�
 | 方式 | 说明 |
 | --- | --- |
 | 环境开关 | 容器设 `VGPU_VULKAN_DISABLE=1`（设计上的单容器关闭方式，第 4 节）；classic 下 Pod 覆盖 `VK_LOADER_LAYERS_ENABLE` 而不列本层、同时由应用或环境设 `VK_LOADER_LAYERS_DISABLE`，或设 `VGPU_VULKAN_ENABLE=0`（第 5 节） |
-| 改写清单搜索路径 | 用 loader 的环境变量改写隐式层清单的搜索路径（如 `VK_IMPLICIT_LAYER_PATH`），loader 就找不到本层清单；实测结果见设计文档 §9.4 |
+| 改写清单搜索路径 | 设 `VK_IMPLICIT_LAYER_PATH` 指向别的目录，loader 只在那里找隐式层清单，找不到本层。实测（RTX 2080 Ti）：loader 1.3.296 下 2 GiB 限额分到 4 GiB，同时注入 `VK_LOADER_LAYERS_ENABLE` 也一样（找不到清单就谈不上强制开启）；更旧的 loader 1.3.275 不认这个变量，不受影响 |
 | 直接打开驱动 | 程序不经 loader，自己 `dlopen` NVIDIA 驱动并从 `vk_icdGetInstanceProcAddr`（或驱动导出的 `vkGetInstanceProcAddr` / `vkCreateInstance`）开始调用：进程里没有 loader，也就没有本层。实测 2 GiB 限额下可分到 4 GiB。对应修补已做完但未并入（设计文档 L-5） |
 | 链接期直接链接驱动库 | 不经过 `dlsym` 直接调用驱动入口，同上 |
 | 旧 loader | 1.3.234 之前的 loader 不认 `VK_LOADER_LAYERS_ENABLE`，自行关闭隐式层的应用会绕过（第 5 节） |
