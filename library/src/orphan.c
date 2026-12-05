@@ -225,10 +225,15 @@ static int read_epoll(int pid, int epfd, uint64_t sentinel, int host_index, live
 /* Both with g_lock held. Bounded: a holder that stopped (SIGSTOP) must not hang
  * every allocation of the container. A read lock needs no write access, so a
  * checker that may only read the registry still takes it. */
+/* 0; REGISTRY_UNOPENABLE when the file cannot be opened (a permission or fd
+ * problem, Q-28 reason REGISTRY); REGISTRY_LOCK_HELD when the lock is not had
+ * within the bound (reason LOCK). */
+#define REGISTRY_UNOPENABLE (-1)
+#define REGISTRY_LOCK_HELD (-2)
 static int registry_file_lock(int type) {
   int fd = open(ORPHAN_FILE_PATH, (type == F_RDLCK ? O_RDONLY : O_RDWR) | O_CLOEXEC);
   if (fd < 0) {
-    return -1;
+    return REGISTRY_UNOPENABLE;
   }
   for (int i = 0; i < REGISTRY_LOCK_TRIES; i++) {
     struct flock fl = {.l_type = (short)type, .l_whence = SEEK_SET};
@@ -243,7 +248,7 @@ static int registry_file_lock(int type) {
     nanosleep(&ts, NULL);
   }
   close(fd);
-  return -1;
+  return REGISTRY_LOCK_HELD;
 }
 
 /* Unlocked explicitly: the registry is mapped through a locked descriptor, and
@@ -290,8 +295,9 @@ static orphan_registry_t *registry_map_locked(int *reason) {
   }
   relax_shared_file_mode(fd, ORPHAN_FILE_PATH);
   close(fd);
-  if (registry_file_lock(F_WRLCK) != 0) {
-    *reason = ORPHAN_UNWATCHED_LOCK;
+  int locked = registry_file_lock(F_WRLCK);
+  if (locked != 0) {
+    *reason = locked == REGISTRY_LOCK_HELD ? ORPHAN_UNWATCHED_LOCK : ORPHAN_UNWATCHED_REGISTRY;
     goto FAILED;
   }
   struct stat st;
@@ -318,8 +324,7 @@ UNLOCK:
   registry_file_unlock();
 FAILED:
   if (map == NULL) {
-    map_failed_once();
-    return NULL;
+    return NULL; /* logged once per reason by the caller (unwatched) */
   }
   __atomic_store_n(&g_map, map, __ATOMIC_RELEASE);
   return map;
@@ -459,8 +464,9 @@ static int instance_create_locked(int *sentinel_fd) {
 /* Puts our instance into a slot: the one we hold, else the first one that is
  * free or whose process is gone. */
 static int slot_claim_locked(orphan_registry_t *map) {
-  if (registry_file_lock(F_WRLCK) != 0) {
-    return -EBUSY;
+  int locked = registry_file_lock(F_WRLCK);
+  if (locked != 0) {
+    return locked == REGISTRY_LOCK_HELD ? -EBUSY : -EIO;
   }
   int pid = (int)getpid(), index = -1;
   if (g_slot >= 0 && map->slots[g_slot].pid == pid) {
@@ -506,6 +512,7 @@ static void unwatched(int reason) {
       [ORPHAN_UNWATCHED_LOCK] = "the registry lock is held by another process",
       [ORPHAN_UNWATCHED_SLOTS] = "every registry slot is held by a live process",
       [ORPHAN_UNWATCHED_INSTANCE] = "no epoll instance could be created",
+      [ORPHAN_UNWATCHED_WATCHES] = "the kernel's epoll watch limit or memory is exhausted",
   };
   __atomic_add_fetch(&g_unwatched[reason], 1, __ATOMIC_RELAXED);
   if (__atomic_exchange_n(&g_unwatched_logged[reason], 1, __ATOMIC_RELAXED) == 0) {
@@ -513,6 +520,13 @@ static void unwatched(int reason) {
                   "released memory exported this way is not charged; further cases are only counted",
            what[reason], ORPHAN_FILE_PATH);
   }
+}
+
+int orphan_epoll_error_is_fd(int err) {
+  /* ENOSPC: fs.epoll.max_user_watches, shared by every process of the uid;
+   * ENOMEM: kernel memory. Anything else (EPERM: not pollable, EBADF, ...)
+   * is about the fd. */
+  return err != ENOSPC && err != ENOMEM;
 }
 
 unsigned long orphan_unwatched_count(int reason) {
@@ -562,8 +576,10 @@ int orphan_export_register(int fd, uint32_t host_index, uint64_t bytes, uint32_t
      * clean, or the memory about to be registered would count as released */
     result = slot_claim_locked(map);
   }
-  if (result == -EBUSY || result == -ENOSPC) {
-    reason = result == -EBUSY ? ORPHAN_UNWATCHED_LOCK : ORPHAN_UNWATCHED_SLOTS;
+  if (result == -EBUSY || result == -ENOSPC || result == -EIO) {
+    reason = result == -EBUSY   ? ORPHAN_UNWATCHED_LOCK
+             : result == -EIO   ? ORPHAN_UNWATCHED_REGISTRY
+                                : ORPHAN_UNWATCHED_SLOTS;
     result = ORPHAN_UNWATCHED;
   }
   if (result == 0) {
@@ -572,6 +588,10 @@ int orphan_export_register(int fd, uint32_t host_index, uint64_t bytes, uint32_t
     if (epoll_ctl(g_epfd, EPOLL_CTL_ADD, fd, &e) != 0 &&
         (errno != EEXIST || epoll_ctl(g_epfd, EPOLL_CTL_MOD, fd, &e) != 0)) {
       result = -errno;
+      if (!orphan_epoll_error_is_fd(errno)) { /* the kernel's limits, not the fd */
+        reason = ORPHAN_UNWATCHED_WATCHES;
+        result = ORPHAN_UNWATCHED;
+      }
     }
   }
   unlock();
@@ -729,30 +749,33 @@ uint64_t orphan_released_bytes(uint32_t host_index) {
     return 0;
   }
   /* copy out under the lock, read /proc without it; only the slots ever
-   * claimed, [0, high_water): with 1024 slots the copy is on the hot path */
+   * claimed, [0, high_water): with 1024 slots the copy is on the hot path.
+   * The mark is read once the registry's read lock is held, so a slot
+   * claimed while this waited for it is copied too. */
   lock();
   const orphan_registry_t *map = g_map != NULL ? g_map : g_view;
   if (map == NULL) {
     unlock();
     return 0;
   }
+  int locked = registry_file_lock(F_RDLCK) == 0;
   uint32_t used = __atomic_load_n(&map->high_water, __ATOMIC_ACQUIRE);
   if (used > ORPHAN_SLOTS) {
     used = ORPHAN_SLOTS;
   }
   orphan_slot_t *slots = used > 0 ? malloc(used * sizeof(*slots)) : NULL;
-  if (slots == NULL) {
-    unlock();
-    return 0;
+  if (slots != NULL) {
+    memcpy(slots, map->slots, used * sizeof(*slots));
   }
-  int locked = registry_file_lock(F_RDLCK) == 0;
-  memcpy(slots, map->slots, used * sizeof(*slots));
   if (locked) {
     registry_file_unlock();
   } else {
     LOGGER(WARNING, "reading %s without its lock", ORPHAN_FILE_PATH);
   }
   unlock();
+  if (slots == NULL) {
+    return 0;
+  }
 
   uint64_t total = 0;
   for (uint32_t i = 0; i < used; i++) {
@@ -769,9 +792,4 @@ uint64_t orphan_released_bytes(uint32_t host_index) {
 
 unsigned long orphan_fdinfo_reads(void) {
   return __atomic_load_n(&g_fdinfo_reads, __ATOMIC_RELAXED);
-}
-
-int orphan_epoll_error_is_fd(int err) {
-  (void)err;
-  return 1;
 }
