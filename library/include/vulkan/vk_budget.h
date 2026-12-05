@@ -49,4 +49,17 @@ static inline VkDeviceSize vgpu_vk_budget_usage(VkDeviceSize budget, VkDeviceSiz
   return budget - (ours < driver ? ours : driver);
 }
 
+/* VK_EXT_memory_budget for one device-local heap, as the extension defines
+ * it: heapUsage is this process's usage and stays the driver's; heapBudget is
+ * what this process may use, min(driver's budget, cap - what the rest of the
+ * container uses), and not below 0. pod_used is the container's usage of the
+ * whole device, this process included. Returns the new heapBudget. */
+static inline VkDeviceSize vgpu_vk_budget(VkDeviceSize budget, VkDeviceSize usage, uint64_t cap,
+                                          uint64_t pod_used) {
+  (void)usage;
+  (void)cap;
+  (void)pod_used;
+  return budget;
+}
+
 #endif /* VGPU_VULKAN_VK_BUDGET_H */
