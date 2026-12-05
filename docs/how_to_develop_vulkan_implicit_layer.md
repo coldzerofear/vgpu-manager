@@ -173,7 +173,7 @@ Vulkan 层编进现有 `libvgpu-control.so`，不拆新库：
 | C-2 | 除 `vkNegotiate…` 外所有 Vulkan 函数都是 `static` 或在版本脚本 `local: *` 下隐藏；不导出 v1 回退名（`vkGetInstanceProcAddr` / `vkGetDeviceProcAddr`）——否则任何预加载了本库又碰巧用 Vulkan 的进程会被动态链接器把这两个名字解析到我们这里，绕开 loader |
 | C-3 | 不使用 `-fvisibility=hidden`（会把 `cu*` / `nvml*` 钩子也藏掉，破坏预加载；见 `CMakeLists.txt` 的说明） |
 | C-4 | 配置只经 `get_device_snapshot()` 读；`vgpu.config` 只读，层不写任何配置 |
-| C-5 | 失败策略：限额相关的不确定状态一律**拒绝分配**（fail-closed），不放行；纯报告类路径（属性查询）失败时原样返回驱动结果。取设备锁失败（锁文件打不开或 10 s 超时）属于基础设施故障，按 CUDA 路径的既有做法处理（记 ERROR、照常判定），不归入“不确定一律拒绝”（Q-2 裁决）。对照数据：两个进程同时分配、不共用锁时合计 2068 MiB，超出 2 GiB 限额一块；共用锁时 2004 MiB（V4 一节） |
+| C-5 | 失败策略：限额相关的不确定状态一律**拒绝分配**（fail-closed），不放行；纯报告类路径（属性查询）失败时原样返回驱动结果。取设备锁失败（锁文件打不开或 10 s 超时）属于基础设施故障，按 CUDA 路径的既有做法处理（记 ERROR、照常判定），不归入“不确定一律拒绝”（Q-2 裁决）。孤儿登记表的基础设施故障（登记表不可用、锁超时、槽位满）同样例外：导出放行并记 ERROR，只有 fd 本身注册失败才拒绝（第五轮 Q-28；限额的定位是防应用无意超用，不值得为此让训练任务卡死）。对照数据：两个进程同时分配、不共用锁时合计 2068 MiB，超出 2 GiB 限额一块；共用锁时 2004 MiB（V4 一节） |
 | C-6 | 层的**限额策略**（映射、额度判定）不能让未受管的设备（非 NVIDIA、未分配给本 Pod、未设显存限额）的调用失败。层的**基础设施**失败（拿不到 loader 链信息、登记表内存分配失败）意味着无法转发，`vkCreateInstance` / `vkCreateDevice` 返回规范错误是唯一正确做法，不区分设备是否受管（V1 审计确认） |
 
 ---
@@ -529,7 +529,7 @@ NVML 模型成立依赖以下驱动行为。在写任何层代码之前，用独
 - **红测试**：
   - 显存堆被压、非显存堆不动；
   - 未受管或无限额时不动；
-  - oversold 开启时压到 `real_memory`；
+  - oversold 开启时压到 `real_memory`；（第五轮 Q-27 取代：改为 `total_memory`）
   - 预算结构按公式压低 `heapBudget`、不动 `heapUsage`（第四轮改判，原为调高 `heapUsage`）；
   - 溢出保护；
   - 无预算结构时不碰 `pNext`；
@@ -564,7 +564,7 @@ NVML 模型成立依赖以下驱动行为。在写任何层代码之前，用独
 - **审计要点**：
   - 锁是否在驱动调用期间一直持有；
   - 每条返回路径是否都释放了锁（含 NVML 失败路径）；
-  - 虚拟总额检查是否与 CUDA 路径一致（含清理重读），物理份额检查是否保留（D-5，第四轮改判）；
+  - 虚拟总额检查是否与 CUDA 路径一致（含清理重读），物理份额检查是否保留（D-5，第四轮改判；第五轮 Q-27 取消了物理份额检查）；
   - 是否没有维护任何每次分配的状态（主方案不需要）。
 
 ### V5 部署注入 —— 分支 `feat/vulkan-deploy-inject`
@@ -1109,13 +1109,13 @@ vulkan physical device <gpu> => host device 0   (x5)
   第四轮按 Q-9 改判：后者换成 `vgpu_vk_budget`（压低 `heapBudget`，`heapUsage` 不动），见 §6.4 与本节末尾的第四轮记录。
 - `hooks_memory.c`：`vkGetPhysicalDeviceMemoryProperties`、`_2`、`_2KHR` 三个入口；KHR 别名与 core 名路由到同一函数。转发时，
   1.0 实例走下一层的 KHR 名，1.1 及以上走 core 名，与 `Properties2` 用同一个选择函数。
-- 上限取 `real_memory`；未受管、UNRESOLVED（报告不阻断，分配在 V4 拒绝）或 `memory_limit == 0` 时不改。
+- 上限取 `real_memory`（第五轮 Q-27 后改为 `total_memory`）；未受管、UNRESOLVED（报告不阻断，分配在 V4 拒绝）或 `memory_limit == 0` 时不改。
 - 只有链里带预算结构时才查 NVML；查询经新增的 `get_used_gpu_memory_by_host_index()`，它与 `get_used_gpu_memory()`
   共用"取 NVML 句柄"那一段，最终仍是 `get_used_gpu_memory_by_device()`；不加锁；取不到 NVML 句柄时原样返回驱动的预算值
   （堆大小照样压）。
 
 **单测**（`test_vk_memprops`，76 项检查）：纯函数（含 `uint64` 两端溢出、驱动可用量更小、超限归零）；1.0 入口与 `_2` 都压显存堆、
-主机堆和小于上限的显存堆不动；无限额、未受管不动且不查用量；oversold 压到 `real_memory`；预算公式、`heapBudget` 不变、
+主机堆和小于上限的显存堆不动；无限额、未受管不动且不查用量；oversold 压到 `real_memory`（第五轮 Q-27 后为 `total_memory`）；预算公式、`heapBudget` 不变、
 主机堆预算不变、只查一次用量、不加锁；NVML 失败时预算原样、堆照压；无预算结构时不碰 `pNext` 里的其他结构、不查用量；
 KHR 别名同一函数且 1.0 实例转发到下一层 KHR。红测试提交时 11 项失败。
 
@@ -1161,7 +1161,7 @@ KHR 别名同一函数且 1.0 实例转发到下一层 KHR。红测试提交时 
 | 同时压低 `heapBudget` | heapBudget changed (D-4) |
 | 报告路径加设备锁 | a report took the device lock |
 | NVML 失败仍改预算 | budget changed without usage |
-| 上限用 `total_memory` | oversold: 4294967296, not real_memory |
+| 上限用 `total_memory`（第四轮的变异；第五轮 Q-27 后这正是实现，此行不再是变异） | oversold: 4294967296, not real_memory |
 | 压所有堆 | host heap changed |
 | 无预算结构也查用量 | usage read without a budget structure |
 | 去掉驱动可用量下限 | driver's lower bound lost |
@@ -1663,6 +1663,7 @@ Blender 4.5.17，Vulkan/EEVEE，默认场景 10 帧，1 GiB 限额，各 3 次�
 | D-7 | 是否改写 `NVIDIA_DRIVER_CAPABILITIES` | 不改写，写进用户文档 |
 | D-8 | 只剩导出 fd 的显存不记在任何进程名下（V0 发现 A，CUDA 与 Vulkan 同样可被利用来超限） | **待用户决策**。审计者推荐：接受为已知边界并写进文档，不在本期处理。理由：需要应用刻意构造；本库本来就不是针对恶意租户的安全边界（静态链接程序、直接调驱动 ioctl 同样能绕过）；正常的跨进程交接只在 fd 传递途中短暂出现，导入后即重新记账。可选的后续项：在 device-monitor 增加"设备总用量 − 已归属用量"的指标用于发现异常。不在 Vulkan 层单独修补，因为 CUDA 路径同样敞开 |
 | D-9 | 直接打开驱动的绕过（Q-18） | Q-21 方向一：修补挂起在 `fix/vulkan-direct-icd`，不并入；用户文档如实列出全部已知绕过方式。**未来选项（方向二，本次不做）**：在 ICD 边界对所有调用方生效、取代隐式层——即总是由预加载库把层接在驱动上，不依赖 loader 加载隐式层；可同时堵住环境开关与清单搜索路径之外的入口，但要重新设计与 loader 的协作（双层防护、调用方识别）和单容器关闭方式，属于架构调整 |
+| D-10 | 超卖时 Vulkan 的口径（Q-27，第五轮，用户拍板） | 与 CUDA 不能转 UVA 的接口（`cuMemCreate` 等）同口径：堆大小与 heapBudget 上限取 `total_memory`，分配只查 `used + vmem + size ≤ total_memory`，不查物理份额；物理显存真不够时由驱动返回 OOM、层原样透传（超卖的已知缺陷，最后申请的容器 OOM）。不开超卖时 `total == real`，行为逐字不变。取代 D-5 里“另保留物理份额检查”的部分；Q-13 随之关闭 |
 
 ### 11.2 风险
 
@@ -1706,7 +1707,7 @@ Blender 4.5.17，Vulkan/EEVEE，默认场景 10 帧，1 GiB 限额，各 3 次�
 | 未登记句柄回退 | 提交 `138e998` 及 `test_layer_fallback.c` | **可取**，测试思路尤其有价值 |
 | 四个 Enumerate | 提交 `bf75656` | **可取**（返回值语义已经过实测修正） |
 | 物理卡映射 | `physdev_index.c` | **参考**；去掉单卡零 UUID 回退，加补开扩展和 vendor 先行 |
-| 堆大小压低 | `hooks_memory.c` | **可取**；oversold 分支只是写法差异，统一用 `real_memory` 即可 |
+| 堆大小压低 | `hooks_memory.c` | **可取**；oversold 分支只是写法差异，统一用 `real_memory` 即可（第五轮 Q-27 改为 `total_memory`，见 D-5） |
 | 预算报告 `heapUsage` 调高 | 提交 `abd4481` | 原判**可取**；第四轮改判不再采用（D-4 改为压低 `heapBudget`），保留"扣除同 Pod 其他进程用量" |
 | 导入分类 | `hooks_alloc.c` 的 `vk_alloc_is_import` | **可取**（含伪导入防御），挪到 `vk_budget.h` |
 | 预算检查 `vgpu_check_alloc_budget` / `decide_path_with_used` | 旧分支 `cuda_hook.c` | **不可取**：依赖旧接口；按 §6.5 在当前 main 上新写 |
