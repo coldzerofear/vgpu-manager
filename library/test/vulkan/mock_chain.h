@@ -160,6 +160,7 @@ static void mock_fill_memory2(mock_chain_t *c, VkPhysicalDeviceMemoryProperties2
 
 #define MOCK_CHAIN_FUNCS(N)                                                                      \
   static VKAPI_ATTR void VKAPI_CALL mock_sentinel_##N(void) {}                                   \
+  static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL mock_gdpa_##N(VkDevice d, const char *name);   \
   static VKAPI_ATTR VkResult VKAPI_CALL mock_create_instance_##N(                                \
       const VkInstanceCreateInfo *ci, const VkAllocationCallbacks *a, VkInstance *out) {         \
     (void)a;                                                                                     \
@@ -266,6 +267,7 @@ static void mock_fill_memory2(mock_chain_t *c, VkPhysicalDeviceMemoryProperties2
     if (!strcmp(name, "vkGetPhysicalDeviceProperties2KHR"))                                      \
       return (PFN_vkVoidFunction)mock_properties2_khr_##N;                                       \
     if (!strcmp(name, "vkCreateInstance")) return (PFN_vkVoidFunction)mock_create_instance_##N;  \
+    if (!strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)mock_gdpa_##N;          \
     if (!strcmp(name, "vkDestroyInstance")) return (PFN_vkVoidFunction)mock_destroy_instance_##N; \
     if (!strcmp(name, "vkCreateDevice")) {                                                       \
       g_chain[N].create_device_looked_up_with = i;                                               \

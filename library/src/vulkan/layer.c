@@ -602,3 +602,36 @@ vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface *negotiate) {
   negotiate->pfnGetPhysicalDeviceProcAddr = NULL;
   return VK_SUCCESS;
 }
+
+/* ---- for src/vulkan/icd_wrap.c ------------------------------------------- */
+
+VkResult vgpu_vk_layer_create_instance(const VkInstanceCreateInfo *info, const VkAllocationCallbacks *allocator,
+                                       VkInstance *instance) {
+  return layer_CreateInstance(info, allocator, instance);
+}
+
+VkResult vgpu_vk_layer_create_device(VkPhysicalDevice physical, const VkDeviceCreateInfo *info,
+                                     const VkAllocationCallbacks *allocator, VkDevice *device) {
+  return layer_CreateDevice(physical, info, allocator, device);
+}
+
+PFN_vkVoidFunction vgpu_vk_layer_get_instance_proc_addr(VkInstance instance, const char *name) {
+  return layer_GetInstanceProcAddr(instance, name);
+}
+
+int vgpu_vk_layer_knows_instance(VkInstance instance) {
+  vgpu_vk_instance_t entry;
+  return instance != VK_NULL_HANDLE && vgpu_vk_instance_find(instance, &entry);
+}
+
+VkInstance vgpu_vk_layer_instance_of(VkPhysicalDevice physical) {
+  vgpu_vk_instance_t owner;
+  if (physical == VK_NULL_HANDLE || !vgpu_vk_instance_find_by_key(vgpu_vk_dispatch_key(physical), &owner)) {
+    return VK_NULL_HANDLE;
+  }
+  return owner.instance;
+}
+
+int vgpu_vk_layer_creating_instance(void) { return t_pending_gipa != NULL; }
+
+int vgpu_vk_layer_creating_device(void) { return t_pending_gdpa != NULL; }

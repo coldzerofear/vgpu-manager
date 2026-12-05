@@ -38,4 +38,26 @@
  * forwards (design 6.6), however the loader came to load it. */
 VGPU_VK_HIDDEN int vgpu_vk_disabled(void);
 
+/* The layer's own entry points, for src/vulkan/icd_wrap.c, which runs the
+ * layer over a driver opened without the loader. The create infos must carry
+ * the link record the loader would have put in. */
+VGPU_VK_HIDDEN VkResult vgpu_vk_layer_create_instance(const VkInstanceCreateInfo *info,
+                                                      const VkAllocationCallbacks *allocator,
+                                                      VkInstance *instance);
+VGPU_VK_HIDDEN VkResult vgpu_vk_layer_create_device(VkPhysicalDevice physical, const VkDeviceCreateInfo *info,
+                                                    const VkAllocationCallbacks *allocator, VkDevice *device);
+VGPU_VK_HIDDEN PFN_vkVoidFunction vgpu_vk_layer_get_instance_proc_addr(VkInstance instance, const char *name);
+
+/* 1 when the layer made the instance. */
+VGPU_VK_HIDDEN int vgpu_vk_layer_knows_instance(VkInstance instance);
+
+/* The instance the layer registered for a physical device, or NULL. */
+VGPU_VK_HIDDEN VkInstance vgpu_vk_layer_instance_of(VkPhysicalDevice physical);
+
+/* 1 while, on this thread, the layer's vkCreateInstance / vkCreateDevice has
+ * the next layer's create under way: whatever is created then is below a
+ * layer already. */
+VGPU_VK_HIDDEN int vgpu_vk_layer_creating_instance(void);
+VGPU_VK_HIDDEN int vgpu_vk_layer_creating_device(void);
+
 #endif /* VGPU_VULKAN_LAYER_H */

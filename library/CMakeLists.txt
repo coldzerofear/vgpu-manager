@@ -86,11 +86,13 @@ if(BUILD_VULKAN_LAYER)
         include/vulkan/hooks_memory.h
         include/vulkan/vk_budget.h
         include/vulkan/hooks_alloc.h
+        include/vulkan/icd_wrap.h
         src/vulkan/layer.c
         src/vulkan/dispatch.c
         src/vulkan/physdev.c
         src/vulkan/hooks_memory.c
-        src/vulkan/hooks_alloc.c)
+        src/vulkan/hooks_alloc.c
+        src/vulkan/icd_wrap.c)
     set_target_properties(vgpu-vulkan PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_include_directories(vgpu-vulkan PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers)
