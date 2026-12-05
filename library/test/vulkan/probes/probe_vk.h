@@ -107,10 +107,14 @@ static inline void probe_vk_instance(probe_vk_t *v) {
   uint32_t n = 16;
   VkResult r = v->vkEnumeratePhysicalDevices(v->instance, &n, devs);
   if (r != VK_SUCCESS && r != VK_INCOMPLETE) DIE("vkEnumeratePhysicalDevices = %d", r);
+  /* VK_PROBE_DEVICE=k: the k-th NVIDIA device (default the first) */
+  const char *want_env = getenv("VK_PROBE_DEVICE");
+  int want = want_env != NULL ? atoi(want_env) : 0, seen = 0;
   for (uint32_t i = 0; i < n; i++) {
     VkPhysicalDeviceProperties p;
     v->vkGetPhysicalDeviceProperties(devs[i], &p);
     if (p.vendorID != NVIDIA_VENDOR) continue;
+    if (seen++ != want) continue;
     v->phys = devs[i];
     VkPhysicalDeviceIDProperties id = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
     VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
