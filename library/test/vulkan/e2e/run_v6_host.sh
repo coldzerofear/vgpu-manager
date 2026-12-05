@@ -37,12 +37,16 @@ fail() { echo "FAIL: $*"; status=1; }
 mkdir -p "$WORK/implicit"
 sed 's/"description"/"enable_environment": {"VGPU_VULKAN_ENABLE": "1"},\n    "disable_environment": {"VGPU_VULKAN_DISABLE": "1"},\n    "description"/' \
   "$WORK/layers/vgpu_manager_layer.json" >"$WORK/implicit/vgpu_manager_implicit_layer.json"
-implicit() { # session, extra env..., command
+# Also where a loader without VK_ADD_IMPLICIT_LAYER_PATH looks: the one on the
+# test host (1.3.275) ignores that variable, and the layer silently stayed out.
+mkdir -p "$WORK/xdg/vulkan/implicit_layer.d"
+cp "$WORK/implicit/vgpu_manager_implicit_layer.json" "$WORK/xdg/vulkan/implicit_layer.d/"
+implicit() { # session, extra env..., command: as on a node, the library preloaded too
   local session="$WORK/sessions/$1"
   shift
   mkdir -p "$session/config"
-  env VK_ADD_IMPLICIT_LAYER_PATH="$WORK/implicit" VGPU_CONFIG_SESSION_PATH="$session" \
-    MANAGER_COMPATIBILITY_MODE=0 MANAGER_VISIBLE_DEVICES="$UUID" LOGGER_LEVEL=4 "$@"
+  env VK_ADD_IMPLICIT_LAYER_PATH="$WORK/implicit" XDG_DATA_HOME="$WORK/xdg" VGPU_CONFIG_SESSION_PATH="$session" \
+    MANAGER_COMPATIBILITY_MODE=0 MANAGER_VISIBLE_DEVICES="$UUID" LD_PRELOAD="$SO" LOGGER_LEVEL=4 "$@"
 }
 loaded() { grep -q "vulkan layer: instance .* created" "$OUT/$1.log"; }
 
@@ -93,6 +97,18 @@ if [[ -n "$BLENDER" ]]; then
   render 20_unlimited ""
   render 21_limit_2g 2g
   render 22_limit_512m 512m
+
+  echo "== 3. how often Blender asks for the memory budget (Q-1), 2 GiB limit"
+  # Every budget query writes one DETAIL line per device-local heap; heap 0 is
+  # one of them on every NVIDIA card, so its lines count the queries.
+  start=$(date +%s.%N)
+  implicit bq env VGPU_VULKAN_ENABLE=1 CUDA_MEM_LIMIT=2g LOGGER_LEVEL=5 "$BLENDER" -b --factory-startup \
+    --gpu-backend vulkan -E BLENDER_EEVEE_NEXT -s 1 -e 10 -o "$WORK/frames_bq/#" -a >"$OUT/23_budget_queries.log" 2>&1 || true
+  end=$(date +%s.%N)
+  queries=$(grep -c "memory budget of host device .* heap 0:" "$OUT/23_budget_queries.log" || true)
+  frames=$(find "$WORK/frames_bq" -type f 2>/dev/null | wc -l)
+  echo "RESULT BUDGET_QUERIES queries=$queries frames=$frames seconds=$(awk -v a="$start" -v b="$end" 'BEGIN { printf "%.1f", b - a }')" |
+    tee -a "$OUT/20_blender.txt"
 else
   echo "== 2. skipped: no Blender binary given"
 fi
