@@ -130,7 +130,7 @@ used += min(orphan_bytes, unattributed)
 | `cuMemCreate`（已拦截） | 只在 `prop->requestedHandleTypes` 含 `POSIX_FILE_DESCRIPTOR`、且该卡设了显存限额时，记录 handle → (size, host_index)。不可导出的分配、没有限额的卡上的分配不记（第五轮整体审查 L-1：没有限额就没有孤儿能绕过的东西，这些导出也就不必依赖登记表、不会因登记失败被拒） |
 | `cuMemExportToShareableHandle`（新拦截） | 转发成功、类型是 POSIX fd 时：分配组号（同一 handle 复用），`EPOLL_CTL_ADD` 注册返回的 fd。注册失败时**拒绝导出**（第四轮 Q-15，R-2）：关掉驱动刚返回的 fd，调用方拿到 -1 和 `CUDA_ERROR_OPERATING_SYSTEM`，记 ERROR。没被跟踪的 handle（导入的、库加载前建的）照常导出 |
 | `cuMemRelease`（新拦截） | **先标记、再转发**：若 handle 导出过，把组号写入 `released[]`、删除 handle 记录，然后才调驱动（第三轮 A4）。反过来的顺序在两步之间留了一个窗口：NVML 已不再把这块记在进程名下，登记表也还没把它算作孤儿，同容器另一线程或进程的分配在这时判定会少算这一块。先标记时，这块在短时间内既记在进程名下、又算作孤儿，多出的部分被 `unattributed` 封顶，方向安全。驱动返回失败时不撤销标记，理由相同 |
-| `vkAllocateMemory`（Vulkan 层，V4） | `pNext` 含 `VkExportMemoryAllocateInfo` 时记录 memory → (size, host_index) |
+| `vkAllocateMemory`（Vulkan 层，V4） | `pNext` 含 `VkExportMemoryAllocateInfo`、且该卡设了显存限额时，记录 memory → (size, host_index)（没有限额的卡不记，同 `cuMemCreate`，第五轮 L-1） |
 | `vkGetMemoryFdKHR`（Vulkan 层，新拦截） | OPAQUE_FD / DMA_BUF：同 `cuMemExportToShareableHandle` |
 | `vkFreeMemory`（Vulkan 层，V4 已有） | 同 `cuMemRelease`：先标记、再转发（`vkFreeMemory` 没有返回值） |
 | `cuIpcGetMemHandle` / `cuIpcOpenMemHandle` | 不处理：旧式 IPC 句柄是数据而不是 fd 引用，导出方释放后内存即释放，不会形成孤儿（S0 确认） |
