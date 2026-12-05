@@ -149,9 +149,13 @@ VKAPI_ATTR VkResult VKAPI_CALL vgpu_vk_GetMemoryFdKHR(VkDevice device, const VkM
     return VK_ERROR_INITIALIZATION_FAILED;
   }
   VkResult result = d.next_get_memory_fd(device, info, fd);
+  /* an export of tracked memory that cannot be watched is refused, its fd
+   * closed by the tracker (R-2) */
   if (result == VK_SUCCESS && info != NULL && fd != NULL &&
-      (info->handleType & VGPU_VK_FD_HANDLE_TYPES) != 0) {
-    (void)orphan_track_exported(ORPHAN_KIND_VULKAN, (uint64_t)(uintptr_t)info->memory, *fd);
+      (info->handleType & VGPU_VK_FD_HANDLE_TYPES) != 0 &&
+      orphan_export_refused(ORPHAN_KIND_VULKAN, (uint64_t)(uintptr_t)info->memory, *fd)) {
+    *fd = -1;
+    result = VK_ERROR_OUT_OF_HOST_MEMORY;
   }
   return result;
 }
