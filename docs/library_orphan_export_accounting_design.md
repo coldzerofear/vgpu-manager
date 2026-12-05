@@ -709,3 +709,13 @@ Result: PASS
 | `test-gpu-sanitize` | 7 个用例全部通过，无 sanitizer 报告 |
 | `test-probes` | 通过：表回收、fork、限流、捕获期查询、SESSION 记账下的隐式内存池回收 |
 | 以会话路径环境跑 `make test` | 5 个异步分配/捕获记账用例失败。用 `main` 在同样环境下做对照，同样的用例失败（逐个单独跑：两边都是 3 个失败、2 个通过）。原因是这个环境没有用 `vgpu-session-config` 写会话配额，测试进程也没有登记进 `pids.config`，不是有效的 SESSION 记账配置，不算回归；有效的 SESSION 记账回归是上面 `test-probes` 里的那一项 |
+
+**O3 真机：A4 之后的 O3 头**（2080 Ti / 595.84，`8119709`，宿主机，`run_orphan_vulkan.sh`，rc=0）：
+
+| # | 验收项 | 结果 |
+|---|---|---|
+| 1 | 1 GiB 限额，每轮 256 MiB：Vulkan 分配、导出、释放、只留 fd，直到被拒；对照组保留内存对象 | 孤儿在第 4 轮被拒（前 3 轮 768 MiB 成功）；对照组分到 3 块后被拒，同一轮。不设限额时 12 轮都不被拒（`refused_at_round=0`） |
+| 2 | 关闭孤儿 fd 后再分配 | 成功 |
+| 3 | Vulkan 导出、CUDA 导入（1 GiB 限额，512 MiB） | `cuImportExternalMemory` 成功，没有误报 OOM |
+
+同一批运行里，在加了直接打开驱动修补的分支上（O3 之上）又跑了一遍同一脚本，结果相同。
