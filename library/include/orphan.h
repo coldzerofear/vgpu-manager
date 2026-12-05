@@ -136,10 +136,15 @@ enum {
   ORPHAN_UNWATCHED_LOCK,     /* its lock was held past the bound */
   ORPHAN_UNWATCHED_SLOTS,    /* every slot held by a live process */
   ORPHAN_UNWATCHED_INSTANCE, /* no epoll instance could be built */
+  ORPHAN_UNWATCHED_WATCHES,  /* the kernel's epoll watch limit or memory (ENOSPC, ENOMEM) */
   ORPHAN_UNWATCHED_REASONS
 };
 ORPHAN_HIDDEN int orphan_export_register(int fd, uint32_t host_index, uint64_t bytes,
                                          uint32_t group);
+
+/* 1 when an EPOLL_CTL_ADD errno is the fd's own problem (the hook refuses the
+ * export), 0 when it is the kernel's (let through as ORPHAN_UNWATCHED). */
+ORPHAN_HIDDEN int orphan_epoll_error_is_fd(int err);
 
 /* How many registrations of this process went unwatched for `reason`. */
 ORPHAN_HIDDEN unsigned long orphan_unwatched_count(int reason);
