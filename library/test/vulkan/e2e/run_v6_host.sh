@@ -70,10 +70,13 @@ loaded 13_enabled_back || fail "VK_LOADER_LAYERS_ENABLE did not bring it back"
 if [[ -n "$BLENDER" ]]; then
   echo "== 2. Blender, Vulkan backend, the default scene, 10 frames"
   # peak = the highest per-process NVML usage of blender while it runs
-  render() { # log, limit (empty: none)
-    local log="$1" limit="$2" peak=0 pid
+  render() { # log, limit (empty: none), "noenable" to leave out VK_LOADER_LAYERS_ENABLE
+    local log="$1" limit="$2" peak=0 pid enable=(VK_LOADER_LAYERS_ENABLE="$LAYER")
+    # V5 injects VK_LOADER_LAYERS_ENABLE because Blender sets
+    # VK_LOADER_LAYERS_DISABLE itself and would turn the implicit layer off
+    [[ "${3:-}" == noenable ]] && enable=()
     if [[ -n "$limit" ]]; then
-      implicit "b$log" env VGPU_VULKAN_ENABLE=1 CUDA_MEM_LIMIT="$limit" "$BLENDER" -b --factory-startup \
+      implicit "b$log" env VGPU_VULKAN_ENABLE=1 "${enable[@]}" CUDA_MEM_LIMIT="$limit" "$BLENDER" -b --factory-startup \
         --gpu-backend vulkan -E BLENDER_EEVEE_NEXT -s 1 -e 10 -o "$WORK/frames_$log/#" -a >"$OUT/$log.log" 2>&1 &
     else
       "$BLENDER" -b --factory-startup --gpu-backend vulkan -E BLENDER_EEVEE_NEXT -s 1 -e 10 \
@@ -91,18 +94,21 @@ if [[ -n "$BLENDER" ]]; then
     local frames refusals
     frames=$(find "$WORK/frames_$log" -type f 2>/dev/null | wc -l)
     refusals=$(grep -c "vkAllocateMemory: host device .* out of memory" "$OUT/$log.log" || true)
-    echo "RESULT BLENDER case=$log limit=${limit:-none} exit=$rc frames=$frames peak_mib=$peak refusals=$refusals" |
+    # whether the layer was in the process at all: no instance, no limit
+    layers=$(grep -c "vulkan layer: instance .* created" "$OUT/$log.log" || true)
+    echo "RESULT BLENDER case=$log limit=${limit:-none} exit=$rc frames=$frames peak_mib=$peak refusals=$refusals layer_instances=$layers" |
       tee -a "$OUT/20_blender.txt"
   }
   render 20_unlimited ""
   render 21_limit_2g 2g
   render 22_limit_512m 512m
+  render 24_limit_512m_not_enabled_back 512m noenable
 
   echo "== 3. how often Blender asks for the memory budget (Q-1), 2 GiB limit"
   # Every budget query writes one DETAIL line per device-local heap; heap 0 is
   # one of them on every NVIDIA card, so its lines count the queries.
   start=$(date +%s.%N)
-  implicit bq env VGPU_VULKAN_ENABLE=1 CUDA_MEM_LIMIT=2g LOGGER_LEVEL=5 "$BLENDER" -b --factory-startup \
+  implicit bq env VGPU_VULKAN_ENABLE=1 VK_LOADER_LAYERS_ENABLE="$LAYER" CUDA_MEM_LIMIT=2g LOGGER_LEVEL=5 "$BLENDER" -b --factory-startup \
     --gpu-backend vulkan -E BLENDER_EEVEE_NEXT -s 1 -e 10 -o "$WORK/frames_bq/#" -a >"$OUT/23_budget_queries.log" 2>&1 || true
   end=$(date +%s.%N)
   queries=$(grep -c "memory budget of host device .* heap 0:" "$OUT/23_budget_queries.log" || true)
