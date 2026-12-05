@@ -34,21 +34,6 @@ static inline void vgpu_vk_clamp_heaps(VkPhysicalDeviceMemoryProperties *props, 
   }
 }
 
-/* VK_EXT_memory_budget for one device-local heap (D-4): heapBudget stays the
- * driver's, heapUsage is raised so that budget - usage, what an engine takes
- * for available, is min(driver's available, cap - pod_used, never below 0).
- * Returns the new heapUsage. */
-static inline VkDeviceSize vgpu_vk_budget_usage(VkDeviceSize budget, VkDeviceSize usage,
-                                                uint64_t cap, uint64_t pod_used) {
-  if (usage >= budget) {
-    return usage; /* the driver has nothing left: nothing to lower */
-  }
-  VkDeviceSize driver = budget - usage;
-  uint64_t ours = cap > pod_used ? cap - pod_used : 0;
-  /* available <= driver <= budget, so neither subtraction wraps */
-  return budget - (ours < driver ? ours : driver);
-}
-
 /* VK_EXT_memory_budget for one device-local heap, as the extension defines
  * it: heapUsage is this process's usage and stays the driver's; heapBudget is
  * what this process may use, min(driver's budget, cap - what the rest of the
@@ -56,10 +41,11 @@ static inline VkDeviceSize vgpu_vk_budget_usage(VkDeviceSize budget, VkDeviceSiz
  * whole device, this process included. Returns the new heapBudget. */
 static inline VkDeviceSize vgpu_vk_budget(VkDeviceSize budget, VkDeviceSize usage, uint64_t cap,
                                           uint64_t pod_used) {
-  (void)usage;
-  (void)cap;
-  (void)pod_used;
-  return budget;
+  /* the process's own usage is part of pod_used; a pod figure that has not
+   * caught up with it yet means no others, not a negative amount */
+  uint64_t others = pod_used > usage ? pod_used - usage : 0;
+  uint64_t ours = cap > others ? cap - others : 0;
+  return ours < budget ? ours : budget;
 }
 
 #endif /* VGPU_VULKAN_VK_BUDGET_H */

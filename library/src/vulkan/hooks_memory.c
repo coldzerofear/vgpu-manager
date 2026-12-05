@@ -96,10 +96,10 @@ VKAPI_ATTR void VKAPI_CALL vgpu_vk_GetPhysicalDeviceMemoryProperties2(
     if ((heaps->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0) {
       continue;
     }
-    VkDeviceSize usage = vgpu_vk_budget_usage(budget->heapBudget[i], budget->heapUsage[i], cap, pod_used);
-    LOGGER(DETAIL, "memory budget of host device %d heap %u: usage %llu -> %llu (budget %llu, cap %llu, used %zu)",
-           host_index, i, (unsigned long long)budget->heapUsage[i], (unsigned long long)usage,
-           (unsigned long long)budget->heapBudget[i], (unsigned long long)cap, pod_used);
-    budget->heapUsage[i] = usage;
+    VkDeviceSize ours = vgpu_vk_budget(budget->heapBudget[i], budget->heapUsage[i], cap, pod_used);
+    LOGGER(DETAIL, "memory budget of host device %d heap %u: budget %llu -> %llu (usage %llu, cap %llu, used %zu)",
+           host_index, i, (unsigned long long)budget->heapBudget[i], (unsigned long long)ours,
+           (unsigned long long)budget->heapUsage[i], (unsigned long long)cap, pod_used);
+    budget->heapBudget[i] = ours;
   }
 }
