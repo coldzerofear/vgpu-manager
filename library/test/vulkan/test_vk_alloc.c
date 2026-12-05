@@ -323,6 +323,13 @@ static void unresolved_and_unmanaged(void) {
   g_stub.pod_used[1] = 100 * GIB;
   r = allocate(TYPE_VRAM, 4 * GIB);
   CHECK(r == VK_SUCCESS && g_stub.lock_calls == 0, "unlimited device checked: %d", r);
+  /* no limit, so no orphan could get past one: not tracked, and its exports
+   * never depend on the registry */
+  VkExportMemoryAllocateInfo exp = {.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+                                    .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
+  r = allocate_next(TYPE_VRAM, 256 * MIB, &exp);
+  CHECK(r == VK_SUCCESS && g_stub.track_calls == 0, "exportable memory of an unlimited device tracked: %d, %d",
+        r, g_stub.track_calls);
   teardown();
 }
 
