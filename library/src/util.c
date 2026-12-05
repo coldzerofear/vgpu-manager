@@ -621,8 +621,28 @@ int split_str(const char *line, char *key, size_t key_size,
  * NSpid line of its /proc/<pid>/status (the last field). 0, or -1 when the
  * stream has no usable NSpid line. */
 int status_nspid_innermost(FILE *fp, int *pid) {
-  (void)fp;
-  (void)pid;
+  char line[512];
+  while (fgets(line, sizeof(line), fp) != NULL) {
+    if (strncmp(line, "NSpid:", 6) != 0) {
+      continue;
+    }
+    long last = -1;
+    char *save = NULL;
+    for (char *tok = strtok_r(line + 6, " \t\n", &save); tok != NULL; tok = strtok_r(NULL, " \t\n", &save)) {
+      char *end = NULL;
+      errno = 0;
+      long v = strtol(tok, &end, 10);
+      if (errno != 0 || end == tok || *end != '\0' || v <= 0 || v > INT_MAX) {
+        return -1;
+      }
+      last = v;
+    }
+    if (last < 0) {
+      return -1;
+    }
+    *pid = (int)last;
+    return 0;
+  }
   return -1;
 }
 

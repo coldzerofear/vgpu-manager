@@ -66,13 +66,25 @@ int main(void) {
   CHECK(parse("Name:\tx\nNSpid:\t0\n", &pid) == -1, "pid 0");
   CHECK(parse("Name:\tx\nNSpid:\t99999999999999\n", &pid) == -1, "out of range");
   CHECK(parse("", &pid) == -1, "empty stream");
-  /* the real thing: our own status has an NSpid ending in getpid() here */
+  /* the real thing: our own status ends its NSpid in getpid(). Kernels
+   * before 4.1 have no NSpid line at all; then the parser must say so. */
   FILE *self = fopen("/proc/self/status", "r");
   if (self != NULL) {
+    char line[512];
+    int has_nspid = 0;
+    while (fgets(line, sizeof(line), self) != NULL) {
+      has_nspid |= strncmp(line, "NSpid:", 6) == 0;
+    }
+    rewind(self);
     pid = -7;
     int r = status_nspid_innermost(self, &pid);
     fclose(self);
-    CHECK(r == 0 && pid == (int)getpid(), "own status: %d, getpid %d", pid, (int)getpid());
+    if (has_nspid) {
+      CHECK(r == 0 && pid == (int)getpid(), "own status: %d, getpid %d", pid, (int)getpid());
+    } else {
+      CHECK(r == -1, "own status without NSpid parsed: %d", pid);
+      fprintf(stderr, "note: this kernel has no NSpid line in /proc/self/status\n");
+    }
   }
   fprintf(stderr, "test_nspid_parse: %d checks, %d failures\n", checks, failures);
   return failures == 0 ? 0 : 1;
