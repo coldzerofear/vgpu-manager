@@ -302,14 +302,24 @@ Vulkan 层编进现有 `libvgpu-control.so`，不拆新库：
      任一 UNRESOLVED → 拒绝（OOM）
      全部 UNMANAGED 或 memory_limit==0 → 直通
 7. 受管成员按 host_index 升序逐个 lock_gpu_device（固定顺序防死锁）
-8. 对每个受管成员：pod_used = NVML 容器用量；
-     pod_used + allocationSize > cap_phys → 释放所有锁，metrics_record_oom，返回 VK_ERROR_OUT_OF_DEVICE_MEMORY
+8. 对每个受管成员：pod_used = NVML 容器用量，vmem_used = 容器虚拟显存用量（第四轮 Q-10，与 CUDA 路径相同）；
+     pod_used + vmem_used + allocationSize > total_memory
+       → vmem_used > 0 且 pod_used + allocationSize ≤ total_memory 时先清理已退出进程的 vmem 记录、重读一次（同 CUDA）
+       → 仍超出：释放所有锁，metrics_record_oom(TOTAL_LIMIT)，返回 VK_ERROR_OUT_OF_DEVICE_MEMORY
+     pod_used + allocationSize > cap_phys → 同上拒绝（Vulkan 不能退到统一内存；原因也记 TOTAL_LIMIT，见 Q-13）
 9. 持锁转发给下一层 vkAllocateMemory
 10. 释放所有锁，返回下一层结果
 ```
 
 - `cap_phys = real_memory`（同 6.4）。
-- **D-5（推荐）：物理判定不计 `vmem_used`**（UVA 预订不是物理占用，可以换页；Vulkan 不能换页）。副作用是 CUDA UVA 和 Vulkan 混用且压力大时 UVA 页会被挤到主机内存，属于 oversold 的既定代价，比误报 OOM 让应用崩溃好。CUDA 侧的检查仍按 `used + vmem_used + req ≤ total_memory`，不受影响。
+- **D-5（第四轮改判，Q-10：对齐 CUDA）**：先核对了 CUDA 物理分配路径（`cuda_hook.c` 的 `prepare_allocation`）实际检查的量：
+  所有分配都检查 `used + vmem_used + req ≤ total_memory`，超出时如果 `vmem_used` 是唯一障碍，先 `check_cleanup_vmem_nodes_by_device`
+  清理已退出进程的记录再重读；`real_memory` 不用来拒绝，只在允许 UVA 的路径（`cuMemAlloc` 一类）上把 `used + req > real_memory`
+  的分配转到统一内存（`cuMemCreate` 不允许 UVA，开超卖时最多可占到 `total_memory`）。Vulkan 照做同样的虚拟总额检查（含清理重读），
+  不多不少；另外因为 Vulkan 没有统一内存可退，物理份额 `used + req ≤ real_memory` 照旧检查，作用相当于 CUDA 路径转 UVA 的那道线。
+  原 D-5（不计 `vmem_used`）的问题：开超卖时 Vulkan 分配能把容器用量推过虚拟总额，之后的 CUDA 分配被判 OOM。
+  **注意（Q-16(1)，main 既有问题）**：`get_used_gpu_virt_memory` 不检查记录所属进程是否存活，清理只在上面的条件下发生；
+  清理不掉的残留（例如进程号被复用）会让 Vulkan 分配和 CUDA 分配一样被多拒。审计另开工作线处理，本系列不改。
 - 显存不足时不去裁剪 CUDA graph 空闲池（该函数按 `CUdevice` 工作，纯 Vulkan 进程没有 CUDA 上下文）。列为后续可选项。
 - 第 8 步取 NVML 句柄：`host_index → get_nvml_device_index_by_host_index → nvmlDeviceGetHandleByIndex`，再调 `get_used_gpu_memory_by_device`。新增一个按 `host_index` 的薄封装（放 `cuda_hook.c` 旁边或 `loader.c`），不改原函数。
 - 申请大小直接用 `allocationSize`（导入以外的分配，驱动实际占用 ≥ 它；对齐带来的差额由下次 NVML 查询吸收）。
@@ -547,7 +557,7 @@ NVML 模型成立依赖以下驱动行为。在写任何层代码之前，用独
 - **审计要点**：
   - 锁是否在驱动调用期间一直持有；
   - 每条返回路径是否都释放了锁（含 NVML 失败路径）；
-  - 是否误把 `vmem_used` 计入物理判定（D-5）；
+  - 虚拟总额检查是否与 CUDA 路径一致（含清理重读），物理份额检查是否保留（D-5，第四轮改判）；
   - 是否没有维护任何每次分配的状态（主方案不需要）。
 
 ### V5 部署注入 —— 分支 `feat/vulkan-deploy-inject`
@@ -1164,7 +1174,7 @@ KHR 别名同一函数且 1.0 实例转发到下一层 KHR。红测试提交时 
   `get_used_gpu_memory_by_host_index`（V3 新增的同一个封装）并判定，持锁转发，最后逆序解锁。
   - 超限：`metrics_record_oom(…, METRICS_OOM_TOTAL_LIMIT)`，返回 `VK_ERROR_OUT_OF_DEVICE_MEMORY`。
   - NVML 失败、UNRESOLVED：拒绝（C-5）。
-  - 不计 `vmem_used`（D-5）。
+  - 不计 `vmem_used`（D-5；第四轮按 Q-10 改为与 CUDA 一致地计入虚拟总额检查，见 §6.5 与第四轮记录）。
   - 不维护任何每次分配的状态。
 - `VGPU_VULKAN_DISABLE=1`：每次 `vkCreateInstance` 读一次，原子保存；为 1 时分配与 V3 的属性报告都只转发（首次切换为 1 时记 WARNING）。
 - 取锁失败沿用 CUDA 路径的既有做法：`lock_gpu_device` 自己记 ERROR，判定照常进行，只是没有串行化（见下"偏离"）。
@@ -1269,7 +1279,7 @@ ReBAR 类型照查；导入直通、伪导入与可导出分配照查；NVML 失
 | D-2 | gate 默认值 | Alpha 默认关，V6 通过后 Beta 默认开 |
 | D-3 | 映射不出的 NVIDIA 卡 | 拒绝分配，不猜卡 |
 | D-4 | 预算报告方式 | 第四轮改判（Q-9）：按规范压低 `heapBudget = min(驱动值, 上限 − 同 Pod 其他进程用量)`，`heapUsage` 保持驱动值；原做法（调高 `heapUsage`）的依据未经核实 |
-| D-5 | 物理判定是否计 `vmem_used` | 不计 |
+| D-5 | 物理判定是否计 `vmem_used` | 第四轮改判（Q-10）：与 CUDA 一致，检查 `used + vmem + size ≤ total_memory`（含清理重读），另保留物理份额检查；vmem 残留不清理的既有问题见 Q-16(1) |
 | D-6 | 单容器关闭方式 | `VGPU_VULKAN_DISABLE=1`（loader 闸门 + 层内运行时判断） |
 | D-7 | 是否改写 `NVIDIA_DRIVER_CAPABILITIES` | 不改写，写进用户文档 |
 | D-8 | 只剩导出 fd 的显存不记在任何进程名下（V0 发现 A，CUDA 与 Vulkan 同样可被利用来超限） | **待用户决策**。审计者推荐：接受为已知边界并写进文档，不在本期处理。理由：需要应用刻意构造；本库本来就不是针对恶意租户的安全边界（静态链接程序、直接调驱动 ioctl 同样能绕过）；正常的跨进程交接只在 fd 传递途中短暂出现，导入后即重新记账。可选的后续项：在 device-monitor 增加"设备总用量 − 已归属用量"的指标用于发现异常。不在 Vulkan 层单独修补，因为 CUDA 路径同样敞开 |
