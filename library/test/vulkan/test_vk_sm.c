@@ -126,7 +126,7 @@ static void core_switch_off(void) {
 }
 
 /* The two switches are judged apart: the core limit works without the memory
- * limit (the gates make core depend on memory; the library does not). */
+ * limit (the two gates are independent of each other too). */
 static void core_switch_without_memory(void) {
   setup();
   g_stub.vulkan_memory_limit = 0;

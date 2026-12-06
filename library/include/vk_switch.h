@@ -31,7 +31,7 @@ typedef struct {
  * vulkan_core_limit (from the file, or built from VGPU_VULKAN_MEMORY_LIMIT and
  * VGPU_VULKAN_CORE_LIMIT when no file is mounted); disable is the value of
  * VGPU_VULKAN_DISABLE, NULL when unset. The fields are judged independently
- * here: the gates make core depend on memory, the library does not. */
+ * here, and so are the two gates in the plugins: neither depends on the other. */
 static inline vgpu_vk_limits_t vgpu_vk_limits(int cfg_memory, int cfg_core, const char *disable) {
   vgpu_vk_limits_t l = {cfg_memory == 1, cfg_core == 1};
   if (disable != NULL && strcmp(disable, "1") == 0) {

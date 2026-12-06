@@ -114,7 +114,7 @@ const (
 	RemoteGPUSupport featuregate.Feature = util.RemoteGPUSupport
 	// VulkanMemoryLimit feature gate injects the Vulkan implicit layer into vGPU containers.
 	VulkanMemoryLimit featuregate.Feature = util.VulkanMemoryLimit
-	// VulkanCoreLimit feature gate makes the injected Vulkan layer also limit SM time.
+	// VulkanCoreLimit feature gate makes the Vulkan layer limit SM time; independent of VulkanMemoryLimit.
 	VulkanCoreLimit featuregate.Feature = util.VulkanCoreLimit
 )
 
