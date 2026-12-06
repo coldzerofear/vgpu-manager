@@ -94,6 +94,7 @@ typedef struct mock_chain {
    * often they ran, and how many SM charges had been made when they did */
   VkResult submit_result;
   int submit_calls, submit2_calls, charges_at_submit;
+  int no_submit2_khr; /* the device has vkQueueSubmit2 but not the KHR name */
 } mock_chain_t;
 
 /* The next layer reports two device extensions (three with the SM builtins)
@@ -358,6 +359,7 @@ static void mock_fill_memory2(mock_chain_t *c, VkPhysicalDeviceMemoryProperties2
   static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL mock_gdpa_##N(VkDevice d, const char *name) {  \
     (void)d;                                                                                     \
     if (!strcmp(name, "vkQueueSubmit")) return (PFN_vkVoidFunction)mock_submit_##N;              \
+    if (!strcmp(name, "vkQueueSubmit2KHR") && g_chain[N].no_submit2_khr) return NULL;            \
     if (!strcmp(name, "vkQueueSubmit2") || !strcmp(name, "vkQueueSubmit2KHR"))                  \
       return (PFN_vkVoidFunction)mock_submit2_##N;                                               \
     if (!strcmp(name, "vkGetMemoryFdKHR"))                                                       \

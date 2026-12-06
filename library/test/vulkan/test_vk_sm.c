@@ -165,6 +165,21 @@ static void unlimited_untouched(void) {
   CHECK(g_gdpa(VK_NULL_HANDLE, "vkQueueSubmit") == NULL, "vkQueueSubmit offered without a device");
 }
 
+/* A submit2 name the next layer does not offer (VK_KHR_synchronization2 not
+ * enabled on a 1.3 device) is not offered on a limited device either: an
+ * application probing for the extension must get the same answer as without
+ * the layer. */
+static void submit2_names_as_the_driver(void) {
+  setup();
+  g_chain[0].no_submit2_khr = 1;
+  CHECK(device() == VK_SUCCESS, "create device");
+  CHECK(device_fn("vkQueueSubmit2KHR") == NULL, "vkQueueSubmit2KHR offered though the driver has none");
+  CHECK(device_fn("vkQueueSubmit2") != NULL &&
+            device_fn("vkQueueSubmit2") != mock_gdpa(0)(MOCK_DEVICE(&g_device_one), "vkQueueSubmit2"),
+        "vkQueueSubmit2 of a limited device not hooked");
+  teardown();
+}
+
 static void failed_create(void) {
   setup();
   VkDevice out;
@@ -185,5 +200,6 @@ int main(void) {
   failed_create();
   submits_charged();
   unlimited_untouched();
+  submit2_names_as_the_driver();
   return vk_test_report("test_vk_sm");
 }
