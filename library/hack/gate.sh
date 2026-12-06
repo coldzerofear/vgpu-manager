@@ -14,7 +14,7 @@
 # limitations under the License.
 #
 # The pre-commit gate of this series (docs/vulkan_sm_limit_design.md 10):
-# static checks, the export checks with and without the Vulkan layer, the
+# the shell lint CI runs, static checks, the export checks with and without the Vulkan layer, the
 # no-GPU, Vulkan and sanitizer tests, and no compiler warning outside the
 # known list. About 15-20 minutes; run it in the background.
 # Usage: hack/gate.sh <library dir> <logfile>   (ends with GATE OK / GATE FAILED)
@@ -23,6 +23,14 @@ cd "$L" || exit 2
 B="$L/build_test/"
 step() { local name="$1"; shift; echo "=== $name" | tee -a "$LOG"; if "$@" >>"$LOG" 2>&1; then echo "    ok" | tee -a "$LOG"; else echo "    FAILED rc=$?" | tee -a "$LOG"; FAIL=1; fi; }
 FAIL=0
+# The CI step over every tracked shell script, run from the repository root
+# exactly as CI runs it; a missing shellcheck fails the gate rather than
+# skipping the step.
+shellcheck_all() {
+  command -v shellcheck >/dev/null || { echo "shellcheck not installed"; return 1; }
+  (cd "$L/.." && git ls-files -z '*.sh' | xargs -0 -r shellcheck --severity=warning)
+}
+step shellcheck shellcheck_all
 step check make check WITH_CUDA_TOOLS=OFF BUILD_DIR="$B"
 grep -q "Checking .*\.c" "$LOG" || { echo "    cppcheck did not run" | tee -a "$LOG"; FAIL=1; }
 step check-exports-on make check-exports WITH_CUDA_TOOLS=OFF BUILD_DIR="$L/build_test/exp_on/"
