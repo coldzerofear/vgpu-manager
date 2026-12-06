@@ -29,6 +29,7 @@ import (
 	"github.com/coldzerofear/vgpu-manager/pkg/device/remotegpu"
 	dpvgpu "github.com/coldzerofear/vgpu-manager/pkg/deviceplugin/vgpu"
 	"github.com/coldzerofear/vgpu-manager/pkg/util"
+	"github.com/coldzerofear/vgpu-manager/pkg/util/vulkanlayer"
 	"golang.org/x/exp/maps"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -137,6 +138,8 @@ var excludedFolders = map[string]bool{
 	util.Claims:      true,
 	util.Tools:       true,
 	util.Driver:      true,
+	// the Vulkan layer manifest, vulkanlayer.ManifestDir
+	vulkanlayer.TopDir: true,
 }
 
 func (c *ContainerLister) collectContainerKey(pods []*corev1.Pod) sets.Set[ContainerKey] {

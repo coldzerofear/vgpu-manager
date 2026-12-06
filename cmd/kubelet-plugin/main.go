@@ -359,6 +359,12 @@ func validateCLIFlags(flags *pkgkubeletplugin.Flags) error {
 				return fmt.Errorf("--plugin-mode=%s requires feature gate %s to be disabled",
 					pkgkubeletplugin.ModeInject, featuregates.TopologyDeviceAttributes)
 			}
+			// A remote consumer container has no libvgpu-control.so for the
+			// Vulkan layer manifest to point at.
+			if featuregates.Enabled(featuregates.VulkanMemoryLimit) {
+				return fmt.Errorf("--plugin-mode=%s requires feature gate %s to be disabled",
+					pkgkubeletplugin.ModeInject, featuregates.VulkanMemoryLimit)
+			}
 		}
 	default:
 		return fmt.Errorf("invalid --plugin-mode %q: must be %q or %q",

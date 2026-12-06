@@ -506,6 +506,13 @@ const (
 	// RemoteGPUSupport is the feature gate name shared by the kubelet-plugin
 	// and the device-monitor registries.
 	RemoteGPUSupport = "RemoteGPUSupport"
+
+	// VulkanMemoryLimit makes the device plugin (classic) and the kubelet
+	// plugin (DRA) generate the Vulkan implicit layer manifest and inject it,
+	// with its environment, into vGPU containers, so the Vulkan loader loads
+	// libvgpu-control.so as a layer that holds Vulkan device memory to the
+	// container's limit. Registered in both gate registries.
+	VulkanMemoryLimit = "VulkanMemoryLimit"
 )
 
 // CompatibilityMode Container environment compatibility mode type

@@ -70,6 +70,22 @@ func TestValidateRemoteRoles(t *testing.T) {
 			name: "single MIG with the consumer role", gates: "RemoteGPUSupport=true", server: true, consumer: true, mig: util.MigStrategySingle,
 			wantErr: "mutually exclusive",
 		},
+		// A remote role builds no local vgpu-number plugin, and a remote
+		// consumer container has no libvgpu-control.so: the Vulkan layer gate
+		// has nothing to act on there, so asking for it is an error.
+		{name: "vulkan layer on a local node", gates: "VulkanMemoryLimit=true"},
+		{
+			name: "vulkan layer with the server role", gates: "RemoteGPUSupport=true,VulkanMemoryLimit=true", server: true,
+			wantErr: "feature gate VulkanMemoryLimit cannot be used with --remote-server or --remote-consumer",
+		},
+		{
+			name: "vulkan layer with the consumer role", gates: "RemoteGPUSupport=true,VulkanMemoryLimit=true", consumer: true,
+			wantErr: "feature gate VulkanMemoryLimit cannot be used with --remote-server or --remote-consumer",
+		},
+		{
+			name: "vulkan layer with both roles", gates: "RemoteGPUSupport=true,VulkanMemoryLimit=true", server: true, consumer: true,
+			wantErr: "feature gate VulkanMemoryLimit cannot be used with --remote-server or --remote-consumer",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			gate := featuregate.NewFeatureGate()
@@ -100,4 +116,19 @@ func TestValidateRemoteRoles(t *testing.T) {
 			assert.Contains(t, err.Error(), test.wantErr)
 		})
 	}
+}
+
+// VulkanMemoryLimit is registered in the device-plugin registry as an Alpha
+// gate that is off unless turned on (decision D-2).
+func TestVulkanMemoryLimitGate(t *testing.T) {
+	spec, ok := defaultFeatureGates[VulkanMemoryLimit]
+	require.True(t, ok, "VulkanMemoryLimit must be registered")
+	assert.False(t, spec.Default)
+	assert.Equal(t, featuregate.Alpha, spec.PreRelease)
+
+	gate := featuregate.NewFeatureGate()
+	require.NoError(t, gate.Add(defaultFeatureGates))
+	assert.False(t, gate.Enabled(VulkanMemoryLimit))
+	require.NoError(t, gate.Set("VulkanMemoryLimit=true"))
+	assert.True(t, gate.Enabled(VulkanMemoryLimit))
 }
