@@ -619,7 +619,7 @@ static void note_unsized_array(const char *api, int format, int sized) {
 
 /** internal function definition */
 
-static void active_utilization_notifier(batch_t *);
+static int active_utilization_notifier(batch_t *);
 
 static void *utilization_watcher(void *);
 
@@ -1632,6 +1632,9 @@ static int sm_load_published_sample(int host_index) {
 
 
 static int device_pid_is_self(unsigned int device_pid, int local);
+int check_device_pid_in_host_cgroup_container(unsigned int device_pid, self_cgroup_t *self);
+int check_device_pid_in_ordered_container_pids(unsigned int device_pid, const int *container_pids, int pids_size);
+int check_device_pid_in_local_container_pid(unsigned int device_pid, self_cgroup_t *self);
 
 void vgpu_sm_vk_submit(int host_index) {
   if (host_index < 0 || host_index >= MAX_DEVICE_COUNT) {
@@ -1641,10 +1644,41 @@ void vgpu_sm_vk_submit(int host_index) {
   rate_limiter(__atomic_load_n(&g_vk_tokens[host_index], __ATOMIC_RELAXED), host_index);
 }
 
+/* Is this sample, as NVML lists it, this process? First the container test of
+ * the mode, then the self test -- in this order, exactly as the memory
+ * accounting does for its own usage (accumulate_used_memory, charge_process).
+ * The self test alone is not enough where NVML lists host pids: it compares
+ * the innermost pid, and another container's process with the same pid in
+ * its own namespace (PID 1, a container's entrypoint, in every pod) would
+ * pass for this one, its utilization charged to our submits. */
+static int sm_vk_sample_is_self(unsigned int pid, int mode, self_cgroup_t *cg, const int *pids,
+                                int pids_size) {
+  int open_kernel = (mode & OPEN_KERNEL_COMPATIBILITY_MODE) == OPEN_KERNEL_COMPATIBILITY_MODE;
+  if ((mode & SESSION_COMPATIBILITY_MODE) == SESSION_COMPATIBILITY_MODE) {
+    return check_device_pid_in_ordered_container_pids(pid, pids, pids_size) == 0 &&
+           device_pid_is_self(pid, 1);
+  }
+  if ((mode & CLIENT_COMPATIBILITY_MODE) == CLIENT_COMPATIBILITY_MODE) {
+    if (check_device_pid_in_ordered_container_pids(pid, pids, pids_size) == 0) {
+      return device_pid_is_self(pid, 0);
+    }
+    return open_kernel && check_device_pid_in_local_container_pid(pid, cg) == 0 && device_pid_is_self(pid, 1);
+  }
+  if ((mode & CGROUPV2_COMPATIBILITY_MODE) == CGROUPV2_COMPATIBILITY_MODE ||
+      (mode & CGROUPV1_COMPATIBILITY_MODE) == CGROUPV1_COMPATIBILITY_MODE) {
+    if (check_device_pid_in_host_cgroup_container(pid, cg) == 0) {
+      return device_pid_is_self(pid, 0);
+    }
+    return open_kernel && check_device_pid_in_local_container_pid(pid, cg) == 0 && device_pid_is_self(pid, 1);
+  }
+  if (open_kernel) {
+    return check_device_pid_in_local_container_pid(pid, cg) == 0 && device_pid_is_self(pid, 1);
+  }
+  return mode == HOST_COMPATIBILITY_MODE && device_pid_is_self(pid, 1);
+}
+
 /* This process's own utilization sample on the device, folded into the cost
- * once per new sample. NVML lists pids of our own namespace in host and
- * session modes; otherwise the host's, recognised through the host's /proc
- * (the same rule the memory accounting uses for its own usage). */
+ * once per new sample. */
 static void sm_vk_self_sample(int host_index, nvmlDevice_t dev) {
   int64_t now = monotonic_ns();
   if (now - g_vk_self_query_ns[host_index] < SM_VK_SELF_QUERY_NS) {
@@ -1661,12 +1695,19 @@ static void sm_vk_self_sample(int host_index, nvmlDevice_t dev) {
     return;
   }
   int mode = g_vgpu_config->compatibility_mode;
-  int local = mode == HOST_COMPATIBILITY_MODE ||
-              (mode & SESSION_COMPATIBILITY_MODE) == SESSION_COMPATIBILITY_MODE;
+  self_cgroup_t cg;
+  self_cgroup_init(&cg, (mode & CGROUPV1_COMPATIBILITY_MODE) == CGROUPV1_COMPATIBILITY_MODE);
+  int pids[MAX_PIDS];
+  int pids_size = 0;
+  if ((mode & SESSION_COMPATIBILITY_MODE) == SESSION_COMPATIBILITY_MODE ||
+      (mode & CLIENT_COMPATIBILITY_MODE) == CLIENT_COMPATIBILITY_MODE) {
+    pids_size = MAX_PIDS;
+    get_container_pids_by_filepath(CONTAINER_PIDS_CONFIG_FILE_PATH, pids, &pids_size, 0);
+  }
   uint64_t submits = __atomic_load_n(&g_vk_submits[host_index], __ATOMIC_RELAXED);
   int found = 0;
   for (unsigned int i = 0; i < count; i++) {
-    if (!device_pid_is_self(samples[i].pid, local)) {
+    if (!sm_vk_sample_is_self(samples[i].pid, mode, &cg, pids, pids_size)) {
       continue;
     }
     found = 1;
@@ -2602,7 +2643,8 @@ static int graph_gap_begin(int host_index, CUstream stream, int on_current_devic
 
 static batch_t batches[MAX_DEVICE_COUNT / DEVICE_BATCH_SIZE] = {};
 
-static void active_utilization_notifier(batch_t *batch) {
+/* 0 when the watcher runs. */
+static int active_utilization_notifier(batch_t *batch) {
   pthread_t tid;
   /* If pthread_create fails (typical case: glibc 2.35+ rseq registration
    * blocked by container seccomp profile) the watcher silently never runs,
@@ -2613,7 +2655,7 @@ static void active_utilization_notifier(batch_t *batch) {
     LOGGER(ERROR, "failed to spawn SM watcher for batch %d: %s -- "
                   "compute isolation will not work for devices in this batch",
                   batch->batch_code, strerror(rc));
-    return;
+    return rc;
   }
   /* The kernel caps a thread name at 16 bytes including the NUL, and the old
    * "watch_util_bt_" prefix alone was 14 -- any batch >= 10 pushed the name to
@@ -2704,7 +2746,7 @@ static void balance_batches(int device_count) {
     batches[i].batch_code = i;
     batches[i].vk_host = -1;
     current_index += current_size;
-    active_utilization_notifier(&batches[i]);
+    (void)active_utilization_notifier(&batches[i]);
   }
 }
 
@@ -2811,10 +2853,16 @@ int vgpu_sm_attach_host(int host_index, int sm_count, int threads_per_sm) {
       return 0;
     }
   }
+  int64_t pool = (int64_t)threads_per_sm * (int64_t)sm_count * FACTOR;
   if (g_total_cuda_cores[host_index] == 0) {
     g_sm_num[host_index] = sm_count;
     g_max_thread_per_sm[host_index] = threads_per_sm;
-    g_total_cuda_cores[host_index] = (int64_t)threads_per_sm * (int64_t)sm_count * FACTOR;
+    g_total_cuda_cores[host_index] = pool;
+  } else if (g_total_cuda_cores[host_index] != pool) {
+    /* CUDA got here first with another figure: the bucket keeps CUDA's, but
+     * the two should never differ (design 5.1), so say so. */
+    LOGGER(WARNING, "host device %d: Vulkan geometry %d x %d differs from CUDA's (pool %lld vs %lld)",
+           host_index, sm_count, threads_per_sm, (long long)pool, (long long)g_total_cuda_cores[host_index]);
   }
   pthread_mutex_unlock(&g_sm_setup_lock);
   sm_shared_setup();
@@ -2823,12 +2871,18 @@ int vgpu_sm_attach_host(int host_index, int sm_count, int threads_per_sm) {
    * claim, this batch finds the claim taken and exits at once. Under the
    * lock so two attaches never write the same batch. */
   pthread_mutex_lock(&g_sm_setup_lock);
+  int spawn_failed = 0;
   if (__atomic_load_n(&g_sm_watched[host_index], __ATOMIC_ACQUIRE) == 0) {
     g_vk_batches[host_index] = (batch_t){.start_index = 0, .end_index = 1,
                                          .batch_code = host_index, .vk_host = host_index};
-    active_utilization_notifier(&g_vk_batches[host_index]);
+    spawn_failed = active_utilization_notifier(&g_vk_batches[host_index]) != 0;
   }
   pthread_mutex_unlock(&g_sm_setup_lock);
+  /* No watcher, no refill: charging the submits could leave them waiting on
+   * a bucket nobody fills. The device stays unhooked instead. */
+  if (spawn_failed) {
+    return 0;
+  }
   __atomic_store_n(&g_vk_active[host_index], 1, __ATOMIC_RELEASE);
   LOGGER(VERBOSE, "host device %d attached to the SM limiter without CUDA (%d SMs x %d threads)",
          host_index, sm_count, threads_per_sm);

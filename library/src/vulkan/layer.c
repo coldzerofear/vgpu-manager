@@ -714,7 +714,10 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL layer_GetDeviceProcAddr(VkDevice
     if (entry.sm_host < 0) {
       return entry.next_gdpa(device, name);
     }
-    if (own == (PFN_vkVoidFunction)vgpu_vk_QueueSubmit2 && entry.next_submit2 == NULL) {
+    /* each name only where the next layer has that name: an application
+     * takes a non-NULL vkQueueSubmit2KHR for the extension being enabled */
+    if (own == (PFN_vkVoidFunction)vgpu_vk_QueueSubmit2 &&
+        (entry.next_submit2 == NULL || entry.next_gdpa(device, name) == NULL)) {
       return NULL;
     }
     return own;
