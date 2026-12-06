@@ -78,7 +78,7 @@ for rep in $(seq 1 "$REPS"); do
     done
   done
   for mode in $MODES; do
-    run "cudaonly_${mode}_$rep" "$SO" "$mode" 5 500000000   # one Vulkan submit, then idle
+    run "cudaonly_${mode}_$rep" "$SO" "$mode" 5 10000000   # a Vulkan submit every 10 s: CUDA alone
     run "vkonly_${mode}_gap20000_$rep" "$SO" "$mode" 0 20000
   done
   if [[ -n "$SO_MAIN" ]]; then

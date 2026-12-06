@@ -139,10 +139,11 @@ typedef struct {
 } sm_vk_cuda_t;
 
 static inline int sm_vk_cuda_covers(sm_vk_cuda_t *s, int launched, int64_t now_ns) {
-  (void)s;
-  (void)launched;
-  (void)now_ns;
-  return 0; /* red: the rule is not written yet */
+  if (launched) {
+    s->last_ns = now_ns;
+    s->seen = 1;
+  }
+  return s->seen && now_ns - s->last_ns <= SM_VK_CUDA_WINDOW_NS;
 }
 
 #endif /* VGPU_SM_VK_CHARGE_H */

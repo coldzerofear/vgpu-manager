@@ -202,6 +202,16 @@ static int g_sm_setup_done = 0;
 #define SM_VK_CYCLE_MS 100            /* one refill per device per watcher cycle */
 #define SM_VK_SELF_QUERY_NS (500LL * 1000000LL) /* half the slowest sample period */
 static int32_t g_vk_active[MAX_DEVICE_COUNT] = {0};
+/* CUDA launches by this process, per host device, for sm_vk_cuda_covers()
+ * (design 9). g_cuda_launched: set by the launch hooks, cleared by the Vulkan
+ * submit that reads it -- a store a launch, to a line of its own, nothing the
+ * launch waits on. g_vk_cuda: the submit side's view of it. */
+typedef struct {
+  int32_t launched;
+  char pad[60];
+} cuda_launch_flag_t;
+static cuda_launch_flag_t g_cuda_launched[MAX_DEVICE_COUNT];
+static sm_vk_cuda_t g_vk_cuda[MAX_DEVICE_COUNT];
 static uint64_t g_vk_submits[MAX_DEVICE_COUNT] = {0};
 static int64_t g_vk_tokens[MAX_DEVICE_COUNT] = {0};
 static sm_vk_cost_t g_vk_cost[MAX_DEVICE_COUNT];
@@ -357,6 +367,8 @@ void child_after_fork(void) {
   /* Vulkan objects do not cross fork; a child that attaches again starts its
    * cost estimate afresh. */
   memset(g_vk_active, 0, sizeof(g_vk_active));
+  memset(g_cuda_launched, 0, sizeof(g_cuda_launched));
+  memset(g_vk_cuda, 0, sizeof(g_vk_cuda));
   memset(g_vk_submits, 0, sizeof(g_vk_submits));
   memset(g_vk_tokens, 0, sizeof(g_vk_tokens));
   memset(g_vk_cost, 0, sizeof(g_vk_cost));
@@ -636,6 +648,19 @@ static void init_device_cuda_cores(int *device_count);
 static void initialization();
 
 static void rate_limiter(int64_t tokens, int host_index);
+
+/* rate_limiter() for a CUDA launch: also tells the Vulkan submits of this
+ * process that CUDA is running on the card (sm_vk_cuda_covers). Not in
+ * rate_limiter() itself: the Vulkan submits call that one too. The load keeps
+ * the line shared while the flag is set, so a launch loop writes it once per
+ * Vulkan submit, not once per launch. */
+static inline void cuda_rate_limiter(int64_t tokens, int host_index) {
+  if (host_index >= 0 && host_index < MAX_DEVICE_COUNT &&
+      !__atomic_load_n(&g_cuda_launched[host_index].launched, __ATOMIC_RELAXED)) {
+    __atomic_store_n(&g_cuda_launched[host_index].launched, 1, __ATOMIC_RELAXED);
+  }
+  rate_limiter(tokens, host_index);
+}
 
 static int64_t change_token(int64_t, int64_t, int64_t, int);
 
@@ -1641,6 +1666,14 @@ void vgpu_sm_vk_submit(int host_index) {
     return;
   }
   __atomic_add_fetch(&g_vk_submits[host_index], 1, __ATOMIC_RELAXED);
+  /* The process's CUDA launches pay for the card while they run; its reading,
+   * which the price comes from, holds them too. Threads submitting together
+   * may race on g_vk_cuda: the worst is a submit charged or spared once more
+   * than the window says. */
+  int launched = __atomic_exchange_n(&g_cuda_launched[host_index].launched, 0, __ATOMIC_RELAXED);
+  if (sm_vk_cuda_covers(&g_vk_cuda[host_index], launched, monotonic_ns())) {
+    return;
+  }
   rate_limiter(__atomic_load_n(&g_vk_tokens[host_index], __ATOMIC_RELAXED), host_index);
 }
 
@@ -4922,7 +4955,7 @@ CUresult cuLaunchKernel_ptsz(CUfunction f, unsigned int gridDimX,
     goto DONE;
   }
   int host_index = get_host_device_index_by_cuda_device(device);
-  rate_limiter(sm_launch_tokens(gridDimX, gridDimY, gridDimZ,
+  cuda_rate_limiter(sm_launch_tokens(gridDimX, gridDimY, gridDimZ,
                                 blockDimX, blockDimY, blockDimZ), host_index);
   int gap = gap_begin(host_index, hStream);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLaunchKernel_ptsz, f, gridDimX,
@@ -4945,7 +4978,7 @@ CUresult cuLaunchKernel(CUfunction f, unsigned int gridDimX,
     goto DONE;
   }
   int host_index = get_host_device_index_by_cuda_device(device);
-  rate_limiter(sm_launch_tokens(gridDimX, gridDimY, gridDimZ,
+  cuda_rate_limiter(sm_launch_tokens(gridDimX, gridDimY, gridDimZ,
                                 blockDimX, blockDimY, blockDimZ), host_index);
   int gap = gap_begin(host_index, hStream);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuLaunchKernel), f, gridDimX,
@@ -4970,7 +5003,7 @@ CUresult cuLaunchKernelEx(CUlaunchConfig *config, CUfunction f,
     goto DONE;
   }
   host_index = get_host_device_index_by_cuda_device(device);
-  rate_limiter(sm_launch_tokens(config->gridDimX, config->gridDimY, config->gridDimZ,
+  cuda_rate_limiter(sm_launch_tokens(config->gridDimX, config->gridDimY, config->gridDimZ,
                                 config->blockDimX, config->blockDimY, config->blockDimZ),
                host_index);
   gap = gap_begin(host_index, config->hStream);
@@ -4996,7 +5029,7 @@ CUresult cuLaunchKernelEx_ptsz(CUlaunchConfig *config, CUfunction f,
     goto DONE;
   }
   host_index = get_host_device_index_by_cuda_device(device);
-  rate_limiter(sm_launch_tokens(config->gridDimX, config->gridDimY, config->gridDimZ,
+  cuda_rate_limiter(sm_launch_tokens(config->gridDimX, config->gridDimY, config->gridDimZ,
                                 config->blockDimX, config->blockDimY, config->blockDimZ),
                host_index);
   gap = gap_begin(host_index, config->hStream);
@@ -5017,7 +5050,7 @@ CUresult cuLaunch(CUfunction f) {
   }
   int host_index = get_host_device_index_by_cuda_device(device);
   if (host_index >= 0) {
-    rate_limiter(sm_launch_tokens(1, 1, 1, g_block_x[host_index], g_block_y[host_index],
+    cuda_rate_limiter(sm_launch_tokens(1, 1, 1, g_block_x[host_index], g_block_y[host_index],
                                   g_block_z[host_index]), host_index);
   }
   int gap = gap_begin(host_index, CU_STREAM_LEGACY);
@@ -5039,7 +5072,7 @@ CUresult cuLaunchCooperativeKernel_ptsz(
     goto DONE;
   }
   int host_index = get_host_device_index_by_cuda_device(device);
-  rate_limiter(sm_launch_tokens(gridDimX, gridDimY, gridDimZ,
+  cuda_rate_limiter(sm_launch_tokens(gridDimX, gridDimY, gridDimZ,
                                 blockDimX, blockDimY, blockDimZ), host_index);
   int gap = gap_begin(host_index, hStream);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLaunchCooperativeKernel_ptsz, f,
@@ -5061,7 +5094,7 @@ CUresult cuLaunchCooperativeKernel(CUfunction f,
     goto DONE;
   }    
   int host_index = get_host_device_index_by_cuda_device(device);
-  rate_limiter(sm_launch_tokens(gridDimX, gridDimY, gridDimZ,
+  cuda_rate_limiter(sm_launch_tokens(gridDimX, gridDimY, gridDimZ,
                                 blockDimX, blockDimY, blockDimZ), host_index);
   int gap = gap_begin(host_index, hStream);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuLaunchCooperativeKernel), f,
@@ -5080,7 +5113,7 @@ CUresult cuLaunchGrid(CUfunction f, int grid_width, int grid_height) {
     goto DONE;
   }
   int host_index = get_host_device_index_by_cuda_device(device);
-  rate_limiter(sm_launch_tokens(grid_width > 0 ? grid_width : 0, grid_height > 0 ? grid_height : 0, 1,
+  cuda_rate_limiter(sm_launch_tokens(grid_width > 0 ? grid_width : 0, grid_height > 0 ? grid_height : 0, 1,
                                 g_block_x[host_index], g_block_y[host_index], g_block_z[host_index]),
                host_index);
   int gap = gap_begin(host_index, CU_STREAM_LEGACY);
@@ -5098,7 +5131,7 @@ CUresult cuLaunchGridAsync(CUfunction f, int grid_width, int grid_height, CUstre
     goto DONE;
   }
   int host_index = get_host_device_index_by_cuda_device(device);
-  rate_limiter(sm_launch_tokens(grid_width > 0 ? grid_width : 0, grid_height > 0 ? grid_height : 0, 1,
+  cuda_rate_limiter(sm_launch_tokens(grid_width > 0 ? grid_width : 0, grid_height > 0 ? grid_height : 0, 1,
                                 g_block_x[host_index], g_block_y[host_index], g_block_z[host_index]),
                host_index);
   int gap = gap_begin(host_index, hStream);
@@ -5150,7 +5183,7 @@ CUresult cuLaunchCooperativeKernelMultiDevice(CUDA_LAUNCH_PARAMS *launchParamsLi
          * cuCtxGetDevice call above, which CUDA_INTERNAL_CHECK hides from
          * cppcheck, and it is only read when that call returned SUCCESS. */
         int host_index = get_host_device_index_by_cuda_device(device);
-        rate_limiter(sm_launch_tokens(p->gridDimX, p->gridDimY, p->gridDimZ,
+        cuda_rate_limiter(sm_launch_tokens(p->gridDimX, p->gridDimY, p->gridDimZ,
                                       p->blockDimX, p->blockDimY, p->blockDimZ), host_index);
       }
       _cuCtxPopCurrent(&prev);
@@ -6506,7 +6539,7 @@ CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
    * graph_mem_admit holds the cross-process device lock -- nor can the check
    * run before it and drop the lock, since another process could then take
    * the headroom while this one sleeps. */
-  rate_limiter(tokens, host_index);
+  cuda_rate_limiter(tokens, host_index);
   int lock_fd = -1;
   graph_run_ticket_t ticket;
   graph_run_ticket_t *t = graph_run_ticket(&ticket, &mem, hStream, __CUDA_API_IS_PTSZ);
@@ -6549,7 +6582,7 @@ CUresult cuGraphLaunch_ptsz(CUgraphExec hGraphExec, CUstream hStream) {
    * graph_mem_admit holds the cross-process device lock -- nor can the check
    * run before it and drop the lock, since another process could then take
    * the headroom while this one sleeps. */
-  rate_limiter(tokens, host_index);
+  cuda_rate_limiter(tokens, host_index);
   int lock_fd = -1;
   graph_run_ticket_t ticket;
   graph_run_ticket_t *t = graph_run_ticket(&ticket, &mem, hStream, 1);
