@@ -1279,7 +1279,7 @@ ReBAR 类型照查；导入直通、伪导入与可导出分配照查；NVML 失
 - DRA 镜像里的 `ld.so.preload` 内容是写死的 `/etc/vgpu-manager/driver/libvgpu-control.so`，而 `LD_PRELOAD` 跟随
   `--container-manager-dir`；改过该目录时两者不一致（main 上既有问题）。清单与 `LD_PRELOAD` 逐字相同。
 - DRA 没有按容器关闭 vGPU 控制的开关，`DISABLE_VGPU_CONTROL` 只在经典路径生效。
-- DRA 的 `VulkanMemoryLimit` 没有声明依赖 `VGPUSupport`；inject 模式下打开也不会被拒绝（此时什么都不做）。是否加启动校验待定。
+- （T7 时的状态，已过时）DRA 的 `VulkanMemoryLimit` 没有声明依赖 `VGPUSupport`；inject 模式下打开也不会被拒绝。现在两个 Vulkan 门控都要求 `VGPUSupport`，inject 模式下启动即拒绝，见 `feature_gates.md`。
 - 单 MIG 策略节点、只有远程角色的节点不创建 vnumber 插件，因此不写清单、不注入；MIG 插件不注入 Vulkan 层。
 
 #### 2026-12-05　V5 审计跟进（A1～A3，分支 `feat/vulkan-deploy-inject`）

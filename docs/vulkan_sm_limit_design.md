@@ -572,3 +572,11 @@ Blender 限额 50（30 s）：不限与硬 50 都是 65.3 帧、读数 26.7。�
 - no-GPU：`test_vk_switch`（纯函数的 5 种组合——都 0、只显存、只算力、都 1、都 1 + `VGPU_VULKAN_DISABLE=1`——配置来自文件与来自环境变量回退各测；布局偏移）、mock_chain（`test_vk_sm`：core 为 0 时不挂接、不查扩展、`vkGetDeviceProcAddr` 对 `vkQueueSubmit*` 返回下一层的函数；core 单开仍挂接。`test_vk_alloc`：memory 为 0 时不判限额、不裁堆，带对照）。桩服务默认两个字段为 1，原有 Vulkan 测试仍在测限额；e2e 与探针脚本显式设两个环境变量（`e2e/common.sh` 统一导出，`probes/run_*.sh` 逐处加），否则会因为字段为 0 而空转。
 - Go：经真实的 `Allocate`（四种设备列表策略）、`newVNumberPlugin`、`newStartupVGPUManager` 的接线测试，四种门控组合分别断言清单挂载、两个字段、两个回退变量、`VGPU_VULKAN_ENABLE`（任一开才有）、不出现 `VGPU_VULKAN_DISABLE`；远程路径不带这些；启动校验的拒绝用例。
 - **没有做真机复测**：测试机已回收。改成两个开关之后的 Vulkan 显存与算力行为、DRA 非 NRI 的环境变量回退路径，都放进集群验证清单（`how_to_use_vulkan_workload.md` 第 9 节）。本文第 8～9 节的真机数据是在“层加载即限、核心限额存在即限算力”的版本上测的；两个开关为 1 时的库路径与那个版本相同。
+
+### 11.7 独立审查的结论（合入准备）
+
+不带上下文的审查（Go 与库）没有发现功能缺陷，处理如下：
+
+- 过期的注释（“依赖 VulkanMemoryLimit”“门控开启才写清单”）和 `how_to_develop_vulkan_implicit_layer.md` 里 T7 时期的一条状态：已改。
+- `vgpu_vk_limits` 原先把任何非 0 当开，与“为 1 才开”不一致：已改为 `== 1`，加了测试。
+- 已知、不改：（a）fork 后 `config_source_moved()` 把 `g_vgpu_config` 置空到重映射完成之间，Vulkan 开关读成 0，这一瞬间层放行（所有读 `g_vgpu_config` 的路径都是这样，需要同时有会话路径变化和并发的 Vulkan 线程）；（b）旧插件写的配置里两个字段是 0，会压过注入的环境变量 `=1`，层只转发——这是“有配置文件以文件为准”的直接结果，也是两个字段必须和 T7 同版本发布的原因（11.5）；（c）环境变量回退只在第一次构建配置时填一次，之后读的是它自己写下的文件，与 `vmem_node` 一致。

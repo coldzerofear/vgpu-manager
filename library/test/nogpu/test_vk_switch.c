@@ -70,6 +70,12 @@ static void disable_wins(void) {
   CHECK(l.memory == 1 && l.core == 1, "disable true is not 1: memory %d core %d", l.memory, l.core);
 }
 
+/* only 1 switches a limit on: a stray value in the field does not */
+static void only_one_is_on(void) {
+  vgpu_vk_limits_t l = vgpu_vk_limits(2, -1, NULL);
+  CHECK(l.memory == 0 && l.core == 0, "stray values: memory %d core %d", l.memory, l.core);
+}
+
 /* a config from before the fields existed has 0 in them */
 static void old_config_is_off(void) {
   resource_data_t c;
@@ -156,6 +162,7 @@ static void from_file(void) {
 int main(void) {
   limits_from_fields();
   disable_wins();
+  only_one_is_on();
   old_config_is_off();
   layout();
   from_environment();

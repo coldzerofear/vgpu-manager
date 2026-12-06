@@ -519,10 +519,9 @@ const (
 	// container's limit. Registered in both gate registries.
 	VulkanMemoryLimit = "VulkanMemoryLimit"
 
-	// VulkanCoreLimit makes the Vulkan layer VulkanMemoryLimit injects also
-	// limit SM time (the memory gate alone limits memory only). It needs
-	// VulkanMemoryLimit, which injects the layer. Registered in both gate
-	// registries.
+	// VulkanCoreLimit makes the Vulkan layer limit SM time. Independent of
+	// VulkanMemoryLimit (either can be on without the other); local vGPU only.
+	// Registered in both gate registries.
 	VulkanCoreLimit = "VulkanCoreLimit"
 )
 
