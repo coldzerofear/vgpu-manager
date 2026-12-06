@@ -543,6 +543,25 @@ func TestValidateFeatureGates(t *testing.T) {
 			description:  "should fail when VulkanMemoryLimit is enabled but VGPUSupport is not",
 		},
 		{
+			name:         "VulkanCoreLimit enabled without VGPUSupport",
+			fgMap:        map[featuregate.Feature]bool{VGPUSupport: false, VulkanCoreLimit: true},
+			expectError:  true,
+			errorMessage: "feature gate VulkanCoreLimit requires VGPUSupport to also be enabled",
+			description:  "should fail when VulkanCoreLimit is enabled but VGPUSupport is not",
+		},
+		{
+			name:        "VulkanCoreLimit enabled with VGPUSupport, without VulkanMemoryLimit",
+			fgMap:       map[featuregate.Feature]bool{VGPUSupport: true, VulkanCoreLimit: true},
+			expectError: false,
+			description: "the two Vulkan gates are independent: the core limit alone is valid",
+		},
+		{
+			name:        "both Vulkan gates enabled with VGPUSupport",
+			fgMap:       map[featuregate.Feature]bool{VGPUSupport: true, VulkanMemoryLimit: true, VulkanCoreLimit: true},
+			expectError: false,
+			description: "should be valid when both Vulkan gates and VGPUSupport are enabled",
+		},
+		{
 			name:        "VulkanMemoryLimit enabled with VGPUSupport",
 			fgMap:       map[featuregate.Feature]bool{VGPUSupport: true, VulkanMemoryLimit: true},
 			expectError: false,
@@ -592,4 +611,19 @@ func TestVulkanMemoryLimitGate(t *testing.T) {
 	require.False(t, fg.Enabled(VulkanMemoryLimit))
 	require.NoError(t, fg.SetFromMap(map[string]bool{string(VulkanMemoryLimit): true}))
 	require.True(t, fg.Enabled(VulkanMemoryLimit))
+}
+
+// VulkanCoreLimit is registered in the kubelet-plugin registry as an Alpha
+// gate that is off unless turned on.
+func TestVulkanCoreLimitGate(t *testing.T) {
+	specs, ok := defaultFeatureGates[VulkanCoreLimit]
+	require.True(t, ok, "VulkanCoreLimit must be registered")
+	require.Len(t, specs, 1)
+	require.False(t, specs[0].Default)
+	require.Equal(t, featuregate.Alpha, specs[0].PreRelease)
+
+	fg := newFeatureGates(featureGateEmulationVersion)
+	require.False(t, fg.Enabled(VulkanCoreLimit))
+	require.NoError(t, fg.SetFromMap(map[string]bool{string(VulkanCoreLimit): true}))
+	require.True(t, fg.Enabled(VulkanCoreLimit))
 }

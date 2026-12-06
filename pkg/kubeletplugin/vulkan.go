@@ -61,5 +61,5 @@ func (m *VGPUManager) vulkanLayerContainerEdits() ([]*cdispec.Mount, []string) {
 		ContainerPath: vulkanlayer.ContainerManifestPath,
 		HostPath:      vulkanlayer.ManifestPath(m.hostManagerPath),
 		Options:       []string{"ro", "nosuid", "nodev", "bind"},
-	}}, vulkanlayer.EnvList()
+	}}, vulkanlayer.EnvList(false, false)
 }

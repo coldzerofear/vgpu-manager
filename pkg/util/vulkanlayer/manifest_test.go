@@ -86,15 +86,61 @@ func TestManifestPath(t *testing.T) {
 	assert.Equal(t, "/etc/vulkan/implicit_layer.d/vgpu_manager_implicit_layer.json", ContainerManifestPath)
 }
 
+// The loader is told to load the layer only when some limit is on; the two
+// switches are always there, and VGPU_VULKAN_DISABLE never is: it is the
+// user's per-container opt-out.
 func TestEnvs(t *testing.T) {
-	assert.Equal(t, map[string]string{
-		"VGPU_VULKAN_ENABLE":      "1",
-		"VK_LOADER_LAYERS_ENABLE": "VK_LAYER_VGPU_MANAGER_vgpu",
-	}, Envs())
-	assert.Equal(t, []string{
-		"VGPU_VULKAN_ENABLE=1",
-		"VK_LOADER_LAYERS_ENABLE=VK_LAYER_VGPU_MANAGER_vgpu",
-	}, EnvList())
+	for _, tc := range []struct {
+		name         string
+		memory, core bool
+		want         map[string]string
+		wantList     []string
+	}{
+		{
+			name:     "both off",
+			want:     map[string]string{"VGPU_VULKAN_MEMORY_LIMIT": "0", "VGPU_VULKAN_CORE_LIMIT": "0"},
+			wantList: []string{"VGPU_VULKAN_MEMORY_LIMIT=0", "VGPU_VULKAN_CORE_LIMIT=0"},
+		},
+		{
+			name: "memory", memory: true,
+			want: map[string]string{
+				"VGPU_VULKAN_MEMORY_LIMIT": "1", "VGPU_VULKAN_CORE_LIMIT": "0",
+				"VGPU_VULKAN_ENABLE": "1", "VK_LOADER_LAYERS_ENABLE": "VK_LAYER_VGPU_MANAGER_vgpu",
+			},
+			wantList: []string{
+				"VGPU_VULKAN_MEMORY_LIMIT=1", "VGPU_VULKAN_CORE_LIMIT=0",
+				"VGPU_VULKAN_ENABLE=1", "VK_LOADER_LAYERS_ENABLE=VK_LAYER_VGPU_MANAGER_vgpu",
+			},
+		},
+		{
+			name: "core", core: true,
+			want: map[string]string{
+				"VGPU_VULKAN_MEMORY_LIMIT": "0", "VGPU_VULKAN_CORE_LIMIT": "1",
+				"VGPU_VULKAN_ENABLE": "1", "VK_LOADER_LAYERS_ENABLE": "VK_LAYER_VGPU_MANAGER_vgpu",
+			},
+			wantList: []string{
+				"VGPU_VULKAN_MEMORY_LIMIT=0", "VGPU_VULKAN_CORE_LIMIT=1",
+				"VGPU_VULKAN_ENABLE=1", "VK_LOADER_LAYERS_ENABLE=VK_LAYER_VGPU_MANAGER_vgpu",
+			},
+		},
+		{
+			name: "both", memory: true, core: true,
+			want: map[string]string{
+				"VGPU_VULKAN_MEMORY_LIMIT": "1", "VGPU_VULKAN_CORE_LIMIT": "1",
+				"VGPU_VULKAN_ENABLE": "1", "VK_LOADER_LAYERS_ENABLE": "VK_LAYER_VGPU_MANAGER_vgpu",
+			},
+			wantList: []string{
+				"VGPU_VULKAN_MEMORY_LIMIT=1", "VGPU_VULKAN_CORE_LIMIT=1",
+				"VGPU_VULKAN_ENABLE=1", "VK_LOADER_LAYERS_ENABLE=VK_LAYER_VGPU_MANAGER_vgpu",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, Envs(tc.memory, tc.core))
+			assert.Equal(t, tc.wantList, EnvList(tc.memory, tc.core))
+			assert.NotContains(t, Envs(tc.memory, tc.core), DisableEnv)
+		})
+	}
 }
 
 func statOf(t *testing.T, path string) (inode uint64, mtime time.Time, mode os.FileMode) {

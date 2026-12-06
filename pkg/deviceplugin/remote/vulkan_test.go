@@ -37,8 +37,10 @@ func TestConsumerAllocateInjectsNoVulkanLayer(t *testing.T) {
 	gate := featuregate.NewFeatureGate()
 	require.NoError(t, gate.Add(map[featuregate.Feature]featuregate.FeatureSpec{
 		util.VulkanMemoryLimit: {Default: false, PreRelease: featuregate.Alpha},
+		util.VulkanCoreLimit:   {Default: false, PreRelease: featuregate.Alpha},
 	}))
 	require.NoError(t, gate.Set(util.VulkanMemoryLimit+"=true"))
+	require.NoError(t, gate.Set(util.VulkanCoreLimit+"=true"))
 	require.True(t, gate.Enabled(util.VulkanMemoryLimit), "control: the gate is on")
 
 	pod := allocatingPod(t)

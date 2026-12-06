@@ -95,8 +95,10 @@ func ManifestPath(managerDir string) string {
 	return filepath.Join(managerDir, ManifestDir, ManifestFileName)
 }
 
-// Envs are the environment variables injected next to the manifest mount.
-func Envs() map[string]string {
+// Envs are the environment variables injected next to the manifest mount:
+// what the layer limits (the fallback for vgpu.config's two switches, 1 or 0),
+// and, when it limits anything, what makes the loader load it.
+func Envs(memoryLimit, coreLimit bool) map[string]string {
 	return map[string]string{
 		EnableEnv:             "1",
 		LoaderLayersEnableEnv: LayerName,
@@ -104,7 +106,7 @@ func Envs() map[string]string {
 }
 
 // EnvList is Envs as KEY=VALUE pairs in a fixed order, for CDI edits.
-func EnvList() []string {
+func EnvList(memoryLimit, coreLimit bool) []string {
 	return []string{
 		EnableEnv + "=1",
 		LoaderLayersEnableEnv + "=" + LayerName,

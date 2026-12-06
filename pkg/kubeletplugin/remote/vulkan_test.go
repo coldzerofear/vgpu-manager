@@ -61,6 +61,7 @@ func TestPrepareClaimInjectsNoVulkanLayer(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			setInjectGate(t, string(featuregates.VulkanMemoryLimit), true)
+			setInjectGate(t, string(featuregates.VulkanCoreLimit), true)
 			setInjectGate(t, string(featuregates.NRISupport), nriMode)
 			require.True(t, featuregates.Enabled(featuregates.VulkanMemoryLimit), "control: the gate is on")
 

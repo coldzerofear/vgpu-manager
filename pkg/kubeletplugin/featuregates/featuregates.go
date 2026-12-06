@@ -134,6 +134,10 @@ const (
 	// (inject mode) claims never get it: the consumer has no libvgpu-control.so.
 	VulkanMemoryLimit featuregate.Feature = util.VulkanMemoryLimit
 
+	// VulkanCoreLimit makes the injected Vulkan layer also limit SM time. It
+	// needs VulkanMemoryLimit (which injects the layer) and VGPUSupport.
+	VulkanCoreLimit featuregate.Feature = util.VulkanCoreLimit
+
 	// ComputeDomainCliques enables using ComputeDomainClique CRD objects instead of
 	// storing daemon info directly in ComputeDomainStatus.Nodes.
 	//ComputeDomainCliques featuregate.Feature = "ComputeDomainCliques"

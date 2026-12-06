@@ -18,6 +18,7 @@ package deviceplugin
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -49,7 +50,7 @@ func vulkanTestManager(t *testing.T, vulkan bool) *manager.DeviceManager {
 }
 
 // The local vgpu-number plugin is only built once the Vulkan layer manifest
-// its Allocate mounts is on disk, and a manifest that cannot be written stops
+// its Allocate mounts is on disk (whatever the Vulkan gates say), and a manifest that cannot be written stops
 // the startup instead of yielding a plugin.
 func TestNewVNumberPluginWritesVulkanLayerManifest(t *testing.T) {
 	newPlugin := func(t *testing.T, vulkan bool, managerDir string) error {
@@ -64,7 +65,17 @@ func TestNewVNumberPluginWritesVulkanLayerManifest(t *testing.T) {
 		return err
 	}
 
-	t.Run("gate on writes the manifest", func(t *testing.T) {
+	for _, vulkan := range []bool{true, false} {
+		t.Run(fmt.Sprintf("writes the manifest (memory gate %v)", vulkan), func(t *testing.T) {
+			managerDir := t.TempDir()
+			require.NoError(t, newPlugin(t, vulkan, managerDir))
+			data, err := os.ReadFile(vulkanlayer.ManifestPath(managerDir))
+			require.NoError(t, err, "the manifest must exist once the plugin is built, gate on or off")
+			assert.Contains(t, string(data), vgpu.ContVGPUControlFilePath)
+		})
+	}
+
+	t.Run("manifest content", func(t *testing.T) {
 		managerDir := t.TempDir()
 		require.NoError(t, newPlugin(t, true, managerDir))
 
@@ -79,18 +90,13 @@ func TestNewVNumberPluginWritesVulkanLayerManifest(t *testing.T) {
 		assert.Equal(t, vgpu.ContVGPUControlFilePath, manifest.Layer.LibraryPath)
 	})
 
-	t.Run("gate off writes nothing", func(t *testing.T) {
-		managerDir := t.TempDir()
-		require.NoError(t, newPlugin(t, false, managerDir))
-		_, err := os.Stat(filepath.Join(managerDir, "vulkan"))
-		assert.True(t, os.IsNotExist(err), "no manifest without the gate, got %v", err)
-	})
-
-	t.Run("gate on, unwritable target fails the startup", func(t *testing.T) {
-		notADir := filepath.Join(t.TempDir(), "file")
-		require.NoError(t, os.WriteFile(notADir, nil, 0o644))
-		err := newPlugin(t, true, notADir)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "write vulkan layer manifest failed")
-	})
+	for _, vulkan := range []bool{true, false} {
+		t.Run(fmt.Sprintf("unwritable target fails the startup (memory gate %v)", vulkan), func(t *testing.T) {
+			notADir := filepath.Join(t.TempDir(), "file")
+			require.NoError(t, os.WriteFile(notADir, nil, 0o644))
+			err := newPlugin(t, vulkan, notADir)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "write vulkan layer manifest failed")
+		})
+	}
 }

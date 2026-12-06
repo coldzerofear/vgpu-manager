@@ -23,7 +23,6 @@ import (
 	"github.com/coldzerofear/vgpu-manager/pkg/util/vulkanlayer"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/component-base/featuregate"
-	"k8s.io/klog/v2"
 	pluginapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
 )
 
@@ -36,20 +35,14 @@ func vulkanLayerEnabled(featureGate featuregate.FeatureGate) bool {
 }
 
 // EnsureVulkanLayerManifest writes the Vulkan layer manifest under managerDir,
-// the plugin's own view of the host manager dir, when VulkanMemoryLimit is
-// on. Its library_path is ContVGPUControlFilePath, the path the library is
-// mounted at and listed under in /etc/ld.so.preload. An error must stop the
-// plugin from starting: running without the manifest would leave Vulkan
-// memory unlimited while the gate says otherwise.
-func EnsureVulkanLayerManifest(featureGate featuregate.FeatureGate, managerDir string) error {
-	if !vulkanLayerEnabled(featureGate) {
-		return nil
-	}
-	path, err := vulkanlayer.WriteManifest(managerDir, ContVGPUControlFilePath)
-	if err != nil {
-		return err
-	}
-	klog.InfoS("Vulkan layer manifest ready", "path", path, "libraryPath", ContVGPUControlFilePath)
+// the plugin's own view of the host manager dir. It is written whatever the
+// gates say: every vGPU container mounts it, and what makes the loader load
+// the layer is the environment (VGPU_VULKAN_ENABLE), injected only when a
+// Vulkan gate is on. Its library_path is ContVGPUControlFilePath, the path the
+// library is mounted at and listed under in /etc/ld.so.preload. An error must
+// stop the plugin from starting: a container would mount a file that is not
+// there.
+func EnsureVulkanLayerManifest(managerDir string) error {
 	return nil
 }
 
@@ -71,5 +64,5 @@ func updateResponseForVulkanLayer(response *pluginapi.ContainerAllocateResponse,
 	if response.Envs == nil {
 		response.Envs = make(map[string]string)
 	}
-	maps.Copy(response.Envs, vulkanlayer.Envs())
+	maps.Copy(response.Envs, vulkanlayer.Envs(false, false))
 }

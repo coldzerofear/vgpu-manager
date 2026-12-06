@@ -245,6 +245,11 @@ const (
 	// CUDA_CORE_SOFT_LIMIT_<index> gpu memory oversold switch
 	CudaMemoryOversoldEnv = "CUDA_MEM_OVERSOLD"
 	VMemoryNodeEnabled    = "VMEMORY_NODE_ENABLED"
+	// VulkanMemoryLimitEnabled and VulkanCoreLimitEnabled are the fallback for
+	// vgpu.config's vulkan_memory_limit / vulkan_core_limit, read by the library
+	// when no config file is mounted (as VMEMORY_NODE_ENABLED is for vmem_node).
+	VulkanMemoryLimitEnabled = "VGPU_VULKAN_MEMORY_LIMIT"
+	VulkanCoreLimitEnabled   = "VGPU_VULKAN_CORE_LIMIT"
 	// ManagerVisibleDevice Single GPU UUID visible to the container
 	ManagerVisibleDevice = "MANAGER_VISIBLE_DEVICE"
 	// ManagerVisibleDevices List of GPU UUIDs visible to container
@@ -513,6 +518,12 @@ const (
 	// libvgpu-control.so as a layer that holds Vulkan device memory to the
 	// container's limit. Registered in both gate registries.
 	VulkanMemoryLimit = "VulkanMemoryLimit"
+
+	// VulkanCoreLimit makes the Vulkan layer VulkanMemoryLimit injects also
+	// limit SM time (the memory gate alone limits memory only). It needs
+	// VulkanMemoryLimit, which injects the layer. Registered in both gate
+	// registries.
+	VulkanCoreLimit = "VulkanCoreLimit"
 )
 
 // CompatibilityMode Container environment compatibility mode type
