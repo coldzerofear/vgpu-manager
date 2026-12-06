@@ -5,10 +5,11 @@ set(_vk_includes ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/third_party/vulkan-head
 
 # The layer sources linked into the test, so it can drive them through a mock
 # chain and reach the registry.
-foreach(name test_vk_enumerate test_vk_fallback test_vk_dispatch test_vk_fork)
-    add_executable(${name} ${name}.c
+foreach(name test_vk_enumerate test_vk_fallback test_vk_dispatch test_vk_fork test_vk_physdev)
+    add_executable(${name} ${name}.c stubs.c
         ${CMAKE_SOURCE_DIR}/src/vulkan/layer.c
-        ${CMAKE_SOURCE_DIR}/src/vulkan/dispatch.c)
+        ${CMAKE_SOURCE_DIR}/src/vulkan/dispatch.c
+        ${CMAKE_SOURCE_DIR}/src/vulkan/physdev.c)
     target_include_directories(${name} PRIVATE ${_vk_includes})
     target_compile_definitions(${name} PRIVATE VK_NO_PROTOTYPES)
     target_link_libraries(${name} PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
@@ -25,7 +26,14 @@ foreach(name test_vk_negotiate test_vk_dlsym)
     add_dependencies(${name} vgpu-control)
 endforeach()
 
+# libvulkan.so.1 by soname, so the layer can find it with RTLD_NOLOAD.
 add_library(fake_vulkan SHARED fake_vulkan.c)
+target_include_directories(fake_vulkan PRIVATE ${_vk_includes})
+set_target_properties(fake_vulkan PROPERTIES NO_SONAME ON
+    LINK_FLAGS "-Wl,-soname,libvulkan.so.1")
+target_compile_definitions(test_vk_physdev PRIVATE
+    VGPU_FAKE_VULKAN_PATH="$<TARGET_FILE:fake_vulkan>")
+add_dependencies(test_vk_physdev fake_vulkan)
 target_compile_definitions(test_vk_dlsym PRIVATE
     VGPU_FAKE_VULKAN_PATH="$<TARGET_FILE:fake_vulkan>")
 if(VGPU_SANITIZE)

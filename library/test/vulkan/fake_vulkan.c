@@ -14,10 +14,39 @@
  * limitations under the License.
  */
 
-/* Stands in for libvulkan.so in test_vk_dlsym: it only has to own the names. */
+/* Stands in for libvulkan.so.1 (it carries that soname). test_vk_dlsym only
+ * needs it to own the names; test_vk_physdev loads it RTLD_LOCAL, the way volk
+ * does, and lets the layer ask it for the instance extensions. */
+#include <string.h>
+
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan_core.h>
+
+int fake_vulkan_enumerations;
+
 void vkGetInstanceProcAddr(void) {}
 void vkGetDeviceProcAddr(void) {}
 void vkCreateInstance(void) {}
 void vkDestroyInstance(void) {}
 void vkAllocateMemory(void) {}
-void vkEnumerateInstanceExtensionProperties(void) {}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceExtensionProperties(const char *layer,
+                                                                      uint32_t *count,
+                                                                      VkExtensionProperties *props) {
+  static const char *const names[] = {VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
+                                      VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME};
+  const uint32_t n = sizeof(names) / sizeof(names[0]);
+  (void)layer;
+  fake_vulkan_enumerations++;
+  if (props == NULL) {
+    *count = n;
+    return VK_SUCCESS;
+  }
+  uint32_t i = 0;
+  for (; i < *count && i < n; i++) {
+    memset(&props[i], 0, sizeof(props[i]));
+    strcpy(props[i].extensionName, names[i]);
+  }
+  *count = i;
+  return i < n ? VK_INCOMPLETE : VK_SUCCESS;
+}

@@ -41,6 +41,11 @@ typedef struct {
   PFN_vkDestroyInstance next_destroy;
   PFN_vkEnumerateDeviceExtensionProperties next_enumerate_device_extensions;
   PFN_vkEnumerateDeviceLayerProperties next_enumerate_device_layers;
+  uint32_t api_version; /* the application's, 1.0 when it gave none */
+  PFN_vkEnumeratePhysicalDevices next_enumerate_physical_devices;
+  PFN_vkGetPhysicalDeviceProperties next_properties;
+  /* vkGetPhysicalDeviceProperties2 or its KHR alias, whichever is valid */
+  PFN_vkGetPhysicalDeviceProperties2 next_properties2;
 } vgpu_vk_instance_t;
 
 typedef struct {

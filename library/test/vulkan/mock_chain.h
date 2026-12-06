@@ -23,6 +23,7 @@
 
 #include "include/vulkan/layer.h"
 
+#include "stubs.h"
 #include "vk_test.h"
 
 /* Not every test uses every helper. */
@@ -61,6 +62,18 @@ typedef struct mock_chain {
   int destroy_instance_calls, destroy_device_calls;
   int enum_extension_calls, enum_layer_calls;
   VkInstance create_device_looked_up_with;
+  /* the extensions the next layer's vkCreateInstance received */
+  uint32_t seen_extension_count;
+  char seen_extensions[16][VK_MAX_EXTENSION_NAME_SIZE];
+  int load_calls_at_create, mapping_calls_at_create;
+  /* physical devices */
+  uint32_t physical_count;
+  VkPhysicalDevice physicals[4];
+  uint32_t vendor[4];
+  uint8_t uuid[4][VK_UUID_SIZE];
+  int driver_writes_uuid[4];
+  int properties_calls, properties2_calls, properties2_khr_calls;
+  int uuid_was_zeroed; /* the ID struct arrived cleared */
 } mock_chain_t;
 
 static mock_chain_t g_chain[2];
@@ -69,6 +82,12 @@ static VkResult mock_create_instance(int n, const VkInstanceCreateInfo *ci, VkIn
   mock_chain_t *c = &g_chain[n];
   c->create_instance_calls++;
   c->link_advanced = 0;
+  c->load_calls_at_create = g_stub.load_calls;
+  c->mapping_calls_at_create = g_stub.mapping_calls;
+  c->seen_extension_count = ci->enabledExtensionCount;
+  for (uint32_t i = 0; i < ci->enabledExtensionCount && i < 16; i++) {
+    snprintf(c->seen_extensions[i], VK_MAX_EXTENSION_NAME_SIZE, "%s", ci->ppEnabledExtensionNames[i]);
+  }
   for (const VkBaseInStructure *p = ci->pNext; p != NULL; p = p->pNext) {
     const VkLayerInstanceCreateInfo *li = (const VkLayerInstanceCreateInfo *)p;
     if (p->sType == VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO && li->function == VK_LAYER_LINK_INFO) {
@@ -93,6 +112,24 @@ static VkResult mock_create_device(int n, const VkDeviceCreateInfo *ci, VkDevice
   if (c->during_create_device) c->during_create_device();
   if (c->create_result == VK_SUCCESS) *out = c->device;
   return c->create_result;
+}
+
+static int mock_physical(const mock_chain_t *c, VkPhysicalDevice p) {
+  for (uint32_t i = 0; i < c->physical_count; i++) {
+    if (c->physicals[i] == p) return (int)i;
+  }
+  return -1;
+}
+
+static void mock_fill_properties2(mock_chain_t *c, VkPhysicalDevice p, VkPhysicalDeviceProperties2 *out) {
+  int i = mock_physical(c, p);
+  for (VkBaseOutStructure *s = (VkBaseOutStructure *)out->pNext; s != NULL; s = s->pNext) {
+    if (s->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES) continue;
+    VkPhysicalDeviceIDProperties *id = (VkPhysicalDeviceIDProperties *)s;
+    static const uint8_t zero[VK_UUID_SIZE];
+    c->uuid_was_zeroed = memcmp(id->deviceUUID, zero, VK_UUID_SIZE) == 0;
+    if (i >= 0 && c->driver_writes_uuid[i]) memcpy(id->deviceUUID, c->uuid[i], VK_UUID_SIZE);
+  }
 }
 
 /* The next layer reports two device extensions and three device layers. */
@@ -144,7 +181,44 @@ static VkResult mock_create_device(int n, const VkDeviceCreateInfo *ci, VkDevice
     *count = MOCK_DEVICE_LAYERS;                                                                 \
     return VK_SUCCESS;                                                                           \
   }                                                                                              \
+  static VKAPI_ATTR VkResult VKAPI_CALL mock_enum_physicals_##N(VkInstance i, uint32_t *count,   \
+                                                               VkPhysicalDevice *out) {           \
+    (void)i;                                                                                     \
+    if (out == NULL) {                                                                           \
+      *count = g_chain[N].physical_count;                                                        \
+      return VK_SUCCESS;                                                                         \
+    }                                                                                            \
+    uint32_t n = *count < g_chain[N].physical_count ? *count : g_chain[N].physical_count;         \
+    memcpy(out, g_chain[N].physicals, n * sizeof(*out));                                         \
+    *count = n;                                                                                  \
+    return n < g_chain[N].physical_count ? VK_INCOMPLETE : VK_SUCCESS;                           \
+  }                                                                                              \
+  static VKAPI_ATTR void VKAPI_CALL mock_properties_##N(VkPhysicalDevice p,                      \
+                                                        VkPhysicalDeviceProperties *out) {       \
+    g_chain[N].properties_calls++;                                                               \
+    int i = mock_physical(&g_chain[N], p);                                                       \
+    memset(out, 0, sizeof(*out));                                                                \
+    out->vendorID = i >= 0 ? g_chain[N].vendor[i] : 0;                                           \
+  }                                                                                              \
+  static VKAPI_ATTR void VKAPI_CALL mock_properties2_##N(VkPhysicalDevice p,                     \
+                                                         VkPhysicalDeviceProperties2 *out) {     \
+    g_chain[N].properties2_calls++;                                                              \
+    mock_fill_properties2(&g_chain[N], p, out);                                                  \
+  }                                                                                              \
+  static VKAPI_ATTR void VKAPI_CALL mock_properties2_khr_##N(VkPhysicalDevice p,                 \
+                                                             VkPhysicalDeviceProperties2 *out) { \
+    g_chain[N].properties2_khr_calls++;                                                          \
+    mock_fill_properties2(&g_chain[N], p, out);                                                  \
+  }                                                                                              \
   static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL mock_gipa_##N(VkInstance i, const char *name) { \
+    if (!strcmp(name, "vkEnumeratePhysicalDevices"))                                             \
+      return (PFN_vkVoidFunction)mock_enum_physicals_##N;                                        \
+    if (!strcmp(name, "vkGetPhysicalDeviceProperties"))                                          \
+      return (PFN_vkVoidFunction)mock_properties_##N;                                            \
+    if (!strcmp(name, "vkGetPhysicalDeviceProperties2"))                                         \
+      return (PFN_vkVoidFunction)mock_properties2_##N;                                           \
+    if (!strcmp(name, "vkGetPhysicalDeviceProperties2KHR"))                                      \
+      return (PFN_vkVoidFunction)mock_properties2_khr_##N;                                       \
     if (!strcmp(name, "vkCreateInstance")) return (PFN_vkVoidFunction)mock_create_instance_##N;  \
     if (!strcmp(name, "vkDestroyInstance")) return (PFN_vkVoidFunction)mock_destroy_instance_##N; \
     if (!strcmp(name, "vkCreateDevice")) {                                                       \

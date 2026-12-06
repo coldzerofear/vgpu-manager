@@ -172,7 +172,7 @@ Vulkan 层编进现有 `libvgpu-control.so`，不拆新库：
 | C-3 | 不使用 `-fvisibility=hidden`（会把 `cu*` / `nvml*` 钩子也藏掉，破坏预加载；见 `CMakeLists.txt` 的说明） |
 | C-4 | 配置只经 `get_device_snapshot()` 读；`vgpu.config` 只读，层不写任何配置 |
 | C-5 | 失败策略：限额相关的不确定状态一律**拒绝分配**（fail-closed），不放行；纯报告类路径（属性查询）失败时原样返回驱动结果 |
-| C-6 | 层自身任何错误都不能让未受管的设备（非 NVIDIA、未分配给本 Pod、未设显存限额）的调用失败 |
+| C-6 | 层的**限额策略**（映射、额度判定）不能让未受管的设备（非 NVIDIA、未分配给本 Pod、未设显存限额）的调用失败。层的**基础设施**失败（拿不到 loader 链信息、登记表内存分配失败）意味着无法转发，`vkCreateInstance` / `vkCreateDevice` 返回规范错误是唯一正确做法，不区分设备是否受管（V1 审计确认） |
 
 ---
 
@@ -245,9 +245,9 @@ Vulkan 层编进现有 `libvgpu-control.so`，不拆新库：
 1. `vkCreateInstance` 入口先调 `load_necessary_data()`（纯 Vulkan 进程不会经过任何 CUDA/NVML 钩子，不调就会解引用空的 `g_vgpu_config`）。
 2. **1.0 实例补开扩展**：应用 `apiVersion < 1.1` 时，在转发前的扩展列表里追加（应用没开才追加）：
    - `VK_KHR_get_physical_device_properties2`（loader 对所有驱动都实现）；
-   - `VK_KHR_external_memory_capabilities`，前提是确实被支持：用应用所用 loader 的 `vkEnumerateInstanceExtensionProperties` 查（`dlsym(RTLD_DEFAULT, ...)` 拿 loader 导出；在 `vkCreateInstance` 里调下一层 GIPA(NULL) 可能拿不到全局函数），查不到就不开（开了不支持的扩展会让实例创建失败）。
+   - `VK_KHR_external_memory_capabilities`，前提是确实被支持：用应用所用 loader 的 `vkEnumerateInstanceExtensionProperties` 查：先 `dlsym(RTLD_DEFAULT, ...)`；拿不到时（应用以 `RTLD_LOCAL` 打开 libvulkan，volk 等常见加载器就是这样）再用真实的 `dlopen("libvulkan.so.1", RTLD_NOW | RTLD_NOLOAD)` 取已加载 loader 的句柄，经真实 `dlsym` 查（`RTLD_NOLOAD` 不会新加载库，不违反 L-3）。在 `vkCreateInstance` 里调下一层 GIPA(NULL) 可能拿不到全局函数。都查不到就不开（开了不支持的扩展会让实例创建失败）。
 
-   缺扩展时驱动**根本不写** `deviceUUID`（V0 实测：预填什么就读到什么），所以调用前必须把结构体清零、调用后全零即判 UNRESOLVED。V0 在 595.84 上测得只开 `properties2` 就能拿到有效 UUID；按规范 `VkPhysicalDeviceIDProperties` 属于 `external_memory_capabilities`，所以两个都开（后者仅在受支持时开）。应用看到的扩展视图不变。
+   缺扩展时驱动**根本不写** `deviceUUID`（V0 实测：预填什么就读到什么），所以调用前必须把结构体清零、调用后全零即判 UNRESOLVED。V0 在 595.84 上测得只开 `properties2` 就能拿到有效 UUID；按规范 `VkPhysicalDeviceIDProperties` 属于 `external_memory_capabilities`，所以两个都开（后者仅在受支持时开）。补开的扩展对应用**可观察**（V2 实测：什么都不开的 1.0 实例，经层后 `vkGetPhysicalDeviceProperties2KHR` 可解析并写入 UUID），但不影响应用自己启用的扩展列表和行为，属可接受的副作用。
 3. **先查 vendor**：用 1.0 的 `vkGetPhysicalDeviceProperties` 读 `vendorID`，不是 `0x10DE`（NVIDIA）就判定为"不受管"并缓存，不再调 Properties2（某些软件渲染器在实例没开扩展时调 Properties2 会崩）。
 4. NVIDIA 卡：`vkGetPhysicalDeviceProperties2`（或 KHR 名）+ `VkPhysicalDeviceIDProperties` 读 deviceUUID，格式化为 `GPU-%02x...` 后调 `get_host_device_index_by_uuid`。
 5. 结果三态：
@@ -958,6 +958,126 @@ executable mappings=1 distinct inodes=1
 
 **未覆盖**：容器内；把层做成隐式层并用 `enable_environment` 启用（V5）；多卡、设备组。
 
+#### 2026-12-04　V2　物理卡映射
+
+分支 `feat/vulkan-physdev-map`，从 V1 头拉出并并入 `21b30c6`。
+
+**实现**：`src/vulkan/physdev.c`（+ `include/vulkan/physdev.h`）按 §6.3；`layer.c` 的 `vkCreateInstance` 入口调
+`load_necessary_data()`，1.0 实例补开扩展（拷贝一份 create info，应用的结构不改），下层成功后登记实例、调
+`init_devices_mapping()`、对全部物理卡预解析；销毁时先删物理卡缓存再删实例登记。
+
+**红测试**（实现之前）：V1 的 6 项通过，新增 `test_vk_physdev` 70 个检查 23 个失败。**实现后** `test-vulkan`
+7 PASS / 0 SKIP / 0 FAIL。
+
+**真机映射**（`library/test/vulkan/e2e/run_physdev_map.sh`；RTX 3080，驱动 595.84，loader 1.3.275；单卡机器，
+用占位 UUID 改变槽位；每个场景用独立临时会话，跑完 `/etc/vgpu-manager/config` 仍不存在）：
+
+| `MANAGER_VISIBLE_DEVICES` | 层内结果 |
+|---|---|
+| `<gpu>` | host device 0 |
+| `<fake>,<fake>,<gpu>` | host device 2 |
+| `<other>,<gpu>` | host device 1 |
+| `<gpu>,<other>` | host device 0 |
+| `<other>` | is not this container's（UNMANAGED） |
+| `<gpu>`，同时 `CUDA_VISIBLE_DEVICES=""` | host device 0（CUDA 的可见性不影响 Vulkan 映射） |
+
+双卡场景在这台机器上无法覆盖。
+
+**G0-8 层内复核**（下一层 GIPA 取到的函数、层内调用）：五种实例（1.0 不开任何扩展 / 只开 properties2 / 只开
+external_memory_capabilities / 两个都开 / 1.1）层内都解析出 `host device 0`，没有一次 `no UUID`。补开日志：
+
+| 场景 | loader 不在全局作用域 | loader 在全局作用域（`PROBE_VK_GLOBAL=1`） |
+|---|---|---|
+| 1.0 不开任何扩展 | 补 properties2 | 补 properties2 + capabilities |
+| 1.0 只开 properties2 | 不补 | 补 capabilities |
+| 1.0 只开 capabilities | 补 properties2 | 补 properties2 |
+
+向应用的 loader 查询扩展（`dlsym(RTLD_DEFAULT, ...)` 后在 `vkCreateInstance` 内调用）在全局作用域场景实际执行过，
+没有死锁。
+
+**两点与设计表述不完全一致的实测**
+
+- 用 `RTLD_LOCAL` `dlopen` `libvulkan`（很多引擎和本仓库探针都是这样）时，`dlsym(RTLD_DEFAULT, ...)` 找不到 loader，
+  `external_memory_capabilities` 不会被补开；在 595.84 上只靠 properties2 仍拿到有效 UUID。按规范这个扩展是
+  `VkPhysicalDeviceIDProperties` 的来源，别的驱动上可能落到 UNRESOLVED（拒绝分配）。
+- §6.3 说“应用看到的扩展视图不变”：应用自己的扩展列表没有被改，但它**能观察到**补开的效果——经层后，什么都没开的
+  1.0 实例上 `vkGetPhysicalDeviceProperties2KHR` 经 GIPA 非 NULL 且写入 UUID（V0 不带层时为 NULL / 不写）。
+
+**直通回归**（`run_layer_passthrough.sh`，V2 的 .so）：`available` 对 `enabled` / `preloaded`，`vulkaninfo --summary`
+0 差异、全量 1 处 llvmpipe 主机内存读数、探针结果 42 行 0 差异；预加载与层仍是一份映射。脚本改为给启用层的场景指定
+临时会话目录（层现在会加载库配置），并从比较里去掉 `uuid` 子命令（1.0 实例的结果是本阶段有意改变的）。
+
+**无 GPU 检查**
+
+| 命令（开发容器，空载） | 结果 |
+|---|---|
+| `make check` | 通过；`cppcheck` 实际分析了 `src/vulkan/` 三个文件；两项依赖 `<cuda.h>` 的检查 SKIP |
+| `test-nogpu`（默认超时） | 22 PASS / 0 SKIP / 0 FAIL |
+| `test-vulkan` | 7 PASS / 0 SKIP / 0 FAIL（`test_vk_physdev` 72 个检查） |
+| `check-exports`，开关 ON 与 OFF | PASS；`NEEDED` 不变 |
+| `test-sanitize TEST_TIMEOUT=900` | 28 PASS / 1 SKIP / 0 FAIL（SKIP 为 `test_vk_dlsym`）；之后补强的缓存断言又单独以 `SANITIZE=ON` 跑过 `test-vulkan`：6 PASS / 1 SKIP |
+
+默认超时下的 `test-sanitize` 本阶段没有再跑（V1 补证已确认两项 delta 仿真超时是 `main` 上的既有问题）。
+
+**变异对照**（测试机；未改与还原后 `test-vulkan` 全过）
+
+| 破坏 | 变红的检查 |
+|---|---|
+| ID 结构不清零 | the ID struct was not zeroed before the call |
+| 缓存 UNRESOLVED | UNRESOLVED was cached |
+| 不查 vendor | Properties2 called on a non-NVIDIA device |
+| 不调 `load_necessary_data` | load_necessary_data not run before the driver |
+| 下层创建前就 `init_devices_mapping` | init_devices_mapping after a failed create |
+| 不问 loader 就补 capabilities | unsupported extcaps added |
+| 不补 properties2 | 1.0 … props2=0 |
+| 1.0 实例用 core 名 | 1.0 instance: core=1 khr=0 |
+| 销毁实例不清缓存 | **起初没有变红**：缓存键含实例登记 id，旧条目永远匹配不上，只是泄漏。补了条目数断言后变红：the instance's devices outlived it |
+
+**未覆盖**：双卡 / 多卡、设备组、容器内。
+
+#### 2026-12-04　V2 修正　RTLD_LOCAL 打开的 loader
+
+问题：应用以 `RTLD_LOCAL` 打开 libvulkan（volk、Python ctypes 都这样）时，`dlsym(RTLD_DEFAULT)` 找不到 loader 的
+`vkEnumerateInstanceExtensionProperties`，1.0 实例不会补开 `VK_KHR_external_memory_capabilities`。按 §6.3 第 2 条改为：
+全局找不到时用 `dlopen("libvulkan.so.1", RTLD_NOW | RTLD_NOLOAD)` 取已加载的 loader，经真实 `dlsym` 查，用完 `dlclose`。
+
+**测试方法**
+
+- 单测（`test_vk_physdev` 的 RTLD_LOCAL 场景）：假 loader `fake_vulkan` 带 soname `libvulkan.so.1` 并实现扩展枚举，
+  测试以 `RTLD_LOCAL` 打开它，桩的 `get_real_dlsym` 切到真 `dlsym`。三项断言：没有 loader 时只补 properties2、且之后
+  `RTLD_NOLOAD` 仍找不到 loader（层没有加载任何库）；`RTLD_LOCAL` 的 loader 被问到、capabilities 被补开；测试关闭自己的
+  句柄后 `RTLD_NOLOAD` 找不到它（层没有留引用）。
+- 真机（RTX 3080 / 595.84，单卡）：`run_physdev_map.sh` 的 G0-8 local 场景（探针默认以 `RTLD_LOCAL` 打开 libvulkan）
+  新增"补开 capabilities"的期望；另用 Python ctypes（默认 `RTLD_LOCAL`）建 1.0 实例。
+
+**结果**
+
+| 项目 | 修正前 | 修正后 |
+|---|---|---|
+| 单测 `test_vk_physdev` | 85 项检查 2 项失败（extcaps=0、loader 未被询问） | 85 项全过 |
+| 真机 G0-8 local 场景 | 只补 `properties2`，缺 capabilities | 三种 1.0 实例都补开所需扩展；五种实例都映射到 host 0 |
+| 真机 Python ctypes 1.0 实例 | — | 补开 `properties2` 与 `capabilities`，映射到 host 0 |
+
+修正后的真机 local 场景层内日志：
+
+```
+vulkan layer: 1.0 instance, also enabling VK_KHR_external_memory_capabilities
+vulkan layer: 1.0 instance, also enabling VK_KHR_get_physical_device_properties2
+vulkan layer: 1.0 instance, also enabling VK_KHR_get_physical_device_properties2 VK_KHR_external_memory_capabilities
+vulkan physical device <gpu> => host device 0   (x5)
+```
+
+提交前检查（开发容器）：`check` 通过；`test-nogpu` 22 通过；`check-exports` 在开关 ON 与 OFF 下都通过，`NEEDED` 仍为
+`libc.so.6 ld-linux-x86-64.so.2`；`test-sanitize TEST_TIMEOUT=900` 28 通过 / 1 跳过（插桩库不导出 `dlsym`，`test_vk_dlsym`
+按设计跳过）。测试机上 `test-vulkan` 7 项全过。
+
+**变异对照**
+
+| 破坏 | 变红的检查 | 在哪里能测出 |
+|---|---|---|
+| 去掉 `dlclose` | the layer kept a reference to the loader | 开发容器 |
+| 去掉 `RTLD_NOLOAD`（会真正加载 loader） | no loader loaded: extcaps=1 | 只有装了 libvulkan 的机器：开发容器里没有 `libvulkan.so.1`，`dlopen` 加载不到任何东西，测不出来 |
+
 ---
 
 ## 10. 踩坑与边界经验
@@ -1023,6 +1143,8 @@ executable mappings=1 distinct inodes=1
 
 1. `accumulate_used_memory` 直接累加 `usedGpuMemory`，没有防护 `NVML_VALUE_NOT_AVAILABLE`（全 1）。一旦出现，会让已用量回绕成错误值。Linux 上通常不会出现，但 G0-1 要专门确认 graphics 列表的情况。如需修复，单独开分支并先报告。
 2. `library/CMakeLists.txt` 与 `exports.ld` 注释引用不存在的 `src/vulkan/layer.c`（旧分支残留），V1 落地后自然对上；若 V1 不做，则应单独修正注释。
+3. `test-sanitize` 默认 120 s 单项超时对 delta 仿真余量太小：V1 测得两项空载单跑 87 s、88 s，与其他构建并行时超时。待在 main 上做对照确认是既有问题；确认后单独开分支处理（提高上限或缩小仿真规模），需先报告。
+4. `library/hack/check_session_paths.sh` 对预处理失败的文件静默通过，等于没检查。V1 把扫描范围扩到 `src/vulkan/`，必须证明这些文件确实被预处理并检查到（变异测试），否则扩展是空转。工具本身的修复单独处理，需先报告。
 
 ---
 

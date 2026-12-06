@@ -32,7 +32,7 @@ LAYER=VK_LAYER_VGPU_MANAGER_vgpu
 mkdir -p "$OUT"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-mkdir -p "$WORK/layers" "$WORK/session/config"
+mkdir -p "$WORK/layers" "$WORK/session/config" "$WORK/session-e/config"
 
 cat >"$WORK/layers/vgpu_manager_layer.json" <<EOF
 {
@@ -53,7 +53,9 @@ gcc -std=gnu11 -O2 -I"$LIBDIR/include" "$HERE/../probes/nvml_probe.c" -o "$WORK/
 
 # baseline   nothing set
 # available  the layer can be found but is not enabled
-# enabled    the loader inserts it
+# enabled    the loader inserts it; since the layer loads the library state at
+#            vkCreateInstance, a throwaway session keeps its config out of
+#            /etc/vgpu-manager, with no limit configured
 # preloaded  enabled, with the same file also in LD_PRELOAD as in a vGPU
 #            container; a throwaway session directory keeps the library's
 #            config out of /etc/vgpu-manager
@@ -64,7 +66,11 @@ run_case() {
   case "$c" in
     baseline) "$@" ;;
     available) env VK_ADD_LAYER_PATH="$WORK/layers" "$@" ;;
-    enabled) env VK_ADD_LAYER_PATH="$WORK/layers" VK_INSTANCE_LAYERS="$LAYER" "$@" ;;
+    enabled)
+      env VK_ADD_LAYER_PATH="$WORK/layers" VK_INSTANCE_LAYERS="$LAYER" \
+        VGPU_CONFIG_SESSION_PATH="$WORK/session-e" MANAGER_COMPATIBILITY_MODE=0 \
+        NVIDIA_VISIBLE_DEVICES="$UUID" "$@"
+      ;;
     preloaded)
       env VK_ADD_LAYER_PATH="$WORK/layers" VK_INSTANCE_LAYERS="$LAYER" \
         VGPU_CONFIG_SESSION_PATH="$WORK/session" MANAGER_COMPATIBILITY_MODE=0 \
@@ -72,7 +78,6 @@ run_case() {
       ;;
   esac
 }
-UUID="$(nvidia-smi --query-gpu=uuid --format=csv,noheader | head -1)"
 
 # what legitimately differs from run to run
 normalise() {
@@ -91,6 +96,7 @@ normalise() {
 } | tee "$OUT/00_env.log"
 
 # the layer is inserted, and its create hooks run
+UUID="$(nvidia-smi --query-gpu=uuid --format=csv,noheader | head -1)"
 run_case enabled env VK_LOADER_DEBUG=layer LOGGER_LEVEL=4 "$WORK/vk_probe" icd >"$OUT/10_insert.log" 2>&1
 echo "== loader and layer evidence"
 grep -E "Insert instance layer|$LAYER|vulkan layer:|^RESULT" "$OUT/10_insert.log" | head -20
@@ -104,7 +110,6 @@ for c in "${CASES[@]}"; do
   {
     run_case "$c" "$WORK/vk_probe" icd
     run_case "$c" "$WORK/vk_probe" info
-    run_case "$c" "$WORK/vk_probe" uuid
     run_case "$c" "$WORK/vk_probe" types 64
     run_case "$c" "$WORK/vk_probe" commit 64 3
     run_case "$c" "$WORK/vk_probe" burst 64 16

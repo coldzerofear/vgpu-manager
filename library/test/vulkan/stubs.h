@@ -1,0 +1,37 @@
+/*
+ * Copyright 2026 coldzerofear
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#ifndef VGPU_VK_TEST_STUBS_H
+#define VGPU_VK_TEST_STUBS_H
+
+#include <vulkan/vulkan_core.h>
+
+#define STUB_SLOTS 4
+
+typedef struct {
+  int load_calls, mapping_calls, uuid_lookups, loader_enumerations;
+  char last_uuid[64];
+  char slot_uuid[STUB_SLOTS][64];
+  int slot_active[STUB_SLOTS];
+  int loader_has_extcaps;
+  int no_loader; /* dlsym(RTLD_DEFAULT) finds no loader */
+  int real_dlsym; /* get_real_dlsym() is the real dlsym: no stub loader at all */
+} stub_state_t;
+
+extern stub_state_t g_stub;
+void stub_reset(void);
+
+#endif /* VGPU_VK_TEST_STUBS_H */

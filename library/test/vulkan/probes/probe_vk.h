@@ -78,7 +78,9 @@ static inline void probe_format_uuid(const uint8_t *u, char *out, size_t n) {
 
 static inline void probe_vk_load(probe_vk_t *v) {
   memset(v, 0, sizeof(*v));
-  void *lib = dlopen("libvulkan.so.1", RTLD_NOW);
+  /* PROBE_VK_GLOBAL: load the loader the way a program linked against it has
+   * it, in the global scope */
+  void *lib = dlopen("libvulkan.so.1", RTLD_NOW | (getenv("PROBE_VK_GLOBAL") ? RTLD_GLOBAL : 0));
   if (lib == NULL) DIE("dlopen libvulkan.so.1: %s", dlerror());
   v->gipa = (PFN_vkGetInstanceProcAddr)probe_sym(lib, "vkGetInstanceProcAddr");
   v->vkCreateInstance = (PFN_vkCreateInstance)v->gipa(NULL, "vkCreateInstance");
