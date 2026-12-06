@@ -26,10 +26,17 @@ SO="$(readlink -f "${1:?usage: $0 $USAGE}")"
 OUT="${2:?usage: $0 $USAGE}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 LIBDIR="$(cd "$HERE/../../.." && pwd)"
+# The library dlopens its own file at /etc/vgpu-manager/driver/ for its hooks: make that the build under test.
+source "$HERE/../probes/driver_link.sh"
+vgpu_use_lib "$SO" || exit 1
 LAYER=VK_LAYER_VGPU_MANAGER_vgpu
+# What the gates inject for the layer (vgpu.config's vulkan_memory_limit and
+# vulkan_core_limit, here through their environment fallback): without them the
+# layer only forwards, and a case that expects a limit would pass by not testing it.
+export VGPU_VULKAN_MEMORY_LIMIT=1 VGPU_VULKAN_CORE_LIMIT=1
 mkdir -p "$OUT"
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+trap 'vgpu_restore_lib; rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/layers"
 cat >"$WORK/layers/vgpu_manager_layer.json" <<JSON
 {
@@ -44,7 +51,7 @@ cat >"$WORK/layers/vgpu_manager_layer.json" <<JSON
   }
 }
 JSON
-UUID="$(nvidia-smi --query-gpu=uuid --format=csv,noheader | head -1)"
+UUID="$(nvidia-smi --query-gpu=uuid --format=csv,noheader -i 0)"
 # The scripts configure this one GPU. In a container the runtime hides the
 # others; on a host with more than one GPU, CUDA would enumerate them too, and
 # the library stops on a CUDA device its configuration does not list.

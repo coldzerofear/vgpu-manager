@@ -57,6 +57,8 @@ func fakeDeviceManager(t *testing.T, nodeName, gpuUUID string) (*manager.DeviceM
 	featureGate := featuregate.NewFeatureGate()
 	runtime.Must(featureGate.Add(map[featuregate.Feature]featuregate.FeatureSpec{
 		util.SharedSMUtilizationWatcher: {Default: true, PreRelease: featuregate.Alpha},
+		util.VulkanMemoryLimit:          {Default: false, PreRelease: featuregate.Alpha},
+		util.VulkanCoreLimit:            {Default: false, PreRelease: featuregate.Alpha},
 		util.VirtualMemoryTracking:      {Default: true, PreRelease: featuregate.Alpha},
 		util.DevicePluginClientMode:     {Default: true, PreRelease: featuregate.Alpha},
 	}))
@@ -97,6 +99,8 @@ func TestContainerListerRemoteSessions(t *testing.T) {
 	featureGate := featuregate.NewFeatureGate()
 	runtime.Must(featureGate.Add(map[featuregate.Feature]featuregate.FeatureSpec{
 		util.SharedSMUtilizationWatcher: {Default: true, PreRelease: featuregate.Alpha},
+		util.VulkanMemoryLimit:          {Default: false, PreRelease: featuregate.Alpha},
+		util.VulkanCoreLimit:            {Default: false, PreRelease: featuregate.Alpha},
 		util.VirtualMemoryTracking:      {Default: true, PreRelease: featuregate.Alpha},
 		util.DevicePluginClientMode:     {Default: true, PreRelease: featuregate.Alpha},
 	}))

@@ -35,12 +35,10 @@ func (m *VGPUManager) containerLibraryPath() string {
 }
 
 // EnsureVulkanLayerManifest writes the Vulkan layer manifest under the
-// container manager dir (the plugin's own view of the host manager dir)
-// when VulkanMemoryLimit is on. An error must stop the plugin from starting.
+// container manager dir (the plugin's own view of the host manager dir),
+// whatever the Vulkan gates say: every vGPU claim mounts it. An error must
+// stop the plugin from starting.
 func (m *VGPUManager) EnsureVulkanLayerManifest() error {
-	if !featuregates.Enabled(featuregates.VulkanMemoryLimit) {
-		return nil
-	}
 	path, err := vulkanlayer.WriteManifest(m.contManagerPath, m.containerLibraryPath())
 	if err != nil {
 		return err
@@ -49,17 +47,17 @@ func (m *VGPUManager) EnsureVulkanLayerManifest() error {
 	return nil
 }
 
-// vulkanLayerContainerEdits are the mount and environment that make the
-// Vulkan loader load the layer, or nothing when VulkanMemoryLimit is off.
-// The mount is the single manifest file: the image's own manifests in that
-// directory stay visible.
+// vulkanLayerContainerEdits are the mount and environment of the Vulkan layer
+// for every vGPU claim: the manifest mount (a single file: the image's own
+// manifests in that directory stay visible), the two limit switches the
+// library falls back to when no vgpu.config is mounted (the DRA path mounts
+// none), and, only when a Vulkan gate is on, what makes the loader load the
+// layer. VGPU_VULKAN_DISABLE is never set here: it is the user's opt-out.
 func (m *VGPUManager) vulkanLayerContainerEdits() ([]*cdispec.Mount, []string) {
-	if !featuregates.Enabled(featuregates.VulkanMemoryLimit) {
-		return nil, nil
-	}
 	return []*cdispec.Mount{{
-		ContainerPath: vulkanlayer.ContainerManifestPath,
-		HostPath:      vulkanlayer.ManifestPath(m.hostManagerPath),
-		Options:       []string{"ro", "nosuid", "nodev", "bind"},
-	}}, vulkanlayer.EnvList()
+			ContainerPath: vulkanlayer.ContainerManifestPath,
+			HostPath:      vulkanlayer.ManifestPath(m.hostManagerPath),
+			Options:       []string{"ro", "nosuid", "nodev", "bind"},
+		}}, vulkanlayer.EnvList(
+			featuregates.Enabled(featuregates.VulkanMemoryLimit), featuregates.Enabled(featuregates.VulkanCoreLimit))
 }

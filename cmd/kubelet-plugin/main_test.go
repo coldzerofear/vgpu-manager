@@ -154,6 +154,63 @@ func TestValidateCLIFlagsMemoryOverrideRefusesOversold(t *testing.T) {
 	}
 }
 
+// The core limit gate is refused in inject mode for the same reason as
+// VulkanMemoryLimit, and the two are independent of one another.
+func TestValidateCLIFlagsVulkanCoreLimit(t *testing.T) {
+	for name, tc := range map[string]struct {
+		mode      string
+		remote    bool
+		memory    bool
+		core      bool
+		expectErr bool
+	}{
+		"inject mode with the core gate":     {mode: kubeletplugin.ModeInject, remote: true, core: true, expectErr: true},
+		"server mode with the core gate":     {mode: kubeletplugin.ModeServer, core: true},
+		"inject mode with both Vulkan gates": {mode: kubeletplugin.ModeInject, remote: true, memory: true, core: true, expectErr: true},
+		"server mode with both Vulkan gates": {mode: kubeletplugin.ModeServer, memory: true, core: true},
+		"server mode with the memory gate":   {mode: kubeletplugin.ModeServer, memory: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			gates := map[string]bool{
+				string(featuregates.VGPUSupport):                true,
+				string(featuregates.RemoteGPUSupport):           tc.remote,
+				string(featuregates.VulkanMemoryLimit):          tc.memory,
+				string(featuregates.VulkanCoreLimit):            tc.core,
+				string(featuregates.NVMLDeviceHealthCheck):      false,
+				string(featuregates.SharedSMUtilizationWatcher): false,
+				string(featuregates.TopologyDeviceAttributes):   false,
+				string(featuregates.ConsumableShares):           false,
+				string(featuregates.NRISupport):                 false,
+			}
+			previous := map[string]bool{}
+			for gate := range gates {
+				previous[gate] = featuregates.Enabled(featuregate.Feature(gate))
+			}
+			t.Cleanup(func() { require.NoError(t, featuregates.FeatureGates().SetFromMap(previous)) })
+			require.NoError(t, featuregates.FeatureGates().SetFromMap(gates))
+
+			err := validateCLIFlags(&kubeletplugin.Flags{
+				PluginMode:          tc.mode,
+				Domain:              util.NvidiaDomain,
+				ConsumableShares:    "disabled",
+				HostManagerDir:      "/etc/vgpu-manager",
+				ContainerManagerDir: "/etc/vgpu-manager",
+				DeviceCoresRatio:    100,
+				DeviceMemoryRatio:   100,
+			})
+			if tc.expectErr {
+				require.Error(t, err)
+				require.Contains(t, err.Error(), "to be disabled")
+				if !tc.memory {
+					require.Contains(t, err.Error(), string(featuregates.VulkanCoreLimit))
+				}
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
 // An inject-mode (consumer) container has no libvgpu-control.so, so the
 // Vulkan layer manifest would point the loader at a missing library: the
 // VulkanMemoryLimit gate is refused in inject mode, like the other gates that

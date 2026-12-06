@@ -32,6 +32,7 @@
 #include "include/vulkan/hooks_memory.h"
 #include "include/vulkan/layer.h"
 #include "include/vulkan/physdev.h"
+#include "include/vk_switch.h"
 #include "include/vulkan/vk_budget.h"
 
 extern fp_dlsym get_real_dlsym(void);
@@ -192,9 +193,22 @@ static VkResult add_identity_extensions(const VkInstanceCreateInfo *info,
   return VK_SUCCESS;
 }
 
+/* VGPU_VULKAN_DISABLE=1 at the last vkCreateInstance */
 static int g_disabled;
 
-int vgpu_vk_disabled(void) { return __atomic_load_n(&g_disabled, __ATOMIC_ACQUIRE); }
+/* What the layer limits now: vgpu.config's two switches (from the mounted
+ * file, or from the environment when there is none), and the one per-container
+ * opt-out over both. Read at every use: each is one aligned int32. */
+static vgpu_vk_limits_t current_limits(void) {
+  return vgpu_vk_limits(vulkan_memory_limit_configured(), vulkan_core_limit_configured(),
+                        __atomic_load_n(&g_disabled, __ATOMIC_ACQUIRE) ? "1" : NULL);
+}
+
+int vgpu_vk_memory_limited(void) { return current_limits().memory; }
+
+/* Without the core switch the layer limits memory only: it attaches no
+ * limiter and hooks no submit. */
+static int core_limited(void) { return current_limits().core; }
 
 /* Read at every vkCreateInstance: VK_LOADER_LAYERS_ENABLE can load the layer
  * past the manifest's disable_environment, so the layer checks it itself. */
@@ -202,7 +216,7 @@ static void read_disable_switch(void) {
   const char *v = getenv("VGPU_VULKAN_DISABLE");
   int disabled = v != NULL && strcmp(v, "1") == 0;
   if (__atomic_exchange_n(&g_disabled, disabled, __ATOMIC_ACQ_REL) != disabled && disabled) {
-    LOGGER(WARNING, "VGPU_VULKAN_DISABLE=1: the Vulkan layer only forwards, no memory limit");
+    LOGGER(WARNING, "VGPU_VULKAN_DISABLE=1: the Vulkan layer only forwards, no memory or core limit");
   }
 }
 
@@ -366,6 +380,76 @@ static VKAPI_ATTR void VKAPI_CALL layer_DestroyInstance(VkInstance instance,
   vgpu_vk_instance_remove(entry.id);
 }
 
+/* The card's geometry for the SM limiter: VK_NV_shader_sm_builtins gives the
+ * SM count and warps per SM, the threads per SM CUDA reports being 32 per
+ * warp (68 x 32 x 32 = 68 x 1024 on a 2080 Ti, measured). 0 without the
+ * extension: the limiter's pool must be the CUDA one, so nothing is guessed. */
+static int sm_geometry(const vgpu_vk_instance_t *owner, VkPhysicalDevice physical, int *sm_count,
+                       int *threads_per_sm) {
+  if (owner->next_enumerate_device_extensions == NULL || owner->next_properties2 == NULL) {
+    return 0;
+  }
+  uint32_t count = 0;
+  if (owner->next_enumerate_device_extensions(physical, NULL, &count, NULL) != VK_SUCCESS || count == 0) {
+    return 0;
+  }
+  VkExtensionProperties *props = calloc(count, sizeof(*props));
+  if (props == NULL) {
+    return 0;
+  }
+  int found = 0;
+  VkResult r = owner->next_enumerate_device_extensions(physical, NULL, &count, props);
+  for (uint32_t i = 0; (r == VK_SUCCESS || r == VK_INCOMPLETE) && i < count && !found; i++) {
+    found = strcmp(props[i].extensionName, VK_NV_SHADER_SM_BUILTINS_EXTENSION_NAME) == 0;
+  }
+  free(props);
+  if (!found) {
+    return 0;
+  }
+  VkPhysicalDeviceShaderSMBuiltinsPropertiesNV sm = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV};
+  VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                                    .pNext = &sm};
+  owner->next_properties2(physical, &p2);
+  if (sm.shaderSMCount == 0 || sm.shaderWarpsPerSM == 0) {
+    return 0;
+  }
+  *sm_count = (int)sm.shaderSMCount;
+  *threads_per_sm = (int)sm.shaderWarpsPerSM * 32;
+  return 1;
+}
+
+/* SM limiting for the cards a new device runs on (docs/vulkan_sm_limit_design.md
+ * 2.1): a card whose slot limits cores attaches this process to the limiter,
+ * which starts its watcher -- the only way a process without cuInit gets one.
+ * Nothing at all, not even the extension query, without a core limit.
+ * Returns the host device its submits are charged for: the first member that
+ * attached (the creator comes first), or -1. A device group's submits name
+ * their devices in masks the layer does not read; on the cards this was
+ * measured on no two cards form a group (design 2.2). */
+static int sm_attach_members(const vgpu_vk_instance_t *owner, const vgpu_vk_device_t *entry) {
+  int charged = -1;
+  if (!core_limited()) {
+    return charged;
+  }
+  for (uint32_t i = 0; i < entry->member_count; i++) {
+    int host_index = vgpu_vk_physdev_host_index(entry->members[i]);
+    if (host_index < 0 || !get_device_snapshot(host_index).core_limit) {
+      continue;
+    }
+    int sm_count = 0, threads_per_sm = 0;
+    if (!sm_geometry(owner, entry->members[i], &sm_count, &threads_per_sm)) {
+      LOGGER(WARNING, "host device %d: no VK_NV_shader_sm_builtins geometry, "
+                      "its Vulkan work is not SM limited", host_index);
+      continue;
+    }
+    if (vgpu_sm_attach_host(host_index, sm_count, threads_per_sm) && charged < 0) {
+      charged = host_index;
+    }
+  }
+  return charged;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(VkPhysicalDevice physical,
                                                          const VkDeviceCreateInfo *info,
                                                          const VkAllocationCallbacks *allocator,
@@ -382,9 +466,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(VkPhysicalDevice physic
 
   vgpu_vk_instance_t owner;
   VkInstance instance = VK_NULL_HANDLE;
+  int have_owner = 0;
   if (physical != VK_NULL_HANDLE &&
       vgpu_vk_instance_find_by_key(vgpu_vk_dispatch_key(physical), &owner)) {
     instance = owner.instance;
+    have_owner = 1;
   }
   PFN_vkCreateDevice next_create = (PFN_vkCreateDevice)next_gipa(instance, "vkCreateDevice");
   if (next_create == NULL) {
@@ -410,8 +496,20 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(VkPhysicalDevice physic
       .next_get_memory_fd = (PFN_vkGetMemoryFdKHR)next_gdpa(*device, "vkGetMemoryFdKHR"),
       /* set before the device reaches the application: no allocation races it */
       .vram_types = vram_types_of(physical),
+      .key = vgpu_vk_dispatch_key(*device),
+      .next_submit = (PFN_vkQueueSubmit)next_gdpa(*device, "vkQueueSubmit"),
+      .next_submit2 = (PFN_vkQueueSubmit2)next_gdpa(*device, "vkQueueSubmit2"),
+      .sm_host = -1,
   };
+  if (entry.next_submit2 == NULL) {
+    entry.next_submit2 = (PFN_vkQueueSubmit2)next_gdpa(*device, "vkQueueSubmit2KHR");
+  }
   device_members(physical, info, &entry);
+  /* before the registration: the loader asks for the device's functions once
+   * vkCreateDevice returns, and routes submits by sm_host */
+  if (have_owner) {
+    entry.sm_host = sm_attach_members(&owner, &entry);
+  }
   if (vgpu_vk_device_add(&entry) != 0) {
     LOGGER(ERROR, "vkCreateDevice: out of memory registering the device");
     if (entry.next_destroy != NULL) {
@@ -506,6 +604,40 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_EnumerateDeviceLayerProperties(
   return owner.next_enumerate_device_layers(physical, count, properties);
 }
 
+/* Submits of a device whose card limits cores (sm_host >= 0; the routing
+ * below gives everything else the next layer's functions): charged to the SM
+ * token bucket, then made. The registry entry is a copy, so no layer lock is
+ * held while the charge waits; the application serialises submits to one
+ * queue itself, so waiting holds back only this queue's caller. A queue whose
+ * device is gone is the application's error: the device is reported lost. */
+static VKAPI_ATTR VkResult VKAPI_CALL vgpu_vk_QueueSubmit(VkQueue queue, uint32_t count,
+                                                         const VkSubmitInfo *submits,
+                                                         VkFence fence) {
+  vgpu_vk_device_t entry;
+  if (queue == VK_NULL_HANDLE || !vgpu_vk_device_find_by_key(vgpu_vk_dispatch_key(queue), &entry) ||
+      entry.next_submit == NULL) {
+    return VK_ERROR_DEVICE_LOST;
+  }
+  if (entry.sm_host >= 0) {
+    vgpu_sm_vk_submit(entry.sm_host);
+  }
+  return entry.next_submit(queue, count, submits, fence);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL vgpu_vk_QueueSubmit2(VkQueue queue, uint32_t count,
+                                                          const VkSubmitInfo2 *submits,
+                                                          VkFence fence) {
+  vgpu_vk_device_t entry;
+  if (queue == VK_NULL_HANDLE || !vgpu_vk_device_find_by_key(vgpu_vk_dispatch_key(queue), &entry) ||
+      entry.next_submit2 == NULL) {
+    return VK_ERROR_DEVICE_LOST;
+  }
+  if (entry.sm_host >= 0) {
+    vgpu_sm_vk_submit(entry.sm_host);
+  }
+  return entry.next_submit2(queue, count, submits, fence);
+}
+
 typedef struct {
   const char *name;
   PFN_vkVoidFunction function;
@@ -547,6 +679,9 @@ static PFN_vkVoidFunction instance_route(const char *name) {
 static PFN_vkVoidFunction device_route(const char *name) {
   static const route_t routes[] = {
       ROUTE(vkGetDeviceProcAddr, layer_GetDeviceProcAddr),
+      ROUTE(vkQueueSubmit, vgpu_vk_QueueSubmit),
+      ROUTE(vkQueueSubmit2, vgpu_vk_QueueSubmit2),
+      ROUTE(vkQueueSubmit2KHR, vgpu_vk_QueueSubmit2),
       ROUTE(vkDestroyDevice, layer_DestroyDevice),
       ROUTE(vkAllocateMemory, vgpu_vk_AllocateMemory),
       ROUTE(vkFreeMemory, vgpu_vk_FreeMemory),
@@ -579,6 +714,28 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL layer_GetDeviceProcAddr(VkDevice
   }
   PFN_vkVoidFunction own = device_route(name);
   vgpu_vk_device_t entry;
+  /* Submits are hooked only on a device whose submits are charged: anywhere
+   * else the application calls the next layer directly, at no cost at all.
+   * Without a device there is nothing to forward a submit to. */
+  if (own == (PFN_vkVoidFunction)vgpu_vk_QueueSubmit || own == (PFN_vkVoidFunction)vgpu_vk_QueueSubmit2) {
+    if (device == VK_NULL_HANDLE) {
+      return NULL;
+    }
+    if (!vgpu_vk_device_find(device, &entry)) {
+      PFN_vkGetDeviceProcAddr next = fallback_gdpa();
+      return next != NULL ? next(device, name) : NULL;
+    }
+    if (entry.sm_host < 0) {
+      return entry.next_gdpa(device, name);
+    }
+    /* each name only where the next layer has that name: an application
+     * takes a non-NULL vkQueueSubmit2KHR for the extension being enabled */
+    if (own == (PFN_vkVoidFunction)vgpu_vk_QueueSubmit2 &&
+        (entry.next_submit2 == NULL || entry.next_gdpa(device, name) == NULL)) {
+      return NULL;
+    }
+    return own;
+  }
   /* an extension command is offered only where the device has it: an
    * application takes a non-NULL answer for the extension being there */
   if (own == (PFN_vkVoidFunction)vgpu_vk_GetMemoryFdKHR && device != VK_NULL_HANDLE &&

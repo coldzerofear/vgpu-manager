@@ -161,6 +161,10 @@ kubeletPlugin:
         # manifest into vGPU containers. Workload images need libvulkan.so.1 and
         # NVIDIA_DRIVER_CAPABILITIES including graphics. See docs/how_to_use_vulkan_workload.md.
         VulkanMemoryLimit: false
+        # Hold Vulkan SM time to the vGPU core limit (Alpha), independent of VulkanMemoryLimit
+        # (DRA also needs VGPUSupport). Interactive Vulkan workloads lose frame rate under a hard limit,
+        # see docs/how_to_use_vulkan_workload.md.
+        VulkanCoreLimit: false
       # Additional environment variables appended to the kubelet-plugin container.
       env:
         - name: ADDITIONAL_XIDS_TO_IGNORE

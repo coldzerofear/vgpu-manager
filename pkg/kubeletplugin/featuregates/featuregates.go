@@ -134,6 +134,11 @@ const (
 	// (inject mode) claims never get it: the consumer has no libvgpu-control.so.
 	VulkanMemoryLimit featuregate.Feature = util.VulkanMemoryLimit
 
+	// VulkanCoreLimit makes the Vulkan layer limit SM time. Independent of
+	// VulkanMemoryLimit; needs VGPUSupport. Remote (inject mode) claims never
+	// get it.
+	VulkanCoreLimit featuregate.Feature = util.VulkanCoreLimit
+
 	// ComputeDomainCliques enables using ComputeDomainClique CRD objects instead of
 	// storing daemon info directly in ComputeDomainStatus.Nodes.
 	//ComputeDomainCliques featuregate.Feature = "ComputeDomainCliques"
@@ -271,6 +276,13 @@ var defaultFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
 			Version:    version.MajorMinor(0, 5),
 		},
 	},
+	VulkanCoreLimit: {
+		{
+			Default:    false,
+			PreRelease: featuregate.Alpha,
+			Version:    version.MajorMinor(0, 5),
+		},
+	},
 	//ComputeDomainCliques: {
 	//	{
 	//		Default:    true,
@@ -372,6 +384,9 @@ func ValidateFeatureGates() error {
 	}
 	if Enabled(VulkanMemoryLimit) && !Enabled(VGPUSupport) {
 		return fmt.Errorf("feature gate %s requires %s to also be enabled", VulkanMemoryLimit, VGPUSupport)
+	}
+	if Enabled(VulkanCoreLimit) && !Enabled(VGPUSupport) {
+		return fmt.Errorf("feature gate %s requires %s to also be enabled", VulkanCoreLimit, VGPUSupport)
 	}
 	if Enabled(RemoteGPUSupport) && Enabled(DevicePluginClientMode) {
 		return fmt.Errorf("feature gate %s is currently mutually exclusive with %s", RemoteGPUSupport, DevicePluginClientMode)

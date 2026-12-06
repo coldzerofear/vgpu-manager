@@ -74,6 +74,17 @@ func TestValidateRemoteRoles(t *testing.T) {
 		// consumer container has no libvgpu-control.so: the Vulkan layer gate
 		// has nothing to act on there, so asking for it is an error.
 		{name: "vulkan layer on a local node", gates: "VulkanMemoryLimit=true"},
+		// the two Vulkan gates are independent of one another
+		{name: "vulkan core limit alone on a local node", gates: "VulkanCoreLimit=true"},
+		{name: "both vulkan gates on a local node", gates: "VulkanMemoryLimit=true,VulkanCoreLimit=true"},
+		{
+			name: "vulkan core limit with the server role", gates: "RemoteGPUSupport=true,VulkanCoreLimit=true", server: true,
+			wantErr: "feature gate VulkanCoreLimit cannot be used with --remote-server or --remote-consumer",
+		},
+		{
+			name: "vulkan core limit with the consumer role", gates: "RemoteGPUSupport=true,VulkanCoreLimit=true", consumer: true,
+			wantErr: "feature gate VulkanCoreLimit cannot be used with --remote-server or --remote-consumer",
+		},
 		{
 			name: "vulkan layer with the server role", gates: "RemoteGPUSupport=true,VulkanMemoryLimit=true", server: true,
 			wantErr: "feature gate VulkanMemoryLimit cannot be used with --remote-server or --remote-consumer",
@@ -131,4 +142,19 @@ func TestVulkanMemoryLimitGate(t *testing.T) {
 	assert.False(t, gate.Enabled(VulkanMemoryLimit))
 	require.NoError(t, gate.Set("VulkanMemoryLimit=true"))
 	assert.True(t, gate.Enabled(VulkanMemoryLimit))
+}
+
+// VulkanCoreLimit is registered in the device-plugin registry as an Alpha
+// gate that is off unless turned on.
+func TestVulkanCoreLimitGate(t *testing.T) {
+	spec, ok := defaultFeatureGates[VulkanCoreLimit]
+	require.True(t, ok, "VulkanCoreLimit must be registered")
+	assert.False(t, spec.Default)
+	assert.Equal(t, featuregate.Alpha, spec.PreRelease)
+
+	gate := featuregate.NewFeatureGate()
+	require.NoError(t, gate.Add(defaultFeatureGates))
+	assert.False(t, gate.Enabled(VulkanCoreLimit))
+	require.NoError(t, gate.Set("VulkanCoreLimit=true"))
+	assert.True(t, gate.Enabled(VulkanCoreLimit))
 }

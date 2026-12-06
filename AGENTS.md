@@ -205,6 +205,7 @@ make -C library test-probes     # 需 GPU：表回收、fork、限流等长时�
 - `resource_data_seqlock_versioning_design.md` — resource_data_t 冻结区版本化 + 每设备 seqlock（已落地：`CONFIG_LAYOUT_VERSION`、
   `device_t.seq`、`get_device_snapshot()`；运行时改写接口 `ModifyDevice` 已就绪，目前没有调用方）
 - `how_to_develop_vulkan_implicit_layer.md` — 用 Vulkan 隐式层把 Vulkan 显存纳入限额（已开发：层骨架、物理卡映射、显存属性与预算、分配限额、部署注入；Alpha，含真机数据）
+- `vulkan_sm_limit_design.md` — Vulkan 算力限流（提交计价、同进程 CUDA 免扣、两个开关的设计与门控、真机矩阵与已知局限；Alpha）
 - `library_orphan_export_accounting_design.md` — 只剩导出 fd 的"孤儿"显存计入限额（CUDA + Vulkan，epoll 存活判断 + 未归属显存封顶；已开发，含真机数据）
 
 **拓扑调度**
@@ -227,7 +228,7 @@ make -C library test-probes     # 需 GPU：表回收、fork、限流等长时�
 - `how_to_use_gpu_virtual_memory.md` — 显存缩放比实现虚拟显存超卖（英文）
 - `how_to_use_unified_memory_gpu.md` — 统一内存 GPU（如 GB10）手工指定显存（英文）
 - `how_to_use_vgpu_resource_quota.md` — 用 ResourceQuota 限制命名空间的 vGPU 用量（英文）
-- `how_to_use_vulkan_workload.md` — 用 `VulkanMemoryLimit` 让 Vulkan 显存受 vGPU 限额约束（Alpha，待集群验证）
+- `how_to_use_vulkan_workload.md` — 用 `VulkanMemoryLimit` 让 Vulkan 显存、`VulkanCoreLimit` 让 Vulkan 算力受 vGPU 限额约束（两个独立门控，Alpha，待集群验证）
 - `feature_gates.md` — 两套特性门注册表、默认值与开启方式（英文）
 
 **对照分析**
@@ -246,7 +247,7 @@ make -C library test-probes     # 需 GPU：表回收、fork、限流等长时�
 - SM 限流：下一代研究方向（kernel 切换卡顿、跨容器精度等）见 `sm_delta_validation.md` §12.17；GAP 节流的后续路线
   （BATCH 路径、多进程协同、反馈融合）见 `sm_core_limit_gap_throttle_design.md` §11。
 - 显存：Vulkan 隐式层已开发，剩集群端到端验证（`how_to_develop_vulkan_implicit_layer.md` §9.4 待集群清单、
-  `how_to_use_vulkan_workload.md` 第 8 节）；定位是防应用无意超用，不是对抗恶意租户的隔离边界。
+  `how_to_use_vulkan_workload.md` 第 9 节）；定位是防应用无意超用，不是对抗恶意租户的隔离边界。
 - DRA：NRI 模式剩 Phase 2 清理与集群实测（`dra_nri_integration_design.md` §12.6）；DRA 动态 MIG 未做真机验证
   （`how_to_use_dra_dynamic_mig.md`、`dra_vgpu_dynamic_mig_coexistence_analysis.md` §6）。
 - 调度器扩展：CA dry-run 的真机端到端验证未做（`ca_extender_dryrun_filter_design.md`）。

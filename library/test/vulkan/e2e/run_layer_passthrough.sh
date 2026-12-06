@@ -77,7 +77,7 @@ normalise() {
 # the layer is inserted, and its create hooks run
 run_case enabled env VK_LOADER_DEBUG=layer LOGGER_LEVEL=4 "$WORK/vk_probe" icd >"$OUT/10_insert.log" 2>&1
 echo "== loader and layer evidence"
-grep -E "Insert instance layer|$LAYER|vulkan layer:|^RESULT" "$OUT/10_insert.log" | head -20
+grep -E "Insert instance layer|$LAYER|vulkan layer:|^RESULT" "$OUT/10_insert.log" | sed -n 1,20p
 grep -q "Insert instance layer \"$LAYER\"" "$OUT/10_insert.log" || { echo "FAIL: layer not inserted"; exit 1; }
 grep -q "vulkan layer: instance .* created" "$OUT/10_insert.log" || { echo "FAIL: vkCreateInstance did not go through the layer"; exit 1; }
 grep -q "vulkan layer: device .* created" "$OUT/10_insert.log" || { echo "FAIL: vkCreateDevice did not go through the layer"; exit 1; }

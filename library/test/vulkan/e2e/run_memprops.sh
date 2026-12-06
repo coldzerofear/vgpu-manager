@@ -33,7 +33,7 @@ expect() { # log, pattern
     status=1
   fi
 }
-budget_line() { grep -E "^BUDGET heap=0 " "$OUT/$1.log" | head -1; }
+budget_line() { grep -E "^BUDGET heap=0 " "$OUT/$1.log" | sed -n 1p; }
 available() { budget_line "$1" | sed -E 's/.*available_mib=(-?[0-9]+).*/\1/'; }
 
 "$WORK/vk_probe" budget >"$OUT/10_no_layer.log" 2>&1
@@ -101,7 +101,7 @@ layered s40 env MANAGER_VISIBLE_DEVICES="$UUID" CUDA_MEM_LIMIT=2g LOGGER_LEVEL=5
   >"$OUT/40_vulkaninfo.log" 2>&1 || true
 echo "== vulkaninfo: $(grep -c "memory budget of host device" "$OUT/40_vulkaninfo.log") budget lines;" \
   "heaps as printed:"
-grep -E "^\s+memoryHeaps\[|^\s+size +=|^\s+budget +=|^\s+usage +=" "$OUT/40_vulkaninfo.log" | head -24
+grep -E "^\s+memoryHeaps\[|^\s+size +=|^\s+budget +=|^\s+usage +=" "$OUT/40_vulkaninfo.log" | sed -n 1,24p
 layered s41 env MANAGER_VISIBLE_DEVICES="$UUID" CUDA_MEM_LIMIT=2g vulkaninfo --summary >"$OUT/41_vulkaninfo_summary.log" 2>&1 || true
 if [[ -e /etc/vgpu-manager/config ]]; then echo "NOTE: /etc/vgpu-manager/config exists"; fi
 echo "exit status $status"

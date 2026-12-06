@@ -177,16 +177,16 @@ func GetDevicePlugins(
 	return plugins, nil
 }
 
-// newVNumberPlugin builds the local vgpu-number plugin. With VulkanMemoryLimit
-// on, it first writes the Vulkan layer manifest under managerDir, the
-// plugin's own view of the host manager dir: before the plugin registers, so
+// newVNumberPlugin builds the local vgpu-number plugin. It first writes the
+// Vulkan layer manifest under managerDir, the plugin's own view of the host
+// manager dir, whatever the Vulkan gates say: before the plugin registers, so
 // no container can be allocated with a mount whose source does not exist
 // yet. A failure fails the startup and the kubelet restarts us.
 func newVNumberPlugin(
 	devManager *manager.DeviceManager, managerDir, socket string,
 	kubeClient *kubernetes.Clientset, kubeCache cache.Cache, cdiHandler cdi.Handler,
 ) (base.DevicePlugin, error) {
-	if err := vgpu.EnsureVulkanLayerManifest(devManager.GetFeatureGate(), managerDir); err != nil {
+	if err := vgpu.EnsureVulkanLayerManifest(managerDir); err != nil {
 		return nil, fmt.Errorf("write vulkan layer manifest failed: %w", err)
 	}
 	plugin, err := vgpu.NewVNumberDevicePlugin(util.VGPUNumberResourceName,

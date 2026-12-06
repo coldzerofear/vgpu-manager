@@ -130,6 +130,8 @@ func Test_ContainerLister(t *testing.T) {
 		util.SharedSMUtilizationWatcher: {Default: true, PreRelease: featuregate.Alpha},
 		util.VirtualMemoryTracking:      {Default: true, PreRelease: featuregate.Alpha},
 		util.DevicePluginClientMode:     {Default: true, PreRelease: featuregate.Alpha},
+		util.VulkanMemoryLimit:          {Default: false, PreRelease: featuregate.Alpha},
+		util.VulkanCoreLimit:            {Default: false, PreRelease: featuregate.Alpha},
 	}))
 
 	devManager := manager.NewFakeDeviceManager(

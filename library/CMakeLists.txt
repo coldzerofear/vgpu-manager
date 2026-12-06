@@ -28,6 +28,9 @@ set(CMAKE_C_EXTENSIONS ON)
 add_definitions(-D_GNU_SOURCE)
 #add_compile_options(-Wall -Wshadow -Werror -Wno-format)
 add_compile_options(-Wall -Wshadow -Werror=format-truncation=0)
+# A function that falls off its end returns garbage, and the build let it
+# through once (8c86f7f). Not a warning to read past.
+add_compile_options(-Werror=return-type)
 
 include_directories(${CMAKE_SOURCE_DIR})
 
@@ -482,6 +485,17 @@ if(BUILD_SM_NODE_TESTS)
     target_include_directories(test_delta_step PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
+    # Header-only: what a Vulkan submit is charged to the SM token bucket.
+    add_executable(test_sm_vk_charge test/nogpu/test_sm_vk_charge.c)
+    target_include_directories(test_sm_vk_charge PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+    # The Vulkan layer's two switches: the pure judgement, the environment
+    # fallback and a real vgpu.config read back; links the driver-free sources.
+    add_executable(test_vk_switch test/nogpu/test_vk_switch.c ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_vk_switch PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
     # Header-only: the dptr -> record hash table that replaced the linked list
     # the virtual-memory records used to live on.
     add_executable(test_vmem_table test/nogpu/test_vmem_table.c)
@@ -627,6 +641,8 @@ foreach(vgpu_nogpu_test
         test_nspid_parse
         test_shared_file_mode
         test_delta_step
+        test_sm_vk_charge
+        test_vk_switch
         test_array_size
         test_vmem_table
         test_slot_table

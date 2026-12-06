@@ -58,7 +58,7 @@ VKAPI_ATTR void VKAPI_CALL vgpu_vk_GetPhysicalDeviceMemoryProperties(
     return;
   }
   owner.next_memory_properties(physical, properties);
-  if (properties == NULL || vgpu_vk_disabled()) {
+  if (properties == NULL || !vgpu_vk_memory_limited()) {
     return;
   }
   uint64_t cap = vgpu_vk_memory_cap(vgpu_vk_physdev_host_index(physical));
@@ -75,7 +75,7 @@ VKAPI_ATTR void VKAPI_CALL vgpu_vk_GetPhysicalDeviceMemoryProperties2(
     return;
   }
   owner.next_memory_properties2(physical, properties);
-  if (properties == NULL || vgpu_vk_disabled()) {
+  if (properties == NULL || !vgpu_vk_memory_limited()) {
     return;
   }
   int host_index = vgpu_vk_physdev_host_index(physical);

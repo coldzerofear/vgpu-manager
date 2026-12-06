@@ -54,6 +54,12 @@ const (
 // reads, all off except VulkanMemoryLimit when vulkan is true.
 func allocateTestGate(t *testing.T, vulkan bool) featuregate.FeatureGate {
 	t.Helper()
+	return allocateTestGates(t, vulkan, false)
+}
+
+// allocateTestGates also sets VulkanCoreLimit when core is true.
+func allocateTestGates(t *testing.T, vulkan, core bool) featuregate.FeatureGate {
+	t.Helper()
 	gate := featuregate.NewFeatureGate()
 	specs := map[featuregate.Feature]featuregate.FeatureSpec{}
 	for _, name := range []string{
@@ -63,12 +69,16 @@ func allocateTestGate(t *testing.T, vulkan bool) featuregate.FeatureGate {
 		util.HonorPreAllocatedDeviceIDs,
 		util.AllocationFailureReschedule,
 		util.VulkanMemoryLimit,
+		util.VulkanCoreLimit,
 	} {
 		specs[featuregate.Feature(name)] = featuregate.FeatureSpec{Default: false, PreRelease: featuregate.Alpha}
 	}
 	require.NoError(t, gate.Add(specs))
 	if vulkan {
 		require.NoError(t, gate.Set(util.VulkanMemoryLimit+"=true"))
+	}
+	if core {
+		require.NoError(t, gate.Set(util.VulkanCoreLimit+"=true"))
 	}
 	return gate
 }

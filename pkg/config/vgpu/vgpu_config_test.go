@@ -68,6 +68,17 @@ func TestResourceDataStructLayout(t *testing.T) {
 	if got := unsafe.Offsetof(ResourceDataT{}.PodUID); got != 128 {
 		t.Fatalf("offsetof(ResourceDataT.PodUID) = %d, want 128 (frozen header size)", got)
 	}
+	// The Vulkan switches sit after vmem_node, cut from the reserved area, so
+	// devices[] stays at 512 and the size does not change.
+	if got := unsafe.Offsetof(ResourceDataT{}.VMemoryNode); got != 424 {
+		t.Fatalf("offsetof(ResourceDataT.VMemoryNode) = %d, want 424", got)
+	}
+	if got := unsafe.Offsetof(ResourceDataT{}.VulkanMemoryLimit); got != 428 {
+		t.Fatalf("offsetof(ResourceDataT.VulkanMemoryLimit) = %d, want 428", got)
+	}
+	if got := unsafe.Offsetof(ResourceDataT{}.VulkanCoreLimit); got != 432 {
+		t.Fatalf("offsetof(ResourceDataT.VulkanCoreLimit) = %d, want 432", got)
+	}
 	if got := unsafe.Offsetof(ResourceDataT{}.Devices); got != 512 {
 		t.Fatalf("offsetof(ResourceDataT.Devices) = %d, want 512", got)
 	}
@@ -146,6 +157,8 @@ func Test_WriDriverConfigFile(t *testing.T) {
 		util.SharedSMUtilizationWatcher: {Default: true, PreRelease: featuregate.Alpha},
 		util.VirtualMemoryTracking:      {Default: true, PreRelease: featuregate.Alpha},
 		util.DevicePluginClientMode:     {Default: true, PreRelease: featuregate.Alpha},
+		util.VulkanMemoryLimit:          {Default: false, PreRelease: featuregate.Alpha},
+		util.VulkanCoreLimit:            {Default: false, PreRelease: featuregate.Alpha},
 	}))
 
 	devManager := manager.NewFakeDeviceManager(
@@ -317,6 +330,83 @@ func TestGetDefaultComputePolicy(t *testing.T) {
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, tc.want, GetDefaultComputePolicy(tc.current, tc.fallout))
+		})
+	}
+}
+
+// The Vulkan switches come from the options, and a config built without them
+// has both at 0 (the layer a forwarder).
+func TestResourceDataVulkanSwitches(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		opts         []OptionFunc
+		wantMemory   int32
+		wantCoreFlag int32
+	}{
+		{name: "no options"},
+		{name: "memory", opts: []OptionFunc{WithVulkanMemoryLimitEnabled(true)}, wantMemory: 1},
+		{name: "core", opts: []OptionFunc{WithVulkanCoreLimitEnabled(true)}, wantCoreFlag: 1},
+		{
+			name: "both",
+			opts: []OptionFunc{WithVulkanMemoryLimitEnabled(true), WithVulkanCoreLimitEnabled(true)}, wantMemory: 1, wantCoreFlag: 1,
+		},
+		{
+			name: "both off",
+			opts: []OptionFunc{WithVulkanMemoryLimitEnabled(false), WithVulkanCoreLimitEnabled(false)},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := NewResourceDataWithOptions(ResourceOption{}, tc.opts...)
+			if data.VulkanMemoryLimit != tc.wantMemory || data.VulkanCoreLimit != tc.wantCoreFlag {
+				t.Fatalf("vulkan_memory_limit=%d vulkan_core_limit=%d, want %d and %d",
+					data.VulkanMemoryLimit, data.VulkanCoreLimit, tc.wantMemory, tc.wantCoreFlag)
+			}
+			// the rest of the pod block is untouched by them
+			if data.VMemoryNode != 0 || data.SMWatcher != 0 {
+				t.Fatalf("neighbouring switches moved: vmem_node=%d sm_watcher=%d", data.VMemoryNode, data.SMWatcher)
+			}
+		})
+	}
+}
+
+// WithDeviceManager takes the two switches from the gates of the device
+// manager, the same way it takes vmem_node from VirtualMemoryTracking.
+func TestWithDeviceManagerVulkanSwitches(t *testing.T) {
+	nodeConfig, err := node.NewNodeConfig(node.WithNodeNameOption("testNode"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name         string
+		memory, core bool
+	}{
+		{name: "neither"},
+		{name: "memory", memory: true},
+		{name: "both", memory: true, core: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gate := featuregate.NewFeatureGate()
+			runtime.Must(gate.Add(map[featuregate.Feature]featuregate.FeatureSpec{
+				util.SharedSMUtilizationWatcher: {Default: false, PreRelease: featuregate.Alpha},
+				util.VirtualMemoryTracking:      {Default: false, PreRelease: featuregate.Alpha},
+				util.DevicePluginClientMode:     {Default: false, PreRelease: featuregate.Alpha},
+				util.VulkanMemoryLimit:          {Default: tc.memory, PreRelease: featuregate.Alpha},
+				util.VulkanCoreLimit:            {Default: tc.core, PreRelease: featuregate.Alpha},
+			}))
+			devManager := manager.NewFakeDeviceManager(manager.WithNodeConfigSpec(nodeConfig), manager.WithFeatureGate(gate))
+
+			data := NewResourceDataWithOptions(ResourceOption{}, WithDeviceManager(devManager))
+
+			want := func(on bool) int32 {
+				if on {
+					return 1
+				}
+				return 0
+			}
+			if data.VulkanMemoryLimit != want(tc.memory) || data.VulkanCoreLimit != want(tc.core) {
+				t.Fatalf("vulkan_memory_limit=%d vulkan_core_limit=%d for gates memory=%v core=%v",
+					data.VulkanMemoryLimit, data.VulkanCoreLimit, tc.memory, tc.core)
+			}
 		})
 	}
 }

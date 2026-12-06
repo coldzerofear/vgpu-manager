@@ -135,8 +135,8 @@ func newFabricManager(nvdevlib *deviceLib, containerDriverRoot nvidia.RootPath) 
 }
 
 // newStartupVGPUManager builds the vGPU manager NewDeviceState runs with.
-// With VulkanMemoryLimit on it first writes the Vulkan layer manifest: before
-// any claim is prepared, so no container gets a mount whose source does not
+// It first writes the Vulkan layer manifest, whatever the Vulkan gates say:
+// before any claim is prepared, so no container gets a mount whose source does not
 // exist yet. A failure fails the startup.
 func newStartupVGPUManager(nvdevlib *deviceLib, config *Config) (*VGPUManager, error) {
 	vgpuManager := NewVGPUManager(nvdevlib, config)

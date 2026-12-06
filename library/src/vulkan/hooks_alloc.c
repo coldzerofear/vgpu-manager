@@ -122,7 +122,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vgpu_vk_AllocateMemory(VkDevice device, const VkM
     return VK_ERROR_INITIALIZATION_FAILED;
   }
   /* invalid calls are the driver's to reject; host memory is not ours */
-  if (info == NULL || memory == NULL || vgpu_vk_disabled() || info->memoryTypeIndex >= 32 ||
+  if (info == NULL || memory == NULL || !vgpu_vk_memory_limited() || info->memoryTypeIndex >= 32 ||
       (d.vram_types & (1U << info->memoryTypeIndex)) == 0) {
     return d.next_allocate(device, info, allocator, memory);
   }

@@ -68,6 +68,15 @@ typedef struct {
   VkPhysicalDevice members[VGPU_VK_MAX_MEMBERS];
   /* bit i: memory type i draws from a device-local heap */
   uint32_t vram_types;
+  /* The loader's dispatch table pointer, shared by the device and its queues:
+   * how a submit finds its device. */
+  const void *key;
+  PFN_vkQueueSubmit next_submit;
+  /* vkQueueSubmit2 or its KHR alias, whichever the next layer has; NULL for neither */
+  PFN_vkQueueSubmit2 next_submit2;
+  /* The host device its submits are charged to the SM limiter for, or -1:
+   * not limited, and the application gets the next layer's submit functions. */
+  int sm_host;
 } vgpu_vk_device_t;
 
 /* The first word of a dispatchable handle. */
@@ -90,6 +99,8 @@ VGPU_VK_HIDDEN int vgpu_vk_device_add(const vgpu_vk_device_t *entry);
 VGPU_VK_HIDDEN int vgpu_vk_instance_find(VkInstance instance, vgpu_vk_instance_t *out);
 VGPU_VK_HIDDEN int vgpu_vk_instance_find_by_key(const void *key, vgpu_vk_instance_t *out);
 VGPU_VK_HIDDEN int vgpu_vk_device_find(VkDevice device, vgpu_vk_device_t *out);
+/* By the dispatch key of the device or of one of its queues. */
+VGPU_VK_HIDDEN int vgpu_vk_device_find_by_key(const void *key, vgpu_vk_device_t *out);
 
 VGPU_VK_HIDDEN void vgpu_vk_instance_remove(uint64_t id);
 VGPU_VK_HIDDEN void vgpu_vk_device_remove(uint64_t id);

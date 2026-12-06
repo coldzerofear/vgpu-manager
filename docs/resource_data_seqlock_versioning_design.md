@@ -108,7 +108,9 @@ typedef struct {
   int32_t   compatibility_mode;
   int32_t   sm_watcher;
   int32_t   vmem_node;
-  uint8_t   _meta_reserved[/* 补齐到 512 */];   /* ~84B 冗余，令 devices[] 落在 cache line */
+  int32_t   vulkan_memory_limit;                /* @428，Vulkan 层是否限显存（VulkanMemoryLimit 门控） */
+  int32_t   vulkan_core_limit;                  /* @432，Vulkan 层是否限算力（VulkanCoreLimit 门控） */
+  uint8_t   _meta_reserved[/* 补齐到 512 */];   /* 76B 冗余（原 84B，被上面两个字段占去 8B），令 devices[] 落在 cache line */
 
   /* ==== 每设备配置，各 128B，seqlock 保护（seq 即 device_t[i].seq）==== */
   device_t  devices[MAX_DEVICE_COUNT];          /* @512 起，16*128=2048 */
@@ -136,7 +138,7 @@ _Static_assert(sizeof(resource_data_t) <= CONFIG_FILE_SIZE,
 | `device_t` | **128B（1 cache line）**，`aligned(128)` | 消除相邻设备 seq 伪共享；96→128 仅多 512B/16 卡 |
 | `device_t` 冗余 | **28B（7×int32）** | 填满 cache line，够加未来 per-device 标志 |
 | 头部冗余 | **72B** | 填满头 cache line |
-| pod/meta 冗余 | **~84B** | 令 `devices[]` 对齐到 cache line |
+| pod/meta 冗余 | **~84B**（现 76B，Vulkan 两个开关占去 8B） | 令 `devices[]` 对齐到 cache line |
 | 文件尺寸 | **`CONFIG_FILE_SIZE=8192`（固定，与 sizeof 解耦）** | 允许未来长 struct 而不 `ftruncate` 旧映射（避免 SIGBUS） |
 
 ---
@@ -319,7 +321,7 @@ type ResourceDataT struct {     // 冻结头 128B + pod 块 + devices[]
     _             [CachelineSize - 56]byte
     PodUID        [UuidBufferSize]byte
     // pod_name / pod_namespace / container_name / reg_uuid / compat / sm_watcher / vmem_node
-    // + _meta_reserved 补齐到 512
+    // / vulkan_memory_limit / vulkan_core_limit + _meta_reserved 补齐到 512
     Devices       [MaxDeviceCount]DeviceT
 }
 ```
@@ -415,3 +417,9 @@ func (r *MmapResourceData) ModifyDevice(deviceIndex int, mutation func(*DeviceT)
 - **pod 身份/flags 运行时可变**：非目标，仍视为写一次不变；若将来也要可变，需各自的 seqlock 或整体 generation。
 - **`setting_to_disk` 是否保留**：待实施期确认；若废弃则更省事，若保留必须同步写冻结头。
 - **非 amd64**：本设计的 seqlock 依赖 amd64 内存模型与 `sync/atomic` seq-cst；跨架构需另评估 fence 强度。
+
+## 补记：Vulkan 层的两个开关（B 部分，第五轮）
+
+pod/meta 块在 `vmem_node`（@424）之后用掉 8 字节冗余，加了 `vulkan_memory_limit`（@428）和 `vulkan_core_limit`（@432），冗余区由 84B 变 76B，
+`devices[]` 仍在 @512，`sizeof` 和 `CONFIG_LAYOUT_VERSION` 都没变。与 `vmem_node`、`sm_watcher` 一样是写一次的标志，不用 seqlock；0 表示关，
+旧插件写的配置里这两个位置是填充零，读出来就是关（不做三态）。设计见 [vulkan_sm_limit_design.md](./vulkan_sm_limit_design.md) 第 11 节。

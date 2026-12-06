@@ -65,7 +65,7 @@ step() {
   dpkg -l libvulkan1 libvulkan-dev 2>/dev/null | awk '/^ii/{print $2, $3}'
   systemd-detect-virt || true
   [[ -f /.dockerenv ]] && echo "in-container=yes" || echo "in-container=no"
-  gcc --version | head -1
+  gcc --version | sed -n 1p
   grep -m1 "define CUDA_VERSION " "$CUDA_HOME/include/cuda.h"
   nvidia-smi
 } >"$OUT/00_env.log" 2>&1
@@ -148,7 +148,7 @@ if [[ -n "$VGPU_SO" ]]; then
   mkdir -p /etc/vgpu-manager/.host_proc
   mount --bind /proc /etc/vgpu-manager/.host_proc
   MOUNTED=/etc/vgpu-manager/.host_proc
-  UUID="$(nvidia-smi --query-gpu=uuid --format=csv,noheader | head -1)"
+  UUID="$(nvidia-smi --query-gpu=uuid --format=csv,noheader -i 0)"
 fi
 
 LIMIT_BYTES=$((9 * 1024 * 1024 * 1024))

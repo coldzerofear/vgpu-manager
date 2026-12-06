@@ -26,7 +26,14 @@
 
 stub_state_t g_stub;
 
-void stub_reset(void) { memset(&g_stub, 0, sizeof(g_stub)); }
+void stub_reset(void) {
+  memset(&g_stub, 0, sizeof(g_stub));
+  g_stub.vulkan_memory_limit = 1;
+  g_stub.vulkan_core_limit = 1;
+}
+
+int vulkan_memory_limit_configured(void) { return g_stub.vulkan_memory_limit; }
+int vulkan_core_limit_configured(void) { return g_stub.vulkan_core_limit; }
 
 void load_necessary_data(void) { g_stub.load_calls++; }
 void init_devices_mapping(void) { g_stub.mapping_calls++; }
@@ -54,6 +61,7 @@ device_t get_device_snapshot(int host_index) {
     d.memory_oversold = g_stub.memory_oversold[host_index];
     d.total_memory = g_stub.total_memory[host_index];
     d.real_memory = g_stub.real_memory[host_index];
+    d.core_limit = g_stub.core_limit[host_index];
   }
   return d;
 }
@@ -138,6 +146,23 @@ void check_cleanup_vmem_nodes_by_device(int host_index) {
 void unlock_gpu_device(int fd) {
   (void)fd;
   g_stub.unlock_calls++;
+}
+
+/* The real one starts the SM watcher; here it records the geometry it got and
+ * answers whether the slot limits cores. */
+int vgpu_sm_attach_host(int host_index, int sm_count, int threads_per_sm) {
+  g_stub.attach_calls++;
+  g_stub.attach_host = host_index;
+  g_stub.attach_sm_count = sm_count;
+  g_stub.attach_threads_per_sm = threads_per_sm;
+  return !g_stub.attach_fails && host_index >= 0 && host_index < STUB_SLOTS &&
+         g_stub.core_limit[host_index];
+}
+
+/* The real one charges the submit to the bucket and may wait; here it counts. */
+void vgpu_sm_vk_submit(int host_index) {
+  g_stub.charge_calls++;
+  g_stub.charge_host = host_index;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL stub_loader_extensions(const char *layer, uint32_t *count,

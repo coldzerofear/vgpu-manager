@@ -365,6 +365,10 @@ func validateCLIFlags(flags *pkgkubeletplugin.Flags) error {
 				return fmt.Errorf("--plugin-mode=%s requires feature gate %s to be disabled",
 					pkgkubeletplugin.ModeInject, featuregates.VulkanMemoryLimit)
 			}
+			if featuregates.Enabled(featuregates.VulkanCoreLimit) {
+				return fmt.Errorf("--plugin-mode=%s requires feature gate %s to be disabled",
+					pkgkubeletplugin.ModeInject, featuregates.VulkanCoreLimit)
+			}
 		}
 	default:
 		return fmt.Errorf("invalid --plugin-mode %q: must be %q or %q",
