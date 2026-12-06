@@ -154,6 +154,25 @@ static void no_share_yet(void) {
         (long long)again, (long long)first);
 }
 
+/* Where the process's own sample query starts: just after the last sample
+ * taken in. NVML averages every sample after the time it is given, so a
+ * window reaching back past that sample mixes the new one with it (the same
+ * sample read 59, then 99, on a 2080 Ti). Before any sample: one sample
+ * period and a half back. */
+static void query_cursor(void) {
+  sm_vk_cost_t c;
+  memset(&c, 0, sizeof(c));
+  CHECK(sm_vk_query_since(&c, 100 * SEC) == 100 * SEC - 1500000ULL, "first query from %llu",
+        (unsigned long long)sm_vk_query_since(&c, 100 * SEC));
+  sm_vk_cost_sample(&c, 99 * SEC, 40, 10);
+  CHECK(sm_vk_query_since(&c, 100 * SEC) == 99 * SEC, "query from %llu, want the last sample",
+        (unsigned long long)sm_vk_query_since(&c, 100 * SEC));
+  CHECK(sm_vk_query_since(&c, 1000000ULL) == 99 * SEC, "a clock behind the sample moved the cursor");
+  memset(&c, 0, sizeof(c));
+  CHECK(sm_vk_query_since(&c, 1000000ULL) == 0, "first query before the epoch's first 1.5 s: %llu",
+        (unsigned long long)sm_vk_query_since(&c, 1000000ULL));
+}
+
 int main(void) {
   first_sample_baselines();
   window_of_three();
@@ -162,6 +181,7 @@ int main(void) {
   stale_and_gaps();
   tokens();
   no_share_yet();
+  query_cursor();
   fprintf(stderr, "test_sm_vk_charge: %d checks, %d failures\n", checks, failures);
   return failures == 0 ? 0 : 1;
 }
