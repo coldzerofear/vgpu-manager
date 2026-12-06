@@ -130,7 +130,9 @@ static inline int64_t sm_vk_tokens(double cost, int64_t share, int target, int c
  * a few hundred milliseconds per submit.
  *
  * `launched` says whether the process launched CUDA work on the card since
- * the last call. */
+ * the last call. The window starts at the call that sees it, not at the
+ * launch (the hot path reads no clock): a submit after a long pause is
+ * spared for one window after a single earlier launch at most. */
 #define SM_VK_CUDA_WINDOW_NS (2000LL * 1000LL * 1000LL)
 
 typedef struct {

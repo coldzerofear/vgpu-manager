@@ -204,12 +204,12 @@ static int g_sm_setup_done = 0;
 static int32_t g_vk_active[MAX_DEVICE_COUNT] = {0};
 /* CUDA launches by this process, per host device, for sm_vk_cuda_covers()
  * (design 9). g_cuda_launched: set by the launch hooks, cleared by the Vulkan
- * submit that reads it -- a store a launch, to a line of its own, nothing the
- * launch waits on. g_vk_cuda: the submit side's view of it. */
+ * submit that reads it -- on a line of its own, stored only while clear,
+ * nothing the launch waits on. g_vk_cuda: the submit side's view of it. */
 typedef struct {
   int32_t launched;
   char pad[60];
-} cuda_launch_flag_t;
+} __attribute__((aligned(64))) cuda_launch_flag_t;
 static cuda_launch_flag_t g_cuda_launched[MAX_DEVICE_COUNT];
 static sm_vk_cuda_t g_vk_cuda[MAX_DEVICE_COUNT];
 static uint64_t g_vk_submits[MAX_DEVICE_COUNT] = {0};
@@ -651,15 +651,18 @@ static void rate_limiter(int64_t tokens, int host_index);
 
 /* rate_limiter() for a CUDA launch: also tells the Vulkan submits of this
  * process that CUDA is running on the card (sm_vk_cuda_covers). Not in
- * rate_limiter() itself: the Vulkan submits call that one too. The load keeps
- * the line shared while the flag is set, so a launch loop writes it once per
- * Vulkan submit, not once per launch. */
+ * rate_limiter() itself: the Vulkan submits call that one too. The flag is set
+ * after rate_limiter() returns, not before: a launch held back by an empty
+ * bucket has paid nothing yet, and must not wave Vulkan submits through (a
+ * Vulkan-heavy process with one light CUDA thread would escape its limit in
+ * windows). The load keeps the line shared while the flag is set, so a launch
+ * loop writes it once per Vulkan submit, not once per launch. */
 static inline void cuda_rate_limiter(int64_t tokens, int host_index) {
+  rate_limiter(tokens, host_index);
   if (host_index >= 0 && host_index < MAX_DEVICE_COUNT &&
       !__atomic_load_n(&g_cuda_launched[host_index].launched, __ATOMIC_RELAXED)) {
     __atomic_store_n(&g_cuda_launched[host_index].launched, 1, __ATOMIC_RELAXED);
   }
-  rate_limiter(tokens, host_index);
 }
 
 static int64_t change_token(int64_t, int64_t, int64_t, int);
