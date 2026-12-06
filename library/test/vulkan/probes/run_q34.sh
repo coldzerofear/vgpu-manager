@@ -34,7 +34,7 @@ SECS="${SECS:-25}"
 source "$HERE/driver_link.sh"
 mkdir -p "$OUT"
 W="$(mktemp -d)"
-trap 'rm -rf "$W"' EXIT
+trap 'vgpu_restore_lib; rm -rf "$W"' EXIT
 BIN="$W/bin"
 mkdir -p "$BIN" "$W/xdg/vulkan/implicit_layer.d"
 
@@ -63,14 +63,14 @@ run() { # tag so mode cuda_ms gap_us [ITERS]
     hard) lim=(CUDA_CORE_LIMIT=50) ;;
     soft) lim=(CUDA_CORE_LIMIT=25 CUDA_CORE_SOFT_LIMIT=50) ;;
   esac
-  vgpu_use_lib "$so"
+  vgpu_use_lib "$so" || exit 1
   rm -rf "$W/sess"
   mkdir -p "$W/sess/config"
   RUN_SECONDS=$((SECS + 2)) "$BIN/nvml_util_sampler" "$UUID0" >"$OUT/$tag.nvml" 2>&1 &
   local s=$!
   env XDG_DATA_HOME="$W/xdg" VGPU_CONFIG_SESSION_PATH="$W/sess" MANAGER_COMPATIBILITY_MODE=0 \
     MANAGER_VISIBLE_DEVICES="$UUID0" CUDA_VISIBLE_DEVICES=0 VGPU_VULKAN_ENABLE=1 \
-    VK_LOADER_LAYERS_ENABLE=VK_LAYER_VGPU_MANAGER_vgpu LD_PRELOAD="$so" "${lim[@]}" \
+    VK_LOADER_LAYERS_ENABLE=VK_LAYER_VGPU_MANAGER_vgpu LD_PRELOAD="$so" ${lim[@]+"${lim[@]}"} \
     MIXED_CUDA_MS="$cms" GAP_US="$gap" DEPTH=1 ITERS=200000 RUN_SECONDS="$SECS" \
     "$BIN/vk_mixed_probe" >"$OUT/$tag.probe" 2>&1 || true
   wait "$s" || true

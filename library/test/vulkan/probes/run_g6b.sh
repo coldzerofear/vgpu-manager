@@ -31,10 +31,10 @@ VKINC="$HERE/../../../third_party/vulkan-headers"
 DUR="${DUR:-300}"
 REPS="${REPS:-3}"
 source "$HERE/driver_link.sh"
-vgpu_use_lib "$SO"
+vgpu_use_lib "$SO" || exit 1
 mkdir -p "$OUT"
 W="$(mktemp -d)"
-trap 'rm -rf "$W"' EXIT
+trap 'vgpu_restore_lib; rm -rf "$W"' EXIT
 BIN="$W/bin"
 mkdir -p "$BIN" "$W/xdg/vulkan/implicit_layer.d"
 
@@ -77,7 +77,7 @@ for rep in $(seq 1 "$REPS"); do
     LIM=(); [[ $mode == hard ]] && LIM=(CUDA_CORE_LIMIT=50)
     ENVC=(env XDG_DATA_HOME="$W/xdg" VGPU_CONFIG_SESSION_PATH="$W/sess" MANAGER_COMPATIBILITY_MODE=0
       MANAGER_VISIBLE_DEVICES="$UUID0" CUDA_VISIBLE_DEVICES=0 VGPU_VULKAN_ENABLE=1
-      VK_LOADER_LAYERS_ENABLE=VK_LAYER_VGPU_MANAGER_vgpu "${LIM[@]}")
+      VK_LOADER_LAYERS_ENABLE=VK_LAYER_VGPU_MANAGER_vgpu ${LIM[@]+"${LIM[@]}"})
     RUN_SECONDS=$((DUR + 5)) "$BIN/nvml_util_sampler" "$UUID0" >"$OUT/$tag.nvml" 2>&1 &
     s=$!
     "${ENVC[@]}" "${COUNT[@]}" VK_COUNT_OUT="$OUT/${tag}_blender.count" \

@@ -42,10 +42,10 @@ INC="$HERE/../../../include"
 CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 REPS="${REPS:-3}"
 source "$HERE/driver_link.sh"
-vgpu_use_lib "$SO"
+vgpu_use_lib "$SO" || exit 1
 mkdir -p "$OUT"
 BIN="$(mktemp -d)"
-trap 'rm -rf "$BIN"' EXIT
+trap 'vgpu_restore_lib; rm -rf "$BIN"' EXIT
 
 CFLAGS=(-O2 -Wall -Wextra -Werror -I"$HERE" -I"$INC")
 gcc "${CFLAGS[@]}" "$HERE/vk_sm_probe.c" -o "$BIN/vk_sm_probe" -ldl

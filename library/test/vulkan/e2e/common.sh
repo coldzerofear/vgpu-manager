@@ -28,11 +28,11 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 LIBDIR="$(cd "$HERE/../../.." && pwd)"
 # The library dlopens its own file at /etc/vgpu-manager/driver/ for its hooks: make that the build under test.
 source "$HERE/../probes/driver_link.sh"
-vgpu_use_lib "$SO"
+vgpu_use_lib "$SO" || exit 1
 LAYER=VK_LAYER_VGPU_MANAGER_vgpu
 mkdir -p "$OUT"
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+trap 'vgpu_restore_lib; rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/layers"
 cat >"$WORK/layers/vgpu_manager_layer.json" <<JSON
 {

@@ -41,10 +41,10 @@ VKINC="$HERE/../../../third_party/vulkan-headers"
 CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 REPS="${REPS:-3}"
 source "$HERE/driver_link.sh"
-vgpu_use_lib "$SO"
+vgpu_use_lib "$SO" || exit 1
 mkdir -p "$OUT"
 W="$(mktemp -d)"
-trap 'rm -rf "$W"' EXIT
+trap 'vgpu_restore_lib; rm -rf "$W"' EXIT
 BIN="$W/bin"
 mkdir -p "$BIN" "$W/xdg/vulkan/implicit_layer.d"
 
@@ -110,7 +110,7 @@ if [[ "$WHICH" == *1* ]]; then
         tag="g1_${mode}_${L}_$rep"
         fresh
         sampler 27 "$OUT/$tag.nvml"; s=$!
-        limits "$mode" "$L"; ctr c 0 "${LIM[@]}"; "${CTR[@]}" RUN_SECONDS=25 ITERS=200000 DEPTH=2 "$BIN/vk_sm_probe" \
+        limits "$mode" "$L"; ctr c 0 ${LIM[@]+"${LIM[@]}"}; "${CTR[@]}" RUN_SECONDS=25 ITERS=200000 DEPTH=2 "$BIN/vk_sm_probe" \
           >"$OUT/$tag.probe" 2>&1 || true
         wait "$s" || true
       done
@@ -119,7 +119,7 @@ if [[ "$WHICH" == *1* ]]; then
       tag="g1_blender_${mode}_50_$rep"
       fresh
       sampler 31 "$OUT/$tag.nvml"; s=$!
-      limits "$mode" 50; ctr c 0 "${LIM[@]}"; "${CTR[@]}" "${COUNT[@]}" VK_COUNT_OUT="$OUT/$tag.count" \
+      limits "$mode" 50; ctr c 0 ${LIM[@]+"${LIM[@]}"}; "${CTR[@]}" "${COUNT[@]}" VK_COUNT_OUT="$OUT/$tag.count" \
         bash -c "$(declare -f blender_for); BLENDER='$BLENDER' blender_for 30 '$W/f'" >"$OUT/$tag.blender.log" 2>&1 || true
       wait "$s" || true
       rm -rf "$W/f"
@@ -131,7 +131,7 @@ if [[ "$WHICH" == *2* ]]; then
   for rep in $(seq 1 "$REPS"); do
     for lib in b main; do
       L_SO="$SO"; [[ $lib == main ]] && L_SO="$SO_MAIN"
-      vgpu_use_lib "$L_SO"
+      vgpu_use_lib "$L_SO" || exit 1
       for mode in free hard soft; do
         for L in 20 50 80; do
           [[ $mode == free && $L != 50 ]] && continue
@@ -139,7 +139,7 @@ if [[ "$WHICH" == *2* ]]; then
           tag="g2_${lib}_${mode}_${L}_$rep"
           fresh
           sampler 23 "$OUT/$tag.nvml"; s=$!
-              limits "$mode" "$L"; ctr c 0 "${LIM[@]}"; "${CTR[@]}" LD_PRELOAD="$L_SO" "$BIN/cuda_spin_load" 21 \
+              limits "$mode" "$L"; ctr c 0 ${LIM[@]+"${LIM[@]}"}; "${CTR[@]}" LD_PRELOAD="$L_SO" "$BIN/cuda_spin_load" 21 \
             >"$OUT/$tag.cuda" 2>&1 || true
           wait "$s" || true
         done
@@ -149,17 +149,17 @@ if [[ "$WHICH" == *2* ]]; then
 fi
 
 if [[ "$WHICH" == *3* ]]; then
-  vgpu_use_lib "$SO"
+  vgpu_use_lib "$SO" || exit 1
   for rep in $(seq 1 "$REPS"); do
     for mode in hard soft; do
       fresh
       tag="g3_${mode}_$rep"
-      limits "$mode" 50; ctr c 0 "${LIM[@]}"; "${CTR[@]}" "${COUNT[@]}" VK_COUNT_OUT="$OUT/$tag.count" \
+      limits "$mode" 50; ctr c 0 ${LIM[@]+"${LIM[@]}"}; "${CTR[@]}" "${COUNT[@]}" VK_COUNT_OUT="$OUT/$tag.count" \
         bash -c "$(declare -f blender_for); BLENDER='$BLENDER' blender_for 34 '$W/f'" >"$OUT/$tag.blender.log" 2>&1 &
       b=$!
       sleep 8
       sampler 23 "$OUT/$tag.nvml"; s=$!
-      limits "$mode" 50; ctr c 0 "${LIM[@]}"; "${CTR[@]}" LD_PRELOAD="$SO" "$BIN/cuda_spin_load" 21 >"$OUT/$tag.cuda" 2>&1 || true
+      limits "$mode" 50; ctr c 0 ${LIM[@]+"${LIM[@]}"}; "${CTR[@]}" LD_PRELOAD="$SO" "$BIN/cuda_spin_load" 21 >"$OUT/$tag.cuda" 2>&1 || true
       wait "$s" || true
       wait "$b" || true
       rm -rf "$W/f"
@@ -168,7 +168,7 @@ if [[ "$WHICH" == *3* ]]; then
 fi
 
 if [[ "$WHICH" == *4* ]]; then
-  vgpu_use_lib "$SO"
+  vgpu_use_lib "$SO" || exit 1
   for rep in $(seq 1 "$REPS"); do
     fresh
     tag="g4a_$rep"
@@ -194,7 +194,7 @@ if [[ "$WHICH" == *4* ]]; then
 fi
 
 if [[ "$WHICH" == *5* && -n "$UUID1" ]]; then
-  vgpu_use_lib "$SO"
+  vgpu_use_lib "$SO" || exit 1
   for rep in $(seq 1 "$REPS"); do
     fresh
     tag="g5_$rep"
@@ -211,7 +211,7 @@ if [[ "$WHICH" == *5* && -n "$UUID1" ]]; then
 fi
 
 if [[ "$WHICH" == *6* ]]; then
-  vgpu_use_lib "$SO"
+  vgpu_use_lib "$SO" || exit 1
   for rep in $(seq 1 "$REPS"); do
     fresh
     tag="g6_$rep"

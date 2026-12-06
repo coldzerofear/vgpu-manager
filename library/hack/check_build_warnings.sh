@@ -36,6 +36,6 @@ for log in "$@"; do
       echo "new warning: $line" >&2
       rc=1
     fi
-  done < <(grep -E '^[^ ]+:[0-9]+:[0-9]+: warning:' "$log" || true)
+  done < <(grep -E '(:[0-9]+(:[0-9]+)?: |\([0-9]+\): )warning:' "$log" || true)
 done
 exit "$rc"
