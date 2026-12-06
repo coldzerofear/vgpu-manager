@@ -74,6 +74,7 @@ devicePlugin:
 | `DevicePluginClientMode` | `false` | Alpha |
 | `HonorPreAllocatedDeviceIDs` | `false` | Alpha |
 | `VulkanMemoryLimit` | `false` | Alpha |
+| `VulkanCoreLimit` | `false` | Alpha |
 
 ### scheduler-extender
 
@@ -109,6 +110,7 @@ devicePlugin:
 | `TopologyDeviceAttributes` | `false` | Alpha |
 | `DRAListTypeAttributes` | `false` | Alpha |
 | `VulkanMemoryLimit` | `false` | Alpha |
+| `VulkanCoreLimit` | `false` | Alpha |
 
 ## Dependencies and mutual exclusions
 
@@ -121,6 +123,7 @@ The rules it enforces:
 * `DevicePluginClientMode` → `VGPUSupport`
 * `NRISupport` → `VGPUSupport`
 * `VulkanMemoryLimit` → `VGPUSupport`
+* `VulkanCoreLimit` → `VGPUSupport`
 * `DeviceMetadata` → `PassthroughSupport`
 
 **Mutually exclusive**
@@ -135,11 +138,11 @@ The rules it enforces:
 
 `--plugin-mode=inject` additionally refuses `SharedSMUtilizationWatcher` and
 `TopologyDeviceAttributes`: an inject process publishes no devices.
-It also refuses `VulkanMemoryLimit`: a remote consumer container has no `libvgpu-control.so` for the
-layer manifest to point at.
+It also refuses `VulkanMemoryLimit` and `VulkanCoreLimit`: a remote consumer container has no
+`libvgpu-control.so` for the layer manifest to point at.
 
-The device-plugin refuses `VulkanMemoryLimit` together with `--remote-server` or `--remote-consumer`
-for the same reason: a remote role builds no local vgpu-number plugin, and a remote consumer container
+The device-plugin refuses `VulkanMemoryLimit` and `VulkanCoreLimit` together with `--remote-server` or
+`--remote-consumer` for the same reason: a remote role builds no local vgpu-number plugin, and a remote consumer container
 has no `libvgpu-control.so`.
 
 > Note: `DeviceMetadata` requires `PassthroughSupport`, which is mutually exclusive with
@@ -490,28 +493,68 @@ Requires `PassthroughSupport`.
 * action scope: device-plugin, kubelet-plugin
 
 Holds the Vulkan device memory of vGPU containers to their memory limit, which otherwise only
-applies to CUDA. At startup the plugin writes a Vulkan implicit layer manifest to
-`<host manager dir>/vulkan/implicit_layer.d/vgpu_manager_implicit_layer.json` whose `library_path` is
-the in-container path of the preloaded `libvgpu-control.so`, so the Vulkan loader loads the very same
-library as a layer. Every vGPU container then gets that single file mounted read-only at
-`/etc/vulkan/implicit_layer.d/vgpu_manager_implicit_layer.json` (other layer manifests of the image
-stay visible) and the environment variables `VGPU_VULKAN_ENABLE=1` and
-`VK_LOADER_LAYERS_ENABLE=VK_LAYER_VGPU_MANAGER_vgpu`.
+applies to CUDA. Independent of `VulkanCoreLimit`: either gate can be on without the other.
 
-* With the gate on, a manifest that cannot be written stops the plugin from starting.
-* A device-plugin container with `DISABLE_VGPU_CONTROL` set gets none of it.
-* A single container opts out with `VGPU_VULKAN_DISABLE=1`.
-* Remote GPU containers (`--remote-consumer`, `--plugin-mode=inject`) never get it: they have no
-  `libvgpu-control.so`, and lupine forwards CUDA only. Turning the gate on in inject mode or with a
+The two Vulkan gates share one injection, done for **every** local vGPU container whether a gate is on
+or off (except a device-plugin container with `DISABLE_VGPU_CONTROL`, which gets none of it):
+
+* The plugin writes the Vulkan implicit layer manifest at startup, always, to
+  `<host manager dir>/vulkan/implicit_layer.d/vgpu_manager_implicit_layer.json`; its `library_path` is the
+  in-container path of the preloaded `libvgpu-control.so`, so the Vulkan loader loads the very same
+  library as a layer. A manifest that cannot be written stops the plugin from starting.
+* The container gets that single file mounted read-only at
+  `/etc/vulkan/implicit_layer.d/vgpu_manager_implicit_layer.json` (other layer manifests of the image
+  stay visible).
+* What the layer limits is `vgpu.config`'s `vulkan_memory_limit` (this gate) and `vulkan_core_limit`
+  (`VulkanCoreLimit`), each 1 when its gate is on. The device-plugin writes them into the `vgpu.config` of
+  the container; the kubelet-plugin mounts none, so both plugins also inject the fallback variables the
+  library reads when it finds no `vgpu.config` (as `VMEMORY_NODE_ENABLED` does for `vmem_node`):
+  `VGPU_VULKAN_MEMORY_LIMIT` and `VGPU_VULKAN_CORE_LIMIT`, `1` when on and `0` when off. With a `vgpu.config`
+  the file wins and the variables are ignored.
+* Only when at least one of the two gates is on, the container also gets `VGPU_VULKAN_ENABLE=1` (the
+  manifest's `enable_environment`) and `VK_LOADER_LAYERS_ENABLE=VK_LAYER_VGPU_MANAGER_vgpu`, so the
+  loader loads the layer. With both gates off the loader never loads it: Vulkan applications run
+  untouched.
+* The plugin never injects `VGPU_VULKAN_DISABLE`. It is the manifest's `disable_environment`, left to the user:
+  setting `VGPU_VULKAN_DISABLE=1` in a Pod turns the layer off for that container (the loader rule is
+  disable over enable, and the layer checks it again itself), memory and core limit together.
+* Remote GPU containers (`--remote-consumer`, `--plugin-mode=inject`) never get any of it: they have no
+  `libvgpu-control.so`, and lupine forwards CUDA only. Turning either Vulkan gate on in inject mode or with a
   remote role (`--remote-server`, `--remote-consumer`) stops the plugin from starting.
 * kubelet-plugin: requires `VGPUSupport`.
 * The workload image needs its own Vulkan loader (`libvulkan.so.1`) and
   `NVIDIA_DRIVER_CAPABILITIES` including `graphics` (or `all`); the plugin does not change it.
+* Compared with a build without the two gates, a vGPU container with both gates **off** gains: the
+  read-only manifest mount, `VGPU_VULKAN_MEMORY_LIMIT=0` and `VGPU_VULKAN_CORE_LIMIT=0`. The layer is not
+  loaded.
+* The `vgpu.config` fields are new: a plugin that predates them writes zeros there, which reads as "off".
+  The gates ship in the same release as the library that reads them.
 
 Use the command `--feature-gates=VulkanMemoryLimit=true` (device-plugin) or add
 `VulkanMemoryLimit=true` to `FEATURE_GATES` (kubelet-plugin) to open the feature.
 
 See [how_to_use_vulkan_workload.md](./how_to_use_vulkan_workload.md).
+
+### VulkanCoreLimit
+
+* action scope: device-plugin, kubelet-plugin
+
+Makes the Vulkan layer limit SM time too, so a container's Vulkan work counts against its core limit like
+its CUDA work. Independent of `VulkanMemoryLimit`; same injection as described there. This gate sets
+`vulkan_core_limit` in `vgpu.config` and `VGPU_VULKAN_CORE_LIMIT` (`1` on, `0` off), and when it is on (like
+`VulkanMemoryLimit`) the loader variables that load the layer.
+
+* Without the switch the library limits no SM time: it attaches no limiter and hooks no submit. With both
+  switches 0 and the layer loaded anyway (a user set `VGPU_VULKAN_ENABLE=1` by hand) the layer only forwards.
+* The library judges the two fields independently: core limit alone works without the memory limit.
+* `VGPU_VULKAN_DISABLE=1` in a container turns the whole layer into a forwarder, whatever the gates say.
+  There is no separate per-container switch for the core limit.
+* kubelet-plugin: requires `VGPUSupport`. Refused in inject mode and with `--remote-server` /
+  `--remote-consumer`, like `VulkanMemoryLimit`.
+* Interactive Vulkan workloads lose frame rate under a hard limit; see the user guide before turning it on.
+
+Use the command `--feature-gates=VulkanCoreLimit=true` (device-plugin) or add `VulkanCoreLimit=true` to
+`FEATURE_GATES` (kubelet-plugin) to open the feature; both gates can be given together.
 
 ### DRAListTypeAttributes
 

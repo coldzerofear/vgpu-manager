@@ -71,7 +71,7 @@ Vulkan 层这边（T8 096b39c）：
 
 - **Vulkan 门控关闭**（`VGPU_VULKAN_DISABLE=1`，或层没有加载）：层只转发。`device_route()` 不返回提交钩子，不挂接、不起 watcher。
 - **没有核心限额**：挂接条件里有 `core_limit`，不满足时 `device_route()` 返回下一层的 `vkQueueSubmit*`。应用直接调驱动，每次提交零额外开销，与 CUDA 的“`rate_limiter` 先查 `core_limit`”同一口径，而且更省，连这一次判断都没有。
-- **环境开关与 CUDA 一致**：不新增算力相关的环境变量。核心限额、软硬模式、`CUDA_SM_SHARED_BUCKET`、控制器调参都沿用 CUDA 的配置来源（`vgpu.config` 与 `sm_controller_init()` 读的环境变量）。
+- **开关与 CUDA 一致，走 `vgpu.config`**：核心限额、软硬模式、`CUDA_SM_SHARED_BUCKET`、控制器调参都沿用 CUDA 的配置来源（`vgpu.config` 与 `sm_controller_init()` 读的环境变量）。Vulkan 层本身要不要限显存、限算力，见第 11 节（原先“层加载即限显存、有核心限额即限算力”的做法已改为两个开关，B 合入准备阶段）。
 - `core_limit` 在运行中由 Go 侧改写（`ModifyDevice`，目前没有调用方）时，已建的设备保持建设备时的选择，新建的设备按新值。这是已知限制，现在没有调用方，不处理。
 
 ## 3. 复用与新增
@@ -519,9 +519,56 @@ Blender 限额 50（30 s）：不限与硬 50 都是 65.3 帧、读数 26.7。�
 
 ## 10. 门控
 
-提交前跑 `library/hack/gate.sh <library 目录> <日志>`（约 15～20 分钟，放后台）：`make check`、`check-exports`（Vulkan 层开、关各一遍）、`test-nogpu`、`test-vulkan`、`test-sanitize`，最后 `hack/check_build_warnings.sh` 扫自己的日志。判定：输出 `GATE OK`，PASS 行数 83，没有新增编译告警。
+提交前跑 `library/hack/gate.sh <library 目录> <日志>`（约 15～20 分钟，放后台）：`make check`、`check-exports`（Vulkan 层开、关各一遍）、`test-nogpu`、`test-vulkan`、`test-sanitize`，最后 `hack/check_build_warnings.sh` 扫自己的日志。判定：输出 `GATE OK`，PASS 行数 85（B 合入准备加了 test_vk_switch 与一个 mock_chain 用例），没有新增编译告警。
 
 - 编译层：CMake 加了 `-Werror=return-type`（8c86f7f 漏的 `return 0` 就是这类），出现即编译失败。
 - 日志层：`check_build_warnings.sh` 对日志里任何 `文件:行:列: warning:`（或 nvcc 的 `文件(行): warning:`）失败，只放行 `hook.h` 里未使用的 `_level_names`。
 - 证明有效：临时 worktree 从加了这条检查的提交出发，撤掉 8c86f7f 的 `return 0`，门控 `FAILED`（`control reaches end of non-void function [-Werror=return-type]`，`make check` 之后的各步都因编译失败而失败）；worktree 随即删除，没有留在 B 分支上。
 - 门控里的 `test_sm_node_shared [2]`（8 个进程抢选主 900 ms，期望赢得 9～11 次）对机器负载敏感：开发容器负载 25 左右时会出现 8 次而失败，单独跑与负载低时通过。与 B 无关（该文件没有改过），重跑即可。
+
+## 11. 两个开关：Vulkan 显存限额与算力限流（B 合入准备，用户拍板）
+
+### 11.1 做法
+
+层本身是个转发器；它**限什么**由两个字段决定，与 CUDA 的各项开关一样走 `vgpu.config`：
+
+| 字段（`resource_data_t`） | 来源 | 为 1 时 |
+| --- | --- | --- |
+| `vulkan_memory_limit`（@428） | `VulkanMemoryLimit` 门控 | 显存钩子生效：`vkAllocateMemory` 限额判定、堆大小与预算 |
+| `vulkan_core_limit`（@432） | `VulkanCoreLimit` 门控 | `sm_attach_members` 挂接算力限流，submit 钩子生效（还要该卡 `core_limit`） |
+
+- 两个字段为 0（或配置里没有它们）时，层只转发：显存钩子直接放行、不挂接、`device_route()` 返回下一层的 `vkQueueSubmit*`。
+- **`VGPU_VULKAN_DISABLE=1` 优先级最高**：两个都不生效。它仍是唯一的按容器开关。
+- 库对两个字段**独立判定**（`include/vk_switch.h` 的纯函数 `vgpu_vk_limits(cfg_memory, cfg_core, disable)`）。两个门控在插件里也互相独立，没有依赖，所以“只开算力、不开显存”是合法组合，库里不加“core 依赖 memory”的约束。
+- 字段加在 `_meta_reserved[84]` 的开头（`vmem_node` 之后：偏移 428、432），保留区变 76 字节，`devices[]` 仍在 512，总大小和 `CONFIG_LAYOUT_VERSION` 不变（C 的 `_Static_assert` 和 Go 的布局测试都断言了偏移）。字段为 0 即关，不做三态。
+- **环境变量回退**：没有挂载 `vgpu.config`（DRA 非 NRI 模式）时库自己构建配置，`VGPU_VULKAN_MEMORY_LIMIT`、`VGPU_VULKAN_CORE_LIMIT` 经 `value_enabled` 解析（`1`/`true`/`TRUE` 为开），写法与 `VMEMORY_NODE_ENABLED`→`vmem_node`、`EXTERNAL_SM_WATCHER_ENABLED`→`sm_watcher` 完全一致（`util.c` 的 `get_vulkan_*_enabled`，`loader.c` 在 `get_vmem_node_enabled` 旁边填 `vgpu_config_init`）。有配置文件时以文件为准。
+
+### 11.2 插件的注入与 enable / disable 的分工
+
+对每个 vGPU 容器（`DISABLE_VGPU_CONTROL` 的容器除外，与之前一样不注入；classic 的四种设备列表策略、DRA 的 CDI 与 NRI 都一样）：
+
+1. 插件启动时**总是**写层清单（不再只在门控开启时写），并**总是**把它只读挂载进容器（路径与 T7 相同）。
+2. `vgpu.config` 的两个字段 = 两个门控是否开启（classic；DRA 不挂配置）。
+3. 回退环境变量 `VGPU_VULKAN_MEMORY_LIMIT`、`VGPU_VULKAN_CORE_LIMIT`，开 `1`、关 `0`，与 `VMEMORY_NODE_ENABLED` 同一处注入。
+4. **任一门控开启**才注入 `VGPU_VULKAN_ENABLE=1`（清单的 `enable_environment`）和 `VK_LOADER_LAYERS_ENABLE`（按名字强制加载）。两个都关时都不注入，loader 不加载层，Vulkan 应用零开销。
+5. **插件不注入 `VGPU_VULKAN_DISABLE`**。它是清单的 `disable_environment`，留给用户在 Pod 里自己设，用于按容器关闭。loader 的规则是 disable 优先于 enable，而两者是不同的变量，不存在“插件注入值与 Pod 里同名变量互相覆盖”的问题；如果插件替用户注入 DISABLE，用户反而没有办法在不改插件配置的情况下重新打开某个容器。
+
+为什么清单总是挂载：清单只是“如果要加载，加载哪个库”，要不要加载由 `VGPU_VULKAN_ENABLE` 决定。这样门控状态只影响环境变量和 `vgpu.config`，不影响容器的挂载布局；用户手工在 Pod 里设 `VGPU_VULKAN_ENABLE=1` 时层能加载，但两个字段都为 0，层只转发。
+
+### 11.3 门控
+
+`VulkanMemoryLimit` 与 `VulkanCoreLimit`：Alpha、默认关闭，两个注册表（device-plugin、DRA kubelet-plugin）都有。**互相独立，没有依赖关系。** 两个都只在本地 vGPU 下生效：DRA 要求 `VGPUSupport`；`--plugin-mode=inject` 和 classic 的 `--remote-server` / `--remote-consumer` 里启动即拒绝，报错写法相同。远程路径不带这些变量、不挂清单。
+
+### 11.4 对默认路径的影响（与 T7 的表述不同）
+
+两个门控都关时，vGPU 容器与 main 相比多了：一个只读的清单挂载、`VGPU_VULKAN_MEMORY_LIMIT=0`、`VGPU_VULKAN_CORE_LIMIT=0`；层不会被加载。T7 里“门控关闭时容器规格不变”的说法因此作废。
+
+### 11.5 兼容前提
+
+`git tag --contains 015784d`（T7 头）为空：T7 还没进任何 release，所以不存在“旧插件开了 `VulkanMemoryLimit`、配置里新字段是 0”的存量部署。**本改动必须与 T7 进同一个 release。** 如果将来有只含 T7 的版本发出去，那个版本的插件写的配置里新字段是填充零，层读出来就是“关”，等于那个版本的 Vulkan 显存限额失效；要避免，就别把它们拆开发布。
+
+### 11.6 验证
+
+- no-GPU：`test_vk_switch`（纯函数的 5 种组合——都 0、只显存、只算力、都 1、都 1 + `VGPU_VULKAN_DISABLE=1`——配置来自文件与来自环境变量回退各测；布局偏移）、mock_chain（`test_vk_sm`：core 为 0 时不挂接、不查扩展、`vkGetDeviceProcAddr` 对 `vkQueueSubmit*` 返回下一层的函数；core 单开仍挂接。`test_vk_alloc`：memory 为 0 时不判限额、不裁堆，带对照）。桩服务默认两个字段为 1，原有 Vulkan 测试仍在测限额；e2e 与探针脚本显式设两个环境变量（`e2e/common.sh` 统一导出，`probes/run_*.sh` 逐处加），否则会因为字段为 0 而空转。
+- Go：经真实的 `Allocate`（四种设备列表策略）、`newVNumberPlugin`、`newStartupVGPUManager` 的接线测试，四种门控组合分别断言清单挂载、两个字段、两个回退变量、`VGPU_VULKAN_ENABLE`（任一开才有）、不出现 `VGPU_VULKAN_DISABLE`；远程路径不带这些；启动校验的拒绝用例。
+- **没有做真机复测**：测试机已回收。改成两个开关之后的 Vulkan 显存与算力行为、DRA 非 NRI 的环境变量回退路径，都放进集群验证清单（`how_to_use_vulkan_workload.md` 第 9 节）。本文第 8～9 节的真机数据是在“层加载即限、核心限额存在即限算力”的版本上测的；两个开关为 1 时的库路径与那个版本相同。

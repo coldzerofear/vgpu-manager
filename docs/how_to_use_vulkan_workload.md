@@ -1,9 +1,9 @@
 # Vulkan 工作负载显存限额使用指南
 
-本文说明如何让 Vulkan 应用（渲染、仿真、带 Vulkan 后端的推理框架等）申请的显存也受 vGPU 显存限额约束。
+本文说明如何让 Vulkan 应用（渲染、仿真、带 Vulkan 后端的推理框架等）申请的显存、占用的 SM 时间也受 vGPU 的显存限额和核心限额约束。
 
-> 状态：`VulkanMemoryLimit` 是 Alpha 功能，默认关闭；第 8 节的集群验证完成之前保持 Alpha。部署注入（清单生成、挂载、环境变量）已有单元测试覆盖，
-> 端到端行为**尚未在集群上验证**，上线前请先在测试节点按第 8 节检查。设计见
+> 状态：`VulkanMemoryLimit`（显存）和 `VulkanCoreLimit`（算力，第 7 节）都是 Alpha 功能，默认关闭；第 9 节的集群验证完成之前保持 Alpha。部署注入（清单生成、挂载、环境变量）已有单元测试覆盖，
+> 端到端行为**尚未在集群上验证**，上线前请先在测试节点按第 9 节检查。设计见
 > [how_to_develop_vulkan_implicit_layer.md](./how_to_develop_vulkan_implicit_layer.md)。
 
 ## 1. 工作方式
@@ -11,25 +11,35 @@
 不开这个功能时，vGPU 的显存限额只拦截 CUDA：Vulkan 应用经 NVIDIA Vulkan 驱动直接申请显存，不受限额约束，
 能用满整张卡、挤占同卡的其他 Pod。
 
-开启后：
+两个独立的特性门控：`VulkanMemoryLimit`（限 Vulkan 显存）和 `VulkanCoreLimit`（限 Vulkan 算力，第 7 节）。可以只开其中一个，也可以都开；两个都关时 Vulkan 应用不受任何影响。
+
+对每个分配了 vGPU 的容器（`DISABLE_VGPU_CONTROL` 的容器除外），插件做下面几件事，**与门控开关无关**：
 
 1. device-plugin（classic）或 kubelet-plugin（DRA）启动时，在宿主机管理目录下生成 Vulkan 隐式层清单
-   `<管理目录>/vulkan/implicit_layer.d/vgpu_manager_implicit_layer.json`。清单里的库路径就是容器内预加载的
+   `<管理目录>/vulkan/implicit_layer.d/vgpu_manager_implicit_layer.json`（总是生成）。清单里的库路径就是容器内预加载的
    `libvgpu-control.so` 的路径，所以 Vulkan loader 加载层时拿到的是已经预加载的同一份库。
-2. 给分配了 vGPU 的容器只读挂载这**一个文件**到 `/etc/vulkan/implicit_layer.d/vgpu_manager_implicit_layer.json`
-   （不覆盖该目录，镜像自带的其他层清单不受影响），并注入两个环境变量：
+2. 给容器只读挂载这**一个文件**到 `/etc/vulkan/implicit_layer.d/vgpu_manager_implicit_layer.json`
+   （不覆盖该目录，镜像自带的其他层清单不受影响）。
+3. 告诉库层要限什么：device-plugin 把 `vgpu.config` 的 `vulkan_memory_limit`、`vulkan_core_limit` 写成两个门控是否开启（1/0）；
+   同时注入 `VGPU_VULKAN_MEMORY_LIMIT`、`VGPU_VULKAN_CORE_LIMIT`（开 1，关 0），作为没有 `vgpu.config` 时的回退（DRA 不挂载
+   `vgpu.config`，库按这两个变量构建配置，与 `VMEMORY_NODE_ENABLED` 同一做法）。有 `vgpu.config` 时以文件为准。
+4. **只有任一门控开启时**才注入下面两个变量让 loader 加载层；两个都关时不注入，loader 不加载层，Vulkan 应用零开销：
 
    | 环境变量 | 值 | 作用 |
    | --- | --- | --- |
    | `VGPU_VULKAN_ENABLE` | `1` | 清单的 `enable_environment`，loader 只在它为 1 时加载本层 |
    | `VK_LOADER_LAYERS_ENABLE` | `VK_LAYER_VGPU_MANAGER_vgpu` | 应用自己关闭隐式层（如设置 `VK_LOADER_LAYERS_DISABLE=~implicit~`）时，把本层强制开回来 |
 
+5. **插件不注入 `VGPU_VULKAN_DISABLE`**。它是清单的 `disable_environment`，留给用户在 Pod 里自己设，按容器关闭（第 4 节）。
+
+与不带这两个门控的版本相比，两个门控都关时容器多出：一个只读的清单挂载、`VGPU_VULKAN_MEMORY_LIMIT=0`、`VGPU_VULKAN_CORE_LIMIT=0`；层不会被加载。
+
 3. 应用分配显存时，层按与 CUDA 物理分配相同的口径判定：本容器在该卡上的实际显存占用 + 虚拟显存用量 + 本次申请不超过
    容器的显存总额；另外，因为 Vulkan 没有统一内存可退，实际占用 + 本次申请还不能超过物理份额。超出就拒绝。
 
 ## 2. 启用
 
-两个注册表都有名为 `VulkanMemoryLimit` 的特性门控，按部署方式选一个开启，见 [feature_gates.md](./feature_gates.md)。
+两个注册表都有名为 `VulkanMemoryLimit` 和 `VulkanCoreLimit` 的特性门控（互相独立，没有依赖），按部署方式选一个开启，见 [feature_gates.md](./feature_gates.md)。
 
 classic（`charts/vgpu-manager`）：
 
@@ -38,7 +48,8 @@ devicePlugin:
   devicePlugin:
     commands:
       featureGates:
-        VulkanMemoryLimit: true
+        VulkanMemoryLimit: true   # 限 Vulkan 显存
+        VulkanCoreLimit: true     # 限 Vulkan 算力（可选，见第 7 节）
 ```
 
 DRA（`charts/vgpu-manager-dra-driver`）：
@@ -49,21 +60,22 @@ kubeletPlugin:
     plugin:
       featureGates:
         VulkanMemoryLimit: true
+        VulkanCoreLimit: true
 ```
 
-不用 Helm 时，device-plugin 加 `--feature-gates=VulkanMemoryLimit=true`，kubelet-plugin 在 `FEATURE_GATES` 环境变量里加
-`VulkanMemoryLimit=true`。
+不用 Helm 时，device-plugin 加 `--feature-gates=VulkanMemoryLimit=true,VulkanCoreLimit=true`，kubelet-plugin 在 `FEATURE_GATES` 环境变量里加
+同样的内容（按需只写一个）。
 
 注意：
 
-* 门控开启后，插件启动时写不出清单（例如管理目录不可写）会**启动失败**，由 Kubernetes 退避重启，不会静默退化为不限 Vulkan。
+* 清单是总会生成的：插件启动时写不出清单（例如管理目录不可写）会**启动失败**，由 Kubernetes 退避重启，不会让容器去挂一个不存在的文件。
 * 只对门控开启**之后**创建的容器生效；已运行的容器要重建。
 * 以下组合会让插件**启动失败**并给出原因，而不是静默不生效：
-  * DRA：开了 `VulkanMemoryLimit` 却没开 `VGPUSupport`（`feature gate VulkanMemoryLimit requires VGPUSupport to also be enabled`）；
-  * DRA：`--plugin-mode=inject`（远程消费节点）开了 `VulkanMemoryLimit`
-    （`--plugin-mode=inject requires feature gate VulkanMemoryLimit to be disabled`）；
-  * classic：device-plugin 带 `--remote-server` 或 `--remote-consumer` 时开了 `VulkanMemoryLimit`
-    （`feature gate VulkanMemoryLimit cannot be used with --remote-server or --remote-consumer`）。
+  * DRA：开了 `VulkanMemoryLimit` 或 `VulkanCoreLimit` 却没开 `VGPUSupport`（`feature gate VulkanMemoryLimit requires VGPUSupport to also be enabled`，另一个同写法）；
+  * DRA：`--plugin-mode=inject`（远程消费节点）开了其中任一个
+    （`--plugin-mode=inject requires feature gate VulkanMemoryLimit to be disabled`，另一个同写法）；
+  * classic：device-plugin 带 `--remote-server` 或 `--remote-consumer` 时开了其中任一个
+    （`feature gate VulkanMemoryLimit cannot be used with --remote-server or --remote-consumer`，另一个同写法）。
 * classic 下，节点上所有卡都处于 MIG 模式时不会建 `vgpu-number` 插件，也就不会注入本层；门控开着也不报错，这是已知行为
   （MIG 实例按整份分配，不走 vGPU 显存限额）。
 * DRA 的 `--container-manager-dir` 改过时无需额外配置：清单按实际的容器内库路径生成。
@@ -98,7 +110,9 @@ env:
 ```
 
 这是清单的 `disable_environment`，loader 见到它就不加载本层；层本身在实例创建时也会再检查一次（应对
-`VK_LOADER_LAYERS_ENABLE` 强制启用的情况）。关闭后该容器的 Vulkan 显存不受限额约束，CUDA 限额不受影响。
+`VK_LOADER_LAYERS_ENABLE` 强制启用的情况）。关闭后该容器的 Vulkan 显存和算力都不受限额约束（两个开关一起关，优先级高于它们），CUDA 限额不受影响。
+
+插件**不会**注入 `VGPU_VULKAN_DISABLE`，所以不存在“插件注入值与 Pod 里同名变量互相覆盖”的问题：它与插件注入的 `VGPU_VULKAN_ENABLE` 是两个不同的变量，loader 的规则是 disable 优先于 enable。
 
 ## 5. 自己设置 `VK_LOADER_LAYERS_ENABLE` 的注意事项
 
@@ -152,10 +166,9 @@ DRA 下这样写也无害，但其他层不会因此被强制开启（值会被�
   这类应用就不受限额约束（见第 5 节）。实测：RTX 2080 Ti 上 Blender 4.5，不注入时在 512 MiB 限额下仍用到约 2 GiB。
 * **限额要高于应用峰值并留出余量**：被拒绝后，应用能否继续运行取决于应用自身。实测 Blender 4.5（Vulkan 后端、EEVEE、
   默认场景）在 1.25 GiB 及以上的限额下能跑完，1 GiB 及以下会在分配失败后崩溃。
-* **Vulkan 的算力占用会计入容器的核心限额，但 Vulkan 本身不被限流**：本层只限显存，不限算力。容器的 SM 利用率按 NVML
-  统计，同一容器里 Vulkan 进程的占用也算在内，于是 CUDA 进程会替 Vulkan“买单”、被限流得更狠。实测（RTX 2080 Ti，核心限额 50%）：
-  CUDA 负载单独运行 124.8 kernel/s，同一容器里同时跑 Blender 渲染时降到 24.7 kernel/s；不设核心限额时两者同跑，CUDA 为 212.9
-  kernel/s，说明下降来自限流而不是 GPU 争用。混跑 CUDA 和 Vulkan 的容器，核心限额要按两者合计的占用来定。Vulkan 算力限流是后续工作。
+* **只开 `VulkanMemoryLimit` 时，Vulkan 本身不被限流**：层只限显存。容器的 SM 利用率按 NVML 统计，同一容器里 Vulkan 进程的占用也算在内，
+  于是 CUDA 进程会替 Vulkan“买单”、被限流得更狠（早期实测，核心限额 50%：CUDA 单独 124.8 kernel/s，同容器同跑 Blender 降到 24.7；
+  这组数据是在库路径指向旧构建的环境里测的，已作废，见设计文档 8.2 的更正）。要让 Vulkan 也受核心限额约束，开启 `VulkanCoreLimit`，见第 7 节。
 * **OpenGL、EGL、OpenCL 不在限额范围内**：这些 API 的显存分配不受本层约束；但它们占用的显存会计入进程用量，
   之后的 CUDA / Vulkan 分配会因此更早被拒。
 
@@ -175,7 +188,35 @@ DRA 下这样写也无害，但其他层不会因此被强制开启（值会被�
 这些方式和 CUDA 侧的 `DISABLE_VGPU_CONTROL` 属于同一信任模型：能改 Pod spec 或镜像的人本来就能让自己的容器不受 vGPU 控制。
 需要对抗恶意租户时，请用整卡、MIG 等硬件隔离手段。
 
-## 7. 排查
+## 7. 算力限流（`VulkanCoreLimit`，Alpha）
+
+`VulkanCoreLimit` 让容器里 Vulkan 的提交也计入核心限额（令牌桶，与 CUDA 同一个桶）。它与 `VulkanMemoryLimit` 互相独立：可以只开它，也可以两个都开。
+开启方式见第 2 节。
+
+**开启条件**：库只有在 `vgpu.config` 的 `vulkan_core_limit` 为 1 且该卡配了核心限额时，才对该容器的 Vulkan 设备挂接算力限流、挂钩提交
+（device-plugin 写进配置，DRA 经 `VGPU_VULKAN_CORE_LIMIT` 回退，见第 1 节）。字段为 0，或层因别的原因被加载而两个字段都为 0 时，
+层只转发：Vulkan 的行为与没有这个门控时完全相同，提交路径零开销。
+
+**按容器关闭**：不新增变量，沿用 `VGPU_VULKAN_DISABLE=1`（第 4 节）。它关掉整个层，显存和算力一起不限，优先级高于两个开关；
+没有“只关算力、保留显存”的单独开关。要让某些节点或工作负载只限显存，就只开 `VulkanMemoryLimit`。
+
+**依赖与拒绝启动的组合**：见第 2 节；`VulkanCoreLimit` 和 `VulkanMemoryLimit` 一样只在本地 vGPU 下生效。
+**两个门控要和对应版本的库一起升级**：配置里这两个字段是新加的，旧版本插件写的配置里它们是 0（关）。
+
+### 7.1 实测精度与限制（RTX 2080 Ti，详见设计文档第 8 节）
+
+* **限额 50、80：读数误差 ≤ 0.8。**
+* **GeForce 上限额低于约 40：读数偏高 8～15 点，但吞吐不超限。** 限额 20 时容器吞吐只有不限时的 9～13%。同卡有邻居容器时读数更高
+  （实测 52～68），吞吐仍不超限（限额 20 → 吞吐不超过不限时的 12.8%，限额 30 → 不超过 30.9%）。**低限额下要看吞吐，不要看读数。**
+* **帧节奏（交互应用）**：硬限 50 时交互应用帧率约减半；vkcube 实测帧间隔 p50 0.71 ms、p99 约 33 ms，偶发几百 ms 的掉帧
+  （5 分钟内最大 904 ms 一次）；Blender 逐帧渲染时间 p99 由 0.22 s 升到 1.03 s。**对交互负载敏感的集群，建议只开 `VulkanMemoryLimit`。**
+* **同进程 CUDA + Vulkan**：进程在最近 2 秒内在该卡上发过 CUDA launch 时，它在这张卡上的 Vulkan 提交**免扣**，由 CUDA 的扣费兜底
+  （否则同一份占用会被两边各扣一次，提交线程会被卡住约 1 秒）。核心限额要按两者合计的占用来定。进程只加载了 CUDA 而没有发 launch，Vulkan 照常被扣。
+* **依赖 `VK_NV_shader_sm_builtins`**：驱动不提供时层只打一条警告，该卡的 Vulkan 不限算力，显存限额不受影响。
+* **只做过一次真机验证**：开关改走 `vgpu.config` 之后没有在真机上复测（测试机已回收），见第 9 节。
+* **状态**：Alpha。第 9 节的集群验证清单完成之前保持 Alpha。
+
+## 8. 排查
 
 * **确认清单和环境变量已注入**：
 
@@ -193,7 +234,7 @@ DRA 下这样写也无害，但其他层不会因此被强制开启（值会被�
   （常见位置 `/usr/share/vulkan/icd.d/nvidia_icd.json` 或 `/etc/vulkan/icd.d/nvidia_icd.json`）。
 * **插件启动失败并提示清单写入错误**：检查宿主机管理目录（默认 `/etc/vgpu-manager`）是否挂载为可写。
 
-## 8. 待集群验证事项
+## 9. 待集群验证事项
 
 以下内容尚未在集群上验证，验证后补充本文：
 
@@ -202,3 +243,7 @@ DRA 下这样写也无害，但其他层不会因此被强制开启（值会被�
 * Pod 自己设置 `VK_LOADER_LAYERS_ENABLE`（以及 `VGPU_VULKAN_ENABLE`）时与注入值的合并结果：DRA 应为注入值生效，classic 应为
   Pod 的值生效（第 5 节，源码推断）。
 * 容器内进程只映射了一份 `libvgpu-control.so`（`/proc/<pid>/maps`）。
+* 两个门控的四种组合（都关、只开显存、只开算力、都开）各自的行为（开关改走 `vgpu.config`、门控互相独立之后没有真机复测）：都关时清单已挂载、层不被 loader 加载、
+  Vulkan 应用零开销；只开显存时显存受限、算力不限；只开算力时算力受限（限额 ≥ 50 时读数落在限额附近）、显存不限；都开时两者都限；
+  任一开启时 Pod 里设 `VGPU_VULKAN_DISABLE=1` 全不限；CUDA 的限额在各种组合下都不变。
+* DRA 非 NRI 模式（没有 `vgpu.config`）下，库从 `VGPU_VULKAN_MEMORY_LIMIT` / `VGPU_VULKAN_CORE_LIMIT` 构建配置，行为与 classic 一致。
