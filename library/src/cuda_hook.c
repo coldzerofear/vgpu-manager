@@ -5116,9 +5116,11 @@ CUresult cuLaunchGrid(CUfunction f, int grid_width, int grid_height) {
     goto DONE;
   }
   int host_index = get_host_device_index_by_cuda_device(device);
-  cuda_rate_limiter(sm_launch_tokens(grid_width > 0 ? grid_width : 0, grid_height > 0 ? grid_height : 0, 1,
-                                g_block_x[host_index], g_block_y[host_index], g_block_z[host_index]),
-               host_index);
+  if (host_index >= 0) {
+    cuda_rate_limiter(sm_launch_tokens(grid_width > 0 ? grid_width : 0, grid_height > 0 ? grid_height : 0, 1,
+                                       g_block_x[host_index], g_block_y[host_index], g_block_z[host_index]),
+                      host_index);
+  }
   int gap = gap_begin(host_index, CU_STREAM_LEGACY);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLaunchGrid, f, grid_width,grid_height);
   if (gap) gap_end(host_index, CU_STREAM_LEGACY, ret);
@@ -5134,9 +5136,11 @@ CUresult cuLaunchGridAsync(CUfunction f, int grid_width, int grid_height, CUstre
     goto DONE;
   }
   int host_index = get_host_device_index_by_cuda_device(device);
-  cuda_rate_limiter(sm_launch_tokens(grid_width > 0 ? grid_width : 0, grid_height > 0 ? grid_height : 0, 1,
-                                g_block_x[host_index], g_block_y[host_index], g_block_z[host_index]),
-               host_index);
+  if (host_index >= 0) {
+    cuda_rate_limiter(sm_launch_tokens(grid_width > 0 ? grid_width : 0, grid_height > 0 ? grid_height : 0, 1,
+                                       g_block_x[host_index], g_block_y[host_index], g_block_z[host_index]),
+                      host_index);
+  }
   int gap = gap_begin(host_index, hStream);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLaunchGridAsync, f, grid_width, grid_height, hStream);
   if (gap) gap_end(host_index, hStream, ret);
