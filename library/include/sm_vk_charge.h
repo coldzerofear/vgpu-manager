@@ -123,4 +123,26 @@ static inline int64_t sm_vk_tokens(double cost, int64_t share, int target, int c
   return tokens < 1 ? 1 : tokens;
 }
 
+/* Whether a Vulkan submit is already paid for by the process's CUDA launches
+ * (design 9). A process with CUDA kernels and Vulkan submits on one card is
+ * charged by its CUDA launches; its NVML reading holds both loads, so a
+ * Vulkan price derived from that reading charges the CUDA work a second time,
+ * a few hundred milliseconds per submit.
+ *
+ * `launched` says whether the process launched CUDA work on the card since
+ * the last call. */
+#define SM_VK_CUDA_WINDOW_NS (2000LL * 1000LL * 1000LL)
+
+typedef struct {
+  int64_t last_ns; /* when a CUDA launch was last seen */
+  int seen;        /* 0 until the first one            */
+} sm_vk_cuda_t;
+
+static inline int sm_vk_cuda_covers(sm_vk_cuda_t *s, int launched, int64_t now_ns) {
+  (void)s;
+  (void)launched;
+  (void)now_ns;
+  return 0; /* red: the rule is not written yet */
+}
+
 #endif /* VGPU_SM_VK_CHARGE_H */

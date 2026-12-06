@@ -37,6 +37,19 @@
 
 #define SLOTS 8
 
+/* A build that adds a second load (vk_mixed_probe.c) reports it per second. */
+#ifndef PROBE_EXTRA_SEC
+#define PROBE_EXTRA_SEC() 0UL
+#endif
+#define MAX_LAT (1u << 21)
+static double g_lat_ms[MAX_LAT];
+static unsigned long g_lat_n;
+
+static int cmp_double(const void *a, const void *b) {
+  double x = *(const double *)a, y = *(const double *)b;
+  return x < y ? -1 : x > y;
+}
+
 #define VK_FUNCS_COMPUTE(X)                                                     \
   X(vkCreateShaderModule)                                                       \
   X(vkDestroyShaderModule)                                                      \
@@ -206,7 +219,7 @@ int main(void) {
 
   uint64_t start = probe_now_ns(), sec_start = start, end = start + seconds * 1000000000ULL;
   unsigned long sec_submits = 0, total_submits = 0, sec_n = 0;
-  double sec_gpu_ms = 0, total_gpu_ms = 0, sec_max_ms = 0;
+  double sec_gpu_ms = 0, total_gpu_ms = 0, sec_max_ms = 0, sec_sub_max_ms = 0;
   unsigned long sec = 0, slot = 0;
   for (;;) {
     uint64_t now = probe_now_ns();
@@ -229,9 +242,11 @@ int main(void) {
     now = probe_now_ns();
     if (now - sec_start >= 1000000000ULL || stopping) {
       double wall_ms = (double)(now - sec_start) / 1e6;
-      printf("SEC t=%lu submits=%lu gpu_ms_avg=%.3f gpu_ms_max=%.3f busy=%.1f%%\n", sec,
-             sec_submits, sec_n ? sec_gpu_ms / (double)sec_n : 0.0, sec_max_ms,
-             100.0 * sec_gpu_ms / wall_ms);
+      printf("SEC t=%lu submits=%lu gpu_ms_avg=%.3f gpu_ms_max=%.3f busy=%.1f%% "
+             "submit_ms_max=%.3f cuda_kernels=%lu\n",
+             sec, sec_submits, sec_n ? sec_gpu_ms / (double)sec_n : 0.0, sec_max_ms,
+             100.0 * sec_gpu_ms / wall_ms, sec_sub_max_ms, PROBE_EXTRA_SEC());
+      sec_sub_max_ms = 0;
       fflush(stdout);
       total_gpu_ms += sec_gpu_ms;
       sec++;
@@ -260,16 +275,24 @@ int main(void) {
     VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
                        .commandBufferCount = 1,
                        .pCommandBuffers = &cb[slot]};
+    uint64_t sub_t0 = probe_now_ns();
     VKCHECK(v.vkQueueSubmit(queue, 1, &si, fence[slot]));
+    double sub_ms = (double)(probe_now_ns() - sub_t0) / 1e6;
+    if (sub_ms > sec_sub_max_ms) sec_sub_max_ms = sub_ms;
+    if (g_lat_n < MAX_LAT) g_lat_ms[g_lat_n++] = sub_ms;
     busy[slot] = 1;
     sec_submits++;
     total_submits++;
     slot = (slot + 1) % depth;
   }
   double wall_s = (double)(probe_now_ns() - start) / 1e9;
-  printf("SUMMARY submits=%lu submits_per_s=%.1f gpu_busy=%.1f%% gpu_ms_per_submit=%.3f\n",
+  qsort(g_lat_ms, g_lat_n, sizeof(double), cmp_double);
+  printf("SUMMARY submits=%lu submits_per_s=%.1f gpu_busy=%.1f%% gpu_ms_per_submit=%.3f "
+         "submit_ms_p50=%.3f submit_ms_p99=%.3f submit_ms_max=%.3f\n",
          total_submits, (double)total_submits / wall_s, 100.0 * total_gpu_ms / (wall_s * 1000.0),
-         total_submits ? total_gpu_ms / (double)total_submits : 0.0);
+         total_submits ? total_gpu_ms / (double)total_submits : 0.0,
+         g_lat_n ? g_lat_ms[g_lat_n / 2] : 0.0, g_lat_n ? g_lat_ms[g_lat_n * 99 / 100] : 0.0,
+         g_lat_n ? g_lat_ms[g_lat_n - 1] : 0.0);
   VKCHECK(v.vkDeviceWaitIdle(v.device));
   probe_vk_close(&v);
   return 0;

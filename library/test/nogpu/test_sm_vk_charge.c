@@ -173,7 +173,32 @@ static void query_cursor(void) {
         (unsigned long long)sm_vk_query_since(&c, 1000000ULL));
 }
 
+/* A Vulkan submit is free while the process's CUDA launches pay for the card:
+ * a CUDA launch was seen within the window. Not before the first launch, and
+ * not once the window has run out without one. */
+static void cuda_covers_vulkan(void) {
+  const int64_t MS = 1000000LL, W = SM_VK_CUDA_WINDOW_NS;
+  sm_vk_cuda_t s;
+  memset(&s, 0, sizeof(s));
+  CHECK(sm_vk_cuda_covers(&s, 0, 5000 * MS) == 0, "covered before any CUDA launch");
+  CHECK(sm_vk_cuda_covers(&s, 0, 6000 * MS) == 0, "still covered with no launch");
+  CHECK(sm_vk_cuda_covers(&s, 1, 7000 * MS) == 1, "a launch since the last submit does not cover");
+  CHECK(sm_vk_cuda_covers(&s, 0, 7000 * MS + W / 2) == 1, "half a window after the launch");
+  CHECK(sm_vk_cuda_covers(&s, 0, 7000 * MS + W) == 1, "exactly a window after the launch");
+  CHECK(sm_vk_cuda_covers(&s, 0, 7000 * MS + W + 1) == 0, "covered past the window");
+  CHECK(sm_vk_cuda_covers(&s, 0, 20000 * MS) == 0, "covered long after the last launch");
+  /* a new launch renews it, one that came late too */
+  CHECK(sm_vk_cuda_covers(&s, 1, 30000 * MS) == 1, "relaunch does not cover");
+  CHECK(sm_vk_cuda_covers(&s, 0, 30000 * MS + W - 1) == 1, "inside the renewed window");
+  /* a clock at zero is a time, not 'never' */
+  memset(&s, 0, sizeof(s));
+  CHECK(sm_vk_cuda_covers(&s, 1, 0) == 1, "launch at clock 0 does not cover");
+  CHECK(sm_vk_cuda_covers(&s, 0, W) == 1, "window from clock 0");
+  CHECK(sm_vk_cuda_covers(&s, 0, W + 1) == 0, "covered past the window from clock 0");
+}
+
 int main(void) {
+  cuda_covers_vulkan();
   first_sample_baselines();
   window_of_three();
   uneven_periods();
