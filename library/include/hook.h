@@ -376,7 +376,12 @@ typedef struct {
   int32_t compatibility_mode;
   int32_t sm_watcher;
   int32_t vmem_node;
-  uint8_t _meta_reserved[84];      /* pad devices[] onto a cache line (offset 512) */
+  /* Vulkan layer switches (VulkanMemoryLimit / VulkanCoreLimit gates). 0 = off,
+   * so a config written before these fields existed leaves the layer a pure
+   * forwarder; VGPU_VULKAN_DISABLE=1 turns both off whatever they say. */
+  int32_t vulkan_memory_limit;
+  int32_t vulkan_core_limit;
+  uint8_t _meta_reserved[76];      /* pad devices[] onto a cache line (offset 512) */
 
   /* Per-device config, each one cache line, seqlock-protected via devices[i].seq. */
   device_t devices[MAX_DEVICE_COUNT];
@@ -386,6 +391,9 @@ _Static_assert(offsetof(resource_data_t, magic) == 0, "frozen header: magic@0");
 _Static_assert(offsetof(resource_data_t, layout_version) == 4, "frozen header: layout_version@4");
 _Static_assert(offsetof(resource_data_t, pod_uid) == CACHELINE_SIZE,
                "frozen header must be exactly one cache line");
+_Static_assert(offsetof(resource_data_t, vmem_node) == 424, "vmem_node@424");
+_Static_assert(offsetof(resource_data_t, vulkan_memory_limit) == 428, "vulkan_memory_limit@428");
+_Static_assert(offsetof(resource_data_t, vulkan_core_limit) == 432, "vulkan_core_limit@432");
 _Static_assert(offsetof(resource_data_t, devices) == 512,
                "devices[] must start on a cache line (offset 512)");
 _Static_assert(offsetof(resource_data_t, devices) % CACHELINE_SIZE == 0,
@@ -432,6 +440,20 @@ int config_source_moved(void);
 void config_source_record(void);
 
 extern resource_data_t *g_vgpu_config;
+
+/* The Vulkan layer switches, for a build of vgpu_config_init when no config
+ * file is mounted (same fallback as VMEMORY_NODE_ENABLED): VGPU_VULKAN_MEMORY_LIMIT
+ * and VGPU_VULKAN_CORE_LIMIT, written like the other boolean variables. Return
+ * -1 when the variable is unset and leave *i alone. */
+#define VULKAN_MEMORY_LIMIT_ENV "VGPU_VULKAN_MEMORY_LIMIT"
+#define VULKAN_CORE_LIMIT_ENV "VGPU_VULKAN_CORE_LIMIT"
+int get_vulkan_memory_limit_enabled(int *i);
+int get_vulkan_core_limit_enabled(int *i);
+
+/* What the loaded vgpu.config says about the Vulkan layer; 0 when no config is
+ * loaded. A single aligned int32 each, so no seqlock. */
+int vulkan_memory_limit_configured(void);
+int vulkan_core_limit_configured(void);
 
 /* Cheap single-field read for a hot gate that consults exactly ONE int32 device
  * field (core_limit / memory_limit / memory_oversold). A single aligned int32

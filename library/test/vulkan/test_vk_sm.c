@@ -104,6 +104,37 @@ static void disabled(void) {
   unsetenv("VGPU_VULKAN_DISABLE");
 }
 
+/* vulkan_core_limit in vgpu.config is what turns SM limiting on for the
+ * layer: with it 0 the card's own core limit is not looked at, nothing
+ * attaches, and the submit functions are the next layer's. */
+static void core_switch_off(void) {
+  setup();
+  g_stub.vulkan_core_limit = 0;
+  layer_destroy_instance(&g_instance_one);
+  VkInstance out;
+  REQUIRE(layer_create_instance(0, &g_instance_one, VK_SUCCESS, &out) == VK_SUCCESS, "create instance");
+  CHECK(device() == VK_SUCCESS, "create device");
+  CHECK(g_stub.core_limit[2] == 1, "control: the card limits cores");
+  CHECK(g_stub.attach_calls == 0, "attached with vulkan_core_limit 0");
+  CHECK(g_chain[0].enum_extension_calls == 0, "queried extensions with vulkan_core_limit 0");
+  PFN_vkVoidFunction next = mock_gdpa(0)(MOCK_DEVICE(&g_device_one), "vkQueueSubmit");
+  PFN_vkVoidFunction next2 = mock_gdpa(0)(MOCK_DEVICE(&g_device_one), "vkQueueSubmit2");
+  CHECK(g_gdpa(MOCK_DEVICE(&g_device_one), "vkQueueSubmit") == next, "vkQueueSubmit hooked with vulkan_core_limit 0");
+  CHECK(g_gdpa(MOCK_DEVICE(&g_device_one), "vkQueueSubmit2") == next2,
+        "vkQueueSubmit2 hooked with vulkan_core_limit 0");
+  teardown();
+}
+
+/* The two switches are judged apart: the core limit works without the memory
+ * limit (the gates make core depend on memory; the library does not). */
+static void core_switch_without_memory(void) {
+  setup();
+  g_stub.vulkan_memory_limit = 0;
+  CHECK(device() == VK_SUCCESS, "create device");
+  CHECK(g_stub.attach_calls == 1, "not attached with only vulkan_core_limit 1: %d", g_stub.attach_calls);
+  teardown();
+}
+
 /* The queues of a device share its dispatch key. */
 static mock_handle_t g_queue = {&g_key_one};
 
@@ -197,6 +228,8 @@ int main(void) {
   no_sm_builtins();
   unmanaged();
   disabled();
+  core_switch_off();
+  core_switch_without_memory();
   failed_create();
   submits_charged();
   unlimited_untouched();

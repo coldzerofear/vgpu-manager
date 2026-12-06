@@ -490,6 +490,12 @@ if(BUILD_SM_NODE_TESTS)
     target_include_directories(test_sm_vk_charge PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
+    # The Vulkan layer's two switches: the pure judgement, the environment
+    # fallback and a real vgpu.config read back; links the driver-free sources.
+    add_executable(test_vk_switch test/nogpu/test_vk_switch.c ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_vk_switch PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
     # Header-only: the dptr -> record hash table that replaced the linked list
     # the virtual-memory records used to live on.
     add_executable(test_vmem_table test/nogpu/test_vmem_table.c)
@@ -636,6 +642,7 @@ foreach(vgpu_nogpu_test
         test_shared_file_mode
         test_delta_step
         test_sm_vk_charge
+        test_vk_switch
         test_array_size
         test_vmem_table
         test_slot_table

@@ -56,6 +56,8 @@ typedef struct {
   int attach_fails; /* the limiter could not attach (no NVML handle) */
   /* vgpu_sm_vk_submit: one charge per submit, for this host */
   int charge_calls, charge_host;
+  /* vgpu.config's Vulkan switches; stub_reset() turns both on */
+  int vulkan_memory_limit, vulkan_core_limit;
 } stub_state_t;
 
 extern stub_state_t g_stub;

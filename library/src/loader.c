@@ -1066,6 +1066,16 @@ resource_data_t vgpu_config_init = {
 
 resource_data_t* g_vgpu_config = NULL;
 
+int vulkan_memory_limit_configured(void) {
+  resource_data_t *c = g_vgpu_config;
+  return c != NULL ? __atomic_load_n(&c->vulkan_memory_limit, __ATOMIC_ACQUIRE) : 0;
+}
+
+int vulkan_core_limit_configured(void) {
+  resource_data_t *c = g_vgpu_config;
+  return c != NULL ? __atomic_load_n(&c->vulkan_core_limit, __ATOMIC_ACQUIRE) : 0;
+}
+
 device_util_t* g_device_util = NULL;
 
 /* Virtual-memory records, keyed by dptr. Zero-initialised is a valid empty

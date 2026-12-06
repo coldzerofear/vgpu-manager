@@ -402,6 +402,29 @@ static void disabled(void) {
   teardown();
 }
 
+/* vulkan_memory_limit in vgpu.config is what turns the memory limit on for
+ * the layer: with it 0 nothing is checked and no heap is cut, on a card whose
+ * memory limit is set and whose container is over it (the control: with 1, the
+ * same allocation is refused). */
+static void memory_switch_off(void) {
+  setup();
+  device_on(&g_a, NULL);
+  g_stub.pod_used[1] = 100 * GIB;
+  CHECK(allocate(TYPE_VRAM, 4 * GIB) == VK_ERROR_OUT_OF_DEVICE_MEMORY, "control: refused with vulkan_memory_limit 1");
+  teardown();
+  setup();
+  g_stub.vulkan_memory_limit = 0;
+  device_on(&g_a, NULL);
+  g_stub.pod_used[1] = 100 * GIB;
+  VkResult r = allocate(TYPE_VRAM, 4 * GIB);
+  CHECK(r == VK_SUCCESS && g_stub.lock_calls == 0 && g_stub.used_calls == 0,
+        "checked with vulkan_memory_limit 0: %d", r);
+  VkPhysicalDeviceMemoryProperties p;
+  LAYER_FN(MOCK_INSTANCE(&g_instance_one), vkGetPhysicalDeviceMemoryProperties)(MOCK_PHYS(&g_a), &p);
+  CHECK(p.memoryHeaps[0].size == 10 * GIB, "heap cut with vulkan_memory_limit 0");
+  teardown();
+}
+
 static void degenerate_calls(void) {
   setup();
   device_on(&g_a, NULL);
@@ -537,6 +560,7 @@ int main(void) {
   unresolved_and_unmanaged();
   device_group();
   disabled();
+  memory_switch_off();
   degenerate_calls();
   exportable_memory();
   return vk_test_report("test_vk_alloc");

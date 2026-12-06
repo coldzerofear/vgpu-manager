@@ -26,7 +26,14 @@
 
 stub_state_t g_stub;
 
-void stub_reset(void) { memset(&g_stub, 0, sizeof(g_stub)); }
+void stub_reset(void) {
+  memset(&g_stub, 0, sizeof(g_stub));
+  g_stub.vulkan_memory_limit = 1;
+  g_stub.vulkan_core_limit = 1;
+}
+
+int vulkan_memory_limit_configured(void) { return g_stub.vulkan_memory_limit; }
+int vulkan_core_limit_configured(void) { return g_stub.vulkan_core_limit; }
 
 void load_necessary_data(void) { g_stub.load_calls++; }
 void init_devices_mapping(void) { g_stub.mapping_calls++; }

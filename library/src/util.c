@@ -350,6 +350,16 @@ int get_vmem_node_enabled(int *i) {
   return 0;
 }
 
+int get_vulkan_memory_limit_enabled(int *i) {
+  (void)i;
+  return -1;
+}
+
+int get_vulkan_core_limit_enabled(int *i) {
+  (void)i;
+  return -1;
+}
+
 int get_mem_oversold(uint32_t index, int *i) {
   char env[32] = {0};
   snprintf(env, sizeof(env), "%s_%u", CUDA_MEM_OVERSOLD_ENV, index);
