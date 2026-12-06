@@ -163,6 +163,8 @@ Vulkan 层编进现有 `libvgpu-control.so`，不拆新库：
 | L-8 | 远程客户端注入路径（`pkg/deviceplugin/remote/`、`pkg/kubeletplugin/remote/`）不挂清单、不注入任何 Vulkan 环境变量（客户端没有我们的库，清单会指向不存在的文件） | Go 单测断言远程路径产出的 env/mount 不含 Vulkan 项 |
 | L-9 | 每个触碰 `library/` 的阶段都要跑 SESSION 模式回归（§9.3）；V6 跑一次 lupine 远程冒烟 | 汇报里贴出结果 |
 
+> L-5 注（第四轮）：直接打开 NVIDIA 驱动、不经 loader 的程序不受本层约束（实测 2 GiB 限额下分到 4 GiB，§9.4）。对应修补（`dlsym` 对非 loader 调用方返回把层接在驱动上的包装入口）做在分支 `fix/vulkan-direct-icd`，已审计但**挂起、不并入**（Q-21 方向一，用户拍板）：Vulkan 限额定位为防应用无意超用，租户设一个环境变量就能关掉层，单堵这一个入口收益小、要改动敏感的 `dlsym` 分派路径。所以 L-5 原文不变。
+
 ### 4.2 库通用约束
 
 | 编号 | 约束 |
@@ -171,7 +173,7 @@ Vulkan 层编进现有 `libvgpu-control.so`，不拆新库：
 | C-2 | 除 `vkNegotiate…` 外所有 Vulkan 函数都是 `static` 或在版本脚本 `local: *` 下隐藏；不导出 v1 回退名（`vkGetInstanceProcAddr` / `vkGetDeviceProcAddr`）——否则任何预加载了本库又碰巧用 Vulkan 的进程会被动态链接器把这两个名字解析到我们这里，绕开 loader |
 | C-3 | 不使用 `-fvisibility=hidden`（会把 `cu*` / `nvml*` 钩子也藏掉，破坏预加载；见 `CMakeLists.txt` 的说明） |
 | C-4 | 配置只经 `get_device_snapshot()` 读；`vgpu.config` 只读，层不写任何配置 |
-| C-5 | 失败策略：限额相关的不确定状态一律**拒绝分配**（fail-closed），不放行；纯报告类路径（属性查询）失败时原样返回驱动结果 |
+| C-5 | 失败策略：限额相关的不确定状态一律**拒绝分配**（fail-closed），不放行；纯报告类路径（属性查询）失败时原样返回驱动结果。取设备锁失败（锁文件打不开或 10 s 超时）属于基础设施故障，按 CUDA 路径的既有做法处理（记 ERROR、照常判定），不归入“不确定一律拒绝”（Q-2 裁决）。孤儿登记表的基础设施故障（登记表不可用、锁超时、槽位满）同样例外：导出放行并记 ERROR，只有 fd 本身注册失败才拒绝（第五轮 Q-28；限额的定位是防应用无意超用，不值得为此让训练任务卡死）。对照数据：两个进程同时分配、不共用锁时合计 2068 MiB，超出 2 GiB 限额一块；共用锁时 2004 MiB（V4 一节） |
 | C-6 | 层的**限额策略**（映射、额度判定）不能让未受管的设备（非 NVIDIA、未分配给本 Pod、未设显存限额）的调用失败。层的**基础设施**失败（拿不到 loader 链信息、登记表内存分配失败）意味着无法转发，`vkCreateInstance` / `vkCreateDevice` 返回规范错误是唯一正确做法，不区分设备是否受管（V1 审计确认） |
 
 ---
@@ -339,7 +341,7 @@ Vulkan 层编进现有 `libvgpu-control.so`，不拆新库：
 | `VkExportMemoryAllocateInfo` | **不是**导入，是新分配，照常检查 |
 | `fd = -1` 或 `handleType = 0` 的伪导入 | 照常检查（防止变成探测预算的手段） |
 
-安全性：合法的导入句柄只能来自此前已经真实分配过的内存，且驱动会校验句柄类型、大小、权限；伪造导入会被驱动拒绝而不占显存。单看导入这一步不新占显存，但 V0 发现：分配 → 导出 fd → 释放内存对象、只留 fd 时，显存仍被占用却**不记在任何进程名下**，之后再导入，进程用量可以超过限额；当前 main 的 CUDA 路径同样可以这样绕过。这需要应用刻意构造，处理方式见决策 D-8。
+安全性：合法的导入句柄只能来自此前已经真实分配过的内存，且驱动会校验句柄类型、大小、权限；伪造导入会被驱动拒绝而不占显存。单看导入这一步不新占显存，但 V0 发现：分配 → 导出 fd → 释放内存对象、只留 fd 时，显存仍被占用却**不记在任何进程名下**，之后再导入，进程用量可以超过限额；当前 main 的 CUDA 路径同样可以这样绕过。应用刻意构造或漏关导出 fd 都会触发，处理方式见决策 D-8（单独专项）。
 
 #### 6.5.4 `vkFreeMemory` / `vkDestroyDevice`
 
@@ -527,7 +529,7 @@ NVML 模型成立依赖以下驱动行为。在写任何层代码之前，用独
 - **红测试**：
   - 显存堆被压、非显存堆不动；
   - 未受管或无限额时不动；
-  - oversold 开启时压到 `real_memory`；
+  - oversold 开启时压到 `real_memory`；（第五轮 Q-27 取代：改为 `total_memory`）
   - 预算结构按公式压低 `heapBudget`、不动 `heapUsage`（第四轮改判，原为调高 `heapUsage`）；
   - 溢出保护；
   - 无预算结构时不碰 `pNext`；
@@ -562,7 +564,7 @@ NVML 模型成立依赖以下驱动行为。在写任何层代码之前，用独
 - **审计要点**：
   - 锁是否在驱动调用期间一直持有；
   - 每条返回路径是否都释放了锁（含 NVML 失败路径）；
-  - 虚拟总额检查是否与 CUDA 路径一致（含清理重读），物理份额检查是否保留（D-5，第四轮改判）；
+  - 虚拟总额检查是否与 CUDA 路径一致（含清理重读），物理份额检查是否保留（D-5，第四轮改判；第五轮 Q-27 取消了物理份额检查）；
   - 是否没有维护任何每次分配的状态（主方案不需要）。
 
 ### V5 部署注入 —— 分支 `feat/vulkan-deploy-inject`
@@ -1107,13 +1109,13 @@ vulkan physical device <gpu> => host device 0   (x5)
   第四轮按 Q-9 改判：后者换成 `vgpu_vk_budget`（压低 `heapBudget`，`heapUsage` 不动），见 §6.4 与本节末尾的第四轮记录。
 - `hooks_memory.c`：`vkGetPhysicalDeviceMemoryProperties`、`_2`、`_2KHR` 三个入口；KHR 别名与 core 名路由到同一函数。转发时，
   1.0 实例走下一层的 KHR 名，1.1 及以上走 core 名，与 `Properties2` 用同一个选择函数。
-- 上限取 `real_memory`；未受管、UNRESOLVED（报告不阻断，分配在 V4 拒绝）或 `memory_limit == 0` 时不改。
+- 上限取 `real_memory`（第五轮 Q-27 后改为 `total_memory`）；未受管、UNRESOLVED（报告不阻断，分配在 V4 拒绝）或 `memory_limit == 0` 时不改。
 - 只有链里带预算结构时才查 NVML；查询经新增的 `get_used_gpu_memory_by_host_index()`，它与 `get_used_gpu_memory()`
   共用"取 NVML 句柄"那一段，最终仍是 `get_used_gpu_memory_by_device()`；不加锁；取不到 NVML 句柄时原样返回驱动的预算值
   （堆大小照样压）。
 
 **单测**（`test_vk_memprops`，76 项检查）：纯函数（含 `uint64` 两端溢出、驱动可用量更小、超限归零）；1.0 入口与 `_2` 都压显存堆、
-主机堆和小于上限的显存堆不动；无限额、未受管不动且不查用量；oversold 压到 `real_memory`；预算公式、`heapBudget` 不变、
+主机堆和小于上限的显存堆不动；无限额、未受管不动且不查用量；oversold 压到 `real_memory`（第五轮 Q-27 后为 `total_memory`）；预算公式、`heapBudget` 不变、
 主机堆预算不变、只查一次用量、不加锁；NVML 失败时预算原样、堆照压；无预算结构时不碰 `pNext` 里的其他结构、不查用量；
 KHR 别名同一函数且 1.0 实例转发到下一层 KHR。红测试提交时 11 项失败。
 
@@ -1159,7 +1161,7 @@ KHR 别名同一函数且 1.0 实例转发到下一层 KHR。红测试提交时 
 | 同时压低 `heapBudget` | heapBudget changed (D-4) |
 | 报告路径加设备锁 | a report took the device lock |
 | NVML 失败仍改预算 | budget changed without usage |
-| 上限用 `total_memory` | oversold: 4294967296, not real_memory |
+| 上限用 `total_memory`（第四轮的变异；第五轮 Q-27 后这正是实现，此行不再是变异） | oversold: 4294967296, not real_memory |
 | 压所有堆 | host heap changed |
 | 无预算结构也查用量 | usage read without a budget structure |
 | 去掉驱动可用量下限 | driver's lower bound lost |
@@ -1244,7 +1246,447 @@ ReBAR 类型照查；导入直通、伪导入与可导出分配照查；NVML 失
 
 **未覆盖**：多卡与真实设备组（单卡）、容器内。
 
+#### 2026-12-05　V5　部署注入（Go，分支 `feat/vulkan-deploy-inject`，从 `main` 拉出）
+
+提交：`8c7e199`（红测试）→ `2968a85`（清单生成）→ `ac20be1`（gate）→ `fdca123`（经典 device-plugin）→ `0abd6be`（DRA，含 NRI）
+→ `2d88673`（Helm、`feature_gates.md`）→ `bc407b1`（用户文档 `how_to_use_vulkan_workload.md`）。
+
+- 共享包 `pkg/util/vulkanlayer`：两个组件共用的清单内容（与 §6.9.1 逐项相同，`api_version` 1.4.370）、路径、环境变量和原子写入
+  （同目录临时文件、0644、fsync 后 rename；内容和权限都相同时不写）。
+- gate `VulkanMemoryLimit` 在两个注册表中都是 Alpha、默认关（D-2）。
+- 经典：启动时（创建 vnumber 插件之前）写清单，失败则 `GetDevicePlugins` 返回错误、进程退出；`Allocate` 在 `ld.so.preload`
+  挂载之后、以相同条件（gate 开、容器未设 `DISABLE_VGPU_CONTROL`）注入单文件只读挂载和两个环境变量；四种 device-list 策略
+  （含两种 CDI）返回结果里都有。
+- DRA：`NewDeviceState` 在 VGPUSupport 分支写清单，失败则启动失败；新增 `containerLibraryPath()`，`LD_PRELOAD` 与清单的
+  `library_path` 都从它取值（自定义 `--container-manager-dir` 时也逐字相同）；`GetClaimCommonContainerEdits`（NRI 共用）追加挂载
+  （`ro,nosuid,nodev,bind`）和环境变量。
+
+**测试**：红测试提交时新加的 19 个顶层测试失败（L-8 守护测试本来就通过）。`go test` 覆盖 util、deviceplugin、kubeletplugin、
+`cmd/device-plugin`、`cmd/kubelet-plugin` 全部包，全部 ok（顶层 292 通过 / 0 失败 / 0 跳过）。新测试包括：清单内容与 `library_path`
+原样、非绝对路径拒绝、原子替换、幂等（inode 与 mtime 不变）、目标不可写返回错误；gate 开/关 × 四种策略；DRA gate 开/关 × CDI/NRI；
+自定义目录下 `library_path` 与预加载路径一致；两个远程路径（经典 consumer、DRA inject 的 CDI 与 NRI）不含任何 Vulkan 项。
+
+**lint**：`golangci-lint run --new-from-rev=main ./...` 0 问题（与 CI 的 only-new-issues 口径一致）。全量 `make lint` 因 main 上的存量
+问题失败；本分支改过的文件里出现的 4 条全量问题与 main 上同文件完全相同（逐条对比）。
+
+**L-8**：`git diff --stat main -- pkg/deviceplugin/remote pkg/kubeletplugin/remote` 只有两个新测试文件；`library/` 零改动。
+变异对照：往远程注入代码里临时加 Vulkan 挂载和环境变量，两个 L-8 测试都失败；关掉"内容相同不写"，幂等测试失败。
+
+**待集群**：Pod 内能看到清单与两个环境变量；`VK_LOADER_DEBUG=layer vulkaninfo` 显示层被加载；CDI 模式下 ICD 文件确实被注入；
+用户自设 `VK_LOADER_LAYERS_ENABLE` 时的合并行为（用户文档已注明待测）；容器进程里只映射一份 `libvgpu-control.so`。
+
+**发现（只报告）**：
+- DRA 镜像里的 `ld.so.preload` 内容是写死的 `/etc/vgpu-manager/driver/libvgpu-control.so`，而 `LD_PRELOAD` 跟随
+  `--container-manager-dir`；改过该目录时两者不一致（main 上既有问题）。清单与 `LD_PRELOAD` 逐字相同。
+- DRA 没有按容器关闭 vGPU 控制的开关，`DISABLE_VGPU_CONTROL` 只在经典路径生效。
+- DRA 的 `VulkanMemoryLimit` 没有声明依赖 `VGPUSupport`；inject 模式下打开也不会被拒绝（此时什么都不做）。是否加启动校验待定。
+- 单 MIG 策略节点、只有远程角色的节点不创建 vnumber 插件，因此不写清单、不注入；MIG 插件不注入 Vulkan 层。
+
+#### 2026-12-05　V6　宿主机部分：未执行
+
+测试机自 2026-12-04 晚起不可用（原地址连接超时；刷新后的新地址端口可达但密码认证失败），按负责人指示先不做实机测试，恢复后补跑。
+本分支已提交的脚本：
+
+- `e2e/run_v6_host.sh`：部署形态的隐式层（`enable_environment`）在不设 `VGPU_VULKAN_ENABLE`、`VK_LOADER_LAYERS_DISABLE=~implicit~`
+  （对照）、再加 `VK_LOADER_LAYERS_ENABLE`、`VGPU_VULKAN_DISABLE=1` 四种情况下是否加载；给定 Blender 时以 Vulkan 后端无头渲染默认场景
+  10 帧，无限额 / 2 GiB / 512 MiB 三组的 NVML 峰值、被拒次数、帧是否全部写出。
+- 之前各阶段待补跑的真机项：`run_orphan_vulkan.sh`（O3）、`library/test/test_orphan_export.c`（O2，先在红提交上跑）。
+- CUDA 全量回归：`make -C library test`、`test-gpu-sanitize`、`test-probes`（长任务，nohup 后台）、`check-abi-signatures`。
+
+**待集群**（需要：带 NVIDIA GPU 的测试集群，classic 与 DRA（含 NRI 模式）两套部署，镜像含合入后的库、自带 `libvulkan.so.1` 与
+`vulkaninfo`，`NVIDIA_DRIVER_CAPABILITIES` 含 `graphics`；lupine 远程冒烟另需远程 GPU 服务端部署）：
+
+- 容器内 G0-1 确认（Pod 里的纯 Vulkan 进程被 PID 归属逻辑算进本容器）；
+- V4 六项验收在 device-plugin、DRA 各跑一组；
+- V5 的集群验收项；
+- 有条件时 Isaac Sim 验证 D-4；
+- lupine 远程冒烟（客户端 Pod 不能加载真实 `libcuda`）。
+- （V5 审计跟进 A2）`VK_LOADER_LAYERS_ENABLE` 同名覆盖：DRA（CDI 与 NRI 模式）下 Pod 自设的值应被注入值覆盖；classic 下 Pod 的值应覆盖注入值。
+- （A2）classic 下容器设 `VGPU_VULKAN_ENABLE=0` 或 `VGPU_VULKAN_DISABLE=1` 能关掉本层；DRA 下设 `VGPU_VULKAN_ENABLE=0` 应被注入的 `1`
+  覆盖，只有 `VGPU_VULKAN_DISABLE=1` 有效。验证方法：Pod 里分别设置上述变量，在容器内看 `env` 的最终值，再用
+  `VK_LOADER_DEBUG=layer vulkaninfo` 看本层是否加载。
+- （V6 补充）Blender 这类自己设置 `VK_LOADER_LAYERS_DISABLE` 的应用：在容器里确认注入的 `VK_LOADER_LAYERS_ENABLE` 能让本层加载。
+- （V6 补充）直接打开驱动的应用：在容器里（库由 `ld.so.preload` 预加载）跑 `run_entry_paths.sh` 的第 3 项。
+
+gate 提升 Beta 的建议要等上述数据。
+
+#### 2026-12-05　换卡复核：RTX 2080 Ti（Turing）/ 595.84
+
+测试机重置后 GPU 由 RTX 3080（Ampere）换成 RTX 2080 Ti（11 GiB），驱动仍是 595.84（开源内核模块），Ubuntu 24.04.3，内核 7.0.0-28-generic，
+QEMU 虚拟机，宿主机非容器；Vulkan loader 1.3.275，驱动报告 Vulkan API 1.4.329；CUDA 工具链 13.0。上面各节的数据都是 3080 上测的，
+不改；本节每条数据都是 **2080 Ti / 595.84**。
+
+**记账前提复核**（`spike/vulkan-nvml-g0` 的 `run_g0.sh` 整套重跑，rc=0）：
+
+| 项 | 2080 Ti 结果 | 与 3080 的结论 |
+|---|---|---|
+| G0-1 图形进程的 NVML 用量 | 外部观察进程在 instance / device / allocated 三个阶段都能在 graphics 与 compute 两个列表里看到该进程，分配 256 MiB 后进程用量 9388032 → 277823488（正好 +256 MiB）；图形队列与纯计算队列相同 | 一致 |
+| G0-2 分配后立即提交 | 64 / 256 / 1024 MiB × 0 / 1 / 10 / 100 ms 四个时间点各 30/30 通过，增量都等于分配大小；对照组 120 次采样 0 次变化；纯计算队列 256 MiB 5/5 | 一致 |
+| G0-3 释放后归还 | 平均 0.17～0.21 ms 内归还，3 s 内未归还 0/30 | 一致 |
+| G0-4 同进程 Vulkan + CUDA | 三种顺序下 graphics 与 compute 列表的进程用量相同（`same=yes`）；CUDA 上下文 163577856 字节 | 一致 |
+| G0-5 导入导出 | Vulkan↔Vulkan 同进程、跨进程，CUDA→Vulkan opaque fd、Vulkan→CUDA opaque fd 都成功；CUDA 导出 dma-buf 失败（801，不支持），与 3080 相同 | 一致 |
+| G0-7 NVML 查询耗时 | 进程列表查询 p50：卡上 1 / 2 / 9 / 33 个图形进程时 56 / 123 / 606 / 2524 µs；`nvmlDeviceGetMemoryInfo` 12～17 µs | 量级一致（约 75 µs/进程） |
+| G0-8 UUID | 五种实例配置的结果与 3080 逐项相同（1.0 实例不开扩展时得到全 0 / 预填值） | 一致 |
+
+进程自身的 Vulkan 设备上下文 9388032 字节（约 9 MiB），宿主机图形进程 4677632 字节。
+
+**孤儿记账前提复核**（`spike/orphan-export-epoll` 的 `run_s0.sh` 整套重跑，rc=0）：S0-1～S0-3 与 3080 逐项相同。S0-4：
+
+| 状态 | 未归属（v1） | v1 增量 | 未归属（v2） |
+|---|---|---|---|
+| 空闲 | 469671936 | — | 4694016 |
+| 基线（两个工作进程就绪，6 次相同） | 473833472 | 0 | 8855552 |
+| Vulkan 1 GiB 存活 | 475930624 | +2097152 | 10952704 |
+| Vulkan 1 GiB 孤儿 | 1547575296 | **+1073741824** | 1082597376 |
+| CUDA 1 GiB 映射后立即 `cuMemRelease`（映射仍可读写） | 473833472 | **0** | 8855552 |
+| CUDA 1 GiB 孤儿（解除映射，只剩 fd） | 1547575296 | +1073741824 | 1082597376 |
+| 关闭 fd | 473833472 | 0 | 8855552 |
+
+结论一致：孤儿使未归属量正好增加孤儿大小，映射中的内存不进入未归属。底噪不同：v2 reserved 在 2080 Ti 上是 464977920（3080 是 381878272），
+v1 底噪约 474 MB（3080 约 446 MB），v2 底噪约 9 MB（3080 约 64 MB）。发现 A（最后一个导出 fd 关闭时才重新记账）在 2080 Ti 上同样成立。
+
+**已在 3080 通过的验收，在 2080 Ti 上复跑**（各在自己的分支头上构建，rc 全为 0）：
+
+| 验收 | 3080 | 2080 Ti |
+|---|---|---|
+| V2 映射（`run_physdev_map.sh`，`feat/vulkan-physdev-map` 1072292） | 全部场景映射正确；loader 在 local / global 作用域下 G0-8 五种实例都解析出 host 0 | 相同（local 作用域一组也跑了） |
+| V1 直通（`run_layer_passthrough.sh`，`feat/vulkan-memprops` eeaf058） | `--summary` 0 差异；全量只差 llvmpipe 主机堆读数；探针 42 行 0 差异 | 相同 |
+| V3 `2g` 限额下的显存堆 size / budget / usage / 可用（MiB） | 2048 / 9849 / 7809 / 2039 | 2048 / 10808 / 8767 / **2040** |
+| V3 oversold（`4g`、RATIO=2） | 压到 2048（`real_memory`） | 相同 |
+| V3 另一进程占 512 MiB 后的可用量 | 2039 → 1517（−522） | 2040 → 1519（−521） |
+| V3 预算查询 p50：不加载层 / 层 + 1 进程 / 层 + 9 进程 | 9.5 / 81.1 / 650.4 µs | 10.7 / 85.0 / 630.6 µs |
+| V4-1 2 GiB 限额，256 MiB 块 | 7 块后拒绝 | 7 块后拒绝，NVML 增长 1792 MiB |
+| V4-2a CUDA 先占 1 GiB | Vulkan 再分 3 块 | 3 块 |
+| V4-2b Vulkan 先占 1 GiB | CUDA 第 4 块被拒 | 第 4 块被拒 |
+| V4-3 显存满后分主机类型 | 3 个主机类型全部成功 | 相同（flags 0x0 / 0x6 / 0xe） |
+| V4-4 同进程导出 + 导入 600 MiB | 都成功 | 都成功 |
+| V4-5 8 线程 64 MiB | 31 块，进程用量 1994 MiB | 31 块，进程用量 1992 MiB |
+| V4-6 两进程同时 128 MiB | 共 1920 MiB，连同自身 1940 MiB | 4 + 11 块共 1920 MiB，连同自身 1937 MiB（NVML compute 列表 1936 MiB） |
+
+两张卡上的判定结果全部相同；差别只在驱动自身开销（设备上下文约 9 MiB，两卡相近），以及卡的总量和预算读数。每次分配的耗时随块大小变化
+（`vk_probe commit` 中最大单次分配耗时：64 MiB 3.9 ms，1 GiB 44.8 ms），不影响判定。原始日志随审计记录保存。
+
+#### 2026-12-05　取到 vkAllocateMemory 的各条路径，以及直接打开驱动的修补（分支 `fix/vulkan-direct-icd`）
+
+> 第四轮说明：下面“修补后”一列和修补的描述来自分支 `fix/vulkan-direct-icd`，该分支按 Q-21 挂起、未并入本系列。本系列（T8 现以 O3 为基）的行为是“修补前”一列：直接打开驱动可以绕过。第四轮在 T8 上复跑的结果见下文“第四轮：入口路径复跑”。
+
+起因：评审问到 `vkGetInstanceProcAddr` 会不会像 `cuGetProcAddress` 那样，让应用按名字拿到驱动的函数、绕过限额。
+
+**方法**（RTX 2080 Ti / 595.84，宿主机，loader 1.3.275）：新增探针 `vk_entry_probe` 与脚本 `run_entry_paths.sh`。2 GiB 限额，
+每块 256 MiB，最多 16 块；每条路径各起一个进程，从实例开始建，用该路径拿到的 `vkAllocateMemory` 分配到被拒为止。“一律在同一块被拒”
+才算这条路径受控。隐式层按节点上的形态装：隐式清单 + `VGPU_VULKAN_ENABLE=1` + 库预加载（`LD_PRELOAD`，对应节点上的 `ld.so.preload`）。
+
+| 路径 | 修补前 | 修补后 |
+|---|---|---|
+| 对照：不加载层 | 16（到上限） | 16 |
+| `vkGetDeviceProcAddr(device, …)` | 7 | 7 |
+| **`vkGetInstanceProcAddr(instance, "vkAllocateMemory")`** | **7** | 7 |
+| 经 GIPA 取得的 `vkGetDeviceProcAddr` | 7 | 7 |
+| loader 导出的符号（`dlsym(libvulkan, …)`） | 7 | 7 |
+| `dlsym(RTLD_DEFAULT, …)`（loader 在全局作用域） | 7 | 7 |
+| 隐式层（节点形态）+ GDPA / GIPA | 7 | 7 |
+| **直接 `dlopen` NVIDIA 驱动（`libGLX_nvidia.so.0`），从 `vk_icdGetInstanceProcAddr` 开始** | **16（绕过）** | **7** |
+| 同上，但没有 `VGPU_VULKAN_ENABLE=1` | 16 | 16（开关语义不变） |
+| `VK_LOADER_LAYERS_DISABLE=~implicit~` | 16 | 16 |
+| `VGPU_VULKAN_DISABLE=1` | 16 | 16 |
+| 不设 `VGPU_VULKAN_ENABLE` | 16 | 16 |
+
+结论：
+
+- `vkGetInstanceProcAddr` 不会绕过。经过 loader 拿到的设备函数是 loader 的 trampoline，派发时仍然经过层；层自己的 GIPA/GDPA 对
+  `vkAllocateMemory`、`vkFreeMemory`、`vkGetMemoryFdKHR` 返回的也都是层的函数，与 `cuGetProcAddress` 的处理一致。
+- 真正的缺口是**不经过 loader**：NVIDIA 驱动除了 ICD 接口（`vk_icdGetInstanceProcAddr` 等）之外，还直接导出了
+  `vkGetInstanceProcAddr`、`vkCreateInstance` 和 3 个枚举函数。程序自己打开驱动时，进程里根本没有 loader，也就没有层。
+- 后三行是设计上留给容器的开关，和 CUDA 侧的 `DISABLE_VGPU_CONTROL` 同属一个信任模型（见用户文档），本次不改。
+
+**修补**：参照 CUDA 侧在 `dlsym` 里把驱动符号解析到钩子的做法。库是预加载的，它导出的 `dlsym` 能看到进程里所有的 `dlsym` 调用。
+满足以下三条时，`dlsym` 返回包装入口（`src/vulkan/icd_wrap.c`）而不是驱动的函数：
+
+1. 查的是驱动的入口名：`vk_icdGetInstanceProcAddr`、`vk_icdGetPhysicalDeviceProcAddr`、`vkGetInstanceProcAddr`、`vkCreateInstance`；
+2. 找到的符号所在的库导出了 `vk_icdGetInstanceProcAddr`，即确实是驱动；
+3. 调用方不是 loader（调用方代码所在文件名不以 `libvulkan.so` 开头），并且 `VGPU_VULKAN_ENABLE=1`。
+
+调用方由入口汇编尾跳进 `vgpu_dlsym_dispatch` 后的返回地址得到，就是真正调用 `dlsym` 的代码。包装入口复用层的
+`vkCreateInstance` / `vkCreateDevice` / GIPA：自己构造 loader 本该放进 `pNext` 的链接记录，把驱动当作下一层，所以限额判定、
+属性视图、孤儿记账走的都是同一套代码，不另起一套。最多同时包装 4 个驱动库；更多的不包装，记 WARNING。
+
+**双层的防护**：如果程序自带的 loader（不叫 `libvulkan.so`）也加载了本层，就会出现“层在上、包装在下”的两层。两层登记的是同一组句柄，
+内层查到的会是外层的登记项，导致无限递归。所以包装入口在“层自己的 `vkCreateInstance` / `vkCreateDevice` 正在调用下一层”时
+（线程内状态）不再插入层，而是把这个实例和它的设备整条透传给驱动；该实例被销毁时清除透传标记，因为句柄值可能马上被复用。
+
+**单测**：`test_vk_icd_wrap`（43 项，mock 链充当驱动）和 `test_vk_icd_dlsym`（预加载构建好的库、假驱动，外加一个名为 `libvulkan.so`
+的调用方）。红测试时失败的都是“没有包装”。9 种变异全部变红：
+
+| 破坏 | 变红的检查 |
+|---|---|
+| 不区分 loader | asked by the loader: wrapped |
+| 忽略 `VGPU_VULKAN_ENABLE` | wrapped without VGPU_VULKAN_ENABLE=1 |
+| 不是驱动的库也包装 | the loader's export wrapped |
+| 外层存在时不透传 | layered twice: the wrapper hooks an instance a layer above owns |
+| 销毁不清透传标记 | a reused handle stayed passed through |
+| 实例级命令都给驱动的 | vkAllocateMemory by GIPA is the driver's |
+| 每次查询都占新槽 | the exported vkGetInstanceProcAddr is not the same wrapper |
+| `dlsym` 不传调用方 | asked by the loader: wrapped |
+| 建设备不经过层 | an allocation over the limit went to the driver |
+
+**真机**：上表“修补后”一列；直接打开驱动时，日志显示包装介入 1 次，层建了 1 个实例、1 个设备，在第 7 块拒绝。节点形态下 loader
+自己查驱动时没有被包装（层只有 1 个实例、1 个设备）。修补分支上 V1～V4、O3 的全部真机脚本重跑，rc 都是 0；和各自分支头上的 2080 Ti 结果逐行比对（去掉设备总用量这类随环境变化的读数），V4 的 6 行、V3 的 12 行、V2 的 45 行结果完全相同。预算查询耗时 p50：不加载层 10.7 µs，层 + 1 个进程 88.4 µs（修补前 85.0），层 + 9 个进程 632.8 µs（修补前 630.6）。
+
+**驱动自己分配的内存**（不经过 `vkAllocateMemory`，层看不到；同样条件）：
+
+| 对象 | 数量 | 进程显存增长 | 进程主机内存 |
+|---|---|---|---|
+| 时间戳查询池，每个 1M 条 | 32 | 0 | 688 MiB |
+| 描述符池，每个 64K set × 2 种 64K 描述符 | 32 | 0 | 1952 MiB |
+| 命令缓冲区，每个录 2 万条 barrier | 32 | 0 | 219 MiB |
+
+这台驱动把三者都放在主机内存里，不占显存，不构成绕过。第一次试跑用的是每池 100 万 set，进程主机内存涨到约 15 GB，被内核 OOM 终止，
+所以探针加了 4 GiB 的主机内存上限。
+
+**仍不覆盖的情况（写进用户文档）**：链接期直接链接驱动库、不经过 `dlsym` 调用 `vk_icdGetInstanceProcAddr` 的程序；以及上面那几个
+设计上的开关。
+
+**踩坑**：这台机器的 loader 1.3.275 不认 `VK_ADD_IMPLICIT_LAYER_PATH`（这个变量是之后的 loader 版本才加的），只用它放隐式清单时，
+层根本没有加载，结果看起来像“没有限额”。脚本另外把清单放进 `$XDG_DATA_HOME/vulkan/implicit_layer.d`，两种 loader 都能找到。
+另外，预加载库时探针自己调用的 NVML 也会被库拦截，所以它报出的“进程增长”和不预加载时不同；判定只看块数。
+
+#### 2026-12-05　V6　宿主机部分：RTX 2080 Ti / 595.84 补跑
+
+环境同上一节“换卡复核”。分支 `test/vulkan-e2e`，当时已 rebase 到 `fix/vulkan-direct-icd` 之上（第四轮按 Q-21 改回以 O3 的头为基）；库与测试都从该头构建。
+Blender 用官方 4.5.17 LTS 二进制包：Ubuntu 24.04 自带的 Blender 4.0.2 只有 OpenGL 后端（`--gpu-backend` 只接受 `opengl`）。
+
+**脚本在第一次运行前后的修正**（都写在提交信息里）：
+
+- 测试机的 loader（1.3.275）不认 `VK_ADD_IMPLICIT_LAYER_PATH`，只靠它放清单时层没有加载，开关几项会因为错误的原因显示“未加载”。
+  现在清单也放到 `$XDG_DATA_HOME/vulkan/implicit_layer.d`。
+- 隐式层用例改为同时预加载库，与节点上 `/etc/ld.so.preload` 的形态一致。
+- 第一次运行时，Blender 在 512 MiB 限额下峰值 1165 MiB、0 次拒绝，看起来像“没限住”。实际原因是层根本不在进程里：loader 的调试输出写着
+  `Layer "VK_LAYER_VGPU_MANAGER_vgpu" forced disabled because name matches filter of env var 'VK_LOADER_LAYERS_DISABLE'`，**Blender
+  自己设置了 `VK_LOADER_LAYERS_DISABLE`**。这正是 V5 要注入 `VK_LOADER_LAYERS_ENABLE=本层名` 的原因。修正后，受限的几组都带上 V5
+  注入的环境；另加不带它的对照组（第 24 组），并且每组都报告层实例数。另外，Blender 自带一个 loader（`lib/libvulkan.so.1.3.296`），
+  文件名就是 `libvulkan.so`，所以按“调用方是 loader”的规则，直接打开驱动的包装不会介入，这是对的。
+
+**1. 隐式层开关**（`vk_probe`）：
+
+| 情况 | 结果 |
+|---|---|
+| 不设 `VGPU_VULKAN_ENABLE` | 未加载 |
+| `VGPU_VULKAN_ENABLE=1` | 加载 |
+| 再加 `VK_LOADER_LAYERS_DISABLE=~implicit~` | 未加载 |
+| 再加 `VK_LOADER_LAYERS_ENABLE=本层名` | 加载 |
+| `VGPU_VULKAN_ENABLE=1` + `VGPU_VULKAN_DISABLE=1` | 未加载 |
+
+**2. Blender**（Vulkan 后端，EEVEE，默认场景，10 帧；峰值是运行期间 `nvidia-smi` compute 列表里的最大值）：
+
+| 组 | 层实例 | 退出码 | 帧数 | 峰值 | 被拒次数 |
+|---|---|---|---|---|---|
+| 不设限额、不加载层 | 0 | 0 | 10 | 2053 MiB | 0 |
+| 2 GiB | 2 | 0 | 10 | 1141 MiB | 0 |
+| 512 MiB | 2 | 139（段错误） | 1 | 507 MiB | 16 |
+| 512 MiB，不注入 `VK_LOADER_LAYERS_ENABLE`（对照） | 0 | 0 | 10 | 2063 MiB | 0 |
+
+补测的限额梯度（同样条件，层加载）：
+
+| 限额 | 退出码 | 帧数 | 被拒次数 | 第一次被拒的请求 |
+|---|---|---|---|---|
+| 768 MiB | 139 | 1 | 20 | 已用 711 MiB + 171 MiB |
+| 1 GiB | 139 | 1 | 16 | 已用 1013 MiB + 25 MiB |
+| 1280 MiB | 0 | 10 | 44 | 已用 1104 MiB + 512 MiB |
+| 1536 MiB | 0 | 10 | 13 | 已用 1104 MiB + 512 MiB |
+
+- 限额本身守住了：512 MiB 那组峰值 507 MiB，没有越过。
+- Blender 能处理一部分分配失败（1280 / 1536 MiB 被拒几十次仍完成），1 GiB 及以下在第 1 帧之后段错误。崩溃时 Blender 写出的调用栈全在
+  它自己的代码里（官方包无符号，地址无法还原到函数名），没有一帧在本库里。
+- 对照：不加载层，用其他进程把整卡占到只剩 510 MiB，Blender 仍跑完 10 帧；同一条件下 `vk_probe fill 64` 分到 448 MiB 即被驱动拒绝，
+  说明驱动没有超额分配。所以在“显存同样不够”时，Blender 对本层的拒绝比对驱动的真实拒绝更脆弱。根因未定位，已登记待议。推测：
+  (a) 本层把显存堆报告成限额值，分配器在小堆上换用不同的分块策略——512 MiB 那组第一次被拒的正是“整堆大小”512 MiB；
+  (b) 驱动拒绝显存后 Blender 可能退到主机内存类型，而本层把 ReBAR 类型也算作显存一并拒绝。
+- 用户指引：限额要高于应用的峰值并留余量；Blender 默认场景实测至少 1.25 GiB。
+
+**3. 预算查询频率（Q-1）**：2 GiB 限额、`LOGGER_LEVEL=5`，10 帧共 5.6 s：层加载（2 个实例），带预算结构的
+`vkGetPhysicalDeviceMemoryProperties2` 查询 **0 次**。Blender 4.5 不查询预算，Q-1 担心的“每帧查一次”在它身上不存在。
+
+**rebase 后的最终头复跑**：分支 rebase 到含包装锁改动的修补头之后，重新构建并复跑 `run_entry_paths.sh`、`run_alloc_limit.sh`、
+`run_orphan_vulkan.sh`、`run_physdev_map.sh`、`run_memprops.sh` 和本脚本，rc 全为 0，结论与上面相同（直接打开驱动 7 块、未设开关 16 块；
+Blender 512 MiB 组同样在第 1 帧后段错误，峰值 507 MiB；预算查询 0 次）。峰值读数波动较大：不设限额的组三次分别是 1165、2053、2063 MiB，
+2 GiB 组两次是 1141、2019 MiB；峰值取自 `nvidia-smi` 每 0.2 s 的采样，只作参考，判定以被拒次数和层日志为准。
+
+**4. CUDA 全量回归**（同一提交）：`make -C library test` 72 通过、0 失败、5 跳过（机器上没有 torch / tensorflow / mxnet）；`test-gpu-sanitize` 7 通过；`check-abi-signatures` 通过（85 个家族，0 冲突）；`test-probes` 通过。
+
 ---
+
+#### 2026-12-05　第四轮：P0、预算与分配改判的真机复跑、入口路径、Q-20 实验
+
+RTX 2080 Ti / 595.84，宿主机，Ubuntu 24.04，内核 7.0；分支链 V2 → V3 → V4 → O3 → T8（T8 按 Q-21 改回以 O3 的头为基）。
+
+**1. P0：没有 libcuda 的纯图形容器**
+
+- 复现方法：`unshare -m` 起私有挂载命名空间，用空文件 `mount --bind` 盖住机器上全部 libcuda 实体文件（驱动的
+  `libcuda.so.595.84` 和 CUDA toolkit 的 stub），确认 `dlopen("libcuda.so.1")` 报 `file too short`；按节点形态（隐式清单 +
+  库预加载 + `VGPU_VULKAN_ENABLE=1`）跑 `vk_probe icd`。脚本 `p0repro.sh`、`p0ns.sh` 在日志目录。
+
+| 构建 | 不开层 | 开层 | 开层 + `VGPU_VULKAN_DISABLE=1` | 预加载库的 `nvidia-smi -L` |
+|---|---|---|---|---|
+| 修复前（V4 `b4a8803`） | rc=0 | **rc=1**，`FATAL can't find library libcuda.so.595.84` | rc=0 | **rc=1**（同一个 FATAL，main 上即如此） |
+| 修复后（O3 `3019a05`） | rc=0 | rc=0 | rc=0 | rc=0 |
+
+- 修法（用户拍板，不按“只改 Vulkan 入口”）：`loader.c` 里 libcuda 每进程只打开一次；打不开时记一条 WARNING、不再重试、不退出，
+  CUDA 入口仍按 `RTLD_NEXT` 再找一次（应用用别的文件名加载了 libcuda 时照样拿到真入口），找不到就保持 NULL，CUDA 调用返回
+  `CUDA_ERROR_NOT_FOUND`。这改变了 CUDA 路径在缺 libcuda 时的失败方式（退出 → 返回错误），NVML 工具和 Vulkan 层因此可用。
+  单测 `test_cuda_absent`（驱动版本设成不存在的值，所以有没有 GPU 结果都一样）：红提交上进程被 FATAL 结束，修复后 4 项全过。
+- 修复后同一命名空间里复跑 V4 各项（`NO_CUDA=1`：不构建 CUDA 工具，跳过需要 CUDA 的 2a/2b），与有 libcuda 时逐行一致：
+
+| 项 | 有 libcuda | 无 libcuda |
+|---|---|---|
+| 1. 256 MiB 块直到被拒 | 7 块，-2 | 7 块，-2 |
+| 2a / 2b | 3 块 / 第 4 轮被拒 | 跳过（无 CUDA） |
+| 3. 显存满时主机内存类型 | 显存 7 块后三种主机类型各 256 MiB 均成功 | 同左 |
+| 4. 同进程导出 + 导入 600 MiB | 都成功 | 同左 |
+| 5. 8 线程 64 MiB 块 | 31 块 | 31 块 |
+| 6. 两进程 128 MiB 块 | 6 + 9 块 | 6 + 9 块 |
+
+  无 libcuda 时每个进程只出现一条 `can't find library libcuda.so.595.84: CUDA calls will fail, NVML and Vulkan are not affected`。
+
+**2. Q-9 预算（V3 改判 + 补三点）真机**（`run_memprops.sh`，O3 `3019a05`；改判第一步 `4d2b1ef` 上也跑过一次，rc=0）：
+
+| 情况 | 堆 0 大小 | heapBudget | heapUsage | 可用量 |
+|---|---|---|---|---|
+| 不加载层 | 11264 MiB | 10808 MiB | 0 | 10808 MiB |
+| 2 GiB 限额 | 2048 MiB | 2043 MiB | 0（驱动值，不再调高） | 2043 MiB |
+| 超卖（4 GiB 虚拟 / 2 GiB 物理） | 2048 MiB | 2043 MiB | 0 | 2043 MiB |
+| 2 GiB 限额，另一进程占 512 MiB | — | — | — | 1522 MiB（降 521 MiB） |
+
+- heapBudget 比 2048 MiB 少的 5 MiB 是宿主机兼容模式下同卡其他进程的用量（“其他进程”= 同一次 NVML 枚举的容器总量减本进程那一项）。
+  ReBAR 小堆（246 MiB）的 heapBudget 241 MiB 不超过堆大小。所有 heapBudget 都不为 0、不超过堆大小。
+- 预算查询耗时 p50：不加载层 10.8 µs，层 + 1 进程 90.5 µs，层 + 9 进程 620.9 µs，与第三轮（88.4 / 632.8 µs）同一水平：
+  多出的本进程识别（宿主机兼容模式下直接比 `getpid()`）没有可见开销。
+
+**3. Q-10 / Q-11 / Q-13（V4）与 O3 真机**：`run_alloc_limit.sh` 6 项 rc=0（数值见上表“有 libcuda”一列，与第三轮相同）；
+`run_orphan_vulkan.sh` 3 项 rc=0（孤儿第 4 轮被拒、对照 3 块、不限额不拒；fd 关闭后分配恢复；CUDA 导入 Vulkan OPAQUE_FD 成功）。
+虚拟总额检查在没有 vmem 用量时与原来的物理份额检查结果相同，所以这几项的数值不变；带 vmem 的情形由单测覆盖（`test_vk_alloc`
+的 virtual_total / oversold_admission，4 种变异全部变红）。
+
+**4. 入口路径（第一节第 2 步）**：T8 `55acb5f` 的 `run_entry_paths.sh`，两个 loader：
+
+| 路径 | loader 1.3.275（系统） | loader 1.3.296（Blender 自带，`LD_LIBRARY_PATH`） |
+|---|---|---|
+| 不加载层（对照） | 16 | 16 |
+| 经 loader 的 5 种取法（GDPA、GIPA、GIPA→GDPA、导出符号、`RTLD_DEFAULT`） | 全部 7 | 全部 7 |
+| 直接打开驱动（未覆盖，L-5 / Q-21） | 16 | 16 |
+| 节点形态隐式层（GDPA / GIPA） | 7 / 7 | 7 / 7 |
+| `VK_LOADER_LAYERS_DISABLE=~implicit~` / `VGPU_VULKAN_DISABLE=1` / 不设 `VGPU_VULKAN_ENABLE` | 16 / 16 / 16 | 16 / 16 / 16 |
+| **`VK_IMPLICIT_LAYER_PATH` = 空目录** | 7（这个 loader 不认该变量） | **16（绕过）** |
+| 同上 + `VK_LOADER_LAYERS_ENABLE=本层名` | 7 | **16（绕过：找不到清单，强制开启无从谈起）** |
+| `VK_IMPLICIT_LAYER_PATH` = 只放本层清单的目录（对照：变量生效） | 7 | 7 |
+
+结论：较新的 loader 上，改写清单搜索路径和环境开关一样能关掉本层，写进用户文档“不覆盖的情况”。
+
+**5. Q-20 限时实验**（基于 T8 第三轮头 `cfab36f` 的三个实验构建，未提交到任何功能分支；补丁、脚本、9 份日志在日志目录）：
+Blender 4.5.17，Vulkan/EEVEE，默认场景 10 帧，1 GiB 限额，各 3 次：
+
+| 构建 | 结果 | 被拒次数 | 峰值 |
+|---|---|---|---|
+| 基线 | 3/3 段错误（139），1 帧 | 16 | 1019 MiB |
+| ① 不压堆大小、不改预算，只拦分配 | 3/3 段错误，1 帧 | 48 | 1019 MiB |
+| ② ReBAR 类型（DEVICE_LOCAL + HOST_VISIBLE）不参与判定 | 3/3 跑完 10 帧 | 161 | 1041 MiB（超限额 17 MiB） |
+
+崩溃与报告的堆大小无关，与 ReBAR 分配被拒有关；② 能消除崩溃，但 ReBAR 分配不再计入限额——这张卡没开 Resizable BAR，ReBAR 堆
+只有 246 MiB，开了的卡上就是整块显存，等于限额失效。登记为待拍板项，设计不变；用户文档维持“Blender 默认场景至少 1.25 GiB”。
+
+**6. 检查方锁外查找（Q-17）与导出拒绝（Q-15）**：数据在孤儿文档的第四轮各节。
+
+**7. 最终头全量复跑**（第二节第 7 步；T8 `f8fb46d` 构建，之后 T8 只顺延到 O3 的文档提交 `61d3d3a`，库代码不变）：
+
+| 项 | 结果 |
+|---|---|
+| `run_v6_host.sh`（隐式层开关 5 项 + Blender） | rc=0；开关 5 项全对；Blender：不限 10 帧 1165 MiB；2 GiB 10 帧 1141 MiB、0 拒；512 MiB 段错误（139）、峰值 507 MiB、16 拒；不注入 ENABLE 的对照层实例 0、1165 MiB；预算查询 0 次 |
+| `make test` | 74 通过、0 失败、5 跳过（mxnet / torch / tensorflow 未安装） |
+| `test-gpu-sanitize` | 7 个用例全过 |
+| `check-abi-signatures` | 85 个版本化家族，0 矛盾 |
+| `test-probes` | rc=0：表回收、fork、SESSION 隐式池回收、捕获查询、graph 数量限流 5 组通过；torch 多 graph 1 组因未装 torch 跳过 |
+
+**8. Q-23：Vulkan 占用算进容器 SM 总和（只记数据，不改代码）**。同一会话（宿主机兼容模式：卡上 GPU 进程都算本容器），CUDA 负载是
+连续发约 5 ms 忙 kernel 的小程序（每秒完成数为吞吐），Vulkan 负载是 Blender 渲染（EEVEE，400 帧，取 25 s），`nvidia-smi pmon` 每秒采样：
+
+| 组 | CUDA kernel/s | CUDA SM% | Blender SM% |
+|---|---|---|---|
+| CUDA 单独，不限 | 193.4 | — | — |
+| CUDA 单独，核心限额 50% | 124.8 | 51.0 | — |
+| Blender 单独（同会话） | — | — | 24.4 |
+| 两者同时，核心限额 50% | **24.7** | 48.2（8 个采样） | 42.5 |
+| 对照：两者同时，**不限** | 212.9 | 94.7 | 78.7（6 个采样） |
+
+不限时两者同跑，CUDA 吞吐不降反升（时钟提升），说明 GPU 本身没有被抢；限额 50% 时 CUDA 吞吐降到单独受限时的约 1/5，下降几乎全部
+来自限流：Vulkan 进程的利用率被算进容器总和，CUDA 替它“买单”，而 Vulkan 本身不受限。待审计决定是否另开工作线。
+
+#### 2026-12-06　第五轮：双卡新机器上的合入门槛验收
+
+**环境**：2× RTX 2080 Ti（同型，11264 MiB），PCIe（`nvidia-smi topo -m` 为 PHB，无 NVLink；`topo -p2p r` 为 CNS，两卡之间不支持 P2P），
+驱动 595.84（开源内核模块），CUDA 13.0 工具链，Vulkan loader 1.3.275，内核 7.0，Ubuntu 24.04。全部在宿主机上跑，
+库按生产方式预加载，Vulkan 门控关闭（除 Vulkan 用例外）。
+
+**记账前提复核**（`run_g0.sh`、`run_s0.sh` 整套重跑，rc 均为 0）：G0-2 在 64/256/1024 MiB 各 30 次都是“分配后立即可见、增量逐字节相等”，
+释放后 0.2～0.6 ms 消失；S0-4 的 1 GiB 孤儿精确表现为未归属量，关掉 fd 后回到 0。结论与 RTX 3080、单卡 2080 Ti 一致。
+
+**多卡默认 CUDA 路径（A1）**
+
+| 项 | 方法 | 结果 |
+|---|---|---|
+| nccl-tests | all_reduce / all_gather × cuMem 开/关 × 单进程双卡 / mpirun 一卡一进程 × 加载库/不加载 × 3 次，共 48 次 | 全部 rc=0；平均总线带宽两边都在 2.8～3.7 GB/s（SHM 上限，差异在噪声内），初始化 0.36～0.66 s，两边无差。**两卡无 P2P，NCCL 全程走 SHM，登记表从未生成，导出钩子没有被触发**（强制 `NCCL_P2P_LEVEL=SYS`、`NCCL_P2P_USE_CUDA_MEMCPY=1` 也一样）；“NCCL 经过导出钩子”需要 NVLink 或支持 P2P 的 PCIe 机器，列入待集群清单（Q-26） |
+| PyTorch DDP | torchrun 双卡、8 层 4096 MLP、200 步 × 3 | 每秒步数：加载库 6.68～6.78，不加载 6.61～6.72；初始化 0.79～0.86 s，loss 一致 |
+| 跨进程共享张量 | `torch.multiprocessing` spawn，两卡各 256 MiB × 20 轮 | `expandable_segments:True` 时**确认经过导出钩子**（登记表 1 个槽、26 个被监视的 fd、两卡各 260 MiB），20/20 正确，用时与不加载库相当；不开 expandable_segments 时走 cudaIpc，没有导出 |
+| vLLM 0.34.0 TP=2 | Qwen2.5-0.5B-Instruct、fp16、enforce_eager（Turing 用 TRITON_ATTN），64 条提示 × 128 token | 库在部署路径 `/etc/vgpu-manager/driver/` 时：加载库 1313.6 / 1342.6 tok/s，不加载 1345.6 / 1335.3 tok/s，初始化约 58 s，输出逐字相同；库不在部署路径时加载库就起不来（Q-29，修复后正常，见下） |
+| 双卡映射与限额 | 两卡限额 1 GiB / 2 GiB，256 MiB 块 | CUDA 与 Vulkan 都是 3 / 7 块；配置顺序反过来时按 UUID 跟着走；`CUDA_VISIBLE_DEVICES=1` 时 CUDA 设备 0 = 第二张卡（7 块），Vulkan 不受影响；容器只有第二张卡时，Vulkan 的第一张卡不受管；第二张卡上的 1 GiB 孤儿只记在第二张卡（3 / 7），反过来同理。两卡不组成 Vulkan 设备组（每组 1 个设备），设备组跨卡在这台机器上无法实测 |
+| 开销 | 2000 个 2 MiB 可导出分配：创建、导出、释放 | 本系列新增每次导出约 +26 µs（82 → 108 µs）、每次释放已导出对象约 +50 µs（22 → 71 µs）；`cuMemCreate` 270～540 µs 与 main 完全相同（main 既有的限额检查，随分配数增长）；2000 个句柄下导出、释放耗时持平，跟踪表线性查找看不出影响 |
+
+**故障注入（A1.4）**，负载为 expandable_segments 跨进程共享张量：
+
+| 情况 | Q-28 之前（拒绝导出） | Q-28 之后（基础设施故障放行） |
+|---|---|---|
+| 64 / 1024 个槽被活进程占满 | `RuntimeError: CUDA driver error: OS call failed`，接收端挂起至超时 | 10/10 正确，ERROR 一条 |
+| 登记表锁被他人持有超过 100 ms | 同上 | 10/10 正确（每次导出等满锁上限，38 s） |
+| 目录 root 0755、非 root 导出 | 同上 | 10/10 正确，ERROR 一条（`ptrace_scope=0` 下） |
+| 登记表被改成 0644、非 root 导出 | 同上 | 10/10 正确，ERROR 一条（`ptrace_scope=0` 下） |
+| root 在 umask 077 下先建、非 root 后导出 | 正常（库把目录放宽成 0777、文件 0666） | 正常 |
+
+非 root 导出需要 `kernel.yama.ptrace_scope=0`：这是 PyTorch 用 `pidfd_getfd` 传 fd 的要求，不加载库时同样失败，与本系列无关；测试时临时改为 0，测完恢复 1。
+
+**远程路径（A2）**：lupine v2.2.2 static server 进程级预加载库、远程模式；client 在盖住宿主 libcuda 的挂载命名空间里只能用 lupine 的 shim。
+main 与本系列逐行一致：会话 2048 / 3072 MiB → 256 MiB 块 7 / 11；1024 MiB + 不限 → 3 / 41；没有配额的会话 fail-closed。最终头复跑一致。
+
+**超卖（Q-27，`run_oversold.sh`，4g + RATIO=2 对照 2g）**
+
+| 用例 | 超卖 4g/2 | 对照 2g |
+|---|---|---|
+| 256 MiB 填充 | 15 块，到总额才拒绝 | 7 块 |
+| 堆大小 / heapBudget（MiB） | 4096 / 4091 | 2048 / 2043 |
+| CUDA 先 `cuMemAlloc` 3 GiB（全部进了 vmem，NVML 只见 156 MiB），再 Vulkan 填充 | 3 块后拒绝：`used 982949888 + vmem 3221225472 + 268435456 > total 4294967296`，总额没有被突破 | — |
+| 不加载层的进程占住约 9 GiB，超卖总额远大于整卡（32g/4） | 6 块后驱动返回 OOM，层拒绝 0 次、原样透传，进程正常退出 | — |
+| Blender 默认场景 10 帧，各 3 次 | `2g + RATIO=2`：3/3 跑完 10 帧，层拒绝 0 次 | 1g：3/3 段错误、1 帧、层拒绝 16 次（与第四轮 Q-20 一致） |
+
+注：第一版脚本的 Blender 部分没把层加载进去（层实例 0），那组数据作废；改用 `run_v6_host.sh` 的部署写法后重跑，以上为有效数据。
+
+**入口路径补测（G-2）**：注入 `VK_LOADER_LAYERS_ENABLE` 按名字强制开启本层时，容器设 `VGPU_VULKAN_ENABLE=0` 关不掉本层（7 块，仍受限），
+设 `VGPU_VULKAN_DISABLE=1` 能关（16 块）。用户文档原先写“`VGPU_VULKAN_ENABLE=0` 也能关”，已更正；脚本对 45 号用例加了断言。
+
+**Q-29（main 既有问题，本系列修）**：库不在部署路径时，劫持的 `dlsym` 返回正确指针却残留 `dlerror()`
+（库按部署路径 dlopen 自己失败留下的），Triton 先清 dlerror、dlsym、再查 dlerror，把成功当失败，在未持 GIL 处设异常而段错误，
+vLLM 起不来；main 的库同样复现。修复后（`fix/dlsym-stale-dlerror`）：`test_dlsym_dlerror` 11 项 0 败（修复前 5 败），
+Triton 最小用例两卡正常，vLLM TP=2 在库离开部署路径与在部署路径时都能起来。
+
+**最终复跑**（T8 527c83c，含 Q-27、Q-29、Q-28 第一版；部署路径用指向被测构建的符号链接）：入口路径、分配限额、Vulkan 孤儿、物理卡映射、
+显存属性、层直通、v6（含 Blender）、超卖、无 libcuda 命名空间、`make test`（35 通过 / 0 失败 / 5 跳过）、`test-gpu-sanitize`、ABI 检查、
+A2、A1.4 故障注入、Q-29（dlerror、Triton、vLLM 离开/在部署路径）、`test-probes`（这次带上 torch，“多个活 torch graph”一项不再跳过）全部 rc=0。
+
+**第二次补充审查修复后的补跑**（T8 35ea3b4：登记表失败的分类细化、检查方拿锁后读高水位）：Vulkan 孤儿 e2e、`make test`（35 / 0 / 5）、
+A1.4 故障注入（root 与非 root 全部用例，数字见上表）全部 rc=0。其余项目不涉及这次改动的代码，沿用 527c83c 的结果。
+
+两个否定结果和环境教训，也记在这里：
+- 这一遍里 Q-29 的两次 vLLM 只有 80～82 tok/s。紧接着在同一台机器上对照：最终库 1332 / 1294 tok/s，不加载库 1286 tok/s，与 A1.3 一致。
+  当时慢的原因没查到，无法复现；那段时间断网前的旧会话还在工作，是否有并行负载无法确认。结论：最终库没有吞吐回归。
+- 把库**复制**到部署路径会让进程里出现两份库：库按部署路径 dlopen 自己，得到 inode 不同的第二份副本。passthrough 的映射检查因此失败，
+  probes 的捕获期查询结果也变了。容器里预加载路径就是部署路径，不会这样；宿主机测试要用符号链接。
+- 双卡宿主机上 CUDA 会看到配置之外的第二张卡，库按 main 既有行为直接 FATAL。e2e 的 `common.sh` 改为设置 `CUDA_VISIBLE_DEVICES=<配置的卡>`，模拟容器运行时。
 
 ## 10. 踩坑与边界经验
 
@@ -1288,7 +1730,9 @@ ReBAR 类型照查；导入直通、伪导入与可导出分配照查；NVML 失
 | D-5 | 物理判定是否计 `vmem_used` | 第四轮改判（Q-10）：与 CUDA 一致，检查 `used + vmem + size ≤ total_memory`（含清理重读）；第五轮 Q-27 取代“另保留物理份额检查”：开超卖时与 CUDA 不能转 UVA 的接口同口径，只查总额，物理不够由驱动拒绝；vmem 残留不清理的既有问题见 Q-16(1) |
 | D-6 | 单容器关闭方式 | `VGPU_VULKAN_DISABLE=1`（loader 闸门 + 层内运行时判断） |
 | D-7 | 是否改写 `NVIDIA_DRIVER_CAPABILITIES` | 不改写，写进用户文档 |
-| D-8 | 只剩导出 fd 的显存不记在任何进程名下（V0 发现 A，CUDA 与 Vulkan 同样可被利用来超限） | **待用户决策**。审计者推荐：接受为已知边界并写进文档，不在本期处理。理由：需要应用刻意构造；本库本来就不是针对恶意租户的安全边界（静态链接程序、直接调驱动 ioctl 同样能绕过）；正常的跨进程交接只在 fd 传递途中短暂出现，导入后即重新记账。可选的后续项：在 device-monitor 增加"设备总用量 − 已归属用量"的指标用于发现异常。不在 Vulkan 层单独修补，因为 CUDA 路径同样敞开 |
+| D-8 | 只剩导出 fd 的显存不记在任何进程名下（V0 发现 A，CUDA 与 Vulkan 同样可被利用来超限；应用漏关导出 fd 时也会挤占同卡其他 Pod） | **已决策：先做 A，后做 B。** A = CUDA 与 Vulkan 共用的"孤儿账本"：拦截导出（`vkGetMemoryFdKHR`、`cuMemExportToShareableHandle`），释放已导出的内存且 fd 仍存活时，把大小记入经 `session_path()` 派生的会话共享账本，fd 真正关闭后删除；限额判定改为 NVML 用量 + 孤儿账本。fd 存活判断用 epoll 注册加 `/proc/self/fdinfo`（k8s 默认 seccomp 禁用 kcmp），先做真机 spike 再实施，单独设计文档、单独分支，不改变 V1～V4 的范围。B = device-monitor 增加"设备总用量 − 已归属用量"指标用于告警，在 A 之后做 |
+| D-9 | 直接打开驱动的绕过（Q-18） | Q-21 方向一：修补挂起在 `fix/vulkan-direct-icd`，不并入；用户文档如实列出全部已知绕过方式。**未来选项（方向二，本次不做）**：在 ICD 边界对所有调用方生效、取代隐式层——即总是由预加载库把层接在驱动上，不依赖 loader 加载隐式层；可同时堵住环境开关与清单搜索路径之外的入口，但要重新设计与 loader 的协作（双层防护、调用方识别）和单容器关闭方式，属于架构调整 |
+| D-10 | 超卖时 Vulkan 的口径（Q-27，第五轮，用户拍板） | 与 CUDA 不能转 UVA 的接口（`cuMemCreate` 等）同口径：堆大小与 heapBudget 上限取 `total_memory`，分配只查 `used + vmem + size ≤ total_memory`，不查物理份额；物理显存真不够时由驱动返回 OOM、层原样透传（超卖的已知缺陷，最后申请的容器 OOM）。不开超卖时 `total == real`，行为逐字不变。取代 D-5 里“另保留物理份额检查”的部分；Q-13 随之关闭 |
 
 ### 11.2 风险
 
@@ -1332,7 +1776,7 @@ ReBAR 类型照查；导入直通、伪导入与可导出分配照查；NVML 失
 | 未登记句柄回退 | 提交 `138e998` 及 `test_layer_fallback.c` | **可取**，测试思路尤其有价值 |
 | 四个 Enumerate | 提交 `bf75656` | **可取**（返回值语义已经过实测修正） |
 | 物理卡映射 | `physdev_index.c` | **参考**；去掉单卡零 UUID 回退，加补开扩展和 vendor 先行 |
-| 堆大小压低 | `hooks_memory.c` | **可取**；oversold 分支只是写法差异，统一用 `real_memory` 即可 |
+| 堆大小压低 | `hooks_memory.c` | **可取**；oversold 分支只是写法差异，统一用 `real_memory` 即可（第五轮 Q-27 改为 `total_memory`，见 D-5） |
 | 预算报告 `heapUsage` 调高 | 提交 `abd4481` | 原判**可取**；第四轮改判不再采用（D-4 改为压低 `heapBudget`），保留"扣除同 Pod 其他进程用量" |
 | 导入分类 | `hooks_alloc.c` 的 `vk_alloc_is_import` | **可取**（含伪导入防御），挪到 `vk_budget.h` |
 | 预算检查 `vgpu_check_alloc_budget` / `decide_path_with_used` | 旧分支 `cuda_hook.c` | **不可取**：依赖旧接口；按 §6.5 在当前 main 上新写 |

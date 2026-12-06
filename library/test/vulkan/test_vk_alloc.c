@@ -183,8 +183,8 @@ static void within_and_over(void) {
 /* The same admission as the CUDA path's physical allocations (D-5): the
  * container's virtual total, used + vmem + size <= total_memory, with the vmem
  * of dead processes cleaned and read again when only it stands in the way;
- * and, since Vulkan has no managed-memory fallback, used + size <= the
- * physical slice. Over the total is the CUDA path's TOTAL_LIMIT. */
+ * nothing else (Q-27: no physical-slice check, as for cuMemCreate). Over the
+ * total is the CUDA path's TOTAL_LIMIT. */
 static void virtual_total(void) {
   setup();
   device_on(&g_a, NULL);
