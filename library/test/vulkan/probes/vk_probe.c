@@ -26,6 +26,9 @@
  *   vk_probe hold   <size-MiB>                              hold until stdin closes
  *   vk_probe vkonly <size-MiB> [gfx|compute]                like hold, but never loads
  *                                                           NVML; observe from outside
+ *   vk_probe budget [iterations]                            heaps and VK_EXT_memory_budget
+ *                                                           as reported, then the latency
+ *                                                           of that query
  */
 #include <sys/wait.h>
 
@@ -466,6 +469,52 @@ static int cmd_vkonly(uint64_t size, int compute_only) {
   return 0;
 }
 
+static int by_value(const void *a, const void *b) {
+  uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+  return (x > y) - (x < y);
+}
+
+static void query_budget(const probe_vk_t *v, VkPhysicalDeviceMemoryProperties2 *p,
+                         VkPhysicalDeviceMemoryBudgetPropertiesEXT *b) {
+  memset(b, 0, sizeof(*b));
+  b->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+  memset(p, 0, sizeof(*p));
+  p->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+  p->pNext = b;
+  v->vkGetPhysicalDeviceMemoryProperties2(v->phys, p);
+}
+
+static int cmd_budget(int iters) {
+  probe_vk_t v;
+  probe_vk_load(&v);
+  probe_vk_instance(&v);
+  VkPhysicalDeviceMemoryProperties2 p;
+  VkPhysicalDeviceMemoryBudgetPropertiesEXT b;
+  query_budget(&v, &p, &b);
+  for (uint32_t i = 0; i < p.memoryProperties.memoryHeapCount; i++) {
+    const VkMemoryHeap *h = &p.memoryProperties.memoryHeaps[i];
+    printf("BUDGET heap=%u flags=0x%x size_mib=%llu budget_mib=%llu usage_mib=%llu available_mib=%lld\n", i,
+           h->flags, (unsigned long long)(h->size / MIB), (unsigned long long)(b.heapBudget[i] / MIB),
+           (unsigned long long)(b.heapUsage[i] / MIB),
+           ((long long)b.heapBudget[i] - (long long)b.heapUsage[i]) / (long long)MIB);
+  }
+  if (iters > 0) {
+    uint64_t *ns = calloc((size_t)iters, sizeof(*ns));
+    if (ns == NULL) DIE("calloc");
+    for (int i = 0; i < iters; i++) {
+      uint64_t t0 = probe_now_ns();
+      query_budget(&v, &p, &b);
+      ns[i] = probe_now_ns() - t0;
+    }
+    qsort(ns, (size_t)iters, sizeof(*ns), by_value);
+    printf("RESULT budget_latency n=%d p50_us=%.1f p99_us=%.1f max_us=%.1f\n", iters, ns[iters / 2] / 1e3,
+           ns[(size_t)((iters - 1) * 0.99)] / 1e3, ns[iters - 1] / 1e3);
+    free(ns);
+  }
+  probe_vk_close(&v);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   const char *cmd = argc > 1 ? argv[1] : "";
@@ -484,10 +533,11 @@ int main(int argc, char **argv) {
   if (strcmp(cmd, "fill") == 0 && argc > 2) return cmd_burst(size, 4096, 1);
   if (strcmp(cmd, "types") == 0 && argc > 2) return cmd_types(size);
   if (strcmp(cmd, "hold") == 0 && argc > 2) return cmd_hold(size);
+  if (strcmp(cmd, "budget") == 0) return cmd_budget(argc > 2 ? atoi(argv[2]) : 0);
   if (strcmp(cmd, "vkonly") == 0 && argc > 2) {
     return cmd_vkonly(size, argc > 3 && strcmp(argv[3], "compute") == 0);
   }
-  fprintf(stderr, "usage: %s icd|info|uuid|commit MiB N [compute]|burst MiB N|fill MiB|types MiB|hold MiB|vkonly MiB\n",
+  fprintf(stderr, "usage: %s icd|info|uuid|commit MiB N [compute]|burst MiB N|fill MiB|types MiB|hold MiB|vkonly MiB|budget [N]\n",
           argv[0]);
   return 64;
 }

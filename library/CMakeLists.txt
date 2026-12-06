@@ -83,9 +83,12 @@ if(BUILD_VULKAN_LAYER)
         include/vulkan/layer.h
         include/vulkan/dispatch.h
         include/vulkan/physdev.h
+        include/vulkan/hooks_memory.h
+        include/vulkan/vk_budget.h
         src/vulkan/layer.c
         src/vulkan/dispatch.c
-        src/vulkan/physdev.c)
+        src/vulkan/physdev.c
+        src/vulkan/hooks_memory.c)
     set_target_properties(vgpu-vulkan PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_include_directories(vgpu-vulkan PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers)
@@ -370,6 +373,10 @@ if(BUILD_SM_NODE_TESTS)
     # Bounds checks for the cgroup line parser. It lives in util.c precisely so
     # it can be reached without the driver: the overflow it pins down survived
     # because the parser was buried in cuda_hook.c where nothing could test it.
+    # The NSpid parser that tells a process its own entry among host PIDs.
+    add_executable(test_nspid_parse test/nogpu/test_nspid_parse.c ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_nspid_parse PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_executable(test_cgroup_parse test/nogpu/test_cgroup_parse.c ${VGPU_NODRIVER_SRCS})
     target_include_directories(test_cgroup_parse PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -558,6 +565,7 @@ foreach(vgpu_nogpu_test
         test_cgroup_match
         test_container_pid
         test_cgroup_parse
+        test_nspid_parse
         test_shared_file_mode
         test_delta_step
         test_array_size

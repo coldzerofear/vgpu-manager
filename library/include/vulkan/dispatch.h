@@ -46,6 +46,9 @@ typedef struct {
   PFN_vkGetPhysicalDeviceProperties next_properties;
   /* vkGetPhysicalDeviceProperties2 or its KHR alias, whichever is valid */
   PFN_vkGetPhysicalDeviceProperties2 next_properties2;
+  PFN_vkGetPhysicalDeviceMemoryProperties next_memory_properties;
+  /* vkGetPhysicalDeviceMemoryProperties2 or its KHR alias, whichever is valid */
+  PFN_vkGetPhysicalDeviceMemoryProperties2 next_memory_properties2;
 } vgpu_vk_instance_t;
 
 typedef struct {

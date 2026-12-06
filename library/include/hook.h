@@ -966,6 +966,15 @@ void init_devices_mapping();
 void get_used_gpu_memory_by_device(void *, nvmlDevice_t);
 
 /**
+ * The same for a host device index: 0 with *used set, -1 when the device has
+ * no NVML handle (*used is then 0)
+ */
+int get_used_gpu_memory_by_host_index(int host_index, size_t *used);
+/* The same, plus this process's own entry of that one enumeration in
+ * *self_used (0 when it has none, or it cannot be told apart). */
+int get_used_gpu_memory_and_self_by_host_index(int host_index, size_t *used, size_t *self_used);
+
+/**
  * Retrieve the used virtual memory recorded on the GPU
  */
 void get_used_gpu_virt_memory(void *, int device_id);

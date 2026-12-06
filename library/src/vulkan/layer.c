@@ -28,6 +28,7 @@
 
 #include "include/hook.h" /* load_necessary_data, init_devices_mapping, LOGGER */
 #include "include/vulkan/dispatch.h"
+#include "include/vulkan/hooks_memory.h"
 #include "include/vulkan/layer.h"
 #include "include/vulkan/physdev.h"
 
@@ -189,6 +190,18 @@ static VkResult add_identity_extensions(const VkInstanceCreateInfo *info,
   return VK_SUCCESS;
 }
 
+/* A 1.1 core command promoted from an extension: the core name from 1.1, the
+ * extension's KHR name below it, and the other one when that is all there is. */
+static PFN_vkVoidFunction next_core_or_khr(PFN_vkGetInstanceProcAddr next_gipa, VkInstance instance,
+                                           uint32_t api, const char *core) {
+  char khr[128];
+  snprintf(khr, sizeof(khr), "%sKHR", core);
+  const char *preferred = api >= VK_API_VERSION_1_1 ? core : khr;
+  const char *other = api >= VK_API_VERSION_1_1 ? khr : core;
+  PFN_vkVoidFunction f = next_gipa(instance, preferred);
+  return f != NULL ? f : next_gipa(instance, other);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateInstance(const VkInstanceCreateInfo *info,
                                                            const VkAllocationCallbacks *allocator,
                                                            VkInstance *instance) {
@@ -226,15 +239,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateInstance(const VkInstanceCreat
     return result;
   }
   uint32_t api = application_version(info);
-  /* core Properties2 from 1.1; below it the extension's name */
-  const char *preferred = api >= VK_API_VERSION_1_1 ? "vkGetPhysicalDeviceProperties2"
-                                                    : "vkGetPhysicalDeviceProperties2KHR";
-  const char *other = api >= VK_API_VERSION_1_1 ? "vkGetPhysicalDeviceProperties2KHR"
-                                                : "vkGetPhysicalDeviceProperties2";
-  PFN_vkVoidFunction properties2 = next_gipa(*instance, preferred);
-  if (properties2 == NULL) {
-    properties2 = next_gipa(*instance, other);
-  }
 
   vgpu_vk_instance_t entry = {
       .instance = *instance,
@@ -250,7 +254,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateInstance(const VkInstanceCreat
           (PFN_vkEnumeratePhysicalDevices)next_gipa(*instance, "vkEnumeratePhysicalDevices"),
       .next_properties =
           (PFN_vkGetPhysicalDeviceProperties)next_gipa(*instance, "vkGetPhysicalDeviceProperties"),
-      .next_properties2 = (PFN_vkGetPhysicalDeviceProperties2)properties2,
+      .next_properties2 = (PFN_vkGetPhysicalDeviceProperties2)next_core_or_khr(
+          next_gipa, *instance, api, "vkGetPhysicalDeviceProperties2"),
+      .next_memory_properties = (PFN_vkGetPhysicalDeviceMemoryProperties)next_gipa(
+          *instance, "vkGetPhysicalDeviceMemoryProperties"),
+      .next_memory_properties2 = (PFN_vkGetPhysicalDeviceMemoryProperties2)next_core_or_khr(
+          next_gipa, *instance, api, "vkGetPhysicalDeviceMemoryProperties2"),
   };
   if (vgpu_vk_instance_add(&entry) != 0) {
     /* Unregistered, nothing could be forwarded for it: fail the create. */
@@ -451,6 +460,9 @@ static PFN_vkVoidFunction instance_route(const char *name) {
       ROUTE(vkEnumerateInstanceLayerProperties, layer_EnumerateInstanceLayerProperties),
       ROUTE(vkEnumerateDeviceExtensionProperties, layer_EnumerateDeviceExtensionProperties),
       ROUTE(vkEnumerateDeviceLayerProperties, layer_EnumerateDeviceLayerProperties),
+      ROUTE(vkGetPhysicalDeviceMemoryProperties, vgpu_vk_GetPhysicalDeviceMemoryProperties),
+      ROUTE(vkGetPhysicalDeviceMemoryProperties2, vgpu_vk_GetPhysicalDeviceMemoryProperties2),
+      ROUTE(vkGetPhysicalDeviceMemoryProperties2KHR, vgpu_vk_GetPhysicalDeviceMemoryProperties2),
   };
   return lookup(routes, sizeof(routes) / sizeof(routes[0]), name);
 }
