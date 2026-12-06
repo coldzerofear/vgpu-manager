@@ -28,6 +28,9 @@ set(CMAKE_C_EXTENSIONS ON)
 add_definitions(-D_GNU_SOURCE)
 #add_compile_options(-Wall -Wshadow -Werror -Wno-format)
 add_compile_options(-Wall -Wshadow -Werror=format-truncation=0)
+# A function that falls off its end returns garbage, and the build let it
+# through once (8c86f7f). Not a warning to read past.
+add_compile_options(-Werror=return-type)
 
 include_directories(${CMAKE_SOURCE_DIR})
 

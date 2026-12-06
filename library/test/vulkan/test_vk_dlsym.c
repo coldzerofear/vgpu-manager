@@ -43,6 +43,7 @@ int main(int argc, char **argv) {
 #ifdef VGPU_SANITIZED
   (void)argv;
   (void)k_names;
+  (void)in_object;
   puts("SKIP: a sanitized library does not export dlsym");
   return 77;
 #else
