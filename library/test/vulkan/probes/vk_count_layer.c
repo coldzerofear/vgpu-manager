@@ -19,6 +19,10 @@
  * stderr):
  *   COUNT pid=<pid> t_us=<wall> submits=<vkQueueSubmit + vkQueueSubmit2 calls>
  *         batches=<VkSubmitInfo records> cmdbufs=<command buffers> presents=<n>
+ * and, for frame times, a line
+ *   DT pid=<pid> t_us=<wall> <us> <us> ...
+ * with the microseconds between consecutive vkQueuePresentKHR calls of that
+ * second (the application's frame interval as this layer sees it).
  * Nothing is changed or delayed. Enable with
  *   VK_LAYER_PATH=<dir of VkLayer_vgpu_count.json> VK_INSTANCE_LAYERS=VK_LAYER_VGPU_count
  * Single-device applications only: the next-layer pointers are global. */
@@ -42,6 +46,9 @@ static PFN_vkQueuePresentKHR g_next_present;
 
 static unsigned long long g_submits, g_batches, g_cmdbufs, g_presents;
 static unsigned long long g_last_us;
+#define MAX_DT 8192
+static unsigned long long g_prev_present_us, g_dt[MAX_DT];
+static unsigned g_dt_n;
 static FILE *g_out;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -59,6 +66,10 @@ static void count(unsigned long long submits, unsigned long long batches,
   g_cmdbufs += cmdbufs;
   g_presents += presents;
   unsigned long long t = now_us();
+  if (presents > 0) {
+    if (g_prev_present_us != 0 && g_dt_n < MAX_DT) g_dt[g_dt_n++] = t - g_prev_present_us;
+    g_prev_present_us = t;
+  }
   if (g_last_us == 0) g_last_us = t;
   if (t - g_last_us >= 1000000ULL) {
     if (g_out == NULL) {
@@ -68,6 +79,12 @@ static void count(unsigned long long submits, unsigned long long batches,
     }
     fprintf(g_out, "COUNT pid=%d t_us=%llu submits=%llu batches=%llu cmdbufs=%llu presents=%llu\n",
             (int)getpid(), t, g_submits, g_batches, g_cmdbufs, g_presents);
+    if (g_dt_n > 0) {
+      fprintf(g_out, "DT pid=%d t_us=%llu", (int)getpid(), t);
+      for (unsigned i = 0; i < g_dt_n; i++) fprintf(g_out, " %llu", g_dt[i]);
+      fputc('\n', g_out);
+      g_dt_n = 0;
+    }
     fflush(g_out);
     g_submits = g_batches = g_cmdbufs = g_presents = 0;
     g_last_us = t;

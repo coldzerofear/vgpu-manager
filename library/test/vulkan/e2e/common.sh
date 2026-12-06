@@ -26,6 +26,9 @@ SO="$(readlink -f "${1:?usage: $0 $USAGE}")"
 OUT="${2:?usage: $0 $USAGE}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 LIBDIR="$(cd "$HERE/../../.." && pwd)"
+# The library dlopens its own file at /etc/vgpu-manager/driver/ for its hooks: make that the build under test.
+source "$HERE/../probes/driver_link.sh"
+vgpu_use_lib "$SO"
 LAYER=VK_LAYER_VGPU_MANAGER_vgpu
 mkdir -p "$OUT"
 WORK="$(mktemp -d)"

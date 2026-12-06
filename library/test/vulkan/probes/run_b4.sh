@@ -40,6 +40,8 @@ INC="$HERE/../../../include"
 VKINC="$HERE/../../../third_party/vulkan-headers"
 CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 REPS="${REPS:-3}"
+source "$HERE/driver_link.sh"
+vgpu_use_lib "$SO"
 mkdir -p "$OUT"
 W="$(mktemp -d)"
 trap 'rm -rf "$W"' EXIT
@@ -129,6 +131,7 @@ if [[ "$WHICH" == *2* ]]; then
   for rep in $(seq 1 "$REPS"); do
     for lib in b main; do
       L_SO="$SO"; [[ $lib == main ]] && L_SO="$SO_MAIN"
+      vgpu_use_lib "$L_SO"
       for mode in free hard soft; do
         for L in 20 50 80; do
           [[ $mode == free && $L != 50 ]] && continue
@@ -146,6 +149,7 @@ if [[ "$WHICH" == *2* ]]; then
 fi
 
 if [[ "$WHICH" == *3* ]]; then
+  vgpu_use_lib "$SO"
   for rep in $(seq 1 "$REPS"); do
     for mode in hard soft; do
       fresh
@@ -164,6 +168,7 @@ if [[ "$WHICH" == *3* ]]; then
 fi
 
 if [[ "$WHICH" == *4* ]]; then
+  vgpu_use_lib "$SO"
   for rep in $(seq 1 "$REPS"); do
     fresh
     tag="g4a_$rep"
@@ -189,6 +194,7 @@ if [[ "$WHICH" == *4* ]]; then
 fi
 
 if [[ "$WHICH" == *5* && -n "$UUID1" ]]; then
+  vgpu_use_lib "$SO"
   for rep in $(seq 1 "$REPS"); do
     fresh
     tag="g5_$rep"
@@ -205,6 +211,7 @@ if [[ "$WHICH" == *5* && -n "$UUID1" ]]; then
 fi
 
 if [[ "$WHICH" == *6* ]]; then
+  vgpu_use_lib "$SO"
   for rep in $(seq 1 "$REPS"); do
     fresh
     tag="g6_$rep"

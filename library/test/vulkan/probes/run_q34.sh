@@ -31,6 +31,7 @@ INC="$HERE/../../../include"
 VKINC="$HERE/../../../third_party/vulkan-headers"
 REPS="${REPS:-1}"
 SECS="${SECS:-25}"
+source "$HERE/driver_link.sh"
 mkdir -p "$OUT"
 W="$(mktemp -d)"
 trap 'rm -rf "$W"' EXIT
@@ -38,7 +39,10 @@ BIN="$W/bin"
 mkdir -p "$BIN" "$W/xdg/vulkan/implicit_layer.d"
 
 CFLAGS=(-O2 -Wall -Wextra -Werror -I"$HERE" -I"$INC" -I"$VKINC")
-gcc "${CFLAGS[@]}" "$HERE/vk_mixed_probe.c" -o "$BIN/vk_mixed_probe" -ldl -lpthread
+CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
+gcc "${CFLAGS[@]}" -c "$HERE/vk_mixed_probe.c" -o "$BIN/vk_mixed_probe.o"
+"$CUDA_HOME/bin/nvcc" -O2 -c "$HERE/mixed_cuda.cu" -o "$BIN/mixed_cuda.o"
+"$CUDA_HOME/bin/nvcc" "$BIN/vk_mixed_probe.o" "$BIN/mixed_cuda.o" -o "$BIN/vk_mixed_probe" -ldl -lpthread
 gcc "${CFLAGS[@]}" "$HERE/nvml_util_sampler.c" -o "$BIN/nvml_util_sampler" -ldl
 cat >"$W/xdg/vulkan/implicit_layer.d/vgpu.json" <<JSON
 {"file_format_version": "1.2.0", "layer": {"name": "VK_LAYER_VGPU_MANAGER_vgpu", "type": "INSTANCE",
@@ -59,6 +63,7 @@ run() { # tag so mode cuda_ms gap_us [ITERS]
     hard) lim=(CUDA_CORE_LIMIT=50) ;;
     soft) lim=(CUDA_CORE_LIMIT=25 CUDA_CORE_SOFT_LIMIT=50) ;;
   esac
+  vgpu_use_lib "$so"
   rm -rf "$W/sess"
   mkdir -p "$W/sess/config"
   RUN_SECONDS=$((SECS + 2)) "$BIN/nvml_util_sampler" "$UUID0" >"$OUT/$tag.nvml" 2>&1 &
@@ -84,7 +89,7 @@ for rep in $(seq 1 "$REPS"); do
   if [[ -n "$SO_MAIN" ]]; then
     SO_MAIN="$(readlink -f "$SO_MAIN")"
     for mode in $MODES; do
-      run "main_cudaonly_${mode}_$rep" "$SO_MAIN" "$mode" 5 500000000
+      run "main_cudaonly_${mode}_$rep" "$SO_MAIN" "$mode" 5 10000000
     done
   fi
 done

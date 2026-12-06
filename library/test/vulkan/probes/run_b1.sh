@@ -41,6 +41,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 INC="$HERE/../../../include"
 CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 REPS="${REPS:-3}"
+source "$HERE/driver_link.sh"
+vgpu_use_lib "$SO"
 mkdir -p "$OUT"
 BIN="$(mktemp -d)"
 trap 'rm -rf "$BIN"' EXIT
