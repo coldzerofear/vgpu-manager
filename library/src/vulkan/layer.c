@@ -32,6 +32,7 @@
 #include "include/vulkan/hooks_memory.h"
 #include "include/vulkan/layer.h"
 #include "include/vulkan/physdev.h"
+#include "include/vk_switch.h"
 #include "include/vulkan/vk_budget.h"
 
 extern fp_dlsym get_real_dlsym(void);
@@ -192,9 +193,22 @@ static VkResult add_identity_extensions(const VkInstanceCreateInfo *info,
   return VK_SUCCESS;
 }
 
+/* VGPU_VULKAN_DISABLE=1 at the last vkCreateInstance */
 static int g_disabled;
 
-int vgpu_vk_disabled(void) { return __atomic_load_n(&g_disabled, __ATOMIC_ACQUIRE); }
+/* What the layer limits now: vgpu.config's two switches (from the mounted
+ * file, or from the environment when there is none), and the one per-container
+ * opt-out over both. Read at every use: each is one aligned int32. */
+static vgpu_vk_limits_t current_limits(void) {
+  return vgpu_vk_limits(vulkan_memory_limit_configured(), vulkan_core_limit_configured(),
+                        __atomic_load_n(&g_disabled, __ATOMIC_ACQUIRE) ? "1" : NULL);
+}
+
+int vgpu_vk_memory_limited(void) { return current_limits().memory; }
+
+/* Without the core switch the layer limits memory only: it attaches no
+ * limiter and hooks no submit. */
+static int core_limited(void) { return current_limits().core; }
 
 /* Read at every vkCreateInstance: VK_LOADER_LAYERS_ENABLE can load the layer
  * past the manifest's disable_environment, so the layer checks it itself. */
@@ -202,7 +216,7 @@ static void read_disable_switch(void) {
   const char *v = getenv("VGPU_VULKAN_DISABLE");
   int disabled = v != NULL && strcmp(v, "1") == 0;
   if (__atomic_exchange_n(&g_disabled, disabled, __ATOMIC_ACQ_REL) != disabled && disabled) {
-    LOGGER(WARNING, "VGPU_VULKAN_DISABLE=1: the Vulkan layer only forwards, no memory limit");
+    LOGGER(WARNING, "VGPU_VULKAN_DISABLE=1: the Vulkan layer only forwards, no memory or core limit");
   }
 }
 
@@ -415,7 +429,7 @@ static int sm_geometry(const vgpu_vk_instance_t *owner, VkPhysicalDevice physica
  * measured on no two cards form a group (design 2.2). */
 static int sm_attach_members(const vgpu_vk_instance_t *owner, const vgpu_vk_device_t *entry) {
   int charged = -1;
-  if (vgpu_vk_disabled()) {
+  if (!core_limited()) {
     return charged;
   }
   for (uint32_t i = 0; i < entry->member_count; i++) {

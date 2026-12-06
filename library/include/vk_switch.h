@@ -33,10 +33,11 @@ typedef struct {
  * VGPU_VULKAN_DISABLE, NULL when unset. The fields are judged independently
  * here: the gates make core depend on memory, the library does not. */
 static inline vgpu_vk_limits_t vgpu_vk_limits(int cfg_memory, int cfg_core, const char *disable) {
-  (void)cfg_memory;
-  (void)cfg_core;
-  (void)disable;
-  vgpu_vk_limits_t l = {1, 1};
+  vgpu_vk_limits_t l = {cfg_memory != 0, cfg_core != 0};
+  if (disable != NULL && strcmp(disable, "1") == 0) {
+    l.memory = 0;
+    l.core = 0;
+  }
   return l;
 }
 

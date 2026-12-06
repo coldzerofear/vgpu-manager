@@ -34,8 +34,10 @@
 #define VGPU_VK_LAYER_IMPLEMENTATION_VERSION 1
 #define VGPU_VK_LAYER_DESCRIPTION "vgpu-manager Vulkan layer: per-pod GPU memory limit"
 
-/* VGPU_VULKAN_DISABLE=1 when the last instance was created: the layer only
- * forwards (design 6.6), however the loader came to load it. */
-VGPU_VK_HIDDEN int vgpu_vk_disabled(void);
+/* Is the memory limit in force? vgpu.config's vulkan_memory_limit is 1 and
+ * VGPU_VULKAN_DISABLE was not 1 when the last instance was created (design 6.6
+ * and 11): otherwise the memory hooks only forward, however the loader came to
+ * load the layer. */
+VGPU_VK_HIDDEN int vgpu_vk_memory_limited(void);
 
 #endif /* VGPU_VULKAN_LAYER_H */

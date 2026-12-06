@@ -2746,6 +2746,8 @@ void init_g_vgpu_config_by_env(resource_data_t** data) {
   int device_count = strsplit(uuids, gpu_uuids, ",");
   get_vmem_node_enabled(&vgpu_config_init.vmem_node);
   get_sm_watcher_enabled(&vgpu_config_init.sm_watcher);
+  get_vulkan_memory_limit_enabled(&vgpu_config_init.vulkan_memory_limit);
+  get_vulkan_core_limit_enabled(&vgpu_config_init.vulkan_core_limit);
   for (i = 0; i < device_count; i++) {
     // skip fake uuid
     if (strcmp(gpu_uuids[i], FAKE_GPU_UUID) == 0) {

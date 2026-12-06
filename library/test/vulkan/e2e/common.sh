@@ -30,6 +30,10 @@ LIBDIR="$(cd "$HERE/../../.." && pwd)"
 source "$HERE/../probes/driver_link.sh"
 vgpu_use_lib "$SO" || exit 1
 LAYER=VK_LAYER_VGPU_MANAGER_vgpu
+# What the gates inject for the layer (vgpu.config's vulkan_memory_limit and
+# vulkan_core_limit, here through their environment fallback): without them the
+# layer only forwards, and a case that expects a limit would pass by not testing it.
+export VGPU_VULKAN_MEMORY_LIMIT=1 VGPU_VULKAN_CORE_LIMIT=1
 mkdir -p "$OUT"
 WORK="$(mktemp -d)"
 trap 'vgpu_restore_lib; rm -rf "$WORK"' EXIT

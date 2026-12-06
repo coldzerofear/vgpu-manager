@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include "include/hook.h"
 #include "include/session.h"
@@ -132,6 +133,8 @@ static void from_file(void) {
     memset(&out, 0, sizeof(out));
     out.vulkan_memory_limit = pass & 1;
     out.vulkan_core_limit = (pass >> 1) & 1;
+    /* the writer keeps a valid file a peer wrote: start from none */
+    unlink(CONTROLLER_CONFIG_FILE_PATH);
     CHECK(write_file_to_config_path(&out) == 0, "write config");
     resource_data_t *in = NULL;
     CHECK(mmap_file_to_config_path(&in) == 0 && in != NULL, "map config");
