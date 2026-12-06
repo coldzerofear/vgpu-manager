@@ -1655,7 +1655,8 @@ static void sm_vk_self_sample(int host_index, nvmlDevice_t dev) {
   unsigned int count = MAX_PIDS;
   struct timeval tv;
   gettimeofday(&tv, NULL);
-  uint64_t since = (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec - 1500000ULL;
+  uint64_t since = sm_vk_query_since(&g_vk_cost[host_index],
+                                     (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec);
   if (get_process_utilization_samples(dev, samples, &count, since) != NVML_SUCCESS) {
     return;
   }

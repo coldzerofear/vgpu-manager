@@ -69,6 +69,18 @@ static inline int sm_vk_cost_sample(sm_vk_cost_t *c, uint64_t ts_us, int reading
   return fold;
 }
 
+/* Where the process's own sample query starts (NVML returns every sample
+ * after it, averaged per process): just after the last sample taken in, so a
+ * new sample is not mixed with the one already counted -- the same sample
+ * read 59, then 99, on a 2080 Ti with a fixed look-back. Before any sample,
+ * one sample period and a half back from now_us. */
+static inline uint64_t sm_vk_query_since(const sm_vk_cost_t *c, uint64_t now_us) {
+  if (c->last_ts_us != 0) {
+    return c->last_ts_us;
+  }
+  return now_us > 1500000ULL ? now_us - 1500000ULL : 0;
+}
+
 /* Utilization point milliseconds per submit; 0 while unknown. */
 static inline double sm_vk_cost(const sm_vk_cost_t *c) {
   uint32_t n = c->head < SM_VK_COST_WINDOW ? c->head : SM_VK_COST_WINDOW;
