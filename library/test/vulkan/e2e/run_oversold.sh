@@ -42,7 +42,7 @@ for c in 10_fill_oversold 11_fill_2g; do echo "$c: $(fill_line $c) layer_refusal
 echo "== 2. heap size and budget"
 layered b1 env "${OVER[@]}" "$WORK/vk_probe" budget >"$OUT/20_budget_oversold.log" 2>&1
 layered b2 env "${PLAIN[@]}" "$WORK/vk_probe" budget >"$OUT/21_budget_2g.log" 2>&1
-for c in 20_budget_oversold 21_budget_2g; do echo "$c: $(grep '^BUDGET heap=0 ' $OUT/$c.log | head -1)"; done
+for c in 20_budget_oversold 21_budget_2g; do echo "$c: $(grep '^BUDGET heap=0 ' $OUT/$c.log | sed -n 1p)"; done
 
 echo "== 3. CUDA first: cuMemAlloc 3 GiB under 4g/RATIO=2 (1 GiB past the slice goes to UVA, vmem), then Vulkan"
 mkdir -p "$WORK/sessions/mix/config"

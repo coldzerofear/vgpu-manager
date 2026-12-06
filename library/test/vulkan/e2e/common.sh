@@ -44,7 +44,7 @@ cat >"$WORK/layers/vgpu_manager_layer.json" <<JSON
   }
 }
 JSON
-UUID="$(nvidia-smi --query-gpu=uuid --format=csv,noheader | head -1)"
+UUID="$(nvidia-smi --query-gpu=uuid --format=csv,noheader -i 0)"
 # The scripts configure this one GPU. In a container the runtime hides the
 # others; on a host with more than one GPU, CUDA would enumerate them too, and
 # the library stops on a CUDA device its configuration does not list.
