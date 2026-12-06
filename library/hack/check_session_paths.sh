@@ -51,7 +51,10 @@ ALLOWED_PATHS='/\.host_proc|/driver/|/registry/'
 violations=0
 report=""
 
-for src in "${LIB_ROOT}"/src/*.c "${LIB_ROOT}"/tools/*.c "${LIB_ROOT}"/test/nogpu/*.c; do
+INCLUDES=(-I"${LIB_ROOT}" -I"${LIB_ROOT}/include" -I"${LIB_ROOT}/third_party/vulkan-headers")
+
+for src in "${LIB_ROOT}"/src/*.c "${LIB_ROOT}"/src/vulkan/*.c "${LIB_ROOT}"/tools/*.c \
+           "${LIB_ROOT}"/test/nogpu/*.c; do
   [[ -f "${src}" ]] || continue
   base="$(basename "${src}")"
   skip=0
@@ -61,7 +64,7 @@ for src in "${LIB_ROOT}"/src/*.c "${LIB_ROOT}"/tools/*.c "${LIB_ROOT}"/test/nogp
   (( skip )) && continue
 
   # Adjacent literals starting at a root the session moves.
-  hits=$("${CC}" -E -I"${LIB_ROOT}" -I"${LIB_ROOT}/include" -D_GNU_SOURCE "${src}" 2>/dev/null \
+  hits=$("${CC}" -E "${INCLUDES[@]}" -D_GNU_SOURCE -DVK_NO_PROTOTYPES "${src}" 2>/dev/null \
          | grep -oE '"(/tmp|/etc/vgpu-manager)"[[:space:]]*"[^"]*"([[:space:]]*"[^"]*")*' \
          | grep -vE "${ALLOWED_PATHS}" || true)
 

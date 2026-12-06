@@ -69,6 +69,28 @@ if(VGPU_SANITIZE)
     add_link_options(-fsanitize=address,undefined)
 endif()
 
+# Vulkan implicit layer (docs/how_to_develop_vulkan_implicit_layer.md), linked
+# into libvgpu-control.so: the loader dlopens the same file that is preloaded
+# and gets the same link map, so both sides share one copy of the library state.
+#
+# An OBJECT library because it needs its own flags: the vendored headers, and
+# VK_NO_PROTOTYPES so that nothing can reference a libvulkan symbol -- the
+# library must not grow a DT_NEEDED (hack/check_needed_libs.sh).
+option(BUILD_VULKAN_LAYER "Build the Vulkan implicit layer into libvgpu-control.so" ON)
+set(VGPU_VULKAN_OBJECTS "")
+if(BUILD_VULKAN_LAYER)
+    add_library(vgpu-vulkan OBJECT
+        include/vulkan/layer.h
+        include/vulkan/dispatch.h
+        src/vulkan/layer.c
+        src/vulkan/dispatch.c)
+    set_target_properties(vgpu-vulkan PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(vgpu-vulkan PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers)
+    target_compile_definitions(vgpu-vulkan PRIVATE VK_NO_PROTOTYPES)
+    set(VGPU_VULKAN_OBJECTS $<TARGET_OBJECTS:vgpu-vulkan>)
+endif()
+
 # controller related
 add_library(vgpu-control SHARED
     include/hook.h
@@ -97,7 +119,8 @@ add_library(vgpu-control SHARED
     src/checkpoint_provider.c
     src/util.c
     src/lock.c
-    src/metrics.c)
+    src/metrics.c
+    ${VGPU_VULKAN_OBJECTS})
 target_link_libraries(vgpu-control ${STATIC_C_LIBRARIES})
 target_compile_options(vgpu-control PUBLIC $<$<COMPILE_LANGUAGE:CXX>:-std=c++11>)
 
@@ -121,7 +144,8 @@ target_compile_options(vgpu-control PUBLIC $<$<COMPILE_LANGUAGE:CXX>:-std=c++11>
 # Version-script-only is the standard approach: every symbol stays at
 # default visibility through compilation, and the linker's `local: *;`
 # below hides everything not matched by `global:`. This produces the
-# desired narrow .dynsym (only cu* + nvml* + dlsym + vkNegotiate) AND
+# desired narrow .dynsym (only cu* + nvml* + dlsym, the lupine provider
+# lookups, and vkNegotiate* when BUILD_VULKAN_LAYER is ON) AND
 # preserves the LD_PRELOAD intercept path.
 #
 # Applied only to the vgpu-control library — the mem_*_tool /
@@ -204,9 +228,20 @@ if(VGPU_RUN_HOOK_CHECKS)
     add_custom_command(TARGET vgpu-control POST_BUILD
         COMMAND bash
                 ${CMAKE_CURRENT_SOURCE_DIR}/hack/check_exported_symbols.sh
-                $<TARGET_FILE:vgpu-control>
+                $<TARGET_FILE:vgpu-control> ${BUILD_VULKAN_LAYER}
         COMMENT "[vgpu] check ABI-conflict symbol exports in libvgpu-control.so"
         VERBATIM)
+
+    # Post-build: no DT_NEEDED beyond the C library. A sanitized library links
+    # the sanitizer runtimes and is for testing only.
+    if(NOT VGPU_SANITIZE)
+        add_custom_command(TARGET vgpu-control POST_BUILD
+            COMMAND bash
+                    ${CMAKE_CURRENT_SOURCE_DIR}/hack/check_needed_libs.sh
+                    $<TARGET_FILE:vgpu-control>
+            COMMENT "[vgpu] check DT_NEEDED of libvgpu-control.so"
+            VERBATIM)
+    endif()
 
     # Pre-build: forbid __attribute__((constructor)) / ((destructor)) in
     # library/src/. .init_array entries run at .so load time inside every
@@ -483,6 +518,10 @@ if(BUILD_SM_NODE_TESTS)
             target_link_options(${tgt} PRIVATE -fno-sanitize=all)
         endforeach()
     endif()
+endif()
+
+if(BUILD_SM_NODE_TESTS AND BUILD_VULKAN_LAYER)
+    add_subdirectory(test/vulkan)
 endif()
 
 # The GPU-less tests compile library sources that call pthread_once and, in

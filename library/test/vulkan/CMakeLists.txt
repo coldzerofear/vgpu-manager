@@ -1,0 +1,34 @@
+# Vulkan layer checks. No GPU and no Vulkan installation: the headers are the
+# vendored subset and the loader chain is mocked. Built with the other GPU-less
+# checks when BUILD_VULKAN_LAYER is ON; `make test-vulkan` runs them.
+set(_vk_includes ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/third_party/vulkan-headers)
+
+# The layer sources linked into the test, so it can drive them through a mock
+# chain and reach the registry.
+foreach(name test_vk_enumerate test_vk_fallback test_vk_dispatch test_vk_fork)
+    add_executable(${name} ${name}.c
+        ${CMAKE_SOURCE_DIR}/src/vulkan/layer.c
+        ${CMAKE_SOURCE_DIR}/src/vulkan/dispatch.c)
+    target_include_directories(${name} PRIVATE ${_vk_includes})
+    target_compile_definitions(${name} PRIVATE VK_NO_PROTOTYPES)
+    target_link_libraries(${name} PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+endforeach()
+
+# These two run against the built library, the way the loader and a preloaded
+# application see it.
+foreach(name test_vk_negotiate test_vk_dlsym)
+    add_executable(${name} ${name}.c)
+    target_include_directories(${name} PRIVATE ${_vk_includes})
+    target_compile_definitions(${name} PRIVATE VK_NO_PROTOTYPES
+        VGPU_SO_PATH="$<TARGET_FILE:vgpu-control>")
+    target_link_libraries(${name} PRIVATE ${CMAKE_DL_LIBS})
+    add_dependencies(${name} vgpu-control)
+endforeach()
+
+add_library(fake_vulkan SHARED fake_vulkan.c)
+target_compile_definitions(test_vk_dlsym PRIVATE
+    VGPU_FAKE_VULKAN_PATH="$<TARGET_FILE:fake_vulkan>")
+if(VGPU_SANITIZE)
+    target_compile_definitions(test_vk_dlsym PRIVATE VGPU_SANITIZED)
+endif()
+add_dependencies(test_vk_dlsym fake_vulkan)
