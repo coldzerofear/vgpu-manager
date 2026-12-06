@@ -2672,6 +2672,7 @@ static int active_utilization_notifier(batch_t *batch) {
 #else
   pthread_setname_np(tid, thread_name);
 #endif
+  return 0;
 }
 
 extern nvmlReturn_t _nvmlDeviceGetHandleByIndex(unsigned int index, nvmlDevice_t *device);
