@@ -85,6 +85,38 @@ int lock_gpu_device(int host_index) {
   return 100 + host_index;
 }
 
+int orphan_track(int kind, uint64_t object, uint32_t host_index, uint64_t bytes) {
+  g_stub.track_calls++;
+  g_stub.track_kind = kind;
+  g_stub.track_object = object;
+  g_stub.track_host = (int)host_index;
+  g_stub.track_bytes = bytes;
+  return 0;
+}
+
+int orphan_track_exported(int kind, uint64_t object, int fd) {
+  (void)kind;
+  g_stub.exported_calls++;
+  g_stub.exported_object = object;
+  g_stub.exported_fd = fd;
+  return 0;
+}
+
+/* Watches as orphan_track_exported does; the real one also closes a refused fd. */
+int orphan_export_refused(int kind, uint64_t object, int fd) {
+  (void)orphan_track_exported(kind, object, fd);
+  return g_stub.refuse_export;
+}
+
+void orphan_track_released(int kind, uint64_t object) {
+  (void)kind;
+  g_stub.released_calls++;
+  g_stub.released_object = object;
+  if (g_stub.on_released != NULL) {
+    g_stub.on_released();
+  }
+}
+
 void metrics_record_oom(int host_index, metrics_oom_reason_t reason) {
   g_stub.oom_calls++;
   g_stub.oom_host = host_index;

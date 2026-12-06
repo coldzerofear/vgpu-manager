@@ -60,6 +60,8 @@ typedef struct {
   PFN_vkGetDeviceProcAddr next_gdpa;
   PFN_vkDestroyDevice next_destroy;
   PFN_vkAllocateMemory next_allocate;
+  PFN_vkFreeMemory next_free;
+  PFN_vkGetMemoryFdKHR next_get_memory_fd; /* NULL without VK_KHR_external_memory_fd */
   /* the physical devices an allocation lands on: the creator, or every
    * member of the device group it was created over */
   uint32_t member_count;

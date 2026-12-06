@@ -109,6 +109,22 @@ static inline int vgpu_vk_is_import(const void *next) {
   return 0;
 }
 
+/* The external handle types an fd can be taken of (vkGetMemoryFdKHR). */
+#define VGPU_VK_FD_HANDLE_TYPES \
+  (VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT | VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
+
+/* 1 when the allocation is made exportable as an fd: its memory may outlive
+ * it as an orphan (docs/library_orphan_export_accounting_design.md). */
+static inline int vgpu_vk_exportable_fd(const void *next) {
+  for (const VkBaseInStructure *p = next; p != NULL; p = p->pNext) {
+    if (p->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO &&
+        (((const VkExportMemoryAllocateInfo *)p)->handleTypes & VGPU_VK_FD_HANDLE_TYPES) != 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 /* 1 when used + size would exceed cap, without wrapping. */
 static inline int vgpu_vk_over_limit(uint64_t used, uint64_t size, uint64_t cap) {
   return size > cap || used > cap - size;

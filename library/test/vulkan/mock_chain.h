@@ -82,6 +82,10 @@ typedef struct mock_chain {
   VkResult allocate_result;
   int allocate_calls;
   int locks_held_at_allocate; /* device locks held while the driver allocated */
+  /* vkGetMemoryFdKHR, vkFreeMemory */
+  VkResult get_fd_result;
+  int get_fd_calls, free_calls;
+  int no_get_fd; /* the device has no VK_KHR_external_memory_fd */
 } mock_chain_t;
 
 static mock_chain_t g_chain[2];
@@ -284,8 +288,26 @@ static void mock_fill_memory2(mock_chain_t *c, VkPhysicalDeviceMemoryProperties2
     if (g_chain[N].allocate_result == VK_SUCCESS && m) *m = (VkDeviceMemory)(uintptr_t)0x1000;   \
     return g_chain[N].allocate_result;                                                           \
   }                                                                                              \
+  static VKAPI_ATTR VkResult VKAPI_CALL mock_get_fd_##N(VkDevice d, const VkMemoryGetFdInfoKHR *i, \
+                                                       int *fd) {                                \
+    (void)d;                                                                                     \
+    (void)i;                                                                                     \
+    g_chain[N].get_fd_calls++;                                                                   \
+    if (g_chain[N].get_fd_result == VK_SUCCESS) *fd = 77;                                        \
+    return g_chain[N].get_fd_result;                                                             \
+  }                                                                                              \
+  static VKAPI_ATTR void VKAPI_CALL mock_free_##N(VkDevice d, VkDeviceMemory m,                  \
+                                                  const VkAllocationCallbacks *a) {              \
+    (void)d;                                                                                     \
+    (void)m;                                                                                     \
+    (void)a;                                                                                     \
+    g_chain[N].free_calls++;                                                                     \
+  }                                                                                              \
   static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL mock_gdpa_##N(VkDevice d, const char *name) {  \
     (void)d;                                                                                     \
+    if (!strcmp(name, "vkGetMemoryFdKHR"))                                                       \
+      return g_chain[N].no_get_fd ? NULL : (PFN_vkVoidFunction)mock_get_fd_##N;                  \
+    if (!strcmp(name, "vkFreeMemory")) return (PFN_vkVoidFunction)mock_free_##N;                 \
     if (!strcmp(name, "vkDestroyDevice")) return (PFN_vkVoidFunction)mock_destroy_device_##N;    \
     if (!strcmp(name, "vkAllocateMemory")) return (PFN_vkVoidFunction)mock_allocate_##N;         \
     return (PFN_vkVoidFunction)mock_sentinel_##N;                                                \

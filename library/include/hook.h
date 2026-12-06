@@ -210,6 +210,14 @@ void relax_shared_dir_mode(const char *dir_path);
 
 #define VMEMORY_NODE_FILE_PATH_LOCAL (TMP_DIR VMEMORY_NODE_DIR "/vmem_node.config")
 
+/* The orphaned-export registry (orphan.h), next to the vmem ledger: that
+ * directory is private to one accounting unit. */
+/* The layout version is part of the name (Q-28): processes of one container
+ * running two library versions each use their own file instead of refusing
+ * the other's layout. Change it with ORPHAN_REGISTRY_VERSION (orphan.h). */
+#define ORPHAN_FILE_NAME "orphan_registry.v2.config"
+#define ORPHAN_FILE_PATH_LOCAL (TMP_DIR VMEMORY_NODE_DIR "/" ORPHAN_FILE_NAME)
+
 /* Every path above is the LOCAL-mode location. What the code actually uses is
  * the session-aware form below: inside a lupine-server child it resolves under
  * that connection's session directory, everywhere else it is the local path
@@ -221,6 +229,7 @@ void relax_shared_dir_mode(const char *dir_path);
 #define VGPU_LOCK_PATH                  session_path(SESSION_LOCK_DIR)
 #define VMEMORY_NODE_PATH               session_path(SESSION_VMEM_DIR)
 #define VMEMORY_NODE_FILE_PATH          session_path(SESSION_VMEM_FILE)
+#define ORPHAN_FILE_PATH                session_path(SESSION_ORPHAN_FILE)
 
 /**
  * Proc file path for driver version
