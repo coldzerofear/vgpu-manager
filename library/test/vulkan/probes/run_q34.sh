@@ -93,4 +93,4 @@ for rep in $(seq 1 "$REPS"); do
     done
   fi
 done
-echo done >"$OUT/rc.txt"
+echo "done" >"$OUT/rc.txt"

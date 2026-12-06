@@ -92,4 +92,4 @@ for rep in $(seq 1 "$REPS"); do
   run "g4x_v20c50_$rep" 'vk g4x_v20c50_'$rep' c1 20; cu g4x_v20c50_'$rep' c2 50'
   run "g4x_v30c50_$rep" 'vk g4x_v30c50_'$rep' c1 30; cu g4x_v30c50_'$rep' c2 50'
 done
-echo done >"$OUT/rc.txt"
+echo "done" >"$OUT/rc.txt"

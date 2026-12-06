@@ -42,4 +42,4 @@ for t in $(seq 1 "$TRIALS"); do
     done
   done
 done
-echo done >"$OUT/rc.txt"
+echo "done" >"$OUT/rc.txt"
