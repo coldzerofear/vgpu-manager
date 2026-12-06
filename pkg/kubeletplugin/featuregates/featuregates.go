@@ -128,6 +128,12 @@ const (
 	// this gate opens the remote feature within it (design D21, v1.7).
 	RemoteGPUSupport featuregate.Feature = util.RemoteGPUSupport
 
+	// VulkanMemoryLimit writes the Vulkan implicit layer manifest at startup
+	// and injects it, with its environment, through the vGPU container edits,
+	// so Vulkan device memory counts against the claim's memory limit. Remote
+	// (inject mode) claims never get it: the consumer has no libvgpu-control.so.
+	VulkanMemoryLimit featuregate.Feature = util.VulkanMemoryLimit
+
 	// ComputeDomainCliques enables using ComputeDomainClique CRD objects instead of
 	// storing daemon info directly in ComputeDomainStatus.Nodes.
 	//ComputeDomainCliques featuregate.Feature = "ComputeDomainCliques"
@@ -258,6 +264,13 @@ var defaultFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
 			Version:    version.MajorMinor(0, 5),
 		},
 	},
+	VulkanMemoryLimit: {
+		{
+			Default:    false,
+			PreRelease: featuregate.Alpha,
+			Version:    version.MajorMinor(0, 5),
+		},
+	},
 	//ComputeDomainCliques: {
 	//	{
 	//		Default:    true,
@@ -356,6 +369,9 @@ func ValidateFeatureGates() error {
 	}
 	if Enabled(NRISupport) && !Enabled(VGPUSupport) {
 		return fmt.Errorf("feature gate %s requires %s to also be enabled", NRISupport, VGPUSupport)
+	}
+	if Enabled(VulkanMemoryLimit) && !Enabled(VGPUSupport) {
+		return fmt.Errorf("feature gate %s requires %s to also be enabled", VulkanMemoryLimit, VGPUSupport)
 	}
 	if Enabled(RemoteGPUSupport) && Enabled(DevicePluginClientMode) {
 		return fmt.Errorf("feature gate %s is currently mutually exclusive with %s", RemoteGPUSupport, DevicePluginClientMode)

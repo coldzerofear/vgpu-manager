@@ -1282,6 +1282,52 @@ ReBAR 类型照查；导入直通、伪导入与可导出分配照查；NVML 失
 - DRA 的 `VulkanMemoryLimit` 没有声明依赖 `VGPUSupport`；inject 模式下打开也不会被拒绝（此时什么都不做）。是否加启动校验待定。
 - 单 MIG 策略节点、只有远程角色的节点不创建 vnumber 插件，因此不写清单、不注入；MIG 插件不注入 Vulkan 层。
 
+#### 2026-12-05　V5 审计跟进（A1～A3，分支 `feat/vulkan-deploy-inject`）
+
+**A1 门控依赖与远程角色**：DRA 的 `ValidateFeatureGates` 新增 `VulkanMemoryLimit` 依赖 `VGPUSupport`；`--plugin-mode=inject` 下打开
+`VulkanMemoryLimit` 启动报错（与 `NVMLDeviceHealthCheck` 等同一写法）；classic 的 `Options.Validate` 在 `--remote-server` /
+`--remote-consumer` 下打开该门控报错。先提交红测试（3 个错误用例组失败，对照用例通过），再提交实现；`feature_gates.md` 同步。
+上一节"发现"里 DRA 门控依赖一条由此关闭。
+
+**A2 用户文档**：`how_to_use_vulkan_workload.md` 第 5 节写明 `VK_LOADER_LAYERS_ENABLE` 的实际行为（源码推断，待集群验证）：
+DRA 下 CDI 编辑按变量名替换（`container-device-interface` v1.1.2 `internal/ociedit/spec_editor.go` 的 `addEnv`），注入值覆盖 Pod 的值；
+classic 下 kubelet 把设备插件返回的 env 放在 Pod spec env 之前，同名后者生效，Pod 的值覆盖注入值，容器里设
+`VGPU_VULKAN_DISABLE=1` 能关掉本层，与 `DISABLE_VGPU_CONTROL` 同一信任模型（原写“`VGPU_VULKAN_ENABLE=0` 也能关”，第五轮实测更正：
+注入的 `VK_LOADER_LAYERS_ENABLE` 按名字强制开启本层，单设 `VGPU_VULKAN_ENABLE=0` 关不掉，见第五轮一节）。AGENTS.md 文档索引补上该文档。
+
+**A3 接线测试**：此前删掉 `Allocate` 里的 Vulkan 注入调用、或删掉 `factory.go` / `device_state.go` 里的启动时写清单，没有任何测试失败。
+现在：
+
+- `Allocate`：直接调用真实的 `vNumberDevicePlugin.Allocate`（假 apiserver 用 httptest 提供列 Pod 与 patch，因为插件持有的是具体类型
+  `*kubernetes.Clientset`，fake clientset 用不上；设备管理器用 `NewFakeDeviceManager`；节点缓存用 controller-runtime 的
+  `informertest.FakeInformers`）。唯一的阻碍是按容器目录建在常量 `/etc/vgpu-manager` 下（非 root 不可写，且发生在 Vulkan 注入之前），
+  为此加了包级变量 `pluginManagerDirectoryPath`（默认值即原常量，只供测试改到临时目录）。`TestVulkanLayerWithEveryDeviceListStrategy`
+  改为经 `Allocate`；新增 `TestAllocateInjectsVulkanLayer`（gate 开/关、`DISABLE_VGPU_CONTROL`，以 preload 挂载和
+  `NVIDIA_VISIBLE_DEVICES` 作对照）。
+- classic 启动写清单：`GetDevicePlugins` 在单元测试里构造不出来（`cdi.New` 要 NVML 设备库、要 `ctrm.Manager`、清单目录写死为
+  `/etc/vgpu-manager`），把"写清单 + 创建 vnumber 插件"抽成 `newVNumberPlugin`（行为不变），测试
+  `TestNewVNumberPluginWritesVulkanLayerManifest`。
+- DRA 启动写清单：`NewDeviceState` 要真实 NVML（`newDeviceLib`、`enumerateAllPossibleDevices`），构造不出来；把"建 vGPU 管理器 +
+  写清单"抽成 `newStartupVGPUManager`（行为不变），测试 `TestNewStartupVGPUManagerWritesVulkanLayerManifest`（同时核对写出的文件
+  就是 claim 编辑挂载的那个文件）。
+- 删除了实际是常量对常量的断言（`TestEnsureVulkanLayerManifest` 里用测试自己拼出的路径与 `ManifestPath` 比较，与被测代码无关），
+  改为遍历实际写出的文件，核对它相对管理目录的位置与 `Allocate` 挂载源 `HostVulkanManifestPath` 相对宿主管理目录的位置一致。
+
+变异对照（逐个删掉代码、跑测试、确认失败、恢复原文件并用 `cmp` 确认一致）：
+
+| 变异 | 命令 | 失败的测试 |
+| --- | --- | --- |
+| 删 `vnum_plugin.go` 中 `updateResponseForVulkanLayer(...)` 调用 | `go test ./pkg/deviceplugin/vgpu/ -run 'TestAllocateInjectsVulkanLayer\|TestVulkanLayerWithEveryDeviceListStrategy'` | `TestVulkanLayerWithEveryDeviceListStrategy` 的 4 个子测试、`TestAllocateInjectsVulkanLayer/gate_on` |
+| 删 `factory.go` `newVNumberPlugin` 中写清单 | `go test ./pkg/deviceplugin/ -run TestNewVNumberPluginWritesVulkanLayerManifest` | `gate_on_writes_the_manifest`、`gate_on,_unwritable_target_fails_the_startup` |
+| 删 `device_state.go` `newStartupVGPUManager` 中写清单 | `go test ./pkg/kubeletplugin/ -run TestNewStartupVGPUManagerWritesVulkanLayerManifest` | `gate_on_writes_the_mounted_manifest`、`gate_on,_unwritable_target_fails_the_startup` |
+
+剩余缺口：删掉 `GetDevicePlugins` 对 `newVNumberPlugin` 的调用、或 `NewDeviceState` 对 `newStartupVGPUManager` 的调用，仍没有单元测试能发现
+（两个入口在单元测试里构造不出来，原因同上）；但那样 vnumber 插件 / vGPU 管理器本身也没了，不会表现为"静默不写清单"。
+
+**更正记录**：红测试提交 `8c7e199` 的提交信息说远程路径的测试"已经通过"，但其中 DRA 的那个（`pkg/kubeletplugin/remote` 的
+`TestPrepareClaimInjectsNoVulkanLayer`）在该提交上是失败的：当时 `VulkanMemoryLimit` 还没注册进 kubelet-plugin 门控表，测试在设置门控时
+就 `t.Fatalf`；`ac20be1` 注册门控后才通过。历史提交不改写，在此记录。
+
 #### 2026-12-05　V6　宿主机部分：未执行
 
 测试机自 2026-12-04 晚起不可用（原地址连接超时；刷新后的新地址端口可达但密码认证失败），按负责人指示先不做实机测试，恢复后补跑。
@@ -1302,7 +1348,7 @@ ReBAR 类型照查；导入直通、伪导入与可导出分配照查；NVML 失
 - 有条件时 Isaac Sim 验证 D-4；
 - lupine 远程冒烟（客户端 Pod 不能加载真实 `libcuda`）。
 - （V5 审计跟进 A2）`VK_LOADER_LAYERS_ENABLE` 同名覆盖：DRA（CDI 与 NRI 模式）下 Pod 自设的值应被注入值覆盖；classic 下 Pod 的值应覆盖注入值。
-- （A2）classic 下容器设 `VGPU_VULKAN_ENABLE=0` 或 `VGPU_VULKAN_DISABLE=1` 能关掉本层；DRA 下设 `VGPU_VULKAN_ENABLE=0` 应被注入的 `1`
+- （A2）classic 下容器设 `VGPU_VULKAN_DISABLE=1` 能关掉本层（第五轮宿主机实测：注入强制开启时单设 `VGPU_VULKAN_ENABLE=0` 关不掉）；DRA 下设 `VGPU_VULKAN_ENABLE=0` 应被注入的 `1`
   覆盖，只有 `VGPU_VULKAN_DISABLE=1` 有效。验证方法：Pod 里分别设置上述变量，在容器内看 `env` 的最终值，再用
   `VK_LOADER_DEBUG=layer vulkaninfo` 看本层是否加载。
 - （V6 补充）Blender 这类自己设置 `VK_LOADER_LAYERS_DISABLE` 的应用：在容器里确认注入的 `VK_LOADER_LAYERS_ENABLE` 能让本层加载。

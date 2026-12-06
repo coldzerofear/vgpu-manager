@@ -134,6 +134,18 @@ func newFabricManager(nvdevlib *deviceLib, containerDriverRoot nvidia.RootPath) 
 	return fmManager, nil
 }
 
+// newStartupVGPUManager builds the vGPU manager NewDeviceState runs with.
+// With VulkanMemoryLimit on it first writes the Vulkan layer manifest: before
+// any claim is prepared, so no container gets a mount whose source does not
+// exist yet. A failure fails the startup.
+func newStartupVGPUManager(nvdevlib *deviceLib, config *Config) (*VGPUManager, error) {
+	vgpuManager := NewVGPUManager(nvdevlib, config)
+	if err := vgpuManager.EnsureVulkanLayerManifest(); err != nil {
+		return nil, fmt.Errorf("unable to write vulkan layer manifest: %w", err)
+	}
+	return vgpuManager, nil
+}
+
 func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 	containerDriverRoot := nvidia.RootPath(config.Flags.ContainerDriverRoot)
 	devRoot := containerDriverRoot.GetDevRoot()
@@ -197,7 +209,9 @@ func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 	)
 
 	if featuregates.Enabled(featuregates.VGPUSupport) {
-		vgpuManager = NewVGPUManager(nvdevlib, config)
+		if vgpuManager, err = newStartupVGPUManager(nvdevlib, config); err != nil {
+			return nil, err
+		}
 	}
 
 	if featuregates.Enabled(featuregates.TimeSlicingSettings) {

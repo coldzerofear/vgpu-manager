@@ -15,8 +15,8 @@ does not know it is a fatal error — the process exits at flag-parse time with
 | Core | `device-plugin`, `scheduler-extender`, `device-monitor` | [pkg/util/consts.go](../pkg/util/consts.go) |
 | DRA driver | `kubelet-plugin` | [pkg/kubeletplugin/featuregates](../pkg/kubeletplugin/featuregates/featuregates.go) |
 
-Two names appear in both registries — `SharedSMUtilizationWatcher` and `DevicePluginClientMode` —
-because both halves of the project implement the same behaviour. They are still registered
+Four names appear in both registries — `SharedSMUtilizationWatcher`, `DevicePluginClientMode`,
+`RemoteGPUSupport` and `VulkanMemoryLimit` — because both halves of the project implement the same behaviour. They are still registered
 separately, so each component needs its own copy of the setting.
 
 `device-monitor` deserves a special note: it is deployed as a sidecar in both the device-plugin
@@ -73,6 +73,7 @@ devicePlugin:
 | `VirtualMemoryTracking` | `false` | Alpha |
 | `DevicePluginClientMode` | `false` | Alpha |
 | `HonorPreAllocatedDeviceIDs` | `false` | Alpha |
+| `VulkanMemoryLimit` | `false` | Alpha |
 
 ### scheduler-extender
 
@@ -107,6 +108,7 @@ devicePlugin:
 | `FabricManagerPartitioning` | `false` | Alpha |
 | `TopologyDeviceAttributes` | `false` | Alpha |
 | `DRAListTypeAttributes` | `false` | Alpha |
+| `VulkanMemoryLimit` | `false` | Alpha |
 
 ## Dependencies and mutual exclusions
 
@@ -118,6 +120,7 @@ The rules it enforces:
 * `SharedSMUtilizationWatcher` → `VGPUSupport`
 * `DevicePluginClientMode` → `VGPUSupport`
 * `NRISupport` → `VGPUSupport`
+* `VulkanMemoryLimit` → `VGPUSupport`
 * `DeviceMetadata` → `PassthroughSupport`
 
 **Mutually exclusive**
@@ -132,6 +135,12 @@ The rules it enforces:
 
 `--plugin-mode=inject` additionally refuses `SharedSMUtilizationWatcher` and
 `TopologyDeviceAttributes`: an inject process publishes no devices.
+It also refuses `VulkanMemoryLimit`: a remote consumer container has no `libvgpu-control.so` for the
+layer manifest to point at.
+
+The device-plugin refuses `VulkanMemoryLimit` together with `--remote-server` or `--remote-consumer`
+for the same reason: a remote role builds no local vgpu-number plugin, and a remote consumer container
+has no `libvgpu-control.so`.
 
 > Note: `DeviceMetadata` requires `PassthroughSupport`, which is mutually exclusive with
 > `VGPUSupport`. Since `VGPUSupport` is on by default, enabling `DeviceMetadata` also means turning
@@ -475,6 +484,34 @@ plugins publish, so upgrade the kubelet plugins (with this gate) before the webh
 
 Generates device metadata files inside the workload for prepared devices (KEP-5304 downward API).
 Requires `PassthroughSupport`.
+
+### VulkanMemoryLimit
+
+* action scope: device-plugin, kubelet-plugin
+
+Holds the Vulkan device memory of vGPU containers to their memory limit, which otherwise only
+applies to CUDA. At startup the plugin writes a Vulkan implicit layer manifest to
+`<host manager dir>/vulkan/implicit_layer.d/vgpu_manager_implicit_layer.json` whose `library_path` is
+the in-container path of the preloaded `libvgpu-control.so`, so the Vulkan loader loads the very same
+library as a layer. Every vGPU container then gets that single file mounted read-only at
+`/etc/vulkan/implicit_layer.d/vgpu_manager_implicit_layer.json` (other layer manifests of the image
+stay visible) and the environment variables `VGPU_VULKAN_ENABLE=1` and
+`VK_LOADER_LAYERS_ENABLE=VK_LAYER_VGPU_MANAGER_vgpu`.
+
+* With the gate on, a manifest that cannot be written stops the plugin from starting.
+* A device-plugin container with `DISABLE_VGPU_CONTROL` set gets none of it.
+* A single container opts out with `VGPU_VULKAN_DISABLE=1`.
+* Remote GPU containers (`--remote-consumer`, `--plugin-mode=inject`) never get it: they have no
+  `libvgpu-control.so`, and lupine forwards CUDA only. Turning the gate on in inject mode or with a
+  remote role (`--remote-server`, `--remote-consumer`) stops the plugin from starting.
+* kubelet-plugin: requires `VGPUSupport`.
+* The workload image needs its own Vulkan loader (`libvulkan.so.1`) and
+  `NVIDIA_DRIVER_CAPABILITIES` including `graphics` (or `all`); the plugin does not change it.
+
+Use the command `--feature-gates=VulkanMemoryLimit=true` (device-plugin) or add
+`VulkanMemoryLimit=true` to `FEATURE_GATES` (kubelet-plugin) to open the feature.
+
+See [how_to_use_vulkan_workload.md](./how_to_use_vulkan_workload.md).
 
 ### DRAListTypeAttributes
 

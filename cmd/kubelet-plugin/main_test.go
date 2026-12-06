@@ -24,6 +24,7 @@ import (
 	"github.com/coldzerofear/vgpu-manager/pkg/kubeletplugin/featuregates"
 	"github.com/coldzerofear/vgpu-manager/pkg/util"
 	"github.com/stretchr/testify/require"
+	"k8s.io/component-base/featuregate"
 )
 
 func TestValidateCLIFlagsConsumableShares(t *testing.T) {
@@ -146,6 +147,74 @@ func TestValidateCLIFlagsMemoryOverrideRefusesOversold(t *testing.T) {
 			if tc.expectErr {
 				require.Error(t, err)
 				require.Contains(t, err.Error(), "--device-memory-ratio must be 100")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+// An inject-mode (consumer) container has no libvgpu-control.so, so the
+// Vulkan layer manifest would point the loader at a missing library: the
+// VulkanMemoryLimit gate is refused in inject mode, like the other gates that
+// need a local GPU.
+func TestValidateCLIFlagsVulkanMemoryLimit(t *testing.T) {
+	tests := map[string]struct {
+		mode      string
+		remote    bool
+		vulkan    bool
+		expectErr bool
+	}{
+		"inject mode with the gate":    {mode: kubeletplugin.ModeInject, remote: true, vulkan: true, expectErr: true},
+		"inject mode without the gate": {mode: kubeletplugin.ModeInject, remote: true},
+		"server mode with the gate":    {mode: kubeletplugin.ModeServer, vulkan: true},
+	}
+
+	gates := []string{
+		string(featuregates.VGPUSupport),
+		string(featuregates.RemoteGPUSupport),
+		string(featuregates.VulkanMemoryLimit),
+		string(featuregates.NVMLDeviceHealthCheck),
+		string(featuregates.SharedSMUtilizationWatcher),
+		string(featuregates.TopologyDeviceAttributes),
+		string(featuregates.ConsumableShares),
+		string(featuregates.NRISupport),
+	}
+	previous := map[string]bool{}
+	for _, gate := range gates {
+		previous[gate] = featuregates.Enabled(featuregate.Feature(gate))
+	}
+	t.Cleanup(func() {
+		require.NoError(t, featuregates.FeatureGates().SetFromMap(previous))
+	})
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			require.NoError(t, featuregates.FeatureGates().SetFromMap(map[string]bool{
+				string(featuregates.VGPUSupport):                true,
+				string(featuregates.RemoteGPUSupport):           tc.remote,
+				string(featuregates.VulkanMemoryLimit):          tc.vulkan,
+				string(featuregates.NVMLDeviceHealthCheck):      false,
+				string(featuregates.SharedSMUtilizationWatcher): false,
+				string(featuregates.TopologyDeviceAttributes):   false,
+				string(featuregates.ConsumableShares):           false,
+				string(featuregates.NRISupport):                 false,
+			}))
+
+			flags := &kubeletplugin.Flags{
+				PluginMode:          tc.mode,
+				Domain:              util.NvidiaDomain,
+				ConsumableShares:    "disabled",
+				HostManagerDir:      "/etc/vgpu-manager",
+				ContainerManagerDir: "/etc/vgpu-manager",
+				DeviceCoresRatio:    100,
+				DeviceMemoryRatio:   100,
+			}
+
+			err := validateCLIFlags(flags)
+			if tc.expectErr {
+				require.Error(t, err)
+				require.Contains(t, err.Error(), "--plugin-mode=inject requires feature gate VulkanMemoryLimit to be disabled")
 				return
 			}
 			require.NoError(t, err)
