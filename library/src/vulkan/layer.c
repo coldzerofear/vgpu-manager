@@ -28,9 +28,11 @@
 
 #include "include/hook.h" /* load_necessary_data, init_devices_mapping, LOGGER */
 #include "include/vulkan/dispatch.h"
+#include "include/vulkan/hooks_alloc.h"
 #include "include/vulkan/hooks_memory.h"
 #include "include/vulkan/layer.h"
 #include "include/vulkan/physdev.h"
+#include "include/vulkan/vk_budget.h"
 
 extern fp_dlsym get_real_dlsym(void);
 
@@ -190,6 +192,71 @@ static VkResult add_identity_extensions(const VkInstanceCreateInfo *info,
   return VK_SUCCESS;
 }
 
+static int g_disabled;
+
+int vgpu_vk_disabled(void) { return __atomic_load_n(&g_disabled, __ATOMIC_ACQUIRE); }
+
+/* Read at every vkCreateInstance: VK_LOADER_LAYERS_ENABLE can load the layer
+ * past the manifest's disable_environment, so the layer checks it itself. */
+static void read_disable_switch(void) {
+  const char *v = getenv("VGPU_VULKAN_DISABLE");
+  int disabled = v != NULL && strcmp(v, "1") == 0;
+  if (__atomic_exchange_n(&g_disabled, disabled, __ATOMIC_ACQ_REL) != disabled && disabled) {
+    LOGGER(WARNING, "VGPU_VULKAN_DISABLE=1: the Vulkan layer only forwards, no memory limit");
+  }
+}
+
+/* The memory types of a device that draw from device-local heaps, from the
+ * next layer's own answer: the application's is cut and must not be what the
+ * check relies on. Types that cannot be told apart -- no answer, or no types
+ * in it -- are all checked (C-5): host memory is then refused over the limit
+ * too, rather than device memory let through as host memory. */
+static uint32_t vram_types_of(VkPhysicalDevice physical) {
+  vgpu_vk_instance_t owner;
+  if (physical == VK_NULL_HANDLE ||
+      !vgpu_vk_instance_find_by_key(vgpu_vk_dispatch_key(physical), &owner) ||
+      owner.next_memory_properties == NULL) {
+    LOGGER(WARNING, "memory types of physical device %p unknown, every allocation is checked",
+           (void *)physical);
+    return UINT32_MAX;
+  }
+  VkPhysicalDeviceMemoryProperties props;
+  memset(&props, 0, sizeof(props));
+  owner.next_memory_properties(physical, &props);
+  if (props.memoryTypeCount == 0) {
+    LOGGER(WARNING, "physical device %p reports no memory types, every allocation is checked",
+           (void *)physical);
+    return UINT32_MAX;
+  }
+  return vgpu_vk_vram_types(&props);
+}
+
+/* Where an allocation of the device lands: every member of the device group
+ * it was created over, when the group names the creator; the creator alone
+ * otherwise. */
+static void device_members(VkPhysicalDevice physical, const VkDeviceCreateInfo *info,
+                           vgpu_vk_device_t *entry) {
+  entry->member_count = 1;
+  entry->members[0] = physical;
+  for (const VkBaseInStructure *p = info->pNext; p != NULL; p = p->pNext) {
+    if (p->sType != VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO) {
+      continue;
+    }
+    const VkDeviceGroupDeviceCreateInfo *group = (const VkDeviceGroupDeviceCreateInfo *)p;
+    uint32_t n = group->physicalDeviceCount < VGPU_VK_MAX_MEMBERS ? group->physicalDeviceCount
+                                                                  : VGPU_VK_MAX_MEMBERS;
+    int has_creator = 0;
+    for (uint32_t i = 0; i < n && group->pPhysicalDevices != NULL; i++) {
+      has_creator |= group->pPhysicalDevices[i] == physical;
+    }
+    if (has_creator) {
+      memcpy(entry->members, group->pPhysicalDevices, n * sizeof(entry->members[0]));
+      entry->member_count = n;
+    }
+    break;
+  }
+}
+
 /* A 1.1 core command promoted from an extension: the core name from 1.1, the
  * extension's KHR name below it, and the other one when that is all there is. */
 static PFN_vkVoidFunction next_core_or_khr(PFN_vkGetInstanceProcAddr next_gipa, VkInstance instance,
@@ -208,6 +275,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateInstance(const VkInstanceCreat
   /* a pure Vulkan process passes no CUDA or NVML hook that would load the
    * library's configuration */
   load_necessary_data();
+  read_disable_switch();
   VkLayerInstanceCreateInfo *link = instance_link(info);
   if (link == NULL || link->u.pLayerInfo == NULL ||
       link->u.pLayerInfo->pfnNextGetInstanceProcAddr == NULL) {
@@ -337,7 +405,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(VkPhysicalDevice physic
       .device = *device,
       .next_gdpa = next_gdpa,
       .next_destroy = (PFN_vkDestroyDevice)next_gdpa(*device, "vkDestroyDevice"),
+      .next_allocate = (PFN_vkAllocateMemory)next_gdpa(*device, "vkAllocateMemory"),
+      /* set before the device reaches the application: no allocation races it */
+      .vram_types = vram_types_of(physical),
   };
+  device_members(physical, info, &entry);
   if (vgpu_vk_device_add(&entry) != 0) {
     LOGGER(ERROR, "vkCreateDevice: out of memory registering the device");
     if (entry.next_destroy != NULL) {
@@ -463,6 +535,7 @@ static PFN_vkVoidFunction instance_route(const char *name) {
       ROUTE(vkGetPhysicalDeviceMemoryProperties, vgpu_vk_GetPhysicalDeviceMemoryProperties),
       ROUTE(vkGetPhysicalDeviceMemoryProperties2, vgpu_vk_GetPhysicalDeviceMemoryProperties2),
       ROUTE(vkGetPhysicalDeviceMemoryProperties2KHR, vgpu_vk_GetPhysicalDeviceMemoryProperties2),
+      ROUTE(vkAllocateMemory, vgpu_vk_AllocateMemory),
   };
   return lookup(routes, sizeof(routes) / sizeof(routes[0]), name);
 }
@@ -471,6 +544,7 @@ static PFN_vkVoidFunction device_route(const char *name) {
   static const route_t routes[] = {
       ROUTE(vkGetDeviceProcAddr, layer_GetDeviceProcAddr),
       ROUTE(vkDestroyDevice, layer_DestroyDevice),
+      ROUTE(vkAllocateMemory, vgpu_vk_AllocateMemory),
   };
   return lookup(routes, sizeof(routes) / sizeof(routes[0]), name);
 }

@@ -17,6 +17,7 @@
 /* Memory properties and budget as the container sees them (design 6.4). */
 #include "include/hook.h" /* get_device_snapshot, get_used_gpu_memory_by_host_index, LOGGER */
 #include "include/vulkan/hooks_memory.h"
+#include "include/vulkan/layer.h"
 #include "include/vulkan/physdev.h"
 #include "include/vulkan/vk_budget.h"
 
@@ -26,7 +27,7 @@
  * Vulkan memory cannot fall back to UVA, and is held as CUDA's calls that
  * cannot are -- to total_memory, the physical card's own limit left to the
  * driver. Without oversold total and real are equal. */
-static uint64_t cap_of(int host_index) {
+uint64_t vgpu_vk_memory_cap(int host_index) {
   if (host_index < 0) {
     return 0;
   }
@@ -57,7 +58,10 @@ VKAPI_ATTR void VKAPI_CALL vgpu_vk_GetPhysicalDeviceMemoryProperties(
     return;
   }
   owner.next_memory_properties(physical, properties);
-  uint64_t cap = properties != NULL ? cap_of(vgpu_vk_physdev_host_index(physical)) : 0;
+  if (properties == NULL || vgpu_vk_disabled()) {
+    return;
+  }
+  uint64_t cap = vgpu_vk_memory_cap(vgpu_vk_physdev_host_index(physical));
   if (cap != 0) {
     vgpu_vk_clamp_heaps(properties, cap);
   }
@@ -71,11 +75,11 @@ VKAPI_ATTR void VKAPI_CALL vgpu_vk_GetPhysicalDeviceMemoryProperties2(
     return;
   }
   owner.next_memory_properties2(physical, properties);
-  if (properties == NULL) {
+  if (properties == NULL || vgpu_vk_disabled()) {
     return;
   }
   int host_index = vgpu_vk_physdev_host_index(physical);
-  uint64_t cap = cap_of(host_index);
+  uint64_t cap = vgpu_vk_memory_cap(host_index);
   if (cap == 0) {
     return;
   }

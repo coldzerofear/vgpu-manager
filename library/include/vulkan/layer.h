@@ -27,9 +27,15 @@
 
 #include <vulkan/vk_layer.h>
 
+#include "include/vulkan/dispatch.h"
+
 /* Must match the "name" in the layer manifest. */
 #define VGPU_VK_LAYER_NAME "VK_LAYER_VGPU_MANAGER_vgpu"
 #define VGPU_VK_LAYER_IMPLEMENTATION_VERSION 1
 #define VGPU_VK_LAYER_DESCRIPTION "vgpu-manager Vulkan layer: per-pod GPU memory limit"
+
+/* VGPU_VULKAN_DISABLE=1 when the last instance was created: the layer only
+ * forwards (design 6.6), however the loader came to load it. */
+VGPU_VK_HIDDEN int vgpu_vk_disabled(void);
 
 #endif /* VGPU_VULKAN_LAYER_H */

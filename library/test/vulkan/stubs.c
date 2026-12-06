@@ -20,6 +20,7 @@
 #include <dlfcn.h>
 
 #include "include/hook.h"
+#include "include/metrics.h"
 
 #include "stubs.h"
 
@@ -77,9 +78,29 @@ int get_used_gpu_memory_and_self_by_host_index(int host_index, size_t *used, siz
 }
 
 int lock_gpu_device(int host_index) {
-  (void)host_index;
+  if (g_stub.lock_calls < 8) {
+    g_stub.lock_order[g_stub.lock_calls] = host_index;
+  }
   g_stub.lock_calls++;
   return 100 + host_index;
+}
+
+void metrics_record_oom(int host_index, metrics_oom_reason_t reason) {
+  g_stub.oom_calls++;
+  g_stub.oom_host = host_index;
+  g_stub.oom_reason = reason;
+}
+
+void get_used_gpu_virt_memory(void *arg, int host_index) {
+  g_stub.vmem_calls++;
+  *(size_t *)arg = host_index >= 0 && host_index < STUB_SLOTS ? g_stub.vmem_used[host_index] : 0;
+}
+
+void check_cleanup_vmem_nodes_by_device(int host_index) {
+  g_stub.cleanup_calls++;
+  if (host_index >= 0 && host_index < STUB_SLOTS) {
+    g_stub.vmem_used[host_index] = g_stub.vmem_after_cleanup[host_index];
+  }
 }
 
 void unlock_gpu_device(int fd) {

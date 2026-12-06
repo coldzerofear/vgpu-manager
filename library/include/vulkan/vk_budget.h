@@ -58,4 +58,60 @@ static inline VkDeviceSize vgpu_vk_heap_budget(VkDeviceSize budget, VkDeviceSize
   return result < floor ? floor : result;
 }
 
+/* Bit i set when memory type i draws from a device-local heap -- ReBAR's
+ * DEVICE_LOCAL | HOST_VISIBLE types included. Host memory types are clear. */
+static inline uint32_t vgpu_vk_vram_types(const VkPhysicalDeviceMemoryProperties *props) {
+  uint32_t mask = 0;
+  uint32_t n = props->memoryTypeCount < VK_MAX_MEMORY_TYPES ? props->memoryTypeCount : VK_MAX_MEMORY_TYPES;
+  for (uint32_t i = 0; i < n; i++) {
+    uint32_t heap = props->memoryTypes[i].heapIndex;
+    if (heap < props->memoryHeapCount && heap < VK_MAX_MEMORY_HEAPS &&
+        (props->memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+      mask |= 1U << i;
+    }
+  }
+  return mask;
+}
+
+/* 1 when the allocation imports existing external memory (design 6.5.3): it
+ * takes no new device memory. A structure without a usable handle -- fd -1,
+ * no host pointer, handleType 0 -- is no import: the driver would refuse it,
+ * and letting it through unchecked would make it a probe of the budget.
+ * Exporting (VkExportMemoryAllocateInfo) is a new allocation. */
+static inline int vgpu_vk_is_import(const void *next) {
+  for (const VkBaseInStructure *p = next; p != NULL; p = p->pNext) {
+    switch (p->sType) {
+    case VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR: {
+      const VkImportMemoryFdInfoKHR *fd = (const VkImportMemoryFdInfoKHR *)p;
+      if (fd->fd >= 0 && fd->handleType != 0) {
+        return 1;
+      }
+      break;
+    }
+    case VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT: {
+      const VkImportMemoryHostPointerInfoEXT *host = (const VkImportMemoryHostPointerInfoEXT *)p;
+      if (host->pHostPointer != NULL && host->handleType != 0) {
+        return 1;
+      }
+      break;
+    }
+    /* other platforms' imports: never seen on Linux, accepted defensively --
+     * a driver here rejects them without allocating */
+    case VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR:
+    case VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_NV:
+    case VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID:
+    case VK_STRUCTURE_TYPE_IMPORT_MEMORY_ZIRCON_HANDLE_INFO_FUCHSIA:
+      return 1;
+    default:
+      break;
+    }
+  }
+  return 0;
+}
+
+/* 1 when used + size would exceed cap, without wrapping. */
+static inline int vgpu_vk_over_limit(uint64_t used, uint64_t size, uint64_t cap) {
+  return size > cap || used > cap - size;
+}
+
 #endif /* VGPU_VULKAN_VK_BUDGET_H */

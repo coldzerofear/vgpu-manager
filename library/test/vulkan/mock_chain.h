@@ -78,6 +78,10 @@ typedef struct mock_chain {
   VkPhysicalDeviceMemoryProperties memory;
   VkDeviceSize heap_budget[VK_MAX_MEMORY_HEAPS], heap_usage[VK_MAX_MEMORY_HEAPS];
   int memory_calls, memory2_calls, memory2_khr_calls;
+  /* vkAllocateMemory */
+  VkResult allocate_result;
+  int allocate_calls;
+  int locks_held_at_allocate; /* device locks held while the driver allocated */
 } mock_chain_t;
 
 static mock_chain_t g_chain[2];
@@ -269,9 +273,21 @@ static void mock_fill_memory2(mock_chain_t *c, VkPhysicalDeviceMemoryProperties2
       return (PFN_vkVoidFunction)mock_enum_layers_##N;                                           \
     return (PFN_vkVoidFunction)mock_sentinel_##N;                                                \
   }                                                                                              \
+  static VKAPI_ATTR VkResult VKAPI_CALL mock_allocate_##N(VkDevice d, const VkMemoryAllocateInfo *i, \
+                                                         const VkAllocationCallbacks *a,         \
+                                                         VkDeviceMemory *m) {                    \
+    (void)d;                                                                                     \
+    (void)i;                                                                                     \
+    (void)a;                                                                                     \
+    g_chain[N].allocate_calls++;                                                                 \
+    g_chain[N].locks_held_at_allocate = g_stub.lock_calls - g_stub.unlock_calls;                 \
+    if (g_chain[N].allocate_result == VK_SUCCESS && m) *m = (VkDeviceMemory)(uintptr_t)0x1000;   \
+    return g_chain[N].allocate_result;                                                           \
+  }                                                                                              \
   static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL mock_gdpa_##N(VkDevice d, const char *name) {  \
     (void)d;                                                                                     \
     if (!strcmp(name, "vkDestroyDevice")) return (PFN_vkVoidFunction)mock_destroy_device_##N;    \
+    if (!strcmp(name, "vkAllocateMemory")) return (PFN_vkVoidFunction)mock_allocate_##N;         \
     return (PFN_vkVoidFunction)mock_sentinel_##N;                                                \
   }
 
@@ -324,14 +340,24 @@ static MOCK_UNUSED VkResult layer_create_instance(int n, mock_handle_t *handle, 
   return r;
 }
 
+/* Like layer_create_device, with `chain` (may be NULL) after the link in pNext. */
+static MOCK_UNUSED VkResult layer_create_device_with(int n, mock_handle_t *phys, mock_handle_t *handle,
+                                                     VkResult result, const void *chain, VkDevice *out);
+
 static MOCK_UNUSED VkResult layer_create_device(int n, mock_handle_t *phys, mock_handle_t *handle, VkResult result,
                                     VkDevice *out) {
+  return layer_create_device_with(n, phys, handle, result, NULL, out);
+}
+
+static MOCK_UNUSED VkResult layer_create_device_with(int n, mock_handle_t *phys, mock_handle_t *handle,
+                                                     VkResult result, const void *chain, VkDevice *out) {
   static VkLayerDeviceLink links[2];
   links[1] = (VkLayerDeviceLink){0};
   links[0] = (VkLayerDeviceLink){.pNext = &links[1],
                                  .pfnNextGetInstanceProcAddr = mock_gipa(n),
                                  .pfnNextGetDeviceProcAddr = mock_gdpa(n)};
   VkLayerDeviceCreateInfo link = {.sType = VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO,
+                                  .pNext = chain,
                                   .function = VK_LAYER_LINK_INFO,
                                   .u.pLayerInfo = &links[0]};
   VkDeviceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &link};

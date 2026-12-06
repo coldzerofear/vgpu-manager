@@ -27,6 +27,11 @@
 VGPU_VK_HIDDEN VKAPI_ATTR void VKAPI_CALL vgpu_vk_GetPhysicalDeviceMemoryProperties(
     VkPhysicalDevice physical, VkPhysicalDeviceMemoryProperties *properties);
 
+/* The container's cap on a host device in bytes, 0 when none applies: not the
+ * container's device, not resolved, or no memory limit. Shared with the
+ * allocation path. */
+VGPU_VK_HIDDEN uint64_t vgpu_vk_memory_cap(int host_index);
+
 /* Both vkGetPhysicalDeviceMemoryProperties2 and its KHR alias. */
 VGPU_VK_HIDDEN VKAPI_ATTR void VKAPI_CALL vgpu_vk_GetPhysicalDeviceMemoryProperties2(
     VkPhysicalDevice physical, VkPhysicalDeviceMemoryProperties2 *properties);
