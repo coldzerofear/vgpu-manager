@@ -131,6 +131,7 @@ var (
 		HonorPreAllocatedDeviceIDs:  {Default: false, PreRelease: featuregate.Alpha},
 		RemoteGPUSupport:            {Default: false, PreRelease: featuregate.Alpha},
 		VulkanMemoryLimit:           {Default: false, PreRelease: featuregate.Alpha},
+		VulkanCoreLimit:             {Default: false, PreRelease: featuregate.Alpha},
 	}
 )
 
@@ -264,6 +265,9 @@ func (o *Options) Validate() error {
 		// would have nothing to act on.
 		if o.FeatureGate.Enabled(VulkanMemoryLimit) {
 			return fmt.Errorf("feature gate %s cannot be used with --remote-server or --remote-consumer", VulkanMemoryLimit)
+		}
+		if o.FeatureGate.Enabled(VulkanCoreLimit) {
+			return fmt.Errorf("feature gate %s cannot be used with --remote-server or --remote-consumer", VulkanCoreLimit)
 		}
 		// Consumer no need to set up agent communication endpoints
 		if o.RemoteServer {

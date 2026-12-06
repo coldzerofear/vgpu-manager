@@ -23,16 +23,13 @@ import (
 	"github.com/coldzerofear/vgpu-manager/pkg/util/vulkanlayer"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/component-base/featuregate"
+	"k8s.io/klog/v2"
 	pluginapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
 )
 
 // HostVulkanManifestPath is the Vulkan layer manifest on the host, the
 // source of the single-file mount into vGPU containers.
 var HostVulkanManifestPath = vulkanlayer.ManifestPath(HostManagerDirectoryPath)
-
-func vulkanLayerEnabled(featureGate featuregate.FeatureGate) bool {
-	return featureGate != nil && featureGate.Enabled(util.VulkanMemoryLimit)
-}
 
 // EnsureVulkanLayerManifest writes the Vulkan layer manifest under managerDir,
 // the plugin's own view of the host manager dir. It is written whatever the
@@ -43,19 +40,29 @@ func vulkanLayerEnabled(featureGate featuregate.FeatureGate) bool {
 // stop the plugin from starting: a container would mount a file that is not
 // there.
 func EnsureVulkanLayerManifest(managerDir string) error {
+	path, err := vulkanlayer.WriteManifest(managerDir, ContVGPUControlFilePath)
+	if err != nil {
+		return err
+	}
+	klog.InfoS("Vulkan layer manifest ready", "path", path, "libraryPath", ContVGPUControlFilePath)
 	return nil
 }
 
 // updateResponseForVulkanLayer mounts the Vulkan layer manifest into the
-// container and sets its environment when VulkanMemoryLimit is on. A
-// container that opted out of vGPU control (DISABLE_VGPU_CONTROL) does not
-// preload the library, so it gets no layer either. The mount is the single
+// container and tells the library and the loader what to do, for every
+// container that keeps vGPU control (DISABLE_VGPU_CONTROL does not preload the
+// library, so it gets none of this). The gates are independent: the two limit
+// switches are 1 or 0 whatever the other says, and the loader is told to load
+// the layer only when some gate is on. VGPU_VULKAN_DISABLE is never set here:
+// it is the user's own per-container opt-out. The mount is the single
 // manifest file: the image's own manifests in that directory stay visible.
 func updateResponseForVulkanLayer(response *pluginapi.ContainerAllocateResponse,
 	featureGate featuregate.FeatureGate, pod *corev1.Pod, containerName string) {
-	if !vulkanLayerEnabled(featureGate) || util.PodContainerEnvEnabled(pod, containerName, util.DisableVGPUEnv) {
+	if util.PodContainerEnvEnabled(pod, containerName, util.DisableVGPUEnv) {
 		return
 	}
+	memoryLimit := featureGate != nil && featureGate.Enabled(util.VulkanMemoryLimit)
+	coreLimit := featureGate != nil && featureGate.Enabled(util.VulkanCoreLimit)
 	response.Mounts = append(response.Mounts, &pluginapi.Mount{
 		ContainerPath: vulkanlayer.ContainerManifestPath,
 		HostPath:      HostVulkanManifestPath,
@@ -64,5 +71,5 @@ func updateResponseForVulkanLayer(response *pluginapi.ContainerAllocateResponse,
 	if response.Envs == nil {
 		response.Envs = make(map[string]string)
 	}
-	maps.Copy(response.Envs, vulkanlayer.Envs(false, false))
+	maps.Copy(response.Envs, vulkanlayer.Envs(memoryLimit, coreLimit))
 }

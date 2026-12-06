@@ -275,6 +275,13 @@ var defaultFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
 			Version:    version.MajorMinor(0, 5),
 		},
 	},
+	VulkanCoreLimit: {
+		{
+			Default:    false,
+			PreRelease: featuregate.Alpha,
+			Version:    version.MajorMinor(0, 5),
+		},
+	},
 	//ComputeDomainCliques: {
 	//	{
 	//		Default:    true,
@@ -376,6 +383,9 @@ func ValidateFeatureGates() error {
 	}
 	if Enabled(VulkanMemoryLimit) && !Enabled(VGPUSupport) {
 		return fmt.Errorf("feature gate %s requires %s to also be enabled", VulkanMemoryLimit, VGPUSupport)
+	}
+	if Enabled(VulkanCoreLimit) && !Enabled(VGPUSupport) {
+		return fmt.Errorf("feature gate %s requires %s to also be enabled", VulkanCoreLimit, VGPUSupport)
 	}
 	if Enabled(RemoteGPUSupport) && Enabled(DevicePluginClientMode) {
 		return fmt.Errorf("feature gate %s is currently mutually exclusive with %s", RemoteGPUSupport, DevicePluginClientMode)

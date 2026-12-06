@@ -389,6 +389,7 @@ func TestWithDeviceManagerVulkanSwitches(t *testing.T) {
 			runtime.Must(gate.Add(map[featuregate.Feature]featuregate.FeatureSpec{
 				util.SharedSMUtilizationWatcher: {Default: false, PreRelease: featuregate.Alpha},
 				util.VirtualMemoryTracking:      {Default: false, PreRelease: featuregate.Alpha},
+				util.DevicePluginClientMode:     {Default: false, PreRelease: featuregate.Alpha},
 				util.VulkanMemoryLimit:          {Default: tc.memory, PreRelease: featuregate.Alpha},
 				util.VulkanCoreLimit:            {Default: tc.core, PreRelease: featuregate.Alpha},
 			}))

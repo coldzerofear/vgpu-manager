@@ -99,18 +99,34 @@ func ManifestPath(managerDir string) string {
 // what the layer limits (the fallback for vgpu.config's two switches, 1 or 0),
 // and, when it limits anything, what makes the loader load it.
 func Envs(memoryLimit, coreLimit bool) map[string]string {
-	return map[string]string{
-		EnableEnv:             "1",
-		LoaderLayersEnableEnv: LayerName,
+	envs := map[string]string{
+		util.VulkanMemoryLimitEnabled: onOff(memoryLimit),
+		util.VulkanCoreLimitEnabled:   onOff(coreLimit),
 	}
+	if memoryLimit || coreLimit {
+		envs[EnableEnv] = "1"
+		envs[LoaderLayersEnableEnv] = LayerName
+	}
+	return envs
 }
 
 // EnvList is Envs as KEY=VALUE pairs in a fixed order, for CDI edits.
 func EnvList(memoryLimit, coreLimit bool) []string {
-	return []string{
-		EnableEnv + "=1",
-		LoaderLayersEnableEnv + "=" + LayerName,
+	list := []string{
+		util.VulkanMemoryLimitEnabled + "=" + onOff(memoryLimit),
+		util.VulkanCoreLimitEnabled + "=" + onOff(coreLimit),
 	}
+	if memoryLimit || coreLimit {
+		list = append(list, EnableEnv+"=1", LoaderLayersEnableEnv+"="+LayerName)
+	}
+	return list
+}
+
+func onOff(on bool) string {
+	if on {
+		return "1"
+	}
+	return "0"
 }
 
 // Manifest renders the manifest for the layer library at libraryPath, which

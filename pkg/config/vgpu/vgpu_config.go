@@ -420,6 +420,14 @@ func NewResourceDataWithOptions(o ResourceOption, opts ...OptionFunc) *ResourceD
 	if o.VMemoryNodeEnabled {
 		vMemoryNode = 1
 	}
+	vulkanMemoryLimit := 0
+	if o.VulkanMemoryLimitEnabled {
+		vulkanMemoryLimit = 1
+	}
+	vulkanCoreLimit := 0
+	if o.VulkanCoreLimitEnabled {
+		vulkanCoreLimit = 1
+	}
 	major, minor := o.CudaVersion.MajorAndMinor()
 	return &ResourceDataT{
 		Magic:         ConfigMagic,
@@ -439,6 +447,8 @@ func NewResourceDataWithOptions(o ResourceOption, opts ...OptionFunc) *ResourceD
 		CompatibilityMode: int32(o.CompatibilityMode),
 		SMWatcher:         int32(smWatcher),
 		VMemoryNode:       int32(vMemoryNode),
+		VulkanMemoryLimit: int32(vulkanMemoryLimit),
+		VulkanCoreLimit:   int32(vulkanCoreLimit),
 		Devices:           deviceConfigs,
 	}
 }
@@ -449,6 +459,8 @@ func WithDeviceManager(devManager *manager.DeviceManager) OptionFunc {
 		WithMemoryRatio(devManager.GetNodeConfig().GetDeviceMemoryScaling())(r)
 		WithSMWatcherEnabled(devManager.GetFeatureGate().Enabled(util.SharedSMUtilizationWatcher))(r)
 		WithVMemoryNodeEnabled(devManager.GetFeatureGate().Enabled(util.VirtualMemoryTracking))(r)
+		WithVulkanMemoryLimitEnabled(devManager.GetFeatureGate().Enabled(util.VulkanMemoryLimit))(r)
+		WithVulkanCoreLimitEnabled(devManager.GetFeatureGate().Enabled(util.VulkanCoreLimit))(r)
 		WithCompatibilityMode(GetCompatibilityMode(devManager))(r)
 		devices := devManager.GetNodeDeviceInfo()
 		length := min(MaxDeviceCount, len(devices))
