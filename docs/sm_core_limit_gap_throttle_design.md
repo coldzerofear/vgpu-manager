@@ -334,6 +334,7 @@ static void gap_end(int host_index, CUstream stream, CUresult launch_ret) {
   - **查询出错照扣**：符号不存在或查询失败时返回"不在捕获"，照常扣费。这与上一条 `stream_is_capturing`（出错按"在捕获"处理，目的是不往捕获里注入事件）的约定相反：用在扣费上，出错就不扣会留出绕过限额的口子；代价至多是重复扣一次。
   - **不改的入口**：`cuLaunch`、`cuLaunchGrid`（走 legacy 默认 stream，不能被捕获）、`cuLaunchGridAsync`（带 stream，但已废弃，捕获中几乎不出现）、`cuLaunchCooperativeKernelMultiDevice`、Vulkan 提交。
   - **测试**：判定逻辑在 `include/capture_charge.h`，nogpu 用例 `test_capture_charge`（含"查询失败必须扣费"的对照）。未在真机上验证：真机上需对比开核心限额时 vLLM/torch.compile 启动阶段捕获耗时与 token 余额（待补）。
+- **默认 stream 按 hook 家族解析**：`gap_begin` / `gap_end` / `graph_gap_begin` 带 `ptsz` 参数（约定同 `stream_is_capturing`：按构建编译的 hook 传 `__CUDA_API_IS_PTSZ`，固定的 `_ptsz` hook 传 1，没有 `_ptsz` 版本的 `cuLaunch` / `cuLaunchGrid` / `cuLaunchGridAsync` 传 0），捕获检查与起止事件的 `cuEventRecord` 都走对应家族的入口。此前两者写死 `__CUDA_API_PTSZ(...)`，默认构建下 `_ptsz` hook 收到 `hStream=0`（per-thread 默认 stream）时，事件会记到 legacy 默认 stream 上：legacy 默认 stream 与所有阻塞型 stream 隐式同步，测得的时段会把它们的工作也算进去（sleep 偏长），事件本身也会把它们串行化。捕获保护不受影响：任一捕获打开时 `capture_reg_any()` 已让 GAP 整个跳过。§5.4 的代码片段是设计时的写法，以源码为准。
 - **dc 守卫**：`dc<=0`（不限速）与 `dc>=100`（满速突发）在任何 cuEvent 操作前短路。
 - **首次启动**：`last==0` 视为 gap，立即开始计时。
 - **启动失败**：`gap_end` 在 `launch_ret!=CUDA_SUCCESS` 时跳过测量，仍释放锁、刷新时间戳。
