@@ -1359,9 +1359,52 @@ int pid_exist(int pid) {
   return (kill(pid, 0) == 0 ? 0 : (errno == ESRCH ? -1 : 0));
 }
 
+/* Decide from the text of /proc/<pid>/stat whether the process is a zombie.
+ *
+ * Returns 1 only when the state field is 'Z' AND num_threads is at most 1.
+ * The state of /proc/<tgid>/stat is the thread group leader's: once the main
+ * thread has called pthread_exit() while worker threads still run, it reads
+ * 'Z' although the process is alive and still holds its UVA / managed
+ * allocations, so state alone would drop a live process's vmem record.
+ *
+ * The comm field (2) sits in parentheses and may itself contain spaces and
+ * ')', so the fields are located from the LAST ')' rather than by whitespace
+ * from the start (a comm of "x Zed" must not read as state 'Z'). After it:
+ * field 3 state, fields 4..19 skipped (ppid .. nice, 16 of them), field 20
+ * num_threads (man 5 proc).
+ *
+ * Returns 0 for text that cannot be parsed (no ')', too few fields). The
+ * caller treats any non-zero as "kick the record out"; kicking a live
+ * process's record under-counts its memory and loosens admission, while
+ * keeping a dead one only over-counts, so the conservative answer to "cannot
+ * tell" is "alive". */
+int proc_stat_is_zombie(const char *text) {
+  if (text == NULL) return 0;
+  const char *p = strrchr(text, ')');
+  if (p == NULL) return 0;
+  p++;
+  while (*p == ' ') p++;
+  char state = *p;
+  if (state == '\0' || state == '\n') return 0;
+  p++;
+  for (int field = 4; field <= 19; field++) {
+    while (*p == ' ') p++;
+    if (*p == '\0' || *p == '\n') return 0;
+    while (*p != ' ' && *p != '\0' && *p != '\n') p++;
+  }
+  while (*p == ' ') p++;
+  if (*p < '0' || *p > '9') return 0;
+  errno = 0;
+  char *end = NULL;
+  long num_threads = strtol(p, &end, 10);
+  if (end == p || errno != 0) return 0;
+  return (state == 'Z' && num_threads <= 1) ? 1 : 0;
+}
+
 // 1: is zombie
-// 0: not zombie
-// -1: error
+// 0: not zombie (also: the stat text could not be parsed, see
+//    proc_stat_is_zombie)
+// -1: error (the process is gone, or its stat could not be read)
 int is_zombie_proc(int pid) {
   if (pid <= 0) return -1;
   char path[64];
@@ -1370,18 +1413,14 @@ int is_zombie_proc(int pid) {
   FILE *fp = fopen(path, "re");  /* "e" = O_CLOEXEC, prevent fork inheritance */
   if (fp == NULL) return -1;
 
-  int unused_pid;
-  char comm[1024];
-  char state;
-  /* Field width bounds comm to the buffer: /proc/<pid>/stat is kernel-written,
-   * but an unbounded %s is one driver change away from a stack overflow. */
-  int ret = fscanf(fp, "%d %1023s %c", &unused_pid, comm, &state);
+  /* One line, well under a page: 52 numeric fields plus a comm of at most 16
+   * bytes. A line that does not fit is cut, and then has no complete
+   * num_threads field, which proc_stat_is_zombie reads as "alive". */
+  char buf[2048];
+  size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+  int err = ferror(fp);
   fclose(fp);
-
-  if (ret != 3 || ret == EOF) {
-    return -1;
-  } else if (state == 'Z' || state == 'z') {
-    return 1;
-  }
-  return 0;
+  if (err) return -1;
+  buf[n] = '\0';
+  return proc_stat_is_zombie(buf);
 }

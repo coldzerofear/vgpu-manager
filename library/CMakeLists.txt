@@ -384,6 +384,12 @@ if(BUILD_SM_NODE_TESTS)
     add_executable(test_nspid_parse test/nogpu/test_nspid_parse.c ${VGPU_NODRIVER_SRCS})
     target_include_directories(test_nspid_parse PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    # Zombie detection from /proc/<pid>/stat: comm parsing, the thread count,
+    # and real processes (a main thread that exited under a live worker, a
+    # comm that looks like a state, an unreaped child).
+    add_executable(test_proc_stat_zombie test/nogpu/test_proc_stat_zombie.c ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_proc_stat_zombie PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_executable(test_cgroup_parse test/nogpu/test_cgroup_parse.c ${VGPU_NODRIVER_SRCS})
     target_include_directories(test_cgroup_parse PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -639,6 +645,7 @@ foreach(vgpu_nogpu_test
         test_container_pid
         test_cgroup_parse
         test_nspid_parse
+        test_proc_stat_zombie
         test_shared_file_mode
         test_delta_step
         test_sm_vk_charge
