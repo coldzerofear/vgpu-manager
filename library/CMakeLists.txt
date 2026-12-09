@@ -496,6 +496,11 @@ if(BUILD_SM_NODE_TESTS)
     target_include_directories(test_sm_vk_charge PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
+    # Header-only: whether a launch captured into a graph is left uncharged.
+    add_executable(test_capture_charge test/nogpu/test_capture_charge.c)
+    target_include_directories(test_capture_charge PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
     # The Vulkan layer's two switches: the pure judgement, the environment
     # fallback and a real vgpu.config read back; links the driver-free sources.
     add_executable(test_vk_switch test/nogpu/test_vk_switch.c ${VGPU_NODRIVER_SRCS})
@@ -649,6 +654,7 @@ foreach(vgpu_nogpu_test
         test_shared_file_mode
         test_delta_step
         test_sm_vk_charge
+        test_capture_charge
         test_vk_switch
         test_array_size
         test_vmem_table

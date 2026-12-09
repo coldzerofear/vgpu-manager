@@ -35,6 +35,7 @@
 #include "include/metrics.h"
 #include "include/nvml-helper.h"
 #include "include/sm_delta.h"
+#include "include/capture_charge.h"
 #include "include/sm_vk_charge.h"
 #include "include/array_size.h"
 #include "include/cgroup_match.h"
@@ -2342,6 +2343,9 @@ static pthread_mutex_t g_capture_reg_lock = PTHREAD_MUTEX_INITIALIZER;
 /* A capture begun that the registry could not take (no graph to key it by, or no room):
  * from then on the process counts as capturing, for capture_reg_any(). */
 static int g_capture_untracked;
+/* g_capture_reg.count, republished after every change made under g_capture_reg_lock, so
+ * that capture_maybe_open() can ask without taking it. */
+static int g_capture_open_pub;
 /* cuEventQuery and cuEventSynchronize while another thread captures in global mode break
  * that capture (900, and 901 at its end; driver 595), so "is a capture open? then this
  * event call" must not interleave with a capture beginning. Held for reading across the
@@ -2421,6 +2425,7 @@ static void capture_reg_begin(CUstream stream, int ptsz, CUgraph graph, const ca
     LOGGER(VERBOSE, "capture registry full, graph %p falls back to lookup at end of capture",
            (void *)graph);
   }
+  __atomic_store_n(&g_capture_open_pub, g_capture_reg.count, __ATOMIC_RELEASE);
   pthread_mutex_unlock(&g_capture_reg_lock);
   free_gpu_virt_memory_by_graph(displaced);   /* NULL is a no-op */
 }
@@ -2448,6 +2453,57 @@ static int capture_reg_any(void) {
   int any = g_capture_reg.count != 0;
   pthread_mutex_unlock(&g_capture_reg_lock);
   return any;
+}
+
+/* capture_reg_any() without the lock, for the launch hot path: many threads launching at
+ * once must not queue on g_capture_reg_lock. May say 1 when nothing is open (what it
+ * reads is only ever as stale as the last registry change); never 0 while a capture is
+ * open or beginning: the registry count is published after each change, and a capture
+ * about to begin is counted by capture_announce() before the driver is asked. */
+static int capture_maybe_open(void) {
+  return __atomic_load_n(&g_capture_untracked, __ATOMIC_RELAXED) ||
+         __atomic_load_n(&g_capture_beginning, __ATOMIC_ACQUIRE) ||
+         __atomic_load_n(&g_capture_open_pub, __ATOMIC_ACQUIRE);
+}
+
+/* Whether `stream` is certainly capturing, for charging: 1 only if cuStreamIsCapturing
+ * answered successfully with a status other than NONE (ACTIVE and INVALIDATED both: an
+ * invalidated capture refuses the launch, so the kernel never runs).
+ *
+ * Deliberately NOT stream_is_capturing(). That one answers 1 on a query error so as not
+ * to inject events into a live capture. For charging the safe side is the opposite: a
+ * missing symbol or a failed query returns 0 and the launch is charged as usual, since
+ * skipping the charge on an error would hand out a way around the limit. At worst the
+ * launch is charged twice, once here and once with its graph. */
+static int stream_captured_for_charge(CUstream stream, int ptsz) {
+  cuda_entry_enum_t sym = ptsz ? CUDA_ENTRY_ENUM(cuStreamIsCapturing_ptsz)
+                               : CUDA_ENTRY_ENUM(cuStreamIsCapturing);
+  if (!cuda_library_entry[sym].fn_ptr) {
+    sym = ptsz ? CUDA_ENTRY_ENUM(cuStreamIsCapturing)
+               : CUDA_ENTRY_ENUM(cuStreamIsCapturing_ptsz);
+  }
+  if (!cuda_library_entry[sym].fn_ptr) return 0;
+  CUstreamCaptureStatus cap = CU_STREAM_CAPTURE_STATUS_NONE;
+  CUresult ret = ((CUresult (*)(CUstream, CUstreamCaptureStatus *))
+                  cuda_library_entry[sym].fn_ptr)(stream, &cap);
+  return capture_launch_uncharged(ret == CUDA_SUCCESS, cap);
+}
+
+/* cuda_rate_limiter() for a kernel launch: a launch captured into a graph is not charged,
+ * the graph's launch is (its cost was counted when the graph was instantiated, so charging
+ * here would count it twice).
+ *
+ * Order matters for cost: with no capture anywhere (the normal case) this is three atomic
+ * loads; the driver is only asked on a device that has a core limit, and only while some
+ * capture may be open. A skipped launch must not reach cuda_rate_limiter() at all, so it
+ * does not set g_cuda_launched either: that flag tells a same-process Vulkan submit that
+ * CUDA has already paid, and nothing ran here. */
+static inline void launch_rate_limiter(int64_t tokens, int host_index, CUstream stream, int ptsz) {
+  if (unlikely(capture_maybe_open()) && host_index >= 0 &&
+      get_device_flag(host_index, core_limit) && stream_captured_for_charge(stream, ptsz)) {
+    return;
+  }
+  cuda_rate_limiter(tokens, host_index);
 }
 
 /* The device and context of a stream about to begin a capture. The last moment
@@ -2504,6 +2560,7 @@ static void capture_reg_reset_after_fork(void) {
   slot_table_abandon(&g_capture_reg);
   pthread_mutex_init(&g_capture_reg_lock, NULL);
   g_capture_untracked = 0;
+  g_capture_open_pub = 0;
   g_capture_beginning = 0;   /* only the forking thread lives on, and it was not beginning one */
   /* Copied from the initializer, so that writers still come first in the child. */
   static const pthread_rwlock_t fresh_gate = CAPTURE_GATE_INITIALIZER;
@@ -2540,6 +2597,7 @@ static void capture_reg_forget(CUgraph graph, CUcontext ctx) {
   if (graph != NULL) {
     pthread_mutex_lock(&g_capture_reg_lock);
     slot_table_retire_if(&g_capture_reg, capture_reg_of_graph, graph);
+    __atomic_store_n(&g_capture_open_pub, g_capture_reg.count, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_capture_reg_lock);
     return;
   }
@@ -2550,6 +2608,7 @@ static void capture_reg_forget(CUgraph graph, CUcontext ctx) {
     sweep.n = 0;
     pthread_mutex_lock(&g_capture_reg_lock);
     slot_table_retire_if(&g_capture_reg, capture_reg_of_ctx, &sweep);
+    __atomic_store_n(&g_capture_open_pub, g_capture_reg.count, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_capture_reg_lock);
     for (size_t i = 0; i < sweep.n; i++) free_gpu_virt_memory_by_graph(sweep.graphs[i]);
   } while (sweep.n == sizeof(sweep.graphs) / sizeof(sweep.graphs[0]));
@@ -4958,8 +5017,8 @@ CUresult cuLaunchKernel_ptsz(CUfunction f, unsigned int gridDimX,
     goto DONE;
   }
   int host_index = get_host_device_index_by_cuda_device(device);
-  cuda_rate_limiter(sm_launch_tokens(gridDimX, gridDimY, gridDimZ,
-                                blockDimX, blockDimY, blockDimZ), host_index);
+  launch_rate_limiter(sm_launch_tokens(gridDimX, gridDimY, gridDimZ,
+                                blockDimX, blockDimY, blockDimZ), host_index, hStream, 1);
   int gap = gap_begin(host_index, hStream);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLaunchKernel_ptsz, f, gridDimX,
                          gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ,
@@ -4981,8 +5040,8 @@ CUresult cuLaunchKernel(CUfunction f, unsigned int gridDimX,
     goto DONE;
   }
   int host_index = get_host_device_index_by_cuda_device(device);
-  cuda_rate_limiter(sm_launch_tokens(gridDimX, gridDimY, gridDimZ,
-                                blockDimX, blockDimY, blockDimZ), host_index);
+  launch_rate_limiter(sm_launch_tokens(gridDimX, gridDimY, gridDimZ,
+                                blockDimX, blockDimY, blockDimZ), host_index, hStream, __CUDA_API_IS_PTSZ);
   int gap = gap_begin(host_index, hStream);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuLaunchKernel), f, gridDimX,
                          gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ,
@@ -5006,9 +5065,9 @@ CUresult cuLaunchKernelEx(CUlaunchConfig *config, CUfunction f,
     goto DONE;
   }
   host_index = get_host_device_index_by_cuda_device(device);
-  cuda_rate_limiter(sm_launch_tokens(config->gridDimX, config->gridDimY, config->gridDimZ,
+  launch_rate_limiter(sm_launch_tokens(config->gridDimX, config->gridDimY, config->gridDimZ,
                                 config->blockDimX, config->blockDimY, config->blockDimZ),
-               host_index);
+               host_index, config->hStream, __CUDA_API_IS_PTSZ);
   gap = gap_begin(host_index, config->hStream);
 CALL:
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuLaunchKernelEx),
@@ -5032,9 +5091,9 @@ CUresult cuLaunchKernelEx_ptsz(CUlaunchConfig *config, CUfunction f,
     goto DONE;
   }
   host_index = get_host_device_index_by_cuda_device(device);
-  cuda_rate_limiter(sm_launch_tokens(config->gridDimX, config->gridDimY, config->gridDimZ,
+  launch_rate_limiter(sm_launch_tokens(config->gridDimX, config->gridDimY, config->gridDimZ,
                                 config->blockDimX, config->blockDimY, config->blockDimZ),
-               host_index);
+               host_index, config->hStream, 1);
   gap = gap_begin(host_index, config->hStream);
 CALL:
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLaunchKernelEx_ptsz,
@@ -5075,8 +5134,8 @@ CUresult cuLaunchCooperativeKernel_ptsz(
     goto DONE;
   }
   int host_index = get_host_device_index_by_cuda_device(device);
-  cuda_rate_limiter(sm_launch_tokens(gridDimX, gridDimY, gridDimZ,
-                                blockDimX, blockDimY, blockDimZ), host_index);
+  launch_rate_limiter(sm_launch_tokens(gridDimX, gridDimY, gridDimZ,
+                                blockDimX, blockDimY, blockDimZ), host_index, hStream, 1);
   int gap = gap_begin(host_index, hStream);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLaunchCooperativeKernel_ptsz, f,
                          gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY,
@@ -5097,8 +5156,8 @@ CUresult cuLaunchCooperativeKernel(CUfunction f,
     goto DONE;
   }    
   int host_index = get_host_device_index_by_cuda_device(device);
-  cuda_rate_limiter(sm_launch_tokens(gridDimX, gridDimY, gridDimZ,
-                                blockDimX, blockDimY, blockDimZ), host_index);
+  launch_rate_limiter(sm_launch_tokens(gridDimX, gridDimY, gridDimZ,
+                                blockDimX, blockDimY, blockDimZ), host_index, hStream, __CUDA_API_IS_PTSZ);
   int gap = gap_begin(host_index, hStream);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuLaunchCooperativeKernel), f,
                          gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY,
@@ -6546,7 +6605,7 @@ CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
    * graph_mem_admit holds the cross-process device lock -- nor can the check
    * run before it and drop the lock, since another process could then take
    * the headroom while this one sleeps. */
-  cuda_rate_limiter(tokens, host_index);
+  launch_rate_limiter(tokens, host_index, hStream, __CUDA_API_IS_PTSZ);
   int lock_fd = -1;
   graph_run_ticket_t ticket;
   graph_run_ticket_t *t = graph_run_ticket(&ticket, &mem, hStream, __CUDA_API_IS_PTSZ);
@@ -6589,7 +6648,7 @@ CUresult cuGraphLaunch_ptsz(CUgraphExec hGraphExec, CUstream hStream) {
    * graph_mem_admit holds the cross-process device lock -- nor can the check
    * run before it and drop the lock, since another process could then take
    * the headroom while this one sleeps. */
-  cuda_rate_limiter(tokens, host_index);
+  launch_rate_limiter(tokens, host_index, hStream, 1);
   int lock_fd = -1;
   graph_run_ticket_t ticket;
   graph_run_ticket_t *t = graph_run_ticket(&ticket, &mem, hStream, 1);

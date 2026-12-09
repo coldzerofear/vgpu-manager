@@ -329,6 +329,11 @@ static void gap_end(int host_index, CUstream stream, CUresult launch_ret) {
 - **begin/end 目标一致**：`dc` 在 `gap_begin` 锁内快照到 `g_gap_dc[]`，`gap_end` 复用，避免期间 watcher 改 `up_limits` 造成不一致。
 - **懒创建 event**：失败降级为令牌桶，绝不崩溃。
 - **CUDA 图捕获保护**：进入 GAP 路径前用 `cuStreamIsCapturing` 检查 stream;若正在捕获图(或查询失败),跳过事件注入回退令牌桶 —— 否则 `cuEventRecord` 会被捕获(延迟执行),后续 `cuEventSynchronize`/`ElapsedTime` 将失败甚至破坏捕获。该符号用 `CUDA_FIND_ENTRY` 守卫:缺失说明驱动早于 CUDA Graphs,无需保护。(正常捕获时启动是背靠背的、不触发 gap;仅捕获中途 >200ms 暂停才会命中此分支。)
+- **捕获期间的 launch 不扣令牌**：往正在捕获的 stream 上发的 kernel 不会执行，它的成本在 instantiate 时已由 `capture_graph_cost` 遍历节点算进图的成本，`cuGraphLaunch` 时再按缓存成本扣一次；捕获时再扣就是重复扣费，vLLM、torch.compile 这类启动时捕获大量图的负载会白白 nanosleep、欠下 token 债。所以 `cuLaunchKernel(Ex)`、`cuLaunchCooperativeKernel`（含 `_ptsz`）和 `cuGraphLaunch`（往捕获中的 stream 上发子图，外层图 instantiate 时会递归计入）经 `launch_rate_limiter()` 扣费：stream 确定在捕获时直接返回，**整个不调用** `cuda_rate_limiter`，也就不置 `g_cuda_launched`（该标志是给同进程 Vulkan 提交免扣用的，被跳过的 launch 没有 CUDA 扣过费）。
+  - **判断方式**：先无锁地问"进程内是否可能有捕获打开"（`capture_maybe_open()`：`g_capture_untracked`、`g_capture_beginning`、`g_capture_open_pub` 三个原子读；`g_capture_open_pub` 是登记表计数，每次在 `g_capture_reg_lock` 下改完后发布，不另外加锁），再确认设备开了核心限额，最后才问驱动 `cuStreamIsCapturing`（`stream_captured_for_charge()`，ACTIVE 与 INVALIDATED 都算捕获：INVALIDATED 下驱动拒绝这次 launch，kernel 不会跑）。没有任何捕获时热路径只多三次原子读，没开核心限额的卡不查驱动。
+  - **查询出错照扣**：符号不存在或查询失败时返回"不在捕获"，照常扣费。这与上一条 `stream_is_capturing`（出错按"在捕获"处理，目的是不往捕获里注入事件）的约定相反：用在扣费上，出错就不扣会留出绕过限额的口子；代价至多是重复扣一次。
+  - **不改的入口**：`cuLaunch`、`cuLaunchGrid`（走 legacy 默认 stream，不能被捕获）、`cuLaunchGridAsync`（带 stream，但已废弃，捕获中几乎不出现）、`cuLaunchCooperativeKernelMultiDevice`、Vulkan 提交。
+  - **测试**：判定逻辑在 `include/capture_charge.h`，nogpu 用例 `test_capture_charge`（含"查询失败必须扣费"的对照）。未在真机上验证：真机上需对比开核心限额时 vLLM/torch.compile 启动阶段捕获耗时与 token 余额（待补）。
 - **dc 守卫**：`dc<=0`（不限速）与 `dc>=100`（满速突发）在任何 cuEvent 操作前短路。
 - **首次启动**：`last==0` 视为 gap，立即开始计时。
 - **启动失败**：`gap_end` 在 `launch_ret!=CUDA_SUCCESS` 时跳过测量，仍释放锁、刷新时间戳。
