@@ -206,9 +206,8 @@ spec:
         - name: kubelet-plugin
           image: ghcr.io/coldzerofear/vgpu-manager-dra-driver:latest
           imagePullPolicy: IfNotPresent
-          command: [bash, -c]
+          command: [kubelet-plugin]
           args:
-            - kubelet-plugin
             - --domain=nvidia.com
             - --kube-api-qps=20
             - --kube-api-burst=30
