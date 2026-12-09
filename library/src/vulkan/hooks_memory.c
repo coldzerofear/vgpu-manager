@@ -15,6 +15,8 @@
  */
 
 /* Memory properties and budget as the container sees them (design 6.4). */
+#include <string.h>
+
 #include "include/hook.h" /* get_device_snapshot, get_used_gpu_memory_by_host_index, LOGGER */
 #include "include/vulkan/hooks_memory.h"
 #include "include/vulkan/layer.h"
@@ -55,6 +57,11 @@ VKAPI_ATTR void VKAPI_CALL vgpu_vk_GetPhysicalDeviceMemoryProperties(
   vgpu_vk_instance_t owner;
   if (!owner_of(physical, &owner) || owner.next_memory_properties == NULL) {
     LOGGER(ERROR, "vkGetPhysicalDeviceMemoryProperties: unknown physical device %p", (void *)physical);
+    /* Nothing to forward to: report no memory types and no heaps rather than
+     * leave the caller's structure uninitialised. */
+    if (properties != NULL) {
+      memset(properties, 0, sizeof(*properties));
+    }
     return;
   }
   owner.next_memory_properties(physical, properties);
@@ -72,6 +79,16 @@ VKAPI_ATTR void VKAPI_CALL vgpu_vk_GetPhysicalDeviceMemoryProperties2(
   vgpu_vk_instance_t owner;
   if (!owner_of(physical, &owner) || owner.next_memory_properties2 == NULL) {
     LOGGER(ERROR, "vkGetPhysicalDeviceMemoryProperties2: unknown physical device %p", (void *)physical);
+    /* Nothing to forward to: report no memory types and no heaps. sType and
+     * pNext (ours and the budget structure's) belong to the caller and stay. */
+    if (properties != NULL) {
+      memset(&properties->memoryProperties, 0, sizeof(properties->memoryProperties));
+      VkPhysicalDeviceMemoryBudgetPropertiesEXT *budget = budget_of(properties);
+      if (budget != NULL) {
+        memset(budget->heapBudget, 0, sizeof(budget->heapBudget));
+        memset(budget->heapUsage, 0, sizeof(budget->heapUsage));
+      }
+    }
     return;
   }
   owner.next_memory_properties2(physical, properties);
