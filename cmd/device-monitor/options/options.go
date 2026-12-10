@@ -135,11 +135,11 @@ func (o *Options) InitFlags(fs *flag.FlagSet) {
 	pflag.IntVar(&o.PprofBindPort, "pprof-bind-port", o.PprofBindPort, "The port that the debugger listens. (default disable)")
 	pflag.BoolVar(&o.EnableRBAC, "enable-rbac", false, "Enable RBAC authentication for metrics service.")
 	pflag.BoolVar(&o.EnableTls, "enable-tls", false, "Open TLS encrypted communication for the server. (default: false)")
-	pflag.StringVar(&o.TlsKeyFile, "tls-key-file", "", "Specify tls key file path. (need --enable-tls)")
-	pflag.StringVar(&o.TlsCertFile, "tls-cert-file", "", "Specify tls cert file path. (need --enable-tls)")
-	pflag.DurationVar(&o.CertRefreshInterval, "cert-refresh-interval", o.CertRefreshInterval, "Certificate refresh interval duration. (must be greater than or equal to 1s)")
+	pflag.StringVar(&o.TlsKeyFile, "tls-key-file", "", "Specify tls key file path. (required --enable-tls=true)")
+	pflag.StringVar(&o.TlsCertFile, "tls-cert-file", "", "Specify tls cert file path. (required --enable-tls=true)")
+	pflag.DurationVar(&o.CertRefreshInterval, "cert-refresh-interval", o.CertRefreshInterval, "Certificate refresh interval duration. (Certificate auto reload will be disabled in less than 1 second)")
 	pflag.DurationVar(&o.MinScrapeInterval, "min-scrape-interval", o.MinScrapeInterval, "Minimum grasping interval duration. (must be greater than or equal to 1s)")
-	pflag.DurationVar(&o.StuckGracePeriod, "stuck-grace-period", o.StuckGracePeriod, "Scheduling stuck grace period, filtering the maximum delay time to the binding stage.")
+	pflag.DurationVar(&o.StuckGracePeriod, "stuck-grace-period", o.StuckGracePeriod, "Scheduling stuck grace period, filtering the maximum delay time to the binding stage. (must be greater than or equal to 1s)")
 	pflag.StringVar(&o.ContainerDriverRoot, "container-driver-root", o.ContainerDriverRoot, "The path where the NVIDIA driver root is mounted in the container; used for generating CDI specifications.")
 	pflag.IntVar(&o.DeviceMemoryOverride, "device-memory-override", o.DeviceMemoryOverride, "Memory size (MiB) to use for GPUs that cannot report one, i.e. unified-memory parts such as GB10 where NVML has no device memory to query. Must match the device plugin. 0 disables it. (env: DEVICE_MEMORY_OVERRIDE)")
 	pflag.BoolVar(&o.EnableDRAMonitor, "enable-dra-monitor", false, "Enable monitoring metrics for DRA driver paths.")
@@ -151,6 +151,19 @@ func (o *Options) InitFlags(fs *flag.FlagSet) {
 
 func (o *Options) FlagParse() {
 	pflag.Parse()
+}
+
+func (o *Options) Validate() error {
+	if o.StuckGracePeriod < time.Second {
+		return fmt.Errorf("--stuck-grace-period should not be less than 1 second, current: %s", o.StuckGracePeriod.String())
+	}
+	if o.EnableTls && (len(o.TlsKeyFile) == 0 || len(o.TlsCertFile) == 0) {
+		return fmt.Errorf("when --enable-tls=true, --tls-key-file and --tls-cert-file must be provided")
+	}
+	if o.FeatureGate.Enabled(util.RemoteGPUSupport) && o.RemoteSessionBase == "" {
+		return fmt.Errorf("--remote-session-base is required when feature gate %s is enabled", util.RemoteGPUSupport)
+	}
+	return nil
 }
 
 func (o *Options) PrintAndExitIfRequested() {

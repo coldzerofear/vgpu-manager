@@ -130,10 +130,10 @@ func (o *Options) InitFlags(fs *flag.FlagSet) {
 	pflag.IntVar(&o.ServerBindPort, "server-bind-port", o.ServerBindPort, "The port on which the server listens.")
 	pflag.IntVar(&o.PprofBindPort, "pprof-bind-port", o.PprofBindPort, "The port that the debugger listens. (default disable)")
 	pflag.BoolVar(&o.EnableTls, "enable-tls", false, "Open TLS encrypted communication for the server. (default: false)")
-	pflag.StringVar(&o.TlsKeyFile, "tls-key-file", "", "Specify tls key file path. (need --enable-tls)")
-	pflag.StringVar(&o.TlsCertFile, "tls-cert-file", "", "Specify tls cert file path. (need --enable-tls)")
-	pflag.DurationVar(&o.CertRefreshInterval, "cert-refresh-interval", o.CertRefreshInterval, "Certificate refresh interval duration. (must be greater than or equal to 1s)")
-	pflag.DurationVar(&o.StuckGracePeriod, "stuck-grace-period", o.StuckGracePeriod, "Scheduling stuck grace period, filtering the maximum delay time to the binding stage.")
+	pflag.StringVar(&o.TlsKeyFile, "tls-key-file", "", "Specify tls key file path. (required --enable-tls=true)")
+	pflag.StringVar(&o.TlsCertFile, "tls-cert-file", "", "Specify tls cert file path. (required --enable-tls=true)")
+	pflag.DurationVar(&o.CertRefreshInterval, "cert-refresh-interval", o.CertRefreshInterval, "Certificate refresh interval duration. (Certificate auto reload will be disabled in less than 1 second)")
+	pflag.DurationVar(&o.StuckGracePeriod, "stuck-grace-period", o.StuckGracePeriod, "Scheduling stuck grace period, filtering the maximum delay time to the binding stage. (must be greater than or equal to 1s)")
 	o.FeatureGate.AddFlag(pflag.CommandLine)
 	pflag.BoolVar(&version, "version", false, "Print version information and quit.")
 	pflag.CommandLine.AddGoFlagSet(fs)
@@ -141,6 +141,16 @@ func (o *Options) InitFlags(fs *flag.FlagSet) {
 
 func (o *Options) FlagParse() {
 	pflag.Parse()
+}
+
+func (o *Options) Validate() error {
+	if o.EnableTls && (len(o.TlsKeyFile) == 0 || len(o.TlsCertFile) == 0) {
+		return fmt.Errorf("when --enable-tls=true, --tls-key-file and --tls-cert-file must be provided")
+	}
+	if o.StuckGracePeriod < time.Second {
+		return fmt.Errorf("--stuck-grace-period should not be less than 1 second, current: %s", o.StuckGracePeriod.String())
+	}
+	return nil
 }
 
 func (o *Options) PrintAndExitIfRequested() {
