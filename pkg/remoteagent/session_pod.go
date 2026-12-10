@@ -63,8 +63,12 @@ func NodeDevicesFromNode(node *corev1.Node) (*NodeDevices, error) {
 			continue
 		}
 		nd.Devices[dev.Uuid] = NodeDevice{
-			Name: dev.Uuid, Minor: int64(dev.Id), UUID: dev.Uuid,
-			MemoryMiB: dev.Memory, Cores: dev.Core, MemoryRatio: memoryRatio,
+			Name:        dev.Uuid,
+			Minor:       int64(dev.Id),
+			UUID:        dev.Uuid,
+			MemoryMiB:   dev.Memory,
+			Cores:       dev.Core,
+			MemoryRatio: memoryRatio,
 		}
 	}
 	// The plugin publishes both versions as node labels next to the registry.
@@ -146,11 +150,7 @@ func PodSessionContainer(pod *corev1.Pod, token string) (string, bool) {
 
 // podDeviceContainers names the containers the scheduler pre-allocated devices to.
 func podDeviceContainers(pod *corev1.Pod) []string {
-	preAllocated, _ := util.HasAnnotation(pod, util.PodVGPUPreAllocAnnotation)
-	var podClaims device.PodDeviceClaim
-	if err := podClaims.UnmarshalText(preAllocated); err != nil {
-		return nil
-	}
+	podClaims := device.GetPodDeviceClaim(pod)
 	containers := make([]string, 0, len(podClaims))
 	for _, container := range podClaims {
 		if len(container.DeviceClaims) > 0 {

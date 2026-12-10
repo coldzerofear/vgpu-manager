@@ -149,8 +149,11 @@ func (s *SessionStore) claimSessionSpec(token string, claim *resourceapi.Resourc
 
 	spec := SessionSpec{
 		Owner: SessionOwner{
-			Kind: OwnerClaim, UID: string(claim.UID), Namespace: claim.Namespace,
-			Name: claim.Name, Version: claimRV(claim),
+			Kind:      OwnerClaim,
+			UID:       string(claim.UID),
+			Namespace: claim.Namespace,
+			Name:      claim.Name,
+			Version:   claimRV(claim),
 		},
 		MemoryRatio: float64(memoryRatio) / float64(util.HundredCore),
 	}

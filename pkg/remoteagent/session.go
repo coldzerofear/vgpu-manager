@@ -96,7 +96,8 @@ func (s *SessionStore) linkWatcherDir() error {
 		_ = os.Remove(link) // symlink to somewhere else: replace
 	} else if info, err := os.Lstat(link); err == nil && info.IsDir() {
 		if entries, _ := os.ReadDir(link); len(entries) > 0 {
-			klog.Warningf("%s is a non-empty directory, not replacing it with a symlink; sessions will not see the shared SM watcher cache", link)
+			klog.Warningf("%s is a non-empty directory, not replacing it with a symlink; "+
+				"sessions will not see the shared SM watcher cache", link)
 			return nil
 		}
 		_ = os.Remove(link)
