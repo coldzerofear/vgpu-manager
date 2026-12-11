@@ -1815,3 +1815,29 @@ trim 会不会等正在运行的 graph：[D] 里 graph 被 `cuStreamWaitValue32`
 | `test_graph_mem_admission` 与 `_ptsz` 交替各 3 次 | 6/6，每次 59–61 s；连同全量里的各 1 次共 8 次，[Z] 的前置检查都没有再失败（V100/550 上那一次仍未复现，记为待查） |
 | main 的库跑两个新用例（对照） | `test_graph_pool_trim` 5 处失败、`test_graph_capture_running` [A] 越限放行，与 550 上一致 |
 | `xmode` 探针（不加载库） | 与 550 完全一致：默认模式下查询/同步/`cuMemAlloc` 弄坏别的线程的 GLOBAL 捕获，前后切 RELAXED 则不会，切回后恢复；本线程自己的 GLOBAL 捕获同样；`cuDeviceGetGraphMemAttribute`、`cuDeviceGraphMemTrim` 在默认模式下也不破坏。切换一次 26.7 ns，`cuEventQuery`（已完成）229 ns |
+
+### Managed Memory 随 CUDA context 销毁的退账
+
+本节对应 HAMi-core #475。实际通过 `cuMemAllocManaged` 得到的 `UVA_SYNC` 和 `UVA_ASYNC` 会记入虚拟显存。分配成功后查询 `CU_POINTER_ATTRIBUTE_CONTEXT`，把归属记入进程私有记录。查询失败仍按已通过预算检查的设备入账，由显式 free 或进程退出清理。只有实际以 `GLOBAL` 分配的指针入账，`ATTACH_HOST` 保留原有口径。
+
+`ctx` 决定哪次销毁结束记录的生命周期，`host_index` 决定退回原先扣过的设备槽位。显式 free 记录调用前的分配序号，context 销毁记录调用前的序号上界，避免旧操作消费后来复用地址或 context 句柄的记录。私有表在互斥锁内维护每卡总量，持共享区写锁后发布最新总量。这样还能处理同地址在不同设备槽位重新登记，避免把差值全部记到新槽位。共享区写锁获取失败时保留待发布的总量。共享文件布局保持原样，fork 子进程仅清空继承的私有记录、序号和各卡总量。
+
+#### 双卡实测
+
+两张 RTX 3080 10 GiB，驱动 595.84，CUDA 13.0 工具链。基线为 `094f882`，开启 `VMEMORY_NODE_ENABLED=1`，总配额 4 GiB，用例设置超卖比例 2。测试先检查指针确实来自 Managed 回退，再检查分配 context、各设备槽位和销毁后的指针状态。
+
+| 场景 | 基线 | 修复版 |
+|---|---|---|
+| 设备 0 的 context 为当前 context，设备 1 上的 stream 成功走 async Managed 回退 | 指针归属设备 0，设备 1 入账 2,576,980,374 字节。显式 async free 归零。再次分配，省略 free 并销毁设备 0 的分配 context 后，指针查询返回 `CUDA_ERROR_INVALID_VALUE`，设备 1 仍保留整笔账 | 显式 free 和销毁分配 context 都使设备 1 归零，其他槽位保持原值，设备 1 的 stream 仍可同步 |
+| 显式 `GLOBAL` 分配 32 MiB 后直接 `cuCtxDestroy` | 驱动已释放指针，旧账保留 32 MiB | 恢复分配前账本值 |
+| primary reset 与最后一次 primary release | 驱动已释放指针。在同一进程反复执行时，地址复用与旧记录叠加，新分配的增量也出现错误 | reset 和最后一次 release 各退清 32 MiB，非最后一次 release 保留原账 |
+
+跨设备回退沿用按请求 stream 设备做预算和记账的行为。分配 context 用于生命周期清理，因此修复退账时可以保留这个已能成功执行的调用路径。
+
+#### 回归方法
+
+- `test_alloc_pool_async` 与 `test_alloc_pool_async_ptsz` 使用同一份用例源码。修复前返回 1，修复后两版均返回 0，新增用例均实际执行。`ATTACH_HOST` 申请和释放前后账本一致。
+- legacy `cuCtxDetach` 由原生探针确认：非最后一次 detach 后，context ID 和 Managed 指针都还可查询；最后一次之后，`cuCtxGetId` 返回 `CUDA_ERROR_CONTEXT_IS_DESTROYED`，指针属性返回 `CUDA_ERROR_INVALID_VALUE`。修复版以驱动确认销毁为条件退清 32 MiB。
+- 无 GPU 测试 35 项与 Vulkan mock 10 项通过；vmem 表与共享区并发测试及上述两版 CUDA 定向用例通过 ASan/UBSan。fork 探针 60 轮，0 挂起、0 异常。
+- 该节点的 CUDA 13.0 头文件对基线和修复版均报四个未修改的 CUDA 类型大小不匹配。真机构建因此关闭 CMake 的自动检查，另外核对 hook 注册一致性、session 路径、cppcheck、导出符号与动态依赖。
+- CUDA C/C++ 回归 35/35 通过，无跳过。首轮用 60 秒上限时 Graph admission 普通与 _ptsz 超时；最终使用 150 秒上限完成全套。框架侧 Python smoke 不在本次运行范围。CUDA wrapper ABI 签名也单独检查通过。

@@ -1083,6 +1083,11 @@ device_util_t* g_device_util = NULL;
  * constructor -- the latter is forbidden in this library anyway. */
 static vmem_table_t g_vmem_table;
 static pthread_mutex_t g_memory_node_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_vmem_sequence;
+static size_t g_vmem_totals[MAX_DEVICE_COUNT];
+static unsigned char g_vmem_dirty[MAX_DEVICE_COUNT];
+_Static_assert(MAX_DEVICE_COUNT <= 32, "vmem device mask must cover every device");
+
 
 device_vmemory_t* g_device_vmem = NULL;
 char driver_version[FILENAME_MAX] = "1";
@@ -2410,96 +2415,95 @@ void reset_cuda_index_mapping() {
   pthread_mutex_unlock(&device_index_mutex);
 }
 
+/* Update the private total under the table mutex. Publish an absolute total,
+ * so concurrent changes cannot reorder a debit ahead of the original credit. */
+static uint32_t vmem_adjust_total(int index, size_t bytes, int add) {
+  if (index < 0 || index >= MAX_DEVICE_COUNT || bytes == 0) return 0;
+  if (add) {
+    g_vmem_totals[index] += bytes;
+  } else {
+    g_vmem_totals[index] -= bytes;
+  }
+  __atomic_store_n(&g_vmem_dirty[index], 1, __ATOMIC_RELEASE);
+  return UINT32_C(1) << index;
+}
+
+static void vmem_publish_device(int index) {
+  if (g_device_vmem == NULL || !__atomic_load_n(&g_vmem_dirty[index], __ATOMIC_ACQUIRE)) return;
+  /* Never wait for the cross-process lock while holding the table mutex.
+   * Each writer publishes the latest private total after taking both locks.
+   * A failed publication leaves the total dirty for the next use of the device. */
+  int fd = device_vmem_write_lock(index);
+  if (fd < 0) return;
+  pthread_mutex_lock(&g_memory_node_lock);
+  device_vmem_used_t *dev = &g_device_vmem->devices[index];
+  int pid = getpid();
+  size_t total = g_vmem_totals[index];
+  unsigned int i = 0;
+  for (; i < dev->processes_size; i++) {
+    if (dev->processes[i].pid == pid) break;
+  }
+  if (i < dev->processes_size) {
+    dev->processes[i].used = total;
+  } else if (total != 0) {
+    if (i >= MAX_PIDS) {
+      LOGGER(ERROR, "host device %d virtual memory process list is full", index);
+      goto done;
+    }
+    dev->processes[i].pid = pid;
+    dev->processes[i].used = total;
+    dev->processes_size++;
+  }
+  __atomic_store_n(&g_vmem_dirty[index], 0, __ATOMIC_RELEASE);
+done:
+  pthread_mutex_unlock(&g_memory_node_lock);
+  device_vmem_unlock(fd, index);
+}
+
+static void vmem_publish_devices(uint32_t changed) {
+  if (changed == 0) return;
+  for (int index = 0; index < MAX_DEVICE_COUNT; index++) {
+    if (changed & (UINT32_C(1) << index)) vmem_publish_device(index);
+  }
+}
+
 static void malloc_gpu_virt_memory_graph(CUdeviceptr dptr, size_t bytes, int type,
                                          CUgraph graph, CUcontext ctx, int host_index) {
-  int found = 0;
-  size_t old_bytes = 0;
-
+  uint32_t changed = 0;
   int charged = (host_index >= 0 && host_index < MAX_DEVICE_COUNT) ? host_index : -1;
 
   pthread_mutex_lock(&g_memory_node_lock);
-  /* Look first, so re-recording a dptr the driver handed out again updates
-   * the existing record instead of shadowing it -- the delta below depends on
-   * old_bytes, and a duplicate would also strand the first record's charge. */
-  memory_node_t *entry_tmp = vmem_table_find(&g_vmem_table, dptr);
-  if (entry_tmp != NULL) {
-    old_bytes = entry_tmp->bytes;
-    entry_tmp->bytes = bytes;
-    entry_tmp->type = type;
-    entry_tmp->graph = graph;
-    entry_tmp->ctx = ctx;
-    entry_tmp->host_index = charged;
-    found = 1;
+  memory_node_t *node = vmem_table_find(&g_vmem_table, dptr);
+  if (node != NULL) {
+    changed = vmem_adjust_total(node->host_index, node->bytes, 0);
   } else {
-    memory_node_t *new_node = (memory_node_t *)malloc(sizeof(memory_node_t));
-    /* Plain NULL test, deliberately NOT unlikely(): cppcheck 2.13 cannot see
-     * through __builtin_expect, so it never learns new_node == NULL on this
-     * branch and reports a leak at the return below. An inline suppression
-     * would have to sit on the return line, where it reads as if it were
-     * about the return rather than the allocation, and any line inserted
-     * before that return silently un-suppresses it -- which is exactly how
-     * this broke once already. The hint buys nothing on a path that only
-     * logs and returns. */
-    if (new_node == NULL) {
+    node = malloc(sizeof(*node));
+    if (node == NULL) {
       pthread_mutex_unlock(&g_memory_node_lock);
       LOGGER(ERROR, "failed to allocate virt memory node");
       return;
     }
-    new_node->dptr = dptr;
-    new_node->bytes = bytes;
-    new_node->type = type;
-    new_node->graph = graph;
-    new_node->ctx = ctx;
-    new_node->host_index = charged;
-    new_node->hnext = NULL;
-    vmem_table_insert(&g_vmem_table, new_node);
+    node->dptr = dptr;
+    vmem_table_insert(&g_vmem_table, node);
   }
+  node->bytes = bytes;
+  node->type = type;
+  node->graph = graph;
+  node->ctx = ctx;
+  node->sequence = ++g_vmem_sequence;
+  node->host_index = charged;
+  changed |= vmem_adjust_total(charged, bytes, 1);
   pthread_mutex_unlock(&g_memory_node_lock);
-
-  if (host_index < 0 || host_index >= MAX_DEVICE_COUNT) return;
-  LOGGER(VERBOSE, "malloc virt memory to host device %d, dptr %lld, size %ld", host_index, dptr, bytes);
-
-  /* Re-recording a known dptr with a smaller size yields a negative delta;
-   * apply it with the same saturation free_gpu_virt_memory() uses, since
-   * `used` is size_t and letting it wrap would corrupt every later check. */
-  ssize_t delta = found ? (ssize_t)bytes - (ssize_t)old_bytes : (ssize_t)bytes;
-
-  if (g_device_vmem != NULL) {
-    int fd = device_vmem_write_lock(host_index);
-    if (fd < 0) return;
-    int pid = getpid();
-    found = 0;
-    unsigned int processes_size = g_device_vmem->devices[host_index].processes_size;
-    for (int i = 0; i < processes_size; i++) {
-      if (g_device_vmem->devices[host_index].processes[i].pid == pid) {
-        size_t cur = g_device_vmem->devices[host_index].processes[i].used;
-        if (delta >= 0) {
-          g_device_vmem->devices[host_index].processes[i].used = cur + (size_t)delta;
-        } else {
-          size_t dec = (size_t)(-delta);
-          g_device_vmem->devices[host_index].processes[i].used =
-              (cur >= dec) ? (cur - dec) : 0;
-        }
-        found = 1;
-        break;
-      }
-    }
-    if (!found) {
-      if (unlikely(processes_size >= MAX_PIDS)) {
-        LOGGER(ERROR, "host device %d virtual memory process list is full", host_index);
-        device_vmem_unlock(fd, host_index);
-        return;
-      }
-      g_device_vmem->devices[host_index].processes[processes_size].pid = pid;
-      g_device_vmem->devices[host_index].processes[processes_size].used = (delta > 0) ? delta : 0;
-      g_device_vmem->devices[host_index].processes_size++;
-    }
-    device_vmem_unlock(fd, host_index);
-  }
+  vmem_publish_devices(changed);
 }
 
 void malloc_gpu_virt_memory(CUdeviceptr dptr, size_t bytes, int type, int host_index) {
-  malloc_gpu_virt_memory_graph(dptr, bytes, type, NULL, NULL, host_index);
+  CUcontext ctx = NULL;
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuPointerGetAttribute,
+                          &ctx, CU_POINTER_ATTRIBUTE_CONTEXT, dptr) != CUDA_SUCCESS) {
+    ctx = NULL;
+  }
+  malloc_gpu_virt_memory_graph(dptr, bytes, type, NULL, ctx, host_index);
 }
 
 void malloc_gpu_virt_memory_captured(CUdeviceptr dptr, size_t bytes,
@@ -2514,72 +2518,37 @@ void malloc_gpu_virt_memory_captured(CUdeviceptr dptr, size_t bytes,
   malloc_gpu_virt_memory_graph(dptr, bytes, MEMORY_TYPE_CAPTURE, graph, ctx, host_index);
 }
 
-/* Predicate + accumulator for the capture sweeps below: by graph, or by
- * context when graph is NULL. Selecting by either is not a dptr lookup, so
- * this is a full sweep -- see the note on vmem_table_retire_if(). A record
- * whose host_index is out of range is still retired, just not discharged: it
- * was never charged to begin with. */
-struct capture_sweep_ctx {
+struct vmem_sweep {
   CUgraph graph;
   CUcontext ctx;
-  size_t totals[MAX_DEVICE_COUNT];
-  int any;
+  uint64_t through;
+  uint32_t changed;
 };
 
-static int retire_capture_of_graph(const memory_node_t *node, void *ctx) {
-  struct capture_sweep_ctx *sweep = (struct capture_sweep_ctx *)ctx;
-  int idx;
-
-  if (node->type != MEMORY_TYPE_CAPTURE ||
-      (sweep->graph != NULL ? node->graph != sweep->graph : node->ctx != sweep->ctx)) {
+static int retire_vmem_record(const memory_node_t *node, void *arg) {
+  struct vmem_sweep *sweep = arg;
+  if (sweep->graph != NULL) {
+    if (node->type != MEMORY_TYPE_CAPTURE || node->graph != sweep->graph) return 0;
+  } else if (node->ctx != sweep->ctx || node->sequence > sweep->through) {
     return 0;
   }
-  idx = node->host_index;
-  if (idx >= 0 && idx < MAX_DEVICE_COUNT) {
-    sweep->totals[idx] += node->bytes;
-    sweep->any = 1;
-  }
+  sweep->changed |= vmem_adjust_total(node->host_index, node->bytes, 0);
   return 1;
 }
 
-/* Discharge every capture record the sweep selects, against whichever device
- * each record was originally charged to -- not a device looked up here,
- * since the context may already be unusable by the time this runs. Records
- * are retired under the table mutex first, then the shared counter is
- * updated separately (it takes the cross-process vmem lock and must not
- * nest inside the table mutex; free_gpu_virt_memory() uses the same order). */
-static void retire_capture_records(struct capture_sweep_ctx *sweep) {
-  size_t *totals = sweep->totals;
-
+static void retire_vmem_records(struct vmem_sweep *sweep) {
   pthread_mutex_lock(&g_memory_node_lock);
-  vmem_table_retire_if(&g_vmem_table, retire_capture_of_graph, sweep);
-  pthread_mutex_unlock(&g_memory_node_lock);
-
-  if (!sweep->any || g_device_vmem == NULL) return;
-
-  for (int dev = 0; dev < MAX_DEVICE_COUNT; dev++) {
-    if (totals[dev] == 0) continue;
-    LOGGER(VERBOSE, "free captured virt memory to host device %d, graph %p, ctx %p, size %zu",
-           dev, (void *)sweep->graph, (void *)sweep->ctx, totals[dev]);
-    int fd = device_vmem_write_lock(dev);
-    if (fd < 0) continue;
-    int pid = getpid();
-    for (int i = 0; i < g_device_vmem->devices[dev].processes_size; i++) {
-      if (g_device_vmem->devices[dev].processes[i].pid == pid) {
-        size_t cur = g_device_vmem->devices[dev].processes[i].used;
-        g_device_vmem->devices[dev].processes[i].used =
-            (cur >= totals[dev]) ? (cur - totals[dev]) : 0;
-        break;
-      }
-    }
-    device_vmem_unlock(fd, dev);
+  if (g_vmem_table.count != 0) {
+    vmem_table_retire_if(&g_vmem_table, retire_vmem_record, sweep);
   }
+  pthread_mutex_unlock(&g_memory_node_lock);
+  vmem_publish_devices(sweep->changed);
 }
 
 void free_gpu_virt_memory_by_graph(CUgraph graph) {
-  struct capture_sweep_ctx sweep = {.graph = graph, .ctx = NULL, .totals = {0}, .any = 0};
   if (graph == NULL) return;
-  retire_capture_records(&sweep);
+  struct vmem_sweep sweep = {.graph = graph};
+  retire_vmem_records(&sweep);
 }
 
 struct captured_sum {
@@ -2604,61 +2573,40 @@ size_t get_captured_gpu_virt_memory(int host_index) {
   return sum.total;
 }
 
-void free_gpu_virt_memory_by_ctx(CUcontext ctx) {
-  struct capture_sweep_ctx sweep = {.graph = NULL, .ctx = ctx, .totals = {0}, .any = 0};
-  if (ctx == NULL) return;
-  retire_capture_records(&sweep);
+uint64_t gpu_virt_memory_sequence(void) {
+  pthread_mutex_lock(&g_memory_node_lock);
+  uint64_t sequence = g_vmem_sequence;
+  pthread_mutex_unlock(&g_memory_node_lock);
+  return sequence;
 }
 
-int get_gpu_virt_memory_type(CUdeviceptr dptr) {
-  int type = 0;
+void free_gpu_virt_memory_by_ctx(CUcontext ctx, uint64_t through) {
+  if (ctx == NULL || through == 0) return;
+  struct vmem_sweep sweep = {.ctx = ctx, .through = through};
+  retire_vmem_records(&sweep);
+}
+
+int get_gpu_virt_memory_type(CUdeviceptr dptr, uint64_t *sequence) {
   pthread_mutex_lock(&g_memory_node_lock);
-  const memory_node_t *entry_tmp = vmem_table_find(&g_vmem_table, dptr);
-  if (entry_tmp != NULL) {
-    type = entry_tmp->type;
-  }
+  const memory_node_t *node = vmem_table_find(&g_vmem_table, dptr);
+  int type = node != NULL ? node->type : 0;
+  *sequence = node != NULL ? node->sequence : 0;
   pthread_mutex_unlock(&g_memory_node_lock);
   return type;
 }
 
-/* Retire the record for dptr, discharging whatever device it was charged to.
- * The device comes from the record, never re-derived from the current
- * context -- a context switch between alloc and free would otherwise credit
- * the wrong device. */
-void free_gpu_virt_memory(CUdeviceptr dptr) {
-  int found = 0;
-  int host_index = -1;
-  size_t size = 0;
+void free_gpu_virt_memory(CUdeviceptr dptr, uint64_t sequence) {
+  if (sequence == 0) return;
+  uint32_t changed = 0;
   pthread_mutex_lock(&g_memory_node_lock);
-  /* Unlinked while still intact: the charge has to be discharged against the
-   * device recorded IN the node, so read it out before freeing. */
-  memory_node_t *entry_tmp = vmem_table_remove(&g_vmem_table, dptr);
-  if (entry_tmp != NULL) {
-    found = 1;
-    size = entry_tmp->bytes;
-    host_index = entry_tmp->host_index;
-    free(entry_tmp);
+  memory_node_t *node = vmem_table_find(&g_vmem_table, dptr);
+  if (node != NULL && node->sequence == sequence) {
+    node = vmem_table_remove(&g_vmem_table, dptr);
+    changed = vmem_adjust_total(node->host_index, node->bytes, 0);
+    free(node);
   }
   pthread_mutex_unlock(&g_memory_node_lock);
-  if (!found) return;
-
-  if (host_index < 0 || host_index >= MAX_DEVICE_COUNT) return;
-  LOGGER(VERBOSE, "free virt memory to host device %d, dptr %lld, size %ld", host_index, dptr, size);
-
-  if (g_device_vmem != NULL) {
-    int fd = device_vmem_write_lock(host_index);
-    if (fd < 0) return;
-    int pid = getpid();
-    for (int i = 0; i< g_device_vmem->devices[host_index].processes_size; i++) {
-      if (g_device_vmem->devices[host_index].processes[i].pid == pid) {
-        g_device_vmem->devices[host_index].processes[i].used =
-           (g_device_vmem->devices[host_index].processes[i].used >= size) ?
-           (g_device_vmem->devices[host_index].processes[i].used - size) : 0;
-        break;
-      }
-    }
-    device_vmem_unlock(fd, host_index);
-  }
+  vmem_publish_devices(changed);
 }
 
 void get_used_gpu_virt_memory(void *arg, int host_index) {
@@ -2666,6 +2614,7 @@ void get_used_gpu_virt_memory(void *arg, int host_index) {
   size_t *used_memory = arg;
   if (host_index < 0 || host_index >= MAX_DEVICE_COUNT) goto DONE;
   if (g_vgpu_config->vmem_node && g_device_vmem != NULL) {
+    vmem_publish_device(host_index);
     int fd = device_vmem_read_lock(host_index);
     if (fd < 0) goto DONE;
     for (int i = 0; i < g_device_vmem->devices[host_index].processes_size; i++) {
@@ -3032,6 +2981,9 @@ void loader_child_after_fork(void) {
    * (not just clearing the buckets) is safe because glibc resets the malloc
    * lock in the child via its own atfork handlers. */
   vmem_table_retire_if(&g_vmem_table, NULL, NULL);
+  g_vmem_sequence = 0;
+  memset(g_vmem_totals, 0, sizeof(g_vmem_totals));
+  memset(g_vmem_dirty, 0, sizeof(g_vmem_dirty));
 }
 
 /* fork() child handler implemented in cuda_hook.c. Registered lazily

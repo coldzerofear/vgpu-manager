@@ -33,6 +33,7 @@
  *   LD_PRELOAD=<build>/libvgpu-control.so CUDA_MEM_LIMIT=2048m ./test_alloc_pool_async
  */
 #include <cuda.h>
+#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,6 +41,7 @@
 #include <errno.h>
 
 #include "test_utils.h"
+#include "test_ledger.h"
 
 /* The library caches its configuration here and only falls back to the
  * environment when the file is absent (loader.c, load_controller_configuration:
@@ -267,6 +269,190 @@ static int uva_pointer_free_during_capture_test(CUstream stream) {
   return failed;
 }
 
+static int check_managed_owner(CUdeviceptr dptr, CUcontext expected) {
+  CUcontext owner = NULL;
+  CUresult result = cuPointerGetAttribute(&owner, CU_POINTER_ATTRIBUTE_CONTEXT, dptr);
+  printf("  managed owner matches allocating context: %s (status %d)\n",
+         result == CUDA_SUCCESS && owner == expected ? "yes" : "no", (int)result);
+  return result == CUDA_SUCCESS && owner == expected ? 0 : 1;
+}
+
+static int check_managed_released(CUdeviceptr dptr) {
+  int managed = 0;
+  CUresult result = cuPointerGetAttribute(&managed, CU_POINTER_ATTRIBUTE_IS_MANAGED, dptr);
+  printf("  old pointer query after teardown: %d (managed=%d)\n", (int)result, managed);
+  return result == CUDA_ERROR_INVALID_VALUE ? 0 : 1;
+}
+
+static int check_ledger(const char *label, long long expected) {
+  long long used = ledger_used_self();
+  printf("  %s: ledger=%lld expected=%lld\n", label, used, expected);
+  return used == expected ? 0 : 1;
+}
+
+enum managed_teardown {
+  DESTROY_CONTEXT,
+  RESET_PRIMARY,
+  RELEASE_PRIMARY,
+};
+
+static int managed_teardown_test(CUdevice device, CUcontext keeper, enum managed_teardown teardown) {
+  CUcontext owner;
+  CUdeviceptr ptr;
+  long long before = ledger_used_self();
+  if (teardown == DESTROY_CONTEXT) {
+    CHECK_DRV_API(CUCTX_CREATE(&owner, 0, device));
+  } else {
+    CHECK_DRV_API(cuDevicePrimaryCtxRetain(&owner, device));
+    CHECK_DRV_API(cuCtxSetCurrent(owner));
+  }
+  CHECK_DRV_API(cuMemAllocManaged(&ptr, ALLOC_BYTES, CU_MEM_ATTACH_GLOBAL));
+  int failed = check_managed_owner(ptr, owner);
+  failed |= check_ledger("after managed allocation", before + ALLOC_BYTES);
+  CHECK_DRV_API(cuCtxSetCurrent(keeper));
+  switch (teardown) {
+    case DESTROY_CONTEXT:
+      CHECK_DRV_API(cuCtxDestroy(owner));
+      break;
+    case RESET_PRIMARY:
+      CHECK_DRV_API(cuDevicePrimaryCtxReset(device));
+      break;
+    case RELEASE_PRIMARY: {
+      CUcontext retained;
+      CHECK_DRV_API(cuDevicePrimaryCtxRetain(&retained, device));
+      CHECK_DRV_API(cuDevicePrimaryCtxRelease(device));
+      failed |= check_ledger("after non-final primary release", before + ALLOC_BYTES);
+      CHECK_DRV_API(cuDevicePrimaryCtxRelease(device));
+      break;
+    }
+  }
+  failed |= check_managed_released(ptr);
+  failed |= check_ledger("after teardown without explicit free", before);
+  if (teardown == RESET_PRIMARY) {
+    CHECK_DRV_API(cuDevicePrimaryCtxRelease(device));
+  }
+  return failed;
+}
+
+static int managed_host_policy_test(void) {
+  long long before = ledger_used_self();
+  CUdeviceptr ptr;
+  CHECK_DRV_API(cuMemAllocManaged(&ptr, ALLOC_BYTES, CU_MEM_ATTACH_HOST));
+  int failed = check_ledger("after ATTACH_HOST allocation", before);
+  CHECK_DRV_API(cuMemFree(ptr));
+  return failed | check_ledger("after ATTACH_HOST free", before);
+}
+
+static int managed_detach_test(CUdevice device, CUcontext keeper) {
+  CUresult (*attach)(CUcontext *, unsigned int) = dlsym(RTLD_DEFAULT, "cuCtxAttach");
+  CUresult (*detach)(CUcontext) = dlsym(RTLD_DEFAULT, "cuCtxDetach");
+  CUresult (*get_id)(CUcontext, unsigned long long *) = dlsym(RTLD_DEFAULT, "cuCtxGetId");
+  if (attach == NULL || detach == NULL || get_id == NULL) {
+    printf("  SKIP (needs the legacy attach/detach and context ID APIs)\n");
+    return -1;
+  }
+
+  long long before = ledger_used_self();
+  CUcontext owner, retained;
+  CUdeviceptr ptr;
+  unsigned long long id;
+  CHECK_DRV_API(CUCTX_CREATE(&owner, 0, device));
+  if (get_id(owner, &id) != CUDA_SUCCESS) {
+    CHECK_DRV_API(cuCtxDestroy(owner));
+    CHECK_DRV_API(cuCtxSetCurrent(keeper));
+    printf("  SKIP (the driver does not report context IDs)\n");
+    return -1;
+  }
+  CHECK_DRV_API(attach(&retained, 0));
+  CHECK_DRV_API(cuMemAllocManaged(&ptr, ALLOC_BYTES, CU_MEM_ATTACH_GLOBAL));
+  int failed = check_ledger("after managed allocation", before + ALLOC_BYTES);
+  CHECK_DRV_API(detach(retained));
+  failed |= check_managed_owner(ptr, owner);
+  failed |= check_ledger("after non-final detach", before + ALLOC_BYTES);
+  CHECK_DRV_API(detach(owner));
+  CHECK_DRV_API(cuCtxSetCurrent(keeper));
+  failed |= check_managed_released(ptr);
+  return failed | check_ledger("after final detach", before);
+}
+
+/* Discover the shared slot using a small GLOBAL allocation on the stream's
+ * device, so the test also works when configured slots and CUDA ordinals
+ * differ. Keep the stream alive while destroying the allocation's context. */
+static int managed_cross_device_test(CUdevice current_device, CUcontext keeper) {
+  int count;
+  CHECK_DRV_API(cuDeviceGetCount(&count));
+  if (count < 2) {
+    printf("  SKIP (needs two visible devices)\n");
+    return -1;
+  }
+  long long before[LEDGER_MAX_DEVICES];
+  for (int i = 0; i < LEDGER_MAX_DEVICES; i++) before[i] = ledger_used_self_on_device(i);
+
+  CUdevice stream_device;
+  CUcontext stream_ctx, owner;
+  CUstream stream;
+  CUdeviceptr calibration;
+  CHECK_DRV_API(cuDeviceGet(&stream_device, current_device == 0 ? 1 : 0));
+  CHECK_DRV_API(CUCTX_CREATE(&stream_ctx, 0, stream_device));
+  CHECK_DRV_API(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING));
+  CHECK_DRV_API(cuMemAllocManaged(&calibration, ALLOC_BYTES, CU_MEM_ATTACH_GLOBAL));
+  int slot = -1;
+  for (int i = 0; i < LEDGER_MAX_DEVICES; i++) {
+    if (ledger_used_self_on_device(i) == before[i] + ALLOC_BYTES) {
+      if (slot >= 0) return 1;
+      slot = i;
+    }
+  }
+  CHECK_DRV_API(cuMemFree(calibration));
+  if (slot < 0) {
+    printf("  could not identify the stream device's ledger slot\n");
+    return 1;
+  }
+  CHECK_DRV_API(CUCTX_CREATE(&owner, 0, current_device));
+  size_t free_bytes, total;
+  CHECK_DRV_API(cuMemGetInfo(&free_bytes, &total));
+  CUdeviceptr ptr = alloc_via_uva_fallback(stream);
+  if (ptr == 0) return 1;
+  int failed = check_managed_owner(ptr, owner);
+  for (int i = 0; i < LEDGER_MAX_DEVICES; i++) {
+    long long expected = before[i] + (i == slot ? total / 10 * 6 : 0);
+    long long used = ledger_used_self_on_device(i);
+    if (i == slot || used != expected) {
+      printf("  cross-device allocation: slot=%d ledger=%lld expected=%lld\n", i, used, expected);
+    }
+    failed |= used != expected;
+  }
+  CHECK_DRV_API(cuMemFreeAsync(ptr, stream));
+  CHECK_DRV_API(cuStreamSynchronize(stream));
+  for (int i = 0; i < LEDGER_MAX_DEVICES; i++) {
+    failed |= ledger_used_self_on_device(i) != before[i];
+  }
+  printf("  after cross-device async free: slot=%d ledger=%lld expected=%lld\n",
+         slot, ledger_used_self_on_device(slot), before[slot]);
+
+  ptr = alloc_via_uva_fallback(stream);
+  if (ptr == 0) return 1;
+  failed |= check_managed_owner(ptr, owner);
+  failed |= ledger_used_self_on_device(slot) != before[slot] + (long long)(total / 10 * 6);
+  CHECK_DRV_API(cuStreamSynchronize(stream));
+  CHECK_DRV_API(cuCtxSetCurrent(keeper));
+  CHECK_DRV_API(cuCtxDestroy(owner));
+  failed |= check_managed_released(ptr);
+  for (int i = 0; i < LEDGER_MAX_DEVICES; i++) {
+    long long used = ledger_used_self_on_device(i);
+    if (i == slot || used != before[i]) {
+      printf("  after allocation context destroy: slot=%d ledger=%lld expected=%lld\n", i, used, before[i]);
+    }
+    failed |= used != before[i];
+  }
+  CHECK_DRV_API(cuCtxSetCurrent(stream_ctx));
+  CHECK_DRV_API(cuStreamSynchronize(stream));
+  CHECK_DRV_API(cuStreamDestroy(stream));
+  CHECK_DRV_API(cuCtxDestroy(stream_ctx));
+  CHECK_DRV_API(cuCtxSetCurrent(keeper));
+  return failed;
+}
+
 /* Leave no ratio behind: the next test binary must build its configuration from
  * the runner's environment, not from ours. A failure here is worth reporting --
  * it means [D]/[E] are about to run against somebody else's configuration. */
@@ -337,6 +523,28 @@ int main(void) {
            uva_pointer_async_free_test(stream));
   RUN_CASE("[E] cuMemFreeAsync refuses a UVA pointer mid-capture",
            uva_pointer_free_during_capture_test(stream));
+  if (vgpu_preloaded()) {
+    ledger_open();
+    if (g_ledger_broken) {
+      failures++;
+    } else if (g_ledger == NULL) {
+      printf("  SKIP Managed teardown tests (needs VMEMORY_NODE_ENABLED=1)\n");
+      skipped++;
+    } else {
+      RUN_CASE("[F] Cross-device async fallback is released from the original ledger slot",
+               managed_cross_device_test(device, ctx));
+      RUN_CASE("[G] Managed charge is released by cuCtxDestroy",
+               managed_teardown_test(device, ctx, DESTROY_CONTEXT));
+      RUN_CASE("[H] Managed charge is released by primary reset",
+               managed_teardown_test(device, ctx, RESET_PRIMARY));
+      RUN_CASE("[I] Managed charge is retained until the final primary release",
+               managed_teardown_test(device, ctx, RELEASE_PRIMARY));
+      RUN_CASE("[J] ATTACH_HOST allocation has no virtual-memory charge",
+               managed_host_policy_test());
+      RUN_CASE("[K] Managed charge is retained until the final legacy detach",
+               managed_detach_test(device, ctx));
+    }
+  }
   #undef RUN_CASE
 
   int verdict = vgpu_test_verdict(failures, skipped);

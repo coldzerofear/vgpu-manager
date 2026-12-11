@@ -801,6 +801,7 @@ CUresult cuStreamBeginCaptureToGraph_ptsz(CUstream hStream, CUgraph hGraph,
                                           size_t numDependencies, CUstreamCaptureMode mode);
 CUresult cuCtxDestroy_v2(CUcontext ctx);
 CUresult cuCtxDestroy(CUcontext ctx);
+CUresult cuCtxDetach(CUcontext ctx);
 CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev);
 CUresult cuDevicePrimaryCtxRelease(CUdevice dev);
 CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev);
@@ -885,6 +886,7 @@ entry_t cuda_hooks_entry[] = {
     {.name = "cuStreamBeginCaptureToGraph_ptsz", .fn_ptr = cuStreamBeginCaptureToGraph_ptsz},
     {.name = "cuCtxDestroy_v2", .fn_ptr = cuCtxDestroy_v2},
     {.name = "cuCtxDestroy", .fn_ptr = cuCtxDestroy},
+    {.name = "cuCtxDetach", .fn_ptr = cuCtxDetach},
     {.name = "cuDevicePrimaryCtxRelease_v2", .fn_ptr = cuDevicePrimaryCtxRelease_v2},
     {.name = "cuDevicePrimaryCtxRelease", .fn_ptr = cuDevicePrimaryCtxRelease},
     {.name = "cuDevicePrimaryCtxReset_v2", .fn_ptr = cuDevicePrimaryCtxReset_v2},
@@ -7022,10 +7024,12 @@ DONE:
 CUresult _cuMemFree(CUdeviceptr dptr) {
   CUresult ret;
   CUdevice device;
+  uint64_t sequence;
   ret = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device);
   if (unlikely(ret != CUDA_SUCCESS)) {
     goto DONE;
   }
+  get_gpu_virt_memory_type(dptr, &sequence);
   if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemFree_v2))) {
     ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemFree_v2, dptr);
   } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemFree))) {
@@ -7034,7 +7038,7 @@ CUresult _cuMemFree(CUdeviceptr dptr) {
     ret = CUDA_ERROR_NOT_FOUND;
   }
   if (likely(ret == CUDA_SUCCESS)) {
-    free_gpu_virt_memory(dptr);
+    free_gpu_virt_memory(dptr, sequence);
     graph_held_release(dptr);
   }
 DONE:
@@ -7090,7 +7094,8 @@ static CUresult free_virt_memory_uva_on_stream(CUdeviceptr dptr, CUstream hStrea
 
 CUresult cuMemFreeAsync(CUdeviceptr dptr, CUstream hStream) {
   CUresult ret;
-  int type = get_gpu_virt_memory_type(dptr);
+  uint64_t sequence;
+  int type = get_gpu_virt_memory_type(dptr, &sequence);
   if (type == MEMORY_TYPE_UVA_ASYNC) {
     // If the memory type is asynchronous UVA memory record, go this branch
     return free_virt_memory_uva_on_stream(dptr, hStream, __CUDA_API_IS_PTSZ);
@@ -7098,7 +7103,7 @@ CUresult cuMemFreeAsync(CUdeviceptr dptr, CUstream hStream) {
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuMemFreeAsync), dptr, hStream);
   if (likely(ret == CUDA_SUCCESS)) {
     if (type != 0) {
-      free_gpu_virt_memory(dptr);
+      free_gpu_virt_memory(dptr, sequence);
     }
     /* In a capture it becomes a free node, which gives the block back when its graph runs. */
     if (unlikely(__atomic_load_n(&g_graph_held_count, __ATOMIC_RELAXED) != 0) &&
@@ -7111,7 +7116,8 @@ CUresult cuMemFreeAsync(CUdeviceptr dptr, CUstream hStream) {
 
 CUresult cuMemFreeAsync_ptsz(CUdeviceptr dptr, CUstream hStream) {
   CUresult ret;
-  int type = get_gpu_virt_memory_type(dptr);
+  uint64_t sequence;
+  int type = get_gpu_virt_memory_type(dptr, &sequence);
   if (type == MEMORY_TYPE_UVA_ASYNC) {
     // If the memory type is asynchronous UVA memory record, go this branch
     return free_virt_memory_uva_on_stream(dptr, hStream, 1);
@@ -7119,7 +7125,7 @@ CUresult cuMemFreeAsync_ptsz(CUdeviceptr dptr, CUstream hStream) {
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemFreeAsync_ptsz, dptr, hStream);
   if (likely(ret == CUDA_SUCCESS)) {
     if (type != 0) {
-      free_gpu_virt_memory(dptr);
+      free_gpu_virt_memory(dptr, sequence);
     }
     /* In a capture it becomes a free node, which gives the block back when its graph runs. */
     if (unlikely(__atomic_load_n(&g_graph_held_count, __ATOMIC_RELAXED) != 0) &&
@@ -7378,7 +7384,7 @@ static int primary_ctx_active(CUdevice dev) {
   unsigned int flags = 0;
   int active = 0;
   if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuDevicePrimaryCtxGetState, dev, &flags, &active) != CUDA_SUCCESS) {
-    return 0;
+    return -1;
   }
   return active;
 }
@@ -7388,7 +7394,7 @@ static int primary_ctx_active(CUdevice dev) {
  * The retain is undone at once, so the reference count is unchanged. */
 static CUcontext primary_ctx_handle(CUdevice dev) {
   CUcontext ctx = NULL;
-  if (!primary_ctx_active(dev) ||
+  if (primary_ctx_active(dev) != 1 ||
       CUDA_INTERNAL_CHECK(cuda_library_entry, cuDevicePrimaryCtxRetain, &ctx, dev) != CUDA_SUCCESS) {
     return NULL;
   }
@@ -7402,13 +7408,14 @@ CUresult _cuCtxDestroy(CUcontext ctx) {
    * new one of the application's at the same address. Should the destroy fail, the
    * records are lost and their events leak, both harmless. */
   graph_use_forget_ctx(ctx);
+  uint64_t through = gpu_virt_memory_sequence();
   if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuCtxDestroy_v2))) {
     ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxDestroy_v2, ctx);
   } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuCtxDestroy))) {
     ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxDestroy, ctx);
   }
   if (ret == CUDA_SUCCESS) {
-    free_gpu_virt_memory_by_ctx(ctx);
+    free_gpu_virt_memory_by_ctx(ctx, through);
     capture_reg_forget(NULL, ctx);
     graph_cost_forget_ctx(ctx);
   }
@@ -7423,19 +7430,34 @@ CUresult cuCtxDestroy(CUcontext ctx) {
   return _cuCtxDestroy(ctx);
 }
 
+CUresult cuCtxDetach(CUcontext ctx) {
+  uint64_t through = ctx != NULL ? gpu_virt_memory_sequence() : 0;
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxDetach, ctx);
+  /* A successful detach can leave the context live. Only retire charges if
+   * the driver confirms that this was the final detach. */
+  if (ret == CUDA_SUCCESS && through != 0) {
+    unsigned long long id;
+    if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetId, ctx, &id) == CUDA_ERROR_CONTEXT_IS_DESTROYED) {
+      free_gpu_virt_memory_by_ctx(ctx, through);
+    }
+  }
+  return ret;
+}
+
 /* The handle is looked up BEFORE the call: the primary context reads as
  * inactive right after a reset or the last release (RTX 3080, driver 595),
  * and an inactive one is never looked up -- retaining it would create it. */
 CUresult _cuDevicePrimaryCtxRelease(CUdevice dev) {
   CUcontext ctx = primary_ctx_handle(dev);
+  uint64_t through = ctx != NULL ? gpu_virt_memory_sequence() : 0;
   CUresult ret = CUDA_ERROR_NOT_FOUND;
   if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuDevicePrimaryCtxRelease_v2))) {
     ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuDevicePrimaryCtxRelease_v2, dev);
   } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuDevicePrimaryCtxRelease))) {
     ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuDevicePrimaryCtxRelease, dev);
   }
-  if (ret == CUDA_SUCCESS && ctx != NULL && !primary_ctx_active(dev)) {
-    free_gpu_virt_memory_by_ctx(ctx);
+  if (ret == CUDA_SUCCESS && ctx != NULL && primary_ctx_active(dev) == 0) {
+    free_gpu_virt_memory_by_ctx(ctx, through);
     capture_reg_forget(NULL, ctx);
     graph_cost_forget_ctx(ctx);
     graph_use_forget_ctx(ctx);
@@ -7458,13 +7480,14 @@ CUresult _cuDevicePrimaryCtxReset(CUdevice dev) {
   CUcontext ctx = primary_ctx_handle(dev);
   CUresult ret = CUDA_ERROR_NOT_FOUND;
   graph_use_forget_ctx(ctx);   /* before its events go: see _cuCtxDestroy() */
+  uint64_t through = ctx != NULL ? gpu_virt_memory_sequence() : 0;
   if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuDevicePrimaryCtxReset_v2))) {
     ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuDevicePrimaryCtxReset_v2, dev);
   } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuDevicePrimaryCtxReset))) {
     ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuDevicePrimaryCtxReset, dev);
   }
   if (ret == CUDA_SUCCESS && ctx != NULL) {
-    free_gpu_virt_memory_by_ctx(ctx);
+    free_gpu_virt_memory_by_ctx(ctx, through);
     capture_reg_forget(NULL, ctx);
     graph_cost_forget_ctx(ctx);
   }

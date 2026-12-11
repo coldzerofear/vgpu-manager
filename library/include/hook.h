@@ -571,11 +571,12 @@ typedef struct memory_node_s {
    * only ever charged when this is known, so every charge can be retired at
    * cuStreamEndCapture. */
   CUgraph graph;
-  /* Context current when a MEMORY_TYPE_CAPTURE record was charged; NULL
-   * otherwise. The fallback retirement point: destroying or resetting the
-   * context destroys its graphs without a cuGraphDestroy, so a capture that
-   * never ended would otherwise hold its charge until the process exits. */
+  /* Allocating context for managed memory, or the capture's context.
+   * NULL when ownership could not be established. */
   CUcontext ctx;
+  /* Process-local identity. A reused address or context handle may already
+   * refer to a new allocation when a driver teardown returns. */
+  uint64_t sequence;
   /* Device the record was charged against, or -1 if it was never charged.
    * Retiring a capture charge must not depend on being able to ask the driver
    * which device is current -- by then the context may be gone, and failing to
@@ -1059,7 +1060,7 @@ void malloc_gpu_virt_memory(CUdeviceptr dptr, size_t bytes, int type, int device
  */
 void malloc_gpu_virt_memory_captured(CUdeviceptr dptr, size_t bytes, CUgraph graph, int device_id);
 
-void free_gpu_virt_memory(CUdeviceptr dptr);
+void free_gpu_virt_memory(CUdeviceptr dptr, uint64_t sequence);
 
 /**
  * Retire every capture record belonging to graph, discharging the shared
@@ -1070,16 +1071,17 @@ void free_gpu_virt_memory(CUdeviceptr dptr);
 void free_gpu_virt_memory_by_graph(CUgraph graph);
 
 /**
- * Retire every capture record charged under ctx. The fallback for a capture
- * that never reached cuStreamEndCapture: destroying or resetting a context
- * destroys its graphs with no cuGraphDestroy to retire them by.
+ * Snapshot the record sequence before asking the driver to destroy a
+ * context. On success, retire its capture and managed records through that
+ * sequence. Later allocations may reuse the same context handle.
  */
-void free_gpu_virt_memory_by_ctx(CUcontext ctx);
+uint64_t gpu_virt_memory_sequence(void);
+void free_gpu_virt_memory_by_ctx(CUcontext ctx, uint64_t through);
 
 /* Bytes this process has charged to captures still open on the host device. */
 size_t get_captured_gpu_virt_memory(int host_index);
 
-int get_gpu_virt_memory_type(CUdeviceptr dptr);
+int get_gpu_virt_memory_type(CUdeviceptr dptr, uint64_t *sequence);
 
 /* Results of device_pid_in_same_container() (src/util.c). Three-valued because
  * "we may not look at this pid" is a different answer from "this pid is not
