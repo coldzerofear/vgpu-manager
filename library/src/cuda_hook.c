@@ -526,8 +526,9 @@ static memory_path_t prepare_allocation(CUdevice device,
     wanted = wanted > absorbed ? wanted - absorbed : 0;
   }
   if (wanted > d.total_memory) {
-    // It is necessary to check and clean up virtual memory usage
-    if (vmem_used > 0 && (used + request_size) <= d.total_memory) {
+    /* Reap stale charges before sizing a trim: neither reclaim may cover
+     * the original shortfall on its own. */
+    if (vmem_used > 0) {
       check_cleanup_vmem_nodes_by_device(*host_index);
       get_used_gpu_virt_memory((void *)&vmem_used, *host_index);
       wanted = used + vmem_used + request_size;

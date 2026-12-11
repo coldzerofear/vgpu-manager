@@ -26,17 +26,23 @@
  *   LD_PRELOAD=<build>/libvgpu-control.so CUDA_MEM_LIMIT=4096m ./test_graph_pool_trim
  */
 #include <cuda.h>
+#include <errno.h>
+#include <nvml.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
+#include "test_ledger.h"
 #include "test_utils.h"
 
 #define MIB(x) ((double)(x) / (1024.0 * 1024.0))
 #define ALIGN (64u << 20)   /* slack for the pool's rounding and NVML's granularity */
+#define WORKER_CHARGE (256u << 20)
 #define WATCHDOG_S 10.0     /* [D]: the held stream is let go by then, whatever happens */
 #define WAITED_S   5.0      /* [D]: an allocation back later than this waited for the graph */
 
@@ -396,7 +402,127 @@ static int launch_not_trimmed_for(void) {
   return failed;
 }
 
-int main(void) {
+static int managed_worker(void) {
+  struct sigaction action = {.sa_handler = SIG_DFL};
+  sigemptyset(&action.sa_mask);
+  sigset_t unblocked;
+  sigemptyset(&unblocked);
+  sigaddset(&unblocked, SIGTERM);
+  if (sigaction(SIGTERM, &action, NULL) != 0 || sigprocmask(SIG_UNBLOCK, &unblocked, NULL) != 0) {
+    perror("set worker SIGTERM disposition");
+    return 1;
+  }
+  CUdevice dev;
+  CUcontext ctx;
+  CUdeviceptr ptr;
+  CHECK_DRV_API(cuInit(0));
+  CHECK_DRV_API(cuDeviceGet(&dev, TEST_DEVICE_ID));
+  CHECK_DRV_API(CUCTX_CREATE(&ctx, 0, dev));
+  CHECK_DRV_API(cuMemAllocManaged(&ptr, WORKER_CHARGE, CU_MEM_ATTACH_GLOBAL));
+  if (write(STDOUT_FILENO, "R", 1) != 1) return 1;
+  for (;;) pause();
+}
+
+/* Start a fresh driver and wait for the worker to publish its charge. */
+static pid_t terminate_charged_worker(void) {
+  int ready[2];
+  if (pipe(ready) != 0) return -1;
+  pid_t child = fork();
+  if (child == 0) {
+    close(ready[0]);
+    if (ready[1] != STDOUT_FILENO) {
+      if (dup2(ready[1], STDOUT_FILENO) < 0) _exit(126);
+      close(ready[1]);
+    }
+    execl("/proc/self/exe", "test_graph_pool_trim", "--managed-worker", (char *)NULL);
+    _exit(127);
+  }
+  close(ready[1]);
+  if (child < 0) {
+    close(ready[0]);
+    return -1;
+  }
+  char marker;
+  ssize_t n;
+  do {
+    n = read(ready[0], &marker, 1);
+  } while (n < 0 && errno == EINTR);
+  close(ready[0]);
+  long long charge = ledger_used_pid(child);
+  int sent = kill(child, SIGTERM);
+  int status;
+  pid_t waited;
+  do {
+    waited = waitpid(child, &status, 0);
+  } while (waited < 0 && errno == EINTR);
+  if (n != 1 || marker != 'R' || charge != WORKER_CHARGE || sent != 0 ||
+      waited != child || !WIFSIGNALED(status) || WTERMSIG(status) != SIGTERM ||
+      ledger_used_pid(child) != WORKER_CHARGE) {
+    fprintf(stderr, "  FAIL: SIGTERM worker did not leave its full managed charge\n");
+    return -1;
+  }
+  return child;
+}
+
+/* NVML reports the quota used by admission. cuMemGetInfo may clamp it to
+ * the device's physical capacity. */
+static int virtual_headroom(size_t *room) {
+  char bus[32];
+  CHECK_DRV_API(cuDeviceGetPCIBusId(bus, sizeof(bus), g_dev));
+  if (nvmlInit() != NVML_SUCCESS) return 1;
+  nvmlDevice_t dev;
+  nvmlMemory_t mem;
+  nvmlReturn_t ret = nvmlDeviceGetHandleByPciBusId(bus, &dev);
+  if (ret == NVML_SUCCESS) ret = nvmlDeviceGetMemoryInfo(dev, &mem);
+  nvmlShutdown();
+  if (ret != NVML_SUCCESS) return 1;
+  *room = mem.free;
+  return 0;
+}
+
+static int reap_worker_then_allocate(int needs_trim) {
+  if (g_ledger == NULL) ledger_open();
+  if (g_ledger == NULL) {
+    printf("  SKIP: no shared virtual-memory ledger\n");
+    return g_ledger_broken ? 1 : -1;
+  }
+  trim_pool();
+  CUgraphExec idle = needs_trim ? idle_pool_of(384u << 20) : NULL;
+  if (needs_trim && idle == NULL) return 1;
+  int failed = 1;
+  size_t pool = pool_reserved();
+  if (needs_trim && pool <= WORKER_CHARGE / 2) goto done;
+  pid_t child = terminate_charged_worker();
+  if (child < 0) goto done;
+  size_t room;
+  if (virtual_headroom(&room) != 0 || room == 0) goto done;
+  /* With trim, the old shortfall exceeds the pool by half the stale charge.
+   * After reaping it, the positive shortfall fits in the pool. */
+  size_t ask = room + WORKER_CHARGE / 2 + (needs_trim ? pool : 0);
+  size_t cuda_room = headroom();
+  if (cuda_room == 0 || ask > cuda_room + WORKER_CHARGE + (needs_trim ? pool : 0)) {
+    printf("  SKIP: physical headroom is too small for the quota probe\n");
+    failed = -1;
+    goto done;
+  }
+  if (ledger_used_pid(child) != WORKER_CHARGE) goto done;
+  CUdeviceptr ptr = 0;
+  CUresult ret = cuMemAlloc(&ptr, ask);
+  describe("first cuMemAlloc after default SIGTERM", ret);
+  long long remaining = ledger_used_pid(child);
+  size_t after = pool_reserved();
+  printf("  dead PID charge %.0f MiB, pool %.0f -> %.0f MiB\n",
+         MIB(remaining), MIB(pool), MIB(after));
+  failed = ret != CUDA_SUCCESS || remaining != 0 || (needs_trim ? after >= pool : after != pool);
+  if (ret == CUDA_SUCCESS && cuMemFree(ptr) != CUDA_SUCCESS) failed = 1;
+done:
+  if (idle != NULL) cuGraphExecDestroy(idle);
+  trim_pool();
+  return failed;
+}
+
+int main(int argc, char **argv) {
+  if (argc == 2 && strcmp(argv[1], "--managed-worker") == 0) return managed_worker();
   VGPU_REQUIRE_PRELOAD();
   const char *limit = getenv("CUDA_MEM_LIMIT");
   if (limit == NULL || *limit == '\0') {
@@ -422,6 +548,8 @@ int main(void) {
   RUN_CASE("[E] blocks a graph left allocated are not idle", held_blocks_not_idle());
   RUN_CASE("[F] nothing is trimmed with a capture open", no_trim_with_capture_open());
   RUN_CASE("[G] a graph launch is not given the pool by a trim", launch_not_trimmed_for());
+  RUN_CASE("[H] a quota check reaps a worker killed by default SIGTERM", reap_worker_then_allocate(0));
+  RUN_CASE("[I] one quota check reaps a dead worker and trims the idle pool", reap_worker_then_allocate(1));
 #undef RUN_CASE
   trim_pool();
   cuStreamDestroy(g_stream);

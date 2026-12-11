@@ -1872,3 +1872,18 @@ trim 会不会等正在运行的 graph：[D] 里 graph 被 `cuStreamWaitValue32`
 - 定向用例使用与插桩库链接一致的 ASan 运行时复测通过。第一次从默认 `gcc` 取到不同版本的 ASan，进程在用例执行前因 shadow memory 映射冲突退出。fork 探针 60 轮，0 挂起、0 异常。
 - 4 GiB 配额下，CUDA C/C++ 回归 33 项通过、3 项失败。失败为 `test_graph_mem_admission` 普通与 `_ptsz` 的建图失败，以及 `test_graph_pool_trim` 的 idle pool 断言。用同一批测试二进制换回基线库，三项均复现。修复版以 2 GiB 配额复测时，pool trim 通过，两项 Graph admission 仍有建图失败。Python 框架 smoke 未运行。
 - 无 GPU 回归 34/35 通过，`test_container_pid` 的权限拒绝断言在基线与修复版均失败。Vulkan mock 10/10 通过。CUDA hook 一致性、构造器和 `dlsym` 检查、session 路由、导出符号与动态依赖检查通过。
+
+#### 默认 SIGTERM 后的退账与 Graph 池回收
+
+CUDA 请求超限且设备有虚拟显存记账时，先回收失效 PID 并重读用量，再按剩余缺口判断能否归还空闲 Graph 池。两步各自只能补足一部分缺口时，同一次分配仍可通过。配额内请求沿用原路径。
+
+在同一台 GTX 1050 Ti 上用 `CUDA_MEM_LIMIT=1536m` 运行 `test_graph_pool_trim`。新增 [H] 和 [I] 分别启动一个记录了 256 MiB Managed Memory 的 worker，确认它由默认 SIGTERM 终止，且第一次分配前账本里仍有其记录。用 NVML 的虚拟余量计算请求。[I] 另有 384 MiB 空闲 Graph 池，初始缺口超过池容量，退账后剩余缺口可由池覆盖。
+
+| 场景 | 修复前 `dcc48dc` | 修复后 |
+| --- | --- | --- |
+| [H] 只需回收失效 PID | 第一次分配成功，残账归零 | 第一次分配成功，残账归零 |
+| [I] 同时需要退账和 trim | 第一次分配返回 OOM，残账 256 MiB，池保持 384 MiB | 第一次分配成功，残账归零，池从 384 MiB 降到 0 |
+
+修复版完整 `test_graph_pool_trim` 连续通过 5 次，每轮 [H]、[I] 都执行。原有 `test_vmem_exit` 同配置复测通过。
+
+同节点的 4 GiB 配额 CUDA 全套为 33/36。[H] 和 [I] 仍通过，三个失败项与此前的基线对照一致。无 GPU 回归 35/35，Vulkan 模拟 10/10，库导出及依赖检查通过。回归构建关闭了该节点已有差异的 CUDA SDK 自动布局检查，hook 一致性、session 路由、构造器和 `dlsym` 检查单独通过。
