@@ -1072,11 +1072,12 @@ void free_gpu_virt_memory_by_graph(CUgraph graph);
 
 /**
  * Snapshot the record sequence before asking the driver to destroy a
- * context. On success, retire its capture and managed records through that
- * sequence. Later allocations may reuse the same context handle.
+ * context. On success, retire its managed records through that sequence.
+ * Callers handling graph teardown also include capture charges. Later
+ * allocations may reuse the same context handle.
  */
 uint64_t gpu_virt_memory_sequence(void);
-void free_gpu_virt_memory_by_ctx(CUcontext ctx, uint64_t through);
+void free_gpu_virt_memory_by_ctx(CUcontext ctx, uint64_t through, int include_capture);
 
 /* Bytes this process has charged to captures still open on the host device. */
 size_t get_captured_gpu_virt_memory(int host_index);

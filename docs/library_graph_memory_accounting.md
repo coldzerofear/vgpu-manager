@@ -1841,3 +1841,6 @@ trim 会不会等正在运行的 graph：[D] 里 graph 被 `cuStreamWaitValue32`
 - 无 GPU 测试 35 项与 Vulkan mock 10 项通过；vmem 表与共享区并发测试及上述两版 CUDA 定向用例通过 ASan/UBSan。fork 探针 60 轮，0 挂起、0 异常。
 - 该节点的 CUDA 13.0 头文件对基线和修复版均报四个未修改的 CUDA 类型大小不匹配。真机构建因此关闭 CMake 的自动检查，另外核对 hook 注册一致性、session 路径、cppcheck、导出符号与动态依赖。
 - CUDA C/C++ 回归 35/35 通过，无跳过。首轮用 60 秒上限时 Graph admission 普通与 _ptsz 超时；最终使用 150 秒上限完成全套。框架侧 Python smoke 不在本次运行范围。CUDA wrapper ABI 签名也单独检查通过。
+
+合并前复核补了三个边界：UVA async free 在同步 stream 前就确定记录序号，等待后沿用同一个序号；legacy detach 只退实际 Managed 分配，既有 Graph 清理入口继续负责捕获账；双卡和 legacy 子用例缺少运行条件时单独报告，单卡基础回归仍有独立的通过或失败结果。复核用同一节点跑普通和 _ptsz 两版：双卡定向用例通过 ASan/UBSan；只暴露一张卡时，两版均通过，跨卡子用例明确报告未运行。
+复核后的双卡 CUDA 全套 35/35 通过，无跳过，含 Graph capture/admission、fork 继承、VMM 和运行时用例；hook 一致性、session 路径和 cppcheck 也通过。

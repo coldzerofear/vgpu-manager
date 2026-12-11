@@ -2523,13 +2523,15 @@ struct vmem_sweep {
   CUcontext ctx;
   uint64_t through;
   uint32_t changed;
+  int include_capture;
 };
 
 static int retire_vmem_record(const memory_node_t *node, void *arg) {
   struct vmem_sweep *sweep = arg;
   if (sweep->graph != NULL) {
     if (node->type != MEMORY_TYPE_CAPTURE || node->graph != sweep->graph) return 0;
-  } else if (node->ctx != sweep->ctx || node->sequence > sweep->through) {
+  } else if (node->ctx != sweep->ctx || node->sequence > sweep->through ||
+             (!sweep->include_capture && node->type == MEMORY_TYPE_CAPTURE)) {
     return 0;
   }
   sweep->changed |= vmem_adjust_total(node->host_index, node->bytes, 0);
@@ -2580,9 +2582,9 @@ uint64_t gpu_virt_memory_sequence(void) {
   return sequence;
 }
 
-void free_gpu_virt_memory_by_ctx(CUcontext ctx, uint64_t through) {
+void free_gpu_virt_memory_by_ctx(CUcontext ctx, uint64_t through, int include_capture) {
   if (ctx == NULL || through == 0) return;
-  struct vmem_sweep sweep = {.ctx = ctx, .through = through};
+  struct vmem_sweep sweep = {.ctx = ctx, .through = through, .include_capture = include_capture};
   retire_vmem_records(&sweep);
 }
 

@@ -379,12 +379,6 @@ static int managed_detach_test(CUdevice device, CUcontext keeper) {
  * device, so the test also works when configured slots and CUDA ordinals
  * differ. Keep the stream alive while destroying the allocation's context. */
 static int managed_cross_device_test(CUdevice current_device, CUcontext keeper) {
-  int count;
-  CHECK_DRV_API(cuDeviceGetCount(&count));
-  if (count < 2) {
-    printf("  SKIP (needs two visible devices)\n");
-    return -1;
-  }
   long long before[LEDGER_MAX_DEVICES];
   for (int i = 0; i < LEDGER_MAX_DEVICES; i++) before[i] = ledger_used_self_on_device(i);
 
@@ -531,8 +525,14 @@ int main(void) {
       printf("  SKIP Managed teardown tests (needs VMEMORY_NODE_ENABLED=1)\n");
       skipped++;
     } else {
-      RUN_CASE("[F] Cross-device async fallback is released from the original ledger slot",
-               managed_cross_device_test(device, ctx));
+      int count;
+      CHECK_DRV_API(cuDeviceGetCount(&count));
+      if (count >= 2) {
+        RUN_CASE("[F] Cross-device async fallback is released from the original ledger slot",
+                 managed_cross_device_test(device, ctx));
+      } else {
+        printf("[F] Not run (cross-device test needs two visible devices)\n");
+      }
       RUN_CASE("[G] Managed charge is released by cuCtxDestroy",
                managed_teardown_test(device, ctx, DESTROY_CONTEXT));
       RUN_CASE("[H] Managed charge is released by primary reset",
@@ -541,8 +541,9 @@ int main(void) {
                managed_teardown_test(device, ctx, RELEASE_PRIMARY));
       RUN_CASE("[J] ATTACH_HOST allocation has no virtual-memory charge",
                managed_host_policy_test());
-      RUN_CASE("[K] Managed charge is retained until the final legacy detach",
-               managed_detach_test(device, ctx));
+      printf("[K] Managed charge is retained until the final legacy detach\n");
+      rc = managed_detach_test(device, ctx);
+      if (rc > 0) failures += rc;
     }
   }
   #undef RUN_CASE
