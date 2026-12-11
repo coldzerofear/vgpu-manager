@@ -265,6 +265,46 @@ static void khr_alias(void) {
   teardown();
 }
 
+/* A physical device no instance owns: the layer has nothing to forward to and
+ * must still leave the caller's output defined (all zero, sType/pNext kept). */
+static void unknown_physical_device(void) {
+  setup(1);
+  PFN_vkGetPhysicalDeviceMemoryProperties f1 =
+      LAYER_FN(MOCK_INSTANCE(&g_instance_one), vkGetPhysicalDeviceMemoryProperties);
+  VkPhysicalDeviceMemoryProperties p, zero;
+  memset(&p, 0xab, sizeof(p));
+  memset(&zero, 0, sizeof(zero));
+  f1(MOCK_PHYS(&g_phys_unknown), &p);
+  CHECK(memcmp(&p, &zero, sizeof(p)) == 0, "1.0 output of an unknown device not zeroed");
+  CHECK(g_chain[0].memory_calls == 0, "an unknown device was forwarded");
+  f1(MOCK_PHYS(&g_phys_unknown), NULL); /* must not crash */
+
+  PFN_vkGetPhysicalDeviceMemoryProperties2 f2 = (PFN_vkGetPhysicalDeviceMemoryProperties2)g_gipa(
+      MOCK_INSTANCE(&g_instance_one), "vkGetPhysicalDeviceMemoryProperties2");
+  REQUIRE(f2 != NULL, "_2 = NULL");
+  query_t q;
+  memset(&q, 0xab, sizeof(q));
+  q.props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+  q.props.pNext = &q.other;
+  q.other.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+  q.other.pNext = &q.budget;
+  q.budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+  q.budget.pNext = NULL;
+  f2(MOCK_PHYS(&g_phys_unknown), &q.props);
+  CHECK(memcmp(&q.props.memoryProperties, &zero, sizeof(zero)) == 0, "_2 memoryProperties not zeroed");
+  CHECK(q.props.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2 && q.props.pNext == &q.other,
+        "_2 sType/pNext changed");
+  CHECK(q.other.pNext == &q.budget && q.other.deviceUUID[0] == 0xab, "an unrelated structure was touched");
+  uint8_t zeros[sizeof(q.budget.heapBudget)] = {0};
+  CHECK(memcmp(q.budget.heapBudget, zeros, sizeof(zeros)) == 0 && memcmp(q.budget.heapUsage, zeros, sizeof(zeros)) == 0,
+        "budget arrays not zeroed");
+  CHECK(q.budget.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT && q.budget.pNext == NULL,
+        "budget sType/pNext changed");
+  f2(MOCK_PHYS(&g_phys_unknown), NULL); /* must not crash */
+  CHECK(g_chain[0].memory2_calls == 0 && g_chain[0].memory2_khr_calls == 0, "an unknown device was forwarded (_2)");
+  teardown();
+}
+
 int main(void) {
   layer_open();
   pure_functions();
@@ -274,5 +314,6 @@ int main(void) {
   budget();
   no_budget_structure();
   khr_alias();
+  unknown_physical_device();
   return vk_test_report("test_vk_memprops");
 }

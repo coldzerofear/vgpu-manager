@@ -95,14 +95,20 @@ limitations under the License.
  * and neither failing the allocation nor letting it through unmetered is
  * acceptable for one we have not classified yet.
  *
- *   - Rejecting is what HAMi-core PR #373 does (its table is 33 entries wide
- *     and anything outside it, or any zero entry, returns
- *     CUDA_ERROR_INVALID_VALUE). Every format introduced after CUDA 3.x --
- *     BC1..BC7 at 0x91-0x9e, NV12 at 0xb0, the UNORM/SNORM INTnXm family at
- *     0xc0-0xcb, the planar/packed YUV range at 0x9f-0xb5 and 0x50-0x5e --
- *     falls outside it, so that fix would break any application using a
- *     block-compressed or video-surface array outright. We do not copy that.
- *   - Charging zero is the bypass this header exists to close.
+ *   - HAMi-core PR #373, as merged upstream, no longer rejects: its table
+ *     now carries BC1..BC7 / BC6H and the UNORM/SNORM INTnXm family, sized in
+ *     logical bytes (block-compressed formats per 4x4 block). Whatever it
+ *     cannot size -- planar or packed video formats, a channel count other
+ *     than 1/2/4, a block format whose channel count does not match, a zero
+ *     width -- is handed to the driver and NOT charged, and so are
+ *     CUDA_ARRAY3D_SPARSE and DEFERRED_MAPPING arrays. It also counts only
+ *     logical bytes, missing the driver's row and height alignment and 64 KiB
+ *     granularity, and HAMi-core judges OOM from its own books alone, so
+ *     that under-count accumulates with every array created. (An earlier
+ *     revision of that PR returned CUDA_ERROR_INVALID_VALUE for anything
+ *     outside a 33-entry table; that is no longer the behaviour.)
+ *   - Charging zero is the bypass this header exists to close, and passing an
+ *     unclassified format through uncharged is exactly that. We do not copy it.
  *
  * 8 bytes is the widest element among every format cuda.h 13.4 defines
  * (UNORM_INT16X4 / SNORM_INT16X4 / Y416 are 4 x 16-bit = 8 bytes), so no
