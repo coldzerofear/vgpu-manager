@@ -26,7 +26,6 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
-#include <signal.h>
 #include <sys/stat.h>  
 #include <sys/types.h>
 #include <sys/mman.h>
@@ -1086,8 +1085,8 @@ static pthread_mutex_t g_memory_node_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_vmem_sequence;
 static size_t g_vmem_totals[MAX_DEVICE_COUNT];
 static unsigned char g_vmem_dirty[MAX_DEVICE_COUNT];
+static int g_vmem_exiting;
 _Static_assert(MAX_DEVICE_COUNT <= 32, "vmem device mask must cover every device");
-
 
 device_vmemory_t* g_device_vmem = NULL;
 char driver_version[FILENAME_MAX] = "1";
@@ -2123,7 +2122,7 @@ void rm_vmem_node_by_non_existent_device_pid(int device_id, int pid) {
   }
 }
 
-void rm_vmem_node_by_device_pid(int device_id, int pid) {
+static void rm_vmem_node_by_device_pid(int device_id, int pid) {
   int index = -1;
   unsigned int processes_size = g_device_vmem->devices[device_id].processes_size;
   for (int i = 0; i < processes_size; i++) {
@@ -2140,80 +2139,28 @@ void rm_vmem_node_by_device_pid(int device_id, int pid) {
   }
 }
 
-// Clean up the virtual memory records of PID
-void cleanup_vmem_nodes(int pid) {
- if (g_device_vmem != NULL) {
-   for (int index = 0; index < MAX_DEVICE_COUNT; index++) {
-     if (g_device_vmem->devices[index].processes_size == 0) {
-       continue;
-     }
-     int fd = device_vmem_write_lock(index);
-     if (fd < 0) continue;
-     rm_vmem_node_by_device_pid(index, pid);
-     __sync_synchronize();
-     device_vmem_unlock(fd, index);
-   }
- }
-}
-
 extern void log_graph_table_stats(void);
 
-// Cleaning operation when the processing program exits
-void exit_cleanup_handler() {
- static int cleanup_done = 0;
- // Prevent re-entry (exit_handler might be called multiple times)
- if (__sync_lock_test_and_set(&cleanup_done, 1)) {
-   return;
- }
- int pid = getpid();
- LOGGER(INFO, "process program %d exits", pid);
- cleanup_vmem_nodes(pid);
- log_graph_table_stats();
-}
-
-/* Saved host sigaction state so we can chain to JVM shutdown hooks, the
- * JVM hs_err_pid writer, Go signal package, Python KeyboardInterrupt, etc.
- * Without chaining, LD_PRELOAD'ing into those runtimes clobbers their
- * handlers and breaks graceful shutdown / crash diagnostics. */
-static struct sigaction g_old_sigterm_sa;
-static struct sigaction g_old_sigint_sa;
-static struct sigaction g_old_sighup_sa;
-static struct sigaction g_old_sigabrt_sa;
-
-static struct sigaction* get_old_sa_slot(int signum) {
-  switch (signum) {
-    case SIGTERM: return &g_old_sigterm_sa;
-    case SIGINT:  return &g_old_sigint_sa;
-    case SIGHUP:  return &g_old_sighup_sa;
-    case SIGABRT: return &g_old_sigabrt_sa;
-    default:      return NULL;
-  }
-}
-
-/* SIGHUP intentionally skips exit_cleanup_handler(): host SIGHUP semantics
- * is typically "reload config and keep running"; cleaning up vmem nodes
- * here would orphan tracking while the process continues allocating. */
-static void signal_cleanup_handler_sa(int signum, siginfo_t *info, void *ucontext) {
-  LOGGER(INFO, "caught signal %d, cleaning up", signum);
-  if (signum != SIGHUP) {
-    exit_cleanup_handler();
-  }
-
-  struct sigaction *old = get_old_sa_slot(signum);
-  if (old != NULL) {
-    if ((old->sa_flags & SA_SIGINFO) && old->sa_sigaction != NULL) {
-      old->sa_sigaction(signum, info, ucontext);
-      return;
-    }
-    if (old->sa_handler != SIG_DFL && old->sa_handler != SIG_IGN) {
-      old->sa_handler(signum);
-      return;
+static void exit_cleanup_handler(void) {
+  if (__atomic_exchange_n(&g_vmem_exiting, 1, __ATOMIC_ACQ_REL)) return;
+  int pid = getpid();
+  LOGGER(INFO, "process program %d exits", pid);
+  if (g_device_vmem != NULL) {
+    /* Lock every slot, including an apparently empty one. A publisher may
+     * have passed its exit check while holding the lock and still be about
+     * to insert this PID. Waiting here lets us remove that final write. */
+    for (int index = 0; index < MAX_DEVICE_COUNT; index++) {
+      int fd = device_vmem_write_lock(index);
+      if (fd < 0) continue;
+      /* Keep the writer's lock order. The mutex also serializes threads
+       * when the file lock falls back to a process-owned POSIX lock. */
+      pthread_mutex_lock(&g_memory_node_lock);
+      rm_vmem_node_by_device_pid(index, pid);
+      pthread_mutex_unlock(&g_memory_node_lock);
+      device_vmem_unlock(fd, index);
     }
   }
-  /* No host handler -- restore default and re-raise to preserve original
-   * exit semantics (128+signum, or core dump for SIGABRT). */
-  signal(signum, SIG_DFL);
-  raise(signum);
+  log_graph_table_stats();
 }
 
 // Cleaning up invalid virtual memory nodes on the device.
@@ -2429,13 +2376,17 @@ static uint32_t vmem_adjust_total(int index, size_t bytes, int add) {
 }
 
 static void vmem_publish_device(int index) {
-  if (g_device_vmem == NULL || !__atomic_load_n(&g_vmem_dirty[index], __ATOMIC_ACQUIRE)) return;
+  if (g_device_vmem == NULL || __atomic_load_n(&g_vmem_exiting, __ATOMIC_ACQUIRE) ||
+      !__atomic_load_n(&g_vmem_dirty[index], __ATOMIC_ACQUIRE)) return;
   /* Never wait for the cross-process lock while holding the table mutex.
    * Each writer publishes the latest private total after taking both locks.
    * A failed publication leaves the total dirty for the next use of the device. */
   int fd = device_vmem_write_lock(index);
   if (fd < 0) return;
   pthread_mutex_lock(&g_memory_node_lock);
+  /* Exit may have started while we waited. Recheck under the same locks
+   * that exit cleanup takes before it removes the PID. */
+  if (__atomic_load_n(&g_vmem_exiting, __ATOMIC_ACQUIRE)) goto done;
   device_vmem_used_t *dev = &g_device_vmem->devices[index];
   int pid = getpid();
   size_t total = g_vmem_totals[index];
@@ -2844,23 +2795,12 @@ void load_controller_configuration() {
       LOGGER(WARNING, "unable to map vmem nodes file, will roll back to "
                       "nvml-only memory accounting (virtual memory tracking disabled)");
     } else {
+      /* Keep the application's signal dispositions. A handler may return
+       * with live allocations. Termination without atexit is covered by
+       * the ledger's dead-PID cleanup. */
       if (atexit(exit_cleanup_handler) != 0) {
-        LOGGER(ERROR ,"register exit handler failed: %d", errno);
+        LOGGER(ERROR, "register exit handler failed: %d", errno);
       }
-      /* sigaction (not signal()), so we can chain to any host handler instead
-       * of silently clobbering JVM/Go/Python signal handling. Registered only
-       * on success -- with no ledger there's nothing to hand back at exit. */
-      struct sigaction sa;
-      memset(&sa, 0, sizeof(sa));
-      sigemptyset(&sa.sa_mask);
-      sa.sa_flags = SA_RESTART | SA_SIGINFO;
-      sa.sa_sigaction = signal_cleanup_handler_sa;
-      sigaction(SIGTERM, &sa, &g_old_sigterm_sa);
-      sigaction(SIGINT,  &sa, &g_old_sigint_sa);
-      sigaction(SIGHUP,  &sa, &g_old_sighup_sa);
-      sigaction(SIGABRT, &sa, &g_old_sigabrt_sa);
-      // Note: SIGKILL and SIGSTOP cannot be caught
-      LOGGER(VERBOSE, "registered cleanup handlers for signals");
     }
   }
   // Ensure that the cleaning function can be called once every time the child process is forked.
@@ -2986,6 +2926,7 @@ void loader_child_after_fork(void) {
   g_vmem_sequence = 0;
   memset(g_vmem_totals, 0, sizeof(g_vmem_totals));
   memset(g_vmem_dirty, 0, sizeof(g_vmem_dirty));
+  __atomic_store_n(&g_vmem_exiting, 0, __ATOMIC_RELAXED);
 }
 
 /* fork() child handler implemented in cuda_hook.c. Registered lazily

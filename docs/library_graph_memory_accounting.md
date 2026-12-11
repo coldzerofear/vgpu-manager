@@ -1853,3 +1853,22 @@ trim 会不会等正在运行的 graph：[D] 里 graph 被 `cuStreamWaitValue32`
 
 - 负对照仅在临时构建中屏蔽外部 free 移除持有记录的逻辑。普通版与 `_ptsz` 版的原生分配仍成功，两版均在 context 销毁后的重试处返回 OOM，进程退出码为 1。
 - 2 GiB 配额下，`test_graph_pool_trim`、`test_graph_capture_running`、`test_runtime_graph_launch` 和 `test_runtime_capture_accounting` 通过。两版完整 Graph admission 都通过 [AA]，但在既有的 [I] 处只创建了 252 个活跃 Graph，未达到测试所需的 300 个，随后部分子用例也无法创建 Graph。同节点、同配额下，未包含 [AA] 的 `342ffe1` 测试在 [I] 同样只创建了 252 个并失败。双卡场景在该单卡节点未运行。
+
+#### 信号与进程退出的账本清理
+
+应用收到信号后可以继续处理 CUDA 调用，账本条目需保留到正常退出。库用 `atexit` 删除本 PID 的记录。进入退出清理即标记停止发布，清理和发布按相同顺序获取设备文件锁和进程内表锁，发布持锁后再检查状态。这样，已经通过状态检查的写入先完成，再由清理删除；等待锁的发布者看到退出标记后跳过。未经 `atexit` 终止的进程沿用失效 PID 回收，fork 子进程重置退出标记。
+
+回归使用 GTX 1050 Ti 4 GiB、驱动 580.173.02、CUDA 12.9。`test_vmem_exit` 由子进程安装一个返回的 `SIGTERM` handler，分配两笔 32 MiB Managed Memory，发送信号并释放一笔。父进程等待它正常退出后直接读共享账本，避免 CUDA 初始化顺带回收失效 PID 而掩盖问题。
+
+| 阶段 | 基线 `bccea25` | 修复后 |
+|---|---:|---:|
+| 发送信号前 | 64 MiB | 64 MiB |
+| handler 返回后 | 0 MiB | 64 MiB |
+| 显式释放一笔后 | 32 MiB | 32 MiB |
+| 子进程真正退出后 | 残留 PID 和 32 MiB | PID 条目消失 |
+
+基线回归返回 1，最终修复版连续 10 次返回 0。
+
+- 定向用例使用与插桩库链接一致的 ASan 运行时复测通过。第一次从默认 `gcc` 取到不同版本的 ASan，进程在用例执行前因 shadow memory 映射冲突退出。fork 探针 60 轮，0 挂起、0 异常。
+- 4 GiB 配额下，CUDA C/C++ 回归 33 项通过、3 项失败。失败为 `test_graph_mem_admission` 普通与 `_ptsz` 的建图失败，以及 `test_graph_pool_trim` 的 idle pool 断言。用同一批测试二进制换回基线库，三项均复现。修复版以 2 GiB 配额复测时，pool trim 通过，两项 Graph admission 仍有建图失败。Python 框架 smoke 未运行。
+- 无 GPU 回归 34/35 通过，`test_container_pid` 的权限拒绝断言在基线与修复版均失败。Vulkan mock 10/10 通过。CUDA hook 一致性、构造器和 `dlsym` 检查、session 路由、导出符号与动态依赖检查通过。

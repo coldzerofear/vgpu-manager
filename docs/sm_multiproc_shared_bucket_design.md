@@ -44,7 +44,7 @@
 ### 0.2 需要补入的新事实
 
 1. **`vmem_node` 现已 feature-gate 化**：新增 `util.VirtualMemoryTracking` 特性门控与 `VMEMORY_NODE_ENABLED` 环境变量，库侧由 `g_vgpu_config->vmem_node` 决定是否建区。这给本设计的开关（§5）提供了一个**可对照的既有范式**，也改变了 §10 的适用条件 —— 详见 §5.1 与 §10.6。
-2. **库内新增了 `vmem_node` 的 PID 存活回收与退出/信号清理钩子**（`rm_vmem_node_by_non_existent_device_pid`、`check_cleanup_vmem_nodes*`、`atexit` + `SIGTERM/SIGINT/SIGHUP`）。这是第三条陈旧清理机制，本设计**一条都不需要**，但必须写清楚"为什么不需要"，否则后人会照抄 —— 详见 §4.5.5。
+2. **`vmem_node` 通过 PID 存活检查和 `atexit` 回收记账**。应用自行处理信号；进程未经 `atexit` 终止时，由 PID 存活检查回收。共享令牌桶的回收机制见 §4.5.5。
 3. **`loader_child_after_fork` 现在会释放 fork 继承的显存记账链表**（[loader.c#L2635](../library/src/loader.c#L2635)）。§6.2 "不需要动 fork 处理器" 的结论不变，但理由需要精确化 —— 详见 §6.2。
 
 ---
@@ -620,7 +620,7 @@ static void rebuild_region_locked(sm_node_region_t *r) {
 |---|---|---|---|
 | **PID 存活回收**：遍历记录，`pid_exist`/`is_zombie_proc` 不通过就踢出 | `rm_vmem_node_by_non_existent_device_pid`（[loader.c#L1825](../library/src/loader.c#L1825)） | **不需要** | `sm_node` **没有按 PID 的记录**。令牌桶是一个标量计数器，进程死亡不会在里面留下"属于它的条目" |
 | **周期性体检**：watcher 每轮对本设备做一次回收 | `check_cleanup_vmem_nodes_by_device`（[loader.c#L1940](../library/src/loader.c#L1940)） | **不需要** | 同上；且它要拿**每设备写记录锁**，与本设计"热路径/watcher 路径不引入锁"的约束冲突 |
-| **退出/信号清理**：`atexit` + `sigaction(SIGTERM/SIGINT/SIGHUP)` 归还本进程的记账 | 注册于 [loader.c#L2527](../library/src/loader.c#L2527) 附近（仅在 `vmem_node` 启用时） | **不需要** | 进程猝死时它**未消费的令牌本来就应该留在桶里**——那正是"聚合还能发多少"的正确答案。补充端每周期无条件把桶推向目标水位（§4.3/§4.7），任何偏差在 ~百毫秒内被抹平 |
+| **退出清理**：`atexit` 归还本进程的记账 | [loader.c](../library/src/loader.c#L2144)（仅在 `vmem_node` 启用时） | **不需要** | 进程猝死时它**未消费的令牌本来就应该留在桶里**——那正是"聚合还能发多少"的正确答案。补充端每周期无条件把桶推向目标水位（§4.3/§4.7），任何偏差在 ~百毫秒内被抹平 |
 
 **这三条其实是同一个判据的三种表现**，即 §4.5.4 已经点明的那个不对称：
 
