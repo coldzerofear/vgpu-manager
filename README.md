@@ -2,6 +2,8 @@
 
 A Kubernetes device plugin for managing and allocating virtual GPU (vGPU) devices. Supports multi-container and multi-GPU virtualization with advanced scheduling strategies.
 
+[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/coldzerofear/vgpu-manager)
+
 ## Project objectives
 
 - [x] Ensure the correctness of scheduling performance and device allocation
