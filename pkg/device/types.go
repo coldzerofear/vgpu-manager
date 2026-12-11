@@ -1372,9 +1372,10 @@ var (
 func MustInitGlobalStuckGracePeriod(duration time.Duration) {
 	initOnce.Do(func() {
 		if duration < time.Second {
-			klog.Fatalf("stuck-grace-period not less than 1 second, current: %s", stuckGracePeriod.String())
+			klog.Warningf("GlobalStuckGracePeriod must not be less than 1 second, skip setting")
+		} else {
+			stuckGracePeriod = duration
 		}
-		stuckGracePeriod = duration
 	})
 }
 

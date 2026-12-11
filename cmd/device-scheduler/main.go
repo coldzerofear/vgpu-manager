@@ -77,7 +77,6 @@ func init() {
 func runApp(opt *options.Options) (exitCode int) {
 	exitCode = 1
 
-	klog.Infof("Feature Gates: %#v", featuregates.ToMap(opt.FeatureGate))
 	util.MustInitGlobalDomain(opt.Domain)
 	device.MustInitGlobalStuckGracePeriod(opt.StuckGracePeriod)
 
@@ -93,11 +92,6 @@ func runApp(opt *options.Options) (exitCode int) {
 
 	var tlsConfig *tls.Config
 	if opt.EnableTls {
-		if len(opt.TlsKeyFile) == 0 || len(opt.TlsCertFile) == 0 {
-			klog.Errorf("Enable Tls but did not specify a certificate file: "+
-				"tlsKeyFile: %q, tlsCertFile: %q", opt.TlsKeyFile, opt.TlsCertFile)
-			return exitCode
-		}
 		if opt.CertRefreshInterval < time.Second {
 			klog.Warningf("Certificate refresh interval is less than 1 second, " +
 				"the automatic certificate rotation function will be turned off")
@@ -367,6 +361,11 @@ func main() {
 	opt.PrintAndExitIfRequested()
 	logs.InitLogs()
 	defer logs.FlushLogs()
+
+	klog.Infof("Feature Gates: %#v", featuregates.ToMap(opt.FeatureGate))
+	if err := opt.Validate(); err != nil {
+		klog.Exitf("Invalid options: %v", err)
+	}
 
 	exitCode := runApp(opt)
 	time.Sleep(5 * time.Second)

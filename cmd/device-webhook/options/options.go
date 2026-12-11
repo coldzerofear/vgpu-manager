@@ -112,6 +112,21 @@ func (o *Options) FlagParse() {
 	pflag.Parse()
 }
 
+func (o *Options) Validate() error {
+	if o.ServerBindPort <= 0 || o.ServerBindPort > 65535 {
+		return fmt.Errorf("--server-bind-port range should be between 1-65535, current: %d", o.ServerBindPort)
+	}
+	if o.DefaultConvertToDRA {
+		if o.VGPUDeviceClassName == "" {
+			return fmt.Errorf("when default-convert2-dra=true, --vgpu-device-class-name must be provided")
+		}
+	}
+	if o.CombinedResourceClaim && !o.DefaultConvertToDRA {
+		return fmt.Errorf("when --combined-resource-claim=true, default-convert2-dra=true must be specified")
+	}
+	return nil
+}
+
 func (o *Options) PrintAndExitIfRequested() {
 	o.FlagParse()
 	if version {

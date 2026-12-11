@@ -170,10 +170,6 @@ func runApp(opt *options.Options) (exitCode int) {
 		klog.Errorf("Create kubeConfig failed: %v", err)
 		return exitCode
 	}
-	if opt.ServerBindPort <= 0 || opt.ServerBindPort > 65535 {
-		klog.Errorf("The service binding port range should be between 1-65535, current: %d", opt.ServerBindPort)
-		return exitCode
-	}
 
 	kubeClient, err := kubernetes.NewForConfig(config)
 	if err != nil {
@@ -224,18 +220,6 @@ func runApp(opt *options.Options) (exitCode int) {
 		eventRecorder      events.EventRecorderLogger
 		objIndexerMap      map[rtclient.Object]k8scache.Indexer
 	)
-
-	if opt.DefaultConvertToDRA {
-		if opt.VGPUDeviceClassName == "" {
-			klog.Errorf("When DRA resource conversion is enabled, an available vgpu device class must be specified")
-			return exitCode
-		}
-	}
-
-	if opt.CombinedResourceClaim && !opt.DefaultConvertToDRA {
-		klog.Errorf("The prerequisite for enabling combination resource declaration is to enable default conversion to DRA")
-		return exitCode
-	}
 
 	needInitClient := opt.DRAAdmissionEnabled || opt.DefaultConvertToDRA
 
@@ -346,6 +330,10 @@ func main() {
 	logs.InitLogs()
 	defer logs.FlushLogs()
 	log.SetLogger(klog.NewKlogr())
+
+	if err := opt.Validate(); err != nil {
+		klog.Exitf("Invalid options: %v", err)
+	}
 
 	if exitCode := runApp(opt); exitCode != 0 {
 		klog.FlushAndExit(klog.ExitFlushTimeout, exitCode)
