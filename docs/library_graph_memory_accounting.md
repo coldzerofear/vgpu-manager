@@ -1844,3 +1844,12 @@ trim 会不会等正在运行的 graph：[D] 里 graph 被 `cuStreamWaitValue32`
 
 合并前复核补了三个边界：UVA async free 在同步 stream 前就确定记录序号，等待后沿用同一个序号；legacy detach 只退实际 Managed 分配，既有 Graph 清理入口继续负责捕获账；双卡和 legacy 子用例缺少运行条件时单独报告，单卡基础回归仍有独立的通过或失败结果。复核用同一节点跑普通和 _ptsz 两版：双卡定向用例通过 ASan/UBSan；只暴露一张卡时，两版均通过，跨卡子用例明确报告未运行。
 复核后的双卡 CUDA 全套 35/35 通过，无跳过，含 Graph capture/admission、fork 继承、VMM 和运行时用例；hook 一致性、session 路径和 cppcheck 也通过。
+
+### 跨 context 的 Graph free 回归
+
+`test_graph_mem_admission` 的 [AA] 在同一 GPU 上创建两个 context。第一个 Graph 留下显存占用，同一笔普通分配经 vGPU 返回 OOM，经原生 libcuda 成功，证明物理显存仍充足。第二个 context 提交 free node，经原生 libcuda 同步后销毁该 context。回到第一个 context 直接重试普通分配，由 vGPU 自动 trim 已可回收的 Graph 池。用例在重试前保留池，以便检测外部 free 后仍将该块视为占用的回归。
+
+2026-12-11 在 GTX 1050 Ti 4 GiB、驱动 580.173.02、CUDA 12.9 工具链上构建 Release 版。测试进程在独立挂载命名空间内使用私有配置和临时目录。以 `CUDA_MEM_LIMIT=1024m` 和 `--context-free` 运行普通版和 `_ptsz` 版，两版均通过。建好两个 context 后剩余预算约 928 MiB，Graph 持有约 618 MiB，普通分配请求约 464 MiB。两版均实际观察到持有期间 vGPU 返回 OOM、原生分配成功，释放方 context 销毁后 vGPU 分配成功。
+
+- 负对照仅在临时构建中屏蔽外部 free 移除持有记录的逻辑。普通版与 `_ptsz` 版的原生分配仍成功，两版均在 context 销毁后的重试处返回 OOM，进程退出码为 1。
+- 2 GiB 配额下，`test_graph_pool_trim`、`test_graph_capture_running`、`test_runtime_graph_launch` 和 `test_runtime_capture_accounting` 通过。两版完整 Graph admission 都通过 [AA]，但在既有的 [I] 处只创建了 252 个活跃 Graph，未达到测试所需的 300 个，随后部分子用例也无法创建 Graph。同节点、同配额下，未包含 [AA] 的 `342ffe1` 测试在 [I] 同样只创建了 252 个并失败。双卡场景在该单卡节点未运行。
