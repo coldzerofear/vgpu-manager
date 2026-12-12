@@ -18,6 +18,7 @@ package watcher
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -60,11 +61,13 @@ type DeviceUtilT struct {
 type MmapDeviceUtil struct {
 	mutex      sync.RWMutex
 	closed     bool
+	readOnly   bool
 	deviceUtil *DeviceUtilT
 	mmapFile   *util.MmapFile
 }
 
-// GetDeviceUtil Lock access should be added during use
+// GetDeviceUtil returns a borrowed slot. Hold its RLock or WLock until done
+// with the pointer. Use SnapshotDeviceUtil for a copy that outlives the lock.
 func (d *MmapDeviceUtil) GetDeviceUtil(deviceIndex int) (*DeviceProcessT, error) {
 	if deviceIndex >= util.MaxDeviceCount || deviceIndex < 0 {
 		return nil, fmt.Errorf("device index %d out of range [0, %v)", deviceIndex, util.MaxDeviceCount)
@@ -87,13 +90,22 @@ func getDeviceLockOffset(deviceIndex int) int64 {
 const watcherLockTimeout = 10 * time.Millisecond
 
 func (d *MmapDeviceUtil) lock(ctx context.Context, deviceIndex int, lockType int16) (func() error, error) {
+	if err := ctx.Err(); err != nil {
+		return util.NilUnlock, err
+	}
 	if deviceIndex < 0 || deviceIndex >= util.MaxDeviceCount {
 		return util.NilUnlock, fmt.Errorf("device index %d out of range [0, %d)", deviceIndex, util.MaxDeviceCount)
 	}
-	d.mutex.RLock()
+	if !d.mutex.TryRLock() {
+		return util.NilUnlock, util.ErrRecordLockTimeout
+	}
 	if d.closed {
 		d.mutex.RUnlock()
 		return util.NilUnlock, os.ErrClosed
+	}
+	if lockType == syscall.F_WRLCK && d.readOnly {
+		d.mutex.RUnlock()
+		return util.NilUnlock, os.ErrPermission
 	}
 	unlock, err := d.mmapFile.LockRecord(ctx, watcherLockTimeout, lockType, getDeviceLockOffset(deviceIndex))
 	if err != nil {
@@ -112,7 +124,12 @@ func (d *MmapDeviceUtil) lock(ctx context.Context, deviceIndex int, lockType int
 }
 
 func (d *MmapDeviceUtil) RLock(deviceIndex int) (func() error, error) {
-	return d.lock(context.Background(), deviceIndex, syscall.F_RDLCK)
+	return d.RLockContext(context.Background(), deviceIndex)
+}
+
+// RLockContext acquires the C library's shared watcher lock for one card.
+func (d *MmapDeviceUtil) RLockContext(ctx context.Context, deviceIndex int) (func() error, error) {
+	return d.lock(ctx, deviceIndex, syscall.F_RDLCK)
 }
 
 func (d *MmapDeviceUtil) WLock(deviceIndex int) (func() error, error) {
@@ -123,9 +140,22 @@ func (d *MmapDeviceUtil) WLockContext(ctx context.Context, deviceIndex int) (fun
 	return d.lock(ctx, deviceIndex, syscall.F_WRLCK)
 }
 
+// SnapshotDeviceUtil returns a detached copy of one card's watcher data.
+func (d *MmapDeviceUtil) SnapshotDeviceUtil(ctx context.Context, deviceIndex int) (snapshot DeviceProcessT, err error) {
+	unlock, err := d.RLockContext(ctx, deviceIndex)
+	if err != nil {
+		return snapshot, err
+	}
+	defer func() { err = errors.Join(err, unlock()) }()
+	return d.deviceUtil.Devices[deviceIndex], nil
+}
+
 func (d *MmapDeviceUtil) Sync() error {
 	d.mutex.RLock()
 	defer d.mutex.RUnlock()
+	if d.closed {
+		return os.ErrClosed
+	}
 	return d.mmapFile.Sync()
 }
 
@@ -137,26 +167,56 @@ func (d *MmapDeviceUtil) Close() error {
 }
 
 func NewMmapDeviceUtil(filePath string) (*MmapDeviceUtil, error) {
-	mmapFile, err := util.OpenMmap(filePath, util.DefaultReadWriteMmap)
+	return newMmapDeviceUtil(filePath, false)
+}
+
+// NewMmapDeviceUtilReadOnly opens a watcher mapping for monitoring.
+func NewMmapDeviceUtilReadOnly(filePath string) (*MmapDeviceUtil, error) {
+	return newMmapDeviceUtil(filePath, true)
+}
+
+func newMmapDeviceUtil(filePath string, readOnly bool) (*MmapDeviceUtil, error) {
+	opt := util.DefaultReadWriteMmap
+	if readOnly {
+		opt = util.DefaultReadOnlyMmap
+	}
+	// Sizing or repairing the watcher takes a whole-file lock. Byte zero
+	// excludes that operation without contending with live device slots.
+	mmapFile, err := util.OpenMmapWithRecordLock(context.Background(), filePath, opt, util.RecordLockTimeout,
+		util.RecordRange{Length: 1}, func(mmapFile *util.MmapFile) error {
+			if size := mmapFile.FileInfo.Size(); size != int64(unsafe.Sizeof(DeviceUtilT{})) {
+				return fmt.Errorf("watcher file size mismatch: got %d, want %d", size, unsafe.Sizeof(DeviceUtilT{}))
+			}
+			return nil
+		})
 	if err != nil {
 		return nil, err
-	}
-	dataSize := int64(unsafe.Sizeof(DeviceUtilT{}))
-	if mmapFile.FileInfo.Size() != dataSize {
-		klog.Errorf("File size mismatch, expected: %d, actual: %d", dataSize, mmapFile.FileInfo.Size())
-		_ = mmapFile.Close()
-		return nil, fmt.Errorf("file size mismatch")
 	}
 	deviceUtil := (*DeviceUtilT)(unsafe.Pointer(&mmapFile.Data[0]))
 	return &MmapDeviceUtil{
 		deviceUtil: deviceUtil,
 		mmapFile:   mmapFile,
+		readOnly:   readOnly,
 	}, nil
 }
 
 func CreateDeviceUtilFile(filePath string) error {
 	return util.WriteLockedRecordFile(filePath, 0666, func(f *os.File) error {
 		dataSize := int64(unsafe.Sizeof(DeviceUtilT{}))
+		info, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if info.Size() == dataSize {
+			return nil
+		}
+		if info.Size() != 0 {
+			// Readers may still map this inode. Reset obsolete data without
+			// replacing the inode or temporarily truncating it to zero.
+			if _, err := f.WriteAt(make([]byte, int(min(info.Size(), dataSize))), 0); err != nil {
+				return fmt.Errorf("reset device util file: %w", err)
+			}
+		}
 		if err := f.Truncate(dataSize); err != nil {
 			return fmt.Errorf("size device util file: %w", err)
 		}
@@ -168,32 +228,14 @@ func CreateDeviceUtilFile(filePath string) error {
 }
 
 func PrepareDeviceUtilFile(filePath string) error {
-	dirPath := filepath.Dir(filePath)
-	_ = os.MkdirAll(dirPath, 0755)
-	fileInfo, err := os.Stat(filePath)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			return err
-		}
-		if err = CreateDeviceUtilFile(filePath); err != nil {
-			return err
-		}
-		fileInfo, err = os.Stat(filePath)
-		if err != nil {
-			return err
-		}
+	if err := os.MkdirAll(filepath.Dir(filePath), 0755); err != nil {
+		return err
 	}
-	dataSize := int64(unsafe.Sizeof(DeviceUtilT{}))
-
-	if fileInfo.Size() == dataSize {
-		klog.Infof("File %s already exists with correct size", filePath)
+	info, err := os.Stat(filePath)
+	if err == nil && info.Size() == int64(unsafe.Sizeof(DeviceUtilT{})) {
 		return nil
 	}
-
-	klog.Warningf("File %s exists but size mismatch (%d != %d), deleting",
-		filePath, fileInfo.Size(), dataSize)
-	if err = os.Remove(filePath); err != nil {
-		klog.ErrorS(err, "Failed to remove old device util file", "filepath", filePath)
+	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	return CreateDeviceUtilFile(filePath)

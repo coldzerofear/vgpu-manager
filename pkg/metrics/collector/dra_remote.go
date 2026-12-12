@@ -19,10 +19,8 @@ package collector
 import (
 	"bufio"
 	"context"
-	"errors"
 	"fmt"
 	"os"
-	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -201,45 +199,10 @@ func (c draGPUCollector) remoteSessionPIDs(alloc draContainerAlloc, partitionCac
 	return sets.List(pidSet), vmemSources
 }
 
-const (
-	pidsConfigLockYields  = 4
-	pidsConfigLockSleeps  = 5
-	pidsConfigLockBackoff = 200 * time.Microsecond
-)
+const pidsConfigReadLockTimeout = time.Millisecond
 
-// lockPidsConfigShared takes a shared flock on pids.config without blocking
-// (LOCK_SH|LOCK_NB, a few yields then short sleeps), mirroring the library's
-// writer-side locking. Only EWOULDBLOCK (a writer holds the lock) is retried.
-func lockPidsConfigShared(f *os.File) error {
-	fd := int(f.Fd())
-	backoff := pidsConfigLockBackoff
-	attempts := pidsConfigLockYields + pidsConfigLockSleeps
-
-	var lastErr error
-	for attempt := 0; attempt < attempts; attempt++ {
-		err := syscall.Flock(fd, syscall.LOCK_SH|syscall.LOCK_NB)
-		if err == nil {
-			return nil
-		}
-
-		if errors.Is(err, syscall.EINTR) {
-			lastErr = err
-			continue
-		}
-
-		// Only EWOULDBLOCK (==EAGAIN) indicates that a writer holds an exclusive lock, which is worth trying again
-		if !errors.Is(err, syscall.EWOULDBLOCK) {
-			return err
-		}
-		lastErr = err
-
-		if attempt < pidsConfigLockYields {
-			runtime.Gosched()
-		} else {
-			time.Sleep(backoff)
-		}
-	}
-	return lastErr
+func lockPidsConfigShared(f *os.File) (func() error, error) {
+	return util.LockFlock(context.Background(), int(f.Fd()), syscall.LOCK_SH, pidsConfigReadLockTimeout)
 }
 
 // GetPidsByFilepath Read the PID list from the specified file.
@@ -256,19 +219,17 @@ func GetPidsByFilepath(filePath string) ([]uint32, error) {
 
 	// Lock failure is not fatal: a torn read at worst misses/duplicates a
 	// line, and the parser tolerates both.
-	locked := true
-	if err = lockPidsConfigShared(f); err != nil {
-		locked = false
+	unlock, err := lockPidsConfigShared(f)
+	if err != nil {
 		klog.V(4).InfoS("reading pids.config without a shared lock", "filePath", filePath, "err", err)
+	} else {
+		defer func() {
+			if err := unlock(); err != nil {
+				klog.V(4).ErrorS(err, "unlock pids.config", "filePath", filePath)
+			}
+		}()
 	}
-
-	pids := readPidsConfig(f)
-
-	if locked {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-	}
-
-	return pids, nil
+	return readPidsConfig(f), nil
 }
 
 // readPidsConfig parses the library's pids.config: one decimal host PID per

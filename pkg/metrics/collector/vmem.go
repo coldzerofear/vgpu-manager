@@ -19,6 +19,7 @@ package collector
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -40,6 +41,13 @@ const vmemScrapeLockBudget = time.Second
 
 type vmemScrape struct {
 	waitRemaining time.Duration
+}
+
+func (s *vmemScrape) open(path string) (*vmem.MmapDeviceVMemory, error) {
+	start := time.Now()
+	mapping, err := vmem.NewMmapDeviceVMemoryContext(context.Background(), path, min(s.waitRemaining, util.RecordLockTimeout))
+	s.waitRemaining = max(0, s.waitRemaining-time.Since(start))
+	return mapping, err
 }
 
 type ledgerPIDSource struct {
@@ -66,16 +74,17 @@ func cgroupLedgerPIDs(read func() []int) *ledgerPIDSource {
 }
 
 func sessionLedgerPIDs(path string) *ledgerPIDSource {
-	return &ledgerPIDSource{read: func() ([]uint32, error) {
+	return &ledgerPIDSource{read: func() (pids []uint32, err error) {
 		f, err := os.Open(path)
 		if err != nil {
 			return nil, err
 		}
 		defer f.Close()
-		if err := lockPidsConfigShared(f); err != nil {
+		unlock, err := lockPidsConfigShared(f)
+		if err != nil {
 			return nil, err
 		}
-		var pids []uint32
+		defer func() { err = errors.Join(err, unlock()) }()
 		scanner := bufio.NewScanner(f)
 		for scanner.Scan() {
 			line := strings.TrimSpace(scanner.Text())

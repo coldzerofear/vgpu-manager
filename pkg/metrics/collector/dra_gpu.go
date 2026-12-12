@@ -32,7 +32,6 @@ import (
 	"github.com/coldzerofear/vgpu-manager/pkg/client"
 	"github.com/coldzerofear/vgpu-manager/pkg/config/node"
 	vgpuconfig "github.com/coldzerofear/vgpu-manager/pkg/config/vgpu"
-	"github.com/coldzerofear/vgpu-manager/pkg/config/vmem"
 	"github.com/coldzerofear/vgpu-manager/pkg/config/watcher"
 	"github.com/coldzerofear/vgpu-manager/pkg/device/nvidia"
 	"github.com/coldzerofear/vgpu-manager/pkg/kubeletplugin"
@@ -245,7 +244,7 @@ func CollectBasedOnNvml(
 
 	if featureGate.Enabled(util.SharedSMUtilizationWatcher) {
 		smFilePath := filepath.Join(managerRoot, util.Watcher, util.SMUtilFile)
-		if deviceUtil, err = watcher.NewMmapDeviceUtil(smFilePath); err != nil && !os.IsNotExist(err) {
+		if deviceUtil, err = watcher.NewMmapDeviceUtilReadOnly(smFilePath); err != nil && !os.IsNotExist(err) {
 			klog.V(3).ErrorS(err, "Failed to read manager SM util file")
 		}
 	}
@@ -1065,7 +1064,7 @@ func (c draGPUCollector) Collect(ch chan<- prometheus.Metric) {
 
 				if c.featureGate.Enabled(util.VirtualMemoryTracking) && len(contGPUPids) > 0 {
 					for _, path := range vmemPaths {
-						mapping, err := vmem.NewMmapDeviceVMemory(path)
+						mapping, err := vmemUsage.open(path)
 						if err != nil {
 							if !os.IsNotExist(err) {
 								klog.V(4).ErrorS(err, "Failed to mmap device vMemory", "filePath", path)

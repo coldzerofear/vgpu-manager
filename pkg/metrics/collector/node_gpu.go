@@ -763,38 +763,47 @@ func collectorDeviceProcesses(
 
 	if mmapUtil != nil {
 		klog.V(4).InfoS("collector device processes from sm watcher", "device", index)
-		if unlock, err := mmapUtil.RLock(index); err != nil {
-			klog.V(3).ErrorS(err, "SM Watcher lock failed, fallback to nvml driver call", "device", index)
-		} else if devUtil, err := mmapUtil.GetDeviceUtil(index); err != nil {
-			klog.V(3).ErrorS(err, "get device util failed", "device", index)
-		} else {
+		readWatcher := func() bool {
+			unlock, err := mmapUtil.RLock(index)
+			if err != nil {
+				klog.V(3).ErrorS(err, "SM Watcher lock failed, fallback to nvml driver call", "device", index)
+				return false
+			}
+			defer func() {
+				if err := unlock(); err != nil {
+					klog.V(3).ErrorS(err, "SM Watcher unlock failed", "device", index)
+				}
+			}()
+			devUtil, err := mmapUtil.GetDeviceUtil(index)
+			if err != nil {
+				klog.V(3).ErrorS(err, "get device util failed", "device", index)
+				return false
+			}
 			micro := time.UnixMicro(int64(devUtil.LastSeenTimeStamp))
 			if time.Now().Sub(micro) > 5*time.Second {
-				_ = unlock()
 				klog.V(3).InfoS("Process utilization time window timeout detected, rollback using nvml driver to obtain utilization", "device", index)
-				nvmlProcessInfoFunc()
-				goto nvmlProcessUtil
+				return false
 			}
-			if devUtil.ComputeProcessesSize > 0 {
-				processInfos = append(processInfos, devUtil.ComputeProcesses[:devUtil.ComputeProcessesSize]...)
+			if devUtil.ComputeProcessesSize > watcher.MaxPids || devUtil.GraphicsProcessesSize > watcher.MaxPids ||
+				devUtil.ProcessUtilSamplesSize > watcher.MaxPids {
+				klog.V(3).InfoS("Invalid SM Watcher sample sizes", "device", index)
+				return false
 			}
-			if devUtil.GraphicsProcessesSize > 0 {
-				processInfos = append(processInfos, devUtil.GraphicsProcesses[:devUtil.GraphicsProcessesSize]...)
-			}
+			processInfos = append(processInfos, devUtil.ComputeProcesses[:devUtil.ComputeProcessesSize]...)
+			processInfos = append(processInfos, devUtil.GraphicsProcesses[:devUtil.GraphicsProcessesSize]...)
+			processUtilizationSamples = append(processUtilizationSamples, devUtil.ProcessUtilSamples[:devUtil.ProcessUtilSamplesSize]...)
+			return true
+		}
+		if readWatcher() {
 			if len(processInfos) == 0 {
 				nvmlProcessInfoFunc()
 			}
-			if devUtil.ProcessUtilSamplesSize > 0 {
-				processUtilizationSamples = append(processUtilizationSamples, devUtil.ProcessUtilSamples[:devUtil.ProcessUtilSamplesSize]...)
-			}
-			_ = unlock()
 			goto collecProcessInfo
 		}
 	}
 
 	nvmlProcessInfoFunc()
 
-nvmlProcessUtil:
 	// On MIG-enabled GPUs, querying process utilization is not currently supported.
 	processUtilizationSamples, _, rt = utilAdapter.DeviceGetEnhanceCompatibilityProcessUtilSamples(hdev)
 	if rt != nvml.SUCCESS {

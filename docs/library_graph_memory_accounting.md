@@ -1940,6 +1940,29 @@ CUDA、NVML 和 Vulkan 共用的设备分配锁按设备隔离。OFD 模式由�
 
 Go 侧通过设备号和 inode 识别共享文件。等锁时用 `O_PATH` 固定 inode，取得本地互斥后才打开数据 fd。POSIX 模式在操作完成并关闭 fd 后释放本地互斥。OFD 模式允许独立的 fd 并行持有不同记录锁。映射建立后关闭对应 fd，后续加锁校验文件身份，文件替换时由既有的重载路径处理。
 
-Go 侧单次账本或配置记录锁等待上限为 100 ms。账本槽位采集每个抓取周期的记录锁等待预算为 1 s，预算用完后仍尝试立即加锁。watcher 单卡记录锁等待上限为 10 ms，超时保留该卡上一次采样并继续处理其他卡。
+Go 侧单次账本或配置记录锁等待上限为 100 ms。每个抓取周期有 1 s 的账本记录锁等待预算，包含 DRA 的映射头部锁和账本槽位锁，预算用完后仍尝试立即加锁。watcher 单卡记录锁等待上限为 10 ms，超时保留该卡上一次采样并继续处理其他卡。
 
 已有的 classic 和 DRA 显存指标在取得账本快照后，按容器 cgroup 或对应会话重新获取 PID，并通过 procfs 核对进程状态和 PID namespace。证据缺失时按账本原值汇总。账本条目只有 PID，PID 复用时可能保留同号历史用量。容器内的 NVML 和 `cuMemGetInfo` 查询仍可能在失效 PID 回收前看到残账。容器内查询的回收策略涉及显存查询热路径。
+
+##### Go 工具与 C 文件锁协议
+
+| 文件 | 两侧协作的锁范围 | Go 入口 |
+| --- | --- | --- |
+| `vgpu.config` | 头部字节 0，每卡 `device_t.seq` 的首字节 | 构造器和大小检查先取头部读锁。`ModifyDevice` 用每卡写锁发布 seqlock 更新。创建或更换完整配置使用覆盖上述范围的整文件写锁，供容器启动前调用。 |
+| `vmem_node.config` | 初始化锁为字节 0，每卡锁为槽位的 `lock_byte` | 构造器读取头部时持读锁，`RLockContext` 和 `SnapshotDeviceMemory` 读指定卡。 |
+| `sm_util.config` | 每卡锁为槽位的 `lock_byte` | 采样按卡加锁。建区和修复使用整文件写锁，Go 的建映射路径持字节 0 的读锁。修复在原 inode 完成。 |
+| `pids.config` | 整文件 BSD `flock` | `LockFlock` 提供共享或独占锁。采集和 DRA 重置共用原语，保留各自等待上限。 |
+| `vgpu_<index>.lock`、`sm_node.config`、`orphan_registry.v2.config` | 整文件记录锁 | 独立工具可用 `WithRecordLock`，传入 `RecordRange{}`。 |
+| `sm_node.lock` | 按物理卡号加一字节采样权锁 | 独立工具可用 `WithRecordLock`，传入 `RecordRange{Offset: int64(hostIndex), Length: 1}`。 |
+
+`WithRecordLock` 通过回调借用 fd。POSIX 回退要求同一个进程对该 inode 的常规 fd 开关都走同一份保护，因此回调内不能重新打开、关闭或复制该 fd。Go 和 C 运行在独立进程时由内核对同一 inode 的同一范围做互斥。若同一工具进程通过 cgo 同时访问这些文件，POSIX 模式下应由同一侧负责该 inode 的全部访问。映射校验使用独立 fd，显式解锁后才关闭它，保留下来的映射不会延长 OFD 锁的寿命。
+
+保留 `FcntlRecordLock` 的函数签名供已有下游编译。这一接口只能操作调用者持有的 OFD fd。内核不支持 OFD 时返回 `EOPNOTSUPP`，需要兼容 POSIX 的调用方可以迁移到 `WithRecordLock`。共享区的只读构造器适用于只读挂载。`GetResource` 返回完整配置的副本，运行时写入走 `ModifyDevice`。watcher 和账本的 `SnapshotDevice*` 可在解锁后继续使用，旧的借用指针要在对应锁释放前读完。
+
+配置快照在 amd64 上保留 seqlock 快路径。其他架构使用每卡读锁，避免普通数据拷贝与第二次序号加载在弱内存序上重排。写端在发布奇数序号前完成回调，即使回调 panic 也不会发布半笔更新。
+
+外部组件要与分配路径协作更新已有设备的配额，可以在同一个容器或会话对应的锁目录中用 `util.WithGPUDeviceLock`，随后在回调里调用 `MmapResourceData.ModifyDeviceContext`。设备号是物理卡索引，配置映射和锁目录要指向与 C 库相同的文件。正常持锁的分配按设备锁、配置或账本锁的顺序执行。外部更新回调返回错误或在发布前发现取消时，保留原配置。
+
+运行时可发布当前有效设备的配额数值。降低显存上限影响后续分配判定，已经完成的分配需要由使用者释放。算力控制器会在后续周期读取配置。设备 UUID、激活设备集合、文件布局和影响启动时初始化的开关仍按容器或会话生命周期管理。配置工具不应该删除或替换运行中的配置和锁文件。
+
+在 GTX 1050 Ti 的 Linux amd64 节点上，`go build ./...` 和 `go vet ./...` 通过，`go test -count=1 ./...` 有 45 个包实际运行测试并通过。7 个包的定向 `go test -race -v` 通过，实际执行了原生 OFD 和强制 POSIX 的跨进程互斥、映射后解锁、按卡分配锁、失败或 panic 的配置更新、账本初始化争用、watcher 原 inode 修复和 PID 文件超时。ARM64 真机及外部调额与 CUDA 调用的联合验证仍待运行。

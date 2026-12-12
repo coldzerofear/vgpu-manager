@@ -18,6 +18,7 @@ package vmem
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -105,15 +106,26 @@ func (m *MmapDeviceVMemory) RLock(deviceIndex int) (unlock func() error, err err
 }
 
 func (m *MmapDeviceVMemory) RLockTimeout(deviceIndex int, timeout time.Duration) (func() error, error) {
+	return m.RLockContext(context.Background(), deviceIndex, timeout)
+}
+
+// RLockContext acquires the C library's read lock for one physical device.
+// The returned release must be called before Reload or Close.
+func (m *MmapDeviceVMemory) RLockContext(ctx context.Context, deviceIndex int, timeout time.Duration) (func() error, error) {
+	if err := ctx.Err(); err != nil {
+		return util.NilUnlock, err
+	}
 	if deviceIndex < 0 || deviceIndex >= util.MaxDeviceCount {
 		return util.NilUnlock, fmt.Errorf("device index %d out of range [0, %d)", deviceIndex, util.MaxDeviceCount)
 	}
-	m.mutex.RLock()
+	if !m.mutex.TryRLock() {
+		return util.NilUnlock, util.ErrRecordLockTimeout
+	}
 	if m.closed {
 		m.mutex.RUnlock()
-		return util.NilUnlock, fmt.Errorf("vMemory mapping of %q is closed", m.mmapFile.Path)
+		return util.NilUnlock, os.ErrClosed
 	}
-	unlock, err := m.mmapFile.LockRecord(context.Background(), timeout, syscall.F_RDLCK, getVmemoryLockOffset(deviceIndex))
+	unlock, err := m.mmapFile.LockRecord(ctx, timeout, syscall.F_RDLCK, getVmemoryLockOffset(deviceIndex))
 	if err != nil {
 		m.mutex.RUnlock()
 		return util.NilUnlock, err
@@ -127,6 +139,16 @@ func (m *MmapDeviceVMemory) RLockTimeout(deviceIndex int, timeout time.Duration)
 		})
 		return unlockErr
 	}, nil
+}
+
+// SnapshotDeviceMemory returns a detached copy of one device's ledger.
+func (m *MmapDeviceVMemory) SnapshotDeviceMemory(ctx context.Context, deviceIndex int, timeout time.Duration) (snapshot DeviceVMemUsedT, err error) {
+	unlock, err := m.RLockContext(ctx, deviceIndex, timeout)
+	if err != nil {
+		return snapshot, err
+	}
+	defer func() { err = errors.Join(err, unlock()) }()
+	return m.vMemory.Devices[deviceIndex], nil
 }
 
 // GetDeviceMemory returns one device's slot of the ledger. It must be called
@@ -189,32 +211,32 @@ func getVmemoryLockOffset(deviceIndex int) int64 {
 }
 
 func NewMmapDeviceVMemory(filePath string) (*MmapDeviceVMemory, error) {
-	mmapFile, err := util.OpenMmap(filePath, util.DefaultReadOnlyMmap)
+	return NewMmapDeviceVMemoryContext(context.Background(), filePath, util.RecordLockTimeout)
+}
+
+// NewMmapDeviceVMemoryContext validates the ledger under its header read
+// lock. The C initializer holds an exclusive lock on the same byte.
+func NewMmapDeviceVMemoryContext(ctx context.Context, filePath string, timeout time.Duration) (*MmapDeviceVMemory, error) {
+	var data *DeviceVMemoryT
+	mmapFile, err := util.OpenMmapWithRecordLock(ctx, filePath, util.DefaultReadOnlyMmap, timeout,
+		util.RecordRange{Length: 1}, func(mmapFile *util.MmapFile) error {
+			// Check size before touching the mmap. The C initializer sizes
+			// the region to a fixed length while it holds the header lock.
+			if size := mmapFile.FileInfo.Size(); size != VMemNodeFileSize {
+				klog.V(4).InfoS("vmem_node size mismatch", "expected", VMemNodeFileSize, "actual", size)
+				return ErrUnknownLayout
+			}
+			data = (*DeviceVMemoryT)(unsafe.Pointer(&mmapFile.Data[0]))
+			if data.Magic != VMemNodeMagic || data.LayoutVersion != VMemNodeLayoutVersion ||
+				data.RegionSize != uint32(unsafe.Sizeof(DeviceVMemoryT{})) || data.DeviceCount != uint32(util.MaxDeviceCount) {
+				klog.V(4).Infof("vmem_node layout not recognised (magic=%#x ver=%d size=%d count=%d)",
+					data.Magic, data.LayoutVersion, data.RegionSize, data.DeviceCount)
+				return ErrUnknownLayout
+			}
+			return nil
+		})
 	if err != nil {
 		return nil, err
-	}
-	// The file is a fixed size now, decoupled from sizeof(DeviceVMemoryT), so
-	// that the library never resizes it -- a shrink would leave this mapping
-	// extending past EOF and touching it would be SIGBUS in the manager.
-	size := mmapFile.FileInfo.Size()
-	if size != VMemNodeFileSize {
-		klog.V(4).Infof("vmem_node size mismatch, expected: %d, actual: %d", VMemNodeFileSize, size)
-		_ = mmapFile.Close()
-		return nil, ErrUnknownLayout
-	}
-	data := (*DeviceVMemoryT)(unsafe.Pointer(&mmapFile.Data[0]))
-	// Header check, deliberately after the size check and deliberately not
-	// fatal. It also covers what a size check cannot: a layout that changed
-	// without changing size. Skipping is the only correct action -- see
-	// ErrUnknownLayout. A container mid-rebuild publishes magic last, so it is
-	// observed here as "not ready yet" and picked up on a later pass.
-	if data.Magic != VMemNodeMagic || data.LayoutVersion != VMemNodeLayoutVersion ||
-		data.RegionSize != uint32(unsafe.Sizeof(DeviceVMemoryT{})) ||
-		data.DeviceCount != uint32(util.MaxDeviceCount) {
-		klog.V(4).Infof("vmem_node layout not recognised (magic=%#x ver=%d size=%d count=%d)",
-			data.Magic, data.LayoutVersion, data.RegionSize, data.DeviceCount)
-		_ = mmapFile.Close()
-		return nil, ErrUnknownLayout
 	}
 	return &MmapDeviceVMemory{
 		vMemory:  data,
