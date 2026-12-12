@@ -154,3 +154,11 @@ int vgpu_migration_status(struct vgpu_migration_status *);
 在代码上，变更 1 的 `vgpu_binding` 使用设备向量，变更 2 的发布记录使用进程成员集合和公共组代次，变更 3 的账本与 watcher 按 `配额组 × 目标 GPU` 管理。恢复记录逐个保存 TGID、目标成员身份、CUDA 状态、绑定确认和失败原因。单进程单卡是这些结构的最小实例，首版实现就用同一套索引和状态表示。
 
 双卡验收应对每张 GPU 写不同的数据标记，故意交换目标 ordinal 对应的物理设备槽位，并提供能检测记错卡的非对称配额。分别对单进程跨卡、双进程各用一张、双进程共享部分设备、都跨双卡做正对照，对映射遗漏、冲突、部分进程恢复失败和部分进程未确认做负对照。只有逐卡用量正确、逐进程数据正确和整组恢复状态正确才算通过。
+
+### 配额组设备集合与进程视图
+
+目标配额组设备全集来自目标节点的设备插件实际分配。设备插件按目标 UUID、配置槽位和配额创建一份完整的 `vgpu.config`。NVML 可以按该文件里已经授权的 UUID 查找和校验设备，也可以按 UUID 取得实时用量。原始 NVML 的枚举范围受驱动和权限影响，`nvmlDeviceGetCount_v2` 甚至可能计入当前调用者无权获取句柄的设备。NVML index 和 CUDA ordinal 是独立的。恢复路径应先确定目标 UUID，再查询 NVML 句柄，禁止以枚举结果生成或扩大配额授权。 [NVIDIA NVML 设备查询](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlDeviceQueries.html)
+
+每个恢复进程使用恢复后的 CUDA 实际可见序列重建私有映射，覆盖所有可见设备，包括当前没有分配的设备。假设目标配额组有 A′ 和 B′，进程 P1 可见 A′，P2 可见 B′，则它们的 CUDA ordinal 0 分别映射到不同 UUID 和目标槽位。两个进程都读取包含 A′、B′ 的同一份 `vgpu.config`。共享配置只由目标分配者生成，进程各自提交绑定确认。这个例子描述未来支持进程异构视图时的库侧行为。现有 CRIU 插件仍要求同一镜像的 CUDA 进程共享有序可见视图，验证异构视图需要相应的驱动恢复接口与插件支持。 [CUDA 可见设备和顺序](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html) · [CRIU CUDA GPU 映射限制](https://github.com/checkpoint-restore/criu/blob/criu-dev/plugins/cuda/README.md)
+
+目标 Client 登记单元在 CUDA late restore 放行前发布完整的可验证 host TGID 集合。普通设备显存按 `NVML 目标 UUID × 属于该配额组的目标进程` 实时求和。A′ 的查询自然只计入 NVML 在 A′ 上列出的成员，B′ 同理。虚拟显存如果后续可迁移，则进程只发布自己持有的条目，对应到目标共享账本的槽位，按代次和进程身份做幂等更新。其他进程的账目、共享挂载和 PID 名单由各自权威路径管理。标准 CRIU 路径的库重绑触发仍来自业务入口或受控恢复入口。
