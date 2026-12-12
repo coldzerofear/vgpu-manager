@@ -41,6 +41,7 @@
 #include "hook.h"
 
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <fcntl.h>
@@ -80,6 +81,14 @@ static device_vmemory_t *g_region;
 static int g_force_posix;
 static unsigned int g_ofd_rejected;
 
+typedef struct {
+  int notify;
+  int wait_for_lock;
+  int fd;
+} cancel_trial_t;
+
+static _Thread_local cancel_trial_t *g_waiting_trial;
+
 int __real_fcntl(int fd, int cmd, ...);
 
 int __wrap_fcntl(int fd, int cmd, ...) {
@@ -93,6 +102,10 @@ int __wrap_fcntl(int fd, int cmd, ...) {
   va_start(args, cmd);
   struct flock *lock = va_arg(args, struct flock *);
   va_end(args);
+  if (g_waiting_trial != NULL && cmd == F_SETLKW) {
+    g_waiting_trial->fd = fd;
+    if (write(g_waiting_trial->notify, "W", 1) != 1) return -1;
+  }
   return __real_fcntl(fd, cmd, lock);
 }
 
@@ -474,13 +487,17 @@ static int probe_posix_lock(int expect_conflict) {
     /* The child must be able to use the ledger even if the parent held
      * its process-local guard at fork. The header is a different range. */
     vmem_locks_after_fork();
-    int fd = vmem_header_write_lock();
-    if (fd < 0) _exit(1);
+    vmem_file_lock_t token = VMEM_FILE_LOCK_INITIALIZER;
+    int ok = 0;
+    pthread_cleanup_push(vmem_file_unlock, &token);
+    int fd = vmem_header_write_lock(&token);
     struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET,
                          .l_start = VMEM_LOCK_OFF(0), .l_len = 1};
-    int rc = fcntl(fd, F_SETLK, &lock);
-    int ok = expect_conflict ? rc < 0 && (errno == EACCES || errno == EAGAIN) : rc == 0;
-    vmem_header_unlock(fd);
+    if (fd >= 0) {
+      int rc = fcntl(fd, F_SETLK, &lock);
+      ok = expect_conflict ? rc < 0 && (errno == EACCES || errno == EAGAIN) : rc == 0;
+    }
+    pthread_cleanup_pop(1);
     _exit(ok ? 0 : 1);
   }
   int status;
@@ -491,11 +508,100 @@ static int probe_posix_lock(int expect_conflict) {
 static void *read_other_device(void *arg) {
   int notify = *(int *)arg;
   if (write(notify, "R", 1) != 1) return NULL;
-  int fd = device_vmem_read_lock(1);
-  if (fd < 0) return NULL;
-  device_vmem_unlock(fd, 1);
-  if (write(notify, "D", 1) != 1) return NULL;
+  int fd;
+  vmem_file_lock_t lock = VMEM_FILE_LOCK_INITIALIZER;
+  pthread_cleanup_push(vmem_file_unlock, &lock);
+  fd = device_vmem_read_lock(&lock, 1);
+  pthread_cleanup_pop(1);
+  if (fd >= 0 && write(notify, "D", 1) != 1) return NULL;
   return NULL;
+}
+
+static int expect_event(int fd, char expected) {
+  struct pollfd pfd = {.fd = fd, .events = POLLIN};
+  char event;
+  return poll(&pfd, 1, 2000) == 1 && read(fd, &event, 1) == 1 && event == expected;
+}
+
+static void *cancel_writer(void *arg) {
+  cancel_trial_t *trial = arg;
+  vmem_file_lock_t lock = VMEM_FILE_LOCK_INITIALIZER;
+  pthread_cleanup_push(vmem_file_unlock, &lock);
+  if (trial->wait_for_lock) g_waiting_trial = trial;
+  int fd = device_vmem_write_lock(&lock, 0);
+  g_waiting_trial = NULL;
+  if (fd >= 0 && !trial->wait_for_lock) {
+    trial->fd = fd;
+    if (write(trial->notify, "H", 1) == 1) for (;;) pause();
+  }
+  pthread_cleanup_pop(1);
+  return NULL;
+}
+
+static pid_t start_posix_holder(int *control_fd) {
+  int connection[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, connection) != 0) return -1;
+  pid_t child = fork();
+  if (child == 0) {
+    close(connection[0]);
+    int fd = open(VMEMORY_NODE_FILE_PATH, O_RDWR);
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET,
+                         .l_start = VMEM_LOCK_OFF(0), .l_len = 1};
+    if (fd < 0 || fcntl(fd, F_SETLK, &lock) != 0 || write(connection[1], "L", 1) != 1) _exit(1);
+    char stop;
+    _exit(read(connection[1], &stop, 1) == 0 ? 0 : 1);
+  }
+  close(connection[1]);
+  if (child < 0) {
+    close(connection[0]);
+    return -1;
+  }
+  *control_fd = connection[0];
+  return child;
+}
+
+static int test_posix_cancellation(int wait_for_lock) {
+  int control_fd = -1;
+  pid_t holder = wait_for_lock ? start_posix_holder(&control_fd) : -1;
+  if (wait_for_lock && holder < 0) return 1;
+  int notify[2];
+  int cancelled = 0, closed = 0;
+  if ((!wait_for_lock || expect_event(control_fd, 'L')) && pipe(notify) == 0) {
+    pthread_t worker;
+    cancel_trial_t trial = {.notify = notify[1], .wait_for_lock = wait_for_lock, .fd = -1};
+    if (pthread_create(&worker, NULL, cancel_writer, &trial) == 0) {
+      int ready = expect_event(notify[0], wait_for_lock ? 'W' : 'H');
+      int conflicted = ready && probe_posix_lock(1);
+      void *result = NULL;
+      int sent = pthread_cancel(worker);
+      cancelled = pthread_join(worker, &result) == 0 && sent == 0 &&
+                  ready && conflicted && result == PTHREAD_CANCELED;
+      closed = trial.fd >= 0 && __real_fcntl(trial.fd, F_GETFD) == -1 && errno == EBADF;
+    }
+    close(notify[0]);
+    close(notify[1]);
+  }
+  int holder_released = 1;
+  if (holder > 0) {
+    close(control_fd);
+    int status;
+    holder_released = waitpid(holder, &status, 0) == holder &&
+                      WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  }
+  int external_can_lock = probe_posix_lock(0);
+  int local_can_lock;
+  vmem_file_lock_t lock = VMEM_FILE_LOCK_INITIALIZER;
+  /* Bound the test even if cancellation left the process mutex held. */
+  alarm(5);
+  pthread_cleanup_push(vmem_file_unlock, &lock);
+  local_can_lock = device_vmem_read_lock(&lock, 1) >= 0;
+  pthread_cleanup_pop(1);
+  alarm(0);
+  int ok = cancelled && closed && holder_released && external_can_lock && local_can_lock;
+  printf("  [7] cancel %s: cancelled=%d fd-closed=%d cross-process=%d other-slot=%d -> %s\n",
+         wait_for_lock ? "while waiting" : "while holding", cancelled, closed,
+         external_can_lock, local_can_lock, ok ? "PASS" : "FAIL");
+  return !ok;
 }
 
 static int test_posix_fallback(void) {
@@ -510,33 +616,32 @@ static int test_posix_fallback(void) {
   session_paths_reset();
   if (strcmp(VMEMORY_NODE_FILE_PATH, ledger_file) != 0) goto done;
   g_force_posix = 1;
-  int header = vmem_header_write_lock();
-  if (header < 0) goto done;
-  vmem_header_unlock(header);
-  if (g_ofd_rejected != 1) goto done;
+  vmem_file_lock_t header_lock = VMEM_FILE_LOCK_INITIALIZER;
+  int header;
+  pthread_cleanup_push(vmem_file_unlock, &header_lock);
+  header = vmem_header_write_lock(&header_lock);
+  pthread_cleanup_pop(1);
+  if (header < 0 || g_ofd_rejected != 1) goto done;
 
-  int writer = device_vmem_write_lock(0);
-  if (writer < 0) goto done;
   int notify[2];
-  if (pipe(notify) != 0) {
-    device_vmem_unlock(writer, 0);
-    goto done;
-  }
+  if (pipe(notify) != 0) goto done;
+  int ready = 0, reader_waited = 0, writer_excluded = 0;
+  int started = 0;
   pthread_t reader;
-  if (pthread_create(&reader, NULL, read_other_device, &notify[1]) != 0) {
-    device_vmem_unlock(writer, 0);
-    close(notify[0]);
-    close(notify[1]);
-    goto done;
-  }
   char event;
   struct pollfd pollfd = {.fd = notify[0], .events = POLLIN};
-  int ready = poll(&pollfd, 1, 2000) == 1 && read(notify[0], &event, 1) == 1 && event == 'R';
-  int reader_waited = ready && poll(&pollfd, 1, 200) == 0;
-  int writer_excluded = probe_posix_lock(1);
-  device_vmem_unlock(writer, 0);
-  pthread_join(reader, NULL);
-  int reader_finished = poll(&pollfd, 1, 0) == 1 && read(notify[0], &event, 1) == 1 && event == 'D';
+  vmem_file_lock_t writer = VMEM_FILE_LOCK_INITIALIZER;
+  pthread_cleanup_push(vmem_file_unlock, &writer);
+  if (device_vmem_write_lock(&writer, 0) >= 0 &&
+      pthread_create(&reader, NULL, read_other_device, &notify[1]) == 0) {
+    started = 1;
+    ready = poll(&pollfd, 1, 2000) == 1 && read(notify[0], &event, 1) == 1 && event == 'R';
+    reader_waited = ready && poll(&pollfd, 1, 200) == 0;
+    writer_excluded = probe_posix_lock(1);
+  }
+  pthread_cleanup_pop(1);
+  int reader_finished = started && pthread_join(reader, NULL) == 0 &&
+                        poll(&pollfd, 1, 0) == 1 && read(notify[0], &event, 1) == 1 && event == 'D';
   close(notify[0]);
   close(notify[1]);
   int other_process_finished = probe_posix_lock(0);
@@ -544,6 +649,10 @@ static int test_posix_fallback(void) {
   printf("  [6] forced POSIX: reader-waited=%d writer-excluded=%d reader-finished=%d "
          "other-process-after-unlock=%d -> %s\n", reader_waited, writer_excluded, reader_finished,
          other_process_finished, failed ? "FAIL" : "PASS");
+  if (!failed) {
+    failed |= test_posix_cancellation(1);
+    failed |= test_posix_cancellation(0);
+  }
 done:
   g_force_posix = 0;
   unlink(ledger_file);

@@ -399,25 +399,33 @@ void vmem_locks_after_fork(void) {
   __atomic_store_n(&g_vmem_lock_mode, VMEM_LOCK_UNKNOWN, __ATOMIC_RELAXED);
 }
 
-static int vmem_lock(off_t offset, short type, int device_index) {
+static int vmem_lock(vmem_file_lock_t *file_lock, off_t offset, short type, int device_index) {
   /* All ledger users share one mode until fork resets the session. Probe
    * under the guard before letting any caller bypass it. */
   int mode = __atomic_load_n(&g_vmem_lock_mode, __ATOMIC_ACQUIRE);
-  int guarded = mode != VMEM_LOCK_OFD;
-  if (guarded) {
+  file_lock->offset = offset;
+  if (mode != VMEM_LOCK_OFD) {
     pthread_mutex_lock(&g_vmem_posix_lock);
+    file_lock->guarded = 1;
     mode = __atomic_load_n(&g_vmem_lock_mode, __ATOMIC_RELAXED);
     if (mode == VMEM_LOCK_OFD) {
       pthread_mutex_unlock(&g_vmem_posix_lock);
-      guarded = 0;
+      file_lock->guarded = 0;
     }
   }
 
   int flags = type == F_WRLCK ? O_RDWR | O_CREAT : O_RDONLY;
+  /* open may create an fd before delivering a pending cancellation. Record
+   * ownership before re-enabling cancellation so the caller can close it. */
+  int cancel_state;
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
   int fd = open(VMEMORY_NODE_FILE_PATH, flags | O_CLOEXEC, 0644);
+  file_lock->fd = fd;
+  pthread_setcancelstate(cancel_state, NULL);
+  pthread_testcancel();
   if (fd < 0) {
     LOGGER(ERROR, "(VMemNode) failed to open shared file: %s", strerror(errno));
-    goto fail;
+    return -1;
   }
   if (type == F_WRLCK) {
     static unsigned char relaxed[MAX_DEVICE_COUNT];
@@ -431,11 +439,13 @@ static int vmem_lock(off_t offset, short type, int device_index) {
   struct flock lock = {.l_type = type, .l_whence = SEEK_SET, .l_start = offset, .l_len = 1};
   int rc = -1;
   if (mode != VMEM_LOCK_POSIX) {
+    file_lock->unlock_cmd = F_OFD_SETLK;
     rc = fcntl(fd, F_OFD_SETLKW, &lock);
     if (mode == VMEM_LOCK_UNKNOWN) {
       if (rc == 0) {
         __atomic_store_n(&g_vmem_lock_mode, VMEM_LOCK_OFD, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&g_vmem_posix_lock);
+        file_lock->guarded = 0;
         return fd;
       }
       if (errno == EINVAL) {
@@ -444,44 +454,50 @@ static int vmem_lock(off_t offset, short type, int device_index) {
       }
     }
   }
-  if (mode == VMEM_LOCK_POSIX) rc = fcntl(fd, F_SETLKW, &lock);
+  if (mode == VMEM_LOCK_POSIX) {
+    file_lock->unlock_cmd = F_SETLK;
+    rc = fcntl(fd, F_SETLKW, &lock);
+  }
   if (rc == 0) return fd;
 
   LOGGER(ERROR, "(VMemNode) fcntl lock failed at offset %lld: %s", (long long)offset, strerror(errno));
-  close(fd);
-fail:
-  if (guarded) pthread_mutex_unlock(&g_vmem_posix_lock);
   return -1;
 }
 
-static void vmem_unlock(int fd, off_t offset) {
-  int mode = __atomic_load_n(&g_vmem_lock_mode, __ATOMIC_ACQUIRE);
-  struct flock lock = {.l_type = F_UNLCK, .l_whence = SEEK_SET, .l_start = offset, .l_len = 1};
-  fcntl(fd, mode == VMEM_LOCK_POSIX ? F_SETLK : F_OFD_SETLK, &lock);
-  close(fd);
-  if (mode == VMEM_LOCK_POSIX) pthread_mutex_unlock(&g_vmem_posix_lock);
+void vmem_file_unlock(void *arg) {
+  vmem_file_lock_t *file_lock = arg;
+  if (file_lock->fd < 0 && !file_lock->guarded) return;
+  /* close is itself a cancellation point. Complete both releases before
+   * restoring the calling thread's cancellation state. */
+  int cancel_state;
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+  if (file_lock->fd >= 0) {
+    if (file_lock->unlock_cmd != 0) {
+      struct flock lock = {.l_type = F_UNLCK, .l_whence = SEEK_SET,
+                           .l_start = file_lock->offset, .l_len = 1};
+      fcntl(file_lock->fd, file_lock->unlock_cmd, &lock);
+    }
+    close(file_lock->fd);
+    file_lock->fd = -1;
+  }
+  if (file_lock->guarded) {
+    pthread_mutex_unlock(&g_vmem_posix_lock);
+    file_lock->guarded = 0;
+  }
+  pthread_setcancelstate(cancel_state, NULL);
 }
 
-int vmem_header_write_lock(void) {
+int vmem_header_write_lock(vmem_file_lock_t *file_lock) {
   /* Initialization owns byte zero. Live device transactions use other bytes. */
-  return vmem_lock(0, F_WRLCK, -1);
+  return vmem_lock(file_lock, 0, F_WRLCK, -1);
 }
 
-void vmem_header_unlock(int fd) {
-  vmem_unlock(fd, 0);
-}
-
-int device_vmem_read_lock(int device_index) {
+int device_vmem_read_lock(vmem_file_lock_t *file_lock, int device_index) {
   if (device_index < 0 || device_index >= MAX_DEVICE_COUNT) return -1;
-  return vmem_lock(GET_VMEMORY_LOCK_OFFSET(device_index), F_RDLCK, device_index);
+  return vmem_lock(file_lock, GET_VMEMORY_LOCK_OFFSET(device_index), F_RDLCK, device_index);
 }
 
-int device_vmem_write_lock(int device_index) {
+int device_vmem_write_lock(vmem_file_lock_t *file_lock, int device_index) {
   if (device_index < 0 || device_index >= MAX_DEVICE_COUNT) return -1;
-  return vmem_lock(GET_VMEMORY_LOCK_OFFSET(device_index), F_WRLCK, device_index);
-}
-
-void device_vmem_unlock(int fd, int device_index) {
-  if (fd < 0 || device_index < 0 || device_index >= MAX_DEVICE_COUNT) return;
-  vmem_unlock(fd, GET_VMEMORY_LOCK_OFFSET(device_index));
+  return vmem_lock(file_lock, GET_VMEMORY_LOCK_OFFSET(device_index), F_WRLCK, device_index);
 }

@@ -140,7 +140,8 @@ FORBIDDEN_HELPERS=(
   device_util_unlock
   device_vmem_read_lock
   device_vmem_write_lock
-  device_vmem_unlock
+  vmem_file_unlock
+  vmem_header_write_lock
   init_devices_mapping
   init_g_vgpu_config_by_env
   get_real_dlsym

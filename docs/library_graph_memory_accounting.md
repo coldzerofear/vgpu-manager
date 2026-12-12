@@ -1897,3 +1897,11 @@ CUDA 请求超限且设备有虚拟显存记账时，先回收失效 PID 并重�
 该用例通过 ASan/UBSan 复测。原生 OFD 探针同时持有两个设备槽的锁。GTX 1050 Ti 节点以 1536 MiB 配额运行 `test_graph_pool_trim` 和 `test_vmem_exit`，两者均通过，包括默认 SIGTERM 后回收、Graph 池 trim 及正常退出退账。
 
 无 GPU 回归 35/35，Vulkan 模拟 10/10，库导出及依赖、hook 一致性和 session 路由检查均通过。回归构建沿用该节点的 `-DVGPU_RUN_HOOK_CHECKS=OFF`，以跳过已有差异的 CUDA SDK 自动布局检查。
+
+#### 账本操作中的线程取消
+
+在 `50ef81e` 上强制走 POSIX 锁。一个线程在 `F_SETLKW` 等待设备 0 的写锁时被取消；外部持锁进程退出后，同一进程仍无法读取设备 1，探针在 7 秒后超时。账本现在在加锁前注册取消清理，覆盖 fd、文件锁及进程内互斥锁的整个生命周期。`open()` 返回 fd 后先登记所有权，清理时先关闭 fd 再释放互斥锁。初始化取消时回收尚未发布的映射。回收失效 PID 时，单次 `/proc/<pid>/stat` 的读取及关闭完成后再处理取消。
+
+`test_vmem_region_concurrency` 的 [7] 分别取消正在等待文件锁和已持锁的线程。两种场景都断言线程已取消、账本 fd 已关闭、外部进程可重新取锁、同进程可继续读取其他设备槽。两种场景均连续通过 5 次，并通过 ASan/UBSan。单卡 CUDA 定向用例 `test_graph_pool_trim` 和 `test_vmem_exit` 通过。`test_fork_inherit` 父进程正常完成，子进程的 CUDA 初始化被驱动拒绝，该部分未执行。
+
+故障探针确认 `open()` 失败和 `F_SETLKW` 返回 `EINTR` 后均可重新取锁，原生 OFD 模式仍可同时持有不同设备槽。无 GPU 回归 35/35，Vulkan 模拟 10/10，导出和动态依赖检查通过。

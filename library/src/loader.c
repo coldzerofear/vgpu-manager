@@ -1628,6 +1628,10 @@ static void vmem_node_rebuild_locked(device_vmemory_t *r) {
   __atomic_store_n(&r->magic, VMEM_NODE_MAGIC, __ATOMIC_RELEASE);
 }
 
+static void vmem_unmap_unpublished(void *region) {
+  munmap(region, VMEM_NODE_FILE_SIZE);
+}
+
 int mmap_file_to_vmem_node(device_vmemory_t** data) {
   *data = NULL;
   int ret = 1;
@@ -1651,10 +1655,10 @@ int mmap_file_to_vmem_node(device_vmemory_t** data) {
   /* Unconditional O_CREAT, no file_exist() pre-check -- checking first would
    * let two processes both think they created it and both memset the
    * mapping, each erasing what the other just wrote. */
-  int fd = vmem_header_write_lock();
-  if (unlikely(fd == -1)) {
-    return ret;
-  }
+  vmem_file_lock_t lock = VMEM_FILE_LOCK_INITIALIZER;
+  pthread_cleanup_push(vmem_file_unlock, &lock);
+  int fd = vmem_header_write_lock(&lock);
+  if (unlikely(fd == -1)) goto UNLOCK;
 
   struct stat sb;
   if (unlikely(fstat(fd, &sb) == -1)) {
@@ -1677,9 +1681,11 @@ int mmap_file_to_vmem_node(device_vmemory_t** data) {
   }
   /* Fresh file (all zero) and stale file take the same path: magic does not
    * match, so rebuild. One code path, no `created` flag. */
+  pthread_cleanup_push(vmem_unmap_unpublished, region);
   if (!vmem_node_header_valid(region)) {
     vmem_node_rebuild_locked(region);
   }
+  pthread_cleanup_pop(0);
   /* Remember which inode we mapped so vmem_node_check_identity() can notice it
    * being replaced. sb is from the fstat above, on this same fd. */
   g_vmem_node_ino = sb.st_ino;
@@ -1688,7 +1694,7 @@ int mmap_file_to_vmem_node(device_vmemory_t** data) {
   ret = 0;
 
 UNLOCK:
-  vmem_header_unlock(fd);
+  pthread_cleanup_pop(1);
   return ret;
 }
 
@@ -2072,6 +2078,17 @@ FUNC_ATTR_VISIBLE void* dlsym(void* handle, const char* symbol) {
 }
 #endif
 
+static int vmem_pid_is_zombie(int pid) {
+  /* is_zombie_proc opens and reads a short procfs file. Finish closing that
+   * stream before serving cancellation under the ledger cleanup handler. */
+  int cancel_state;
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+  int zombie = is_zombie_proc(pid);
+  pthread_setcancelstate(cancel_state, NULL);
+  pthread_testcancel();
+  return zombie;
+}
+
 void rm_vmem_node_by_non_existent_device_pid(int device_id, int pid) {
   unsigned int processes_size = g_device_vmem->devices[device_id].processes_size;
   for (int i = processes_size - 1; i >= 0; i--) {
@@ -2082,7 +2099,7 @@ void rm_vmem_node_by_non_existent_device_pid(int device_id, int pid) {
     } else if (pid_exist(curr_pid) != 0) {
       LOGGER(WARNING, "detected that process %d does not exist, kicked out virtual memory node", curr_pid);
       kick_out = 1;
-    } else if (is_zombie_proc(curr_pid) != 0) {
+    } else if (vmem_pid_is_zombie(curr_pid) != 0) {
       LOGGER(WARNING, "detected that process %d is a zombie, kicked out virtual memory node", curr_pid);
       kick_out = 1;
     }
@@ -2124,13 +2141,15 @@ static void exit_cleanup_handler(void) {
      * have passed its exit check while holding the lock and still be about
      * to insert this PID. Waiting here lets us remove that final write. */
     for (int index = 0; index < MAX_DEVICE_COUNT; index++) {
-      int fd = device_vmem_write_lock(index);
-      if (fd < 0) continue;
-      /* Keep the writer's lock order. */
-      pthread_mutex_lock(&g_memory_node_lock);
-      rm_vmem_node_by_device_pid(index, pid);
-      pthread_mutex_unlock(&g_memory_node_lock);
-      device_vmem_unlock(fd, index);
+      vmem_file_lock_t lock = VMEM_FILE_LOCK_INITIALIZER;
+      pthread_cleanup_push(vmem_file_unlock, &lock);
+      if (device_vmem_write_lock(&lock, index) >= 0) {
+        /* Keep the writer's lock order. */
+        pthread_mutex_lock(&g_memory_node_lock);
+        rm_vmem_node_by_device_pid(index, pid);
+        pthread_mutex_unlock(&g_memory_node_lock);
+      }
+      pthread_cleanup_pop(1);
     }
   }
   log_graph_table_stats();
@@ -2140,10 +2159,12 @@ static void exit_cleanup_handler(void) {
 void check_cleanup_vmem_nodes_by_device(int host_index) {
   if (host_index < 0 || host_index >= MAX_DEVICE_COUNT) return;
   if (g_device_vmem != NULL) {
-    int fd = device_vmem_write_lock(host_index);
-    if (fd < 0) return;
-    rm_vmem_node_by_non_existent_device_pid(host_index, -1);
-    device_vmem_unlock(fd, host_index);
+    vmem_file_lock_t lock = VMEM_FILE_LOCK_INITIALIZER;
+    pthread_cleanup_push(vmem_file_unlock, &lock);
+    if (device_vmem_write_lock(&lock, host_index) >= 0) {
+      rm_vmem_node_by_non_existent_device_pid(host_index, -1);
+    }
+    pthread_cleanup_pop(1);
   }
 }
 
@@ -2152,11 +2173,13 @@ void check_cleanup_vmem_nodes() {
   if (g_device_vmem != NULL) {
     int pid = getpid();
     for (int index = 0; index < MAX_DEVICE_COUNT; index++) {
-      int fd = device_vmem_write_lock(index);
-      if (fd < 0) continue;
-      rm_vmem_node_by_non_existent_device_pid(index, pid);
-      __sync_synchronize();
-      device_vmem_unlock(fd, index);
+      vmem_file_lock_t lock = VMEM_FILE_LOCK_INITIALIZER;
+      pthread_cleanup_push(vmem_file_unlock, &lock);
+      if (device_vmem_write_lock(&lock, index) >= 0) {
+        rm_vmem_node_by_non_existent_device_pid(index, pid);
+        __sync_synchronize();
+      }
+      pthread_cleanup_pop(1);
     }
   }
 }
@@ -2347,8 +2370,10 @@ static void vmem_publish_device(int index) {
   /* Never wait for the cross-process lock while holding the table mutex.
    * Each writer publishes the latest private total after taking both locks.
    * A failed publication leaves the total dirty for the next use of the device. */
-  int fd = device_vmem_write_lock(index);
-  if (fd < 0) return;
+  int full = 0;
+  vmem_file_lock_t lock = VMEM_FILE_LOCK_INITIALIZER;
+  pthread_cleanup_push(vmem_file_unlock, &lock);
+  if (device_vmem_write_lock(&lock, index) < 0) goto unlock_file;
   pthread_mutex_lock(&g_memory_node_lock);
   /* Exit may have started while we waited. Recheck under the same locks
    * that exit cleanup takes before it removes the PID. */
@@ -2364,7 +2389,7 @@ static void vmem_publish_device(int index) {
     dev->processes[i].used = total;
   } else if (total != 0) {
     if (i >= MAX_PIDS) {
-      LOGGER(ERROR, "host device %d virtual memory process list is full", index);
+      full = 1;
       goto done;
     }
     dev->processes[i].pid = pid;
@@ -2374,7 +2399,9 @@ static void vmem_publish_device(int index) {
   __atomic_store_n(&g_vmem_dirty[index], 0, __ATOMIC_RELEASE);
 done:
   pthread_mutex_unlock(&g_memory_node_lock);
-  device_vmem_unlock(fd, index);
+unlock_file:
+  pthread_cleanup_pop(1);
+  if (full) LOGGER(ERROR, "host device %d virtual memory process list is full", index);
 }
 
 static void vmem_publish_devices(uint32_t changed) {
@@ -2534,12 +2561,14 @@ void get_used_gpu_virt_memory(void *arg, int host_index) {
   if (host_index < 0 || host_index >= MAX_DEVICE_COUNT) goto DONE;
   if (g_vgpu_config->vmem_node && g_device_vmem != NULL) {
     vmem_publish_device(host_index);
-    int fd = device_vmem_read_lock(host_index);
-    if (fd < 0) goto DONE;
-    for (int i = 0; i < g_device_vmem->devices[host_index].processes_size; i++) {
-      count += g_device_vmem->devices[host_index].processes[i].used;
+    vmem_file_lock_t lock = VMEM_FILE_LOCK_INITIALIZER;
+    pthread_cleanup_push(vmem_file_unlock, &lock);
+    if (device_vmem_read_lock(&lock, host_index) >= 0) {
+      for (int i = 0; i < g_device_vmem->devices[host_index].processes_size; i++) {
+        count += g_device_vmem->devices[host_index].processes[i].used;
+      }
     }
-    device_vmem_unlock(fd, host_index);
+    pthread_cleanup_pop(1);
   }
 DONE:
   *used_memory = count;
