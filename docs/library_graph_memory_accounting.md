@@ -1925,3 +1925,13 @@ CUDA、NVML 和 Vulkan 共用的设备分配锁按设备隔离。OFD 模式由�
 在同一节点用同一批 C/C++ 用例和 4 GiB 配额分别加载 `3cb560b` 和修复库，均为 32 项通过、3 项失败、1 项跳过。两版 Graph admission 的建图失败和 Graph pool trim 的闲置池断言一致，fork 项均因同一个初始化错误跳过。以 1536 MiB 配额独立执行时，普通与 `_ptsz` 的 Graph [AA]、Graph pool trim 的 [H] 和 [I]、`test_vmem_exit` 及 `test_gap_wait_bounded` 均通过。Python 框架测试和双卡回归留待后续运行。
 
 无 GPU 回归 36/36，Vulkan mock 10/10。设备锁、孤儿注册表和 vmem 并发定向用例通过 ASan/UBSan。hook 一致性、CUDA ABI 签名、session 路由、cppcheck、导出和动态依赖检查通过。CUDA SDK 布局检查在修复库和基线均报告同样的四处差异，真机构建关闭 CMake 的自动布局检查。
+
+#### 账本锁的 fork 引用和初始化映射
+
+账本 fd 加入现有的 fork 登记，子进程关闭继承的副本并重新探测锁模式。代次号区分 fork 前后的锁记录。初始化在持有文件头锁时用独立的文件描述建立账本映射，核对两次打开访问的是同一个 inode。POSIX 回退在显式解锁后关闭两个 fd，随后放开进程内互斥锁。
+
+`test_vmem_region_concurrency` 使用生产锁接口覆盖日常设备槽和文件头初始化两条路径。父进程持锁时 fork，第三进程确认冲突并向父进程发送 SIGKILL，随后在子进程仍存活时取得锁。文件头用例还确认子进程继承的映射可读。去掉账本锁 fd 登记，两项都能复现阻塞。保留登记但用持锁 fd 直接建立映射，设备槽通过，文件头仍阻塞。强制 POSIX 的用例确认文件头锁在映射建立后继续有效，并在映射存活时释放。
+
+定向用例连续 5 次通过，ASan/UBSan 复测通过。GTX 1050 Ti 上以原生 OFD 测量单线程账本设备槽读锁加解锁，基线 `7a78bd2` 与修复版各运行 5 轮，每轮 50,000 次交错运行。中位数分别为 7.096 µs 和 6.817 µs。
+
+无 GPU 回归 36/36，Vulkan mock 10/10。GTX 1050 Ti 的 CUDA C/C++ 全套为 32 项通过、3 项失败、1 项跳过，与 `3cb560b` 和 `7a78bd2` 的记录一致。两个 Graph admission 建图用例及 Graph 池 trim 的失败断言与基线一致。1536 MiB 配额下，普通版和 `_ptsz` 的 [AA]、Graph 池 trim 的 [H]/[I] 及退出退账均通过。CUDA SDK 布局检查仍报告四处已知差异，hook 一致性、ABI 签名、session 路由、cppcheck、导出和动态依赖检查通过。

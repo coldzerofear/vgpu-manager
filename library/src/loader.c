@@ -1675,9 +1675,7 @@ int mmap_file_to_vmem_node(device_vmemory_t** data) {
     }
   }
 
-  device_vmemory_t *region = (device_vmemory_t*)mmap(NULL, VMEM_NODE_FILE_SIZE,
-                                                     PROT_READ | PROT_WRITE,
-                                                     MAP_SHARED, fd, 0);
+  device_vmemory_t *region = vmem_header_map(&lock);
   if (unlikely(region == MAP_FAILED)) {
     LOGGER(ERROR, "mmap vmemory node failed: %s", strerror(errno));
     goto UNLOCK;
@@ -2910,7 +2908,6 @@ void loader_child_after_fork(void) {
    * need, and it is the only place that can tell, since the child's session
    * env is not set yet at this point. */
   session_paths_reset();
-  vmem_locks_after_fork();
   pthread_mutex_init(&g_memory_node_lock, NULL);
   pthread_mutex_init(&device_index_mutex, NULL);
 

@@ -1063,20 +1063,23 @@ int device_util_read_lock(shared_file_t *file, int device_index);
 int device_util_write_lock(shared_file_t *file, int device_index);
 
 typedef struct {
+  unsigned long generation;
   off_t offset;
   int fd;
+  int mapping_fd;
   int unlock_cmd;
   int guarded;
 } vmem_file_lock_t;
 
 /* Install vmem_file_unlock with pthread_cleanup_push before acquiring a
  * ledger lock. Run it on normal completion and acquisition failure too. */
-#define VMEM_FILE_LOCK_INITIALIZER { .fd = -1 }
+#define VMEM_FILE_LOCK_INITIALIZER { .fd = -1, .mapping_fd = -1 }
 int vmem_header_write_lock(vmem_file_lock_t *file_lock);
+/* Map while the header lock is held. The mapping outlives the lock token. */
+void *vmem_header_map(vmem_file_lock_t *file_lock);
 int device_vmem_read_lock(vmem_file_lock_t *file_lock, int device_index);
 int device_vmem_write_lock(vmem_file_lock_t *file_lock, int device_index);
 void vmem_file_unlock(void *arg);
-void vmem_locks_after_fork(void);
 
 /**
  * Map the container-wide sm_node shared region, creating or rebuilding it as

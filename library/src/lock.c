@@ -194,6 +194,7 @@ static _Thread_local int g_lock_fork_cancel_state;
 
 static pthread_mutex_t g_config_file_guard = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_watcher_file_guard = PTHREAD_MUTEX_INITIALIZER;
+static void vmem_locks_after_fork(void);
 
 static void lock_fork_prepare(void) {
   pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &g_lock_fork_cancel_state);
@@ -216,6 +217,7 @@ static void lock_fork_child(void) {
   memset(g_gpu_posix_busy, 0, sizeof(g_gpu_posix_busy));
   g_config_file_guard = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
   g_watcher_file_guard = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+  vmem_locks_after_fork();
   lock_fork_parent();
 }
 
@@ -242,6 +244,15 @@ static int track_lock_fd(int fd) {
   }
   g_lock_fds[g_lock_fd_count++] = fd;
   return 0;
+}
+
+static int open_tracked_lock_fd(const char *path, int flags) {
+  int fd = open(path, flags | O_CLOEXEC, 0644);
+  if (fd < 0) return -1;
+  if (track_lock_fd(fd) == 0) return fd;
+  close(fd);
+  errno = ENOMEM;
+  return -1;
 }
 
 static void close_tracked_lock_fd(int fd) {
@@ -296,14 +307,10 @@ static int gpu_lock_attempt(gpu_device_lock_t *lock, const char *path, int *open
   enum gpu_lock_mode mode = g_gpu_lock_modes[device_index];
   int error = EAGAIN;
   if (!g_gpu_posix_busy[device_index]) {
-    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    int fd = open_tracked_lock_fd(path, O_RDWR | O_CREAT);
     if (fd < 0) {
       *open_failed = 1;
       error = errno;
-    } else if (track_lock_fd(fd) < 0) {
-      close(fd);
-      *open_failed = 1;
-      error = ENOMEM;
     } else {
       if (mode == GPU_LOCK_UNKNOWN) {
         error = fcntl(fd, F_OFD_SETLK, &fl) == 0 ? 0 : errno;
@@ -423,13 +430,8 @@ static int shared_file_open(shared_file_t *file, pthread_mutex_t *guard, const c
   int cancel_state;
   pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
   pthread_mutex_lock(&g_lock_fds_mutex);
-  file->fd = open(path, flags | O_CLOEXEC, 0644);
+  file->fd = open_tracked_lock_fd(path, flags);
   int error = errno;
-  if (file->fd >= 0 && track_lock_fd(file->fd) < 0) {
-    close(file->fd);
-    file->fd = -1;
-    error = ENOMEM;
-  }
   pthread_mutex_unlock(&g_lock_fds_mutex);
   pthread_setcancelstate(cancel_state, NULL);
   pthread_testcancel();
@@ -535,12 +537,19 @@ enum vmem_lock_mode {
 static int g_vmem_lock_mode;
 static pthread_mutex_t g_vmem_posix_lock = PTHREAD_MUTEX_INITIALIZER;
 
-void vmem_locks_after_fork(void) {
-  pthread_mutex_init(&g_vmem_posix_lock, NULL);
+static void vmem_locks_after_fork(void) {
+  g_vmem_posix_lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
   __atomic_store_n(&g_vmem_lock_mode, VMEM_LOCK_UNKNOWN, __ATOMIC_RELAXED);
 }
 
 static int vmem_lock(vmem_file_lock_t *file_lock, off_t offset, short type, int device_index) {
+  int log_level = device_index < 0 ? WARNING : ERROR;
+  int fork_error = init_lock_fork_handler();
+  if (unlikely(fork_error != 0)) {
+    LOGGER(log_level, "(VMemNode) cannot register lock fork handler: %s", strerror(fork_error));
+    return -1;
+  }
+  file_lock->generation = g_lock_generation;
   /* All ledger users share one mode until fork resets the session. Probe
    * under the guard before letting any caller bypass it. */
   int mode = __atomic_load_n(&g_vmem_lock_mode, __ATOMIC_ACQUIRE);
@@ -556,17 +565,20 @@ static int vmem_lock(vmem_file_lock_t *file_lock, off_t offset, short type, int 
   }
 
   int flags = type == F_WRLCK ? O_RDWR | O_CREAT : O_RDONLY;
-  int log_level = device_index < 0 ? WARNING : ERROR;
   /* open may create an fd before delivering a pending cancellation. Record
    * ownership before re-enabling cancellation so the caller can close it. */
   int cancel_state;
   pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
-  int fd = open(VMEMORY_NODE_FILE_PATH, flags | O_CLOEXEC, 0644);
+  const char *path = VMEMORY_NODE_FILE_PATH;
+  pthread_mutex_lock(&g_lock_fds_mutex);
+  int fd = open_tracked_lock_fd(path, flags);
+  int error = errno;
   file_lock->fd = fd;
+  pthread_mutex_unlock(&g_lock_fds_mutex);
   pthread_setcancelstate(cancel_state, NULL);
   pthread_testcancel();
   if (fd < 0) {
-    LOGGER(log_level, "(VMemNode) failed to open shared file: %s", strerror(errno));
+    LOGGER(log_level, "(VMemNode) failed to open shared file: %s", strerror(error));
     return -1;
   }
   if (type == F_WRLCK) {
@@ -609,6 +621,10 @@ static int vmem_lock(vmem_file_lock_t *file_lock, off_t offset, short type, int 
 void vmem_file_unlock(void *arg) {
   vmem_file_lock_t *file_lock = arg;
   if (file_lock->fd < 0 && !file_lock->guarded) return;
+  if (file_lock->generation != g_lock_generation) {
+    *file_lock = (vmem_file_lock_t)VMEM_FILE_LOCK_INITIALIZER;
+    return;
+  }
   /* close is itself a cancellation point. Complete both releases before
    * restoring the calling thread's cancellation state. */
   int cancel_state;
@@ -619,19 +635,51 @@ void vmem_file_unlock(void *arg) {
                            .l_start = file_lock->offset, .l_len = 1};
       fcntl(file_lock->fd, file_lock->unlock_cmd, &lock);
     }
-    close(file_lock->fd);
-    file_lock->fd = -1;
+    pthread_mutex_lock(&g_lock_fds_mutex);
+    close_tracked_lock_fd(file_lock->fd);
+    /* Closing either fd drops POSIX locks on this inode. Both fd lifetimes
+     * stay inside the POSIX guard, and both close after the explicit unlock. */
+    if (file_lock->mapping_fd >= 0) close_tracked_lock_fd(file_lock->mapping_fd);
+    pthread_mutex_unlock(&g_lock_fds_mutex);
   }
   if (file_lock->guarded) {
     pthread_mutex_unlock(&g_vmem_posix_lock);
-    file_lock->guarded = 0;
   }
+  *file_lock = (vmem_file_lock_t)VMEM_FILE_LOCK_INITIALIZER;
   pthread_setcancelstate(cancel_state, NULL);
 }
 
 int vmem_header_write_lock(vmem_file_lock_t *file_lock) {
   /* Initialization owns byte zero. Live device transactions use other bytes. */
   return vmem_lock(file_lock, 0, F_WRLCK, -1);
+}
+
+void *vmem_header_map(vmem_file_lock_t *file_lock) {
+  /* The mapping must use a fresh open file description. Otherwise a child
+   * could inherit the mapping and pin the parent's OFD lock after a crash,
+   * even after its atfork handler closes every inherited lock fd. */
+  const char *path = VMEMORY_NODE_FILE_PATH;
+  int cancel_state;
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+  pthread_mutex_lock(&g_lock_fds_mutex);
+  int fd = open_tracked_lock_fd(path, O_RDWR);
+  int error = errno;
+  file_lock->mapping_fd = fd;
+  pthread_mutex_unlock(&g_lock_fds_mutex);
+  pthread_setcancelstate(cancel_state, NULL);
+  pthread_testcancel();
+  if (fd < 0) {
+    errno = error;
+    return MAP_FAILED;
+  }
+
+  struct stat locked, mapped;
+  if (fstat(file_lock->fd, &locked) < 0 || fstat(fd, &mapped) < 0) return MAP_FAILED;
+  if (locked.st_dev != mapped.st_dev || locked.st_ino != mapped.st_ino) {
+    errno = ESTALE;
+    return MAP_FAILED;
+  }
+  return mmap(NULL, VMEM_NODE_FILE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 }
 
 int device_vmem_read_lock(vmem_file_lock_t *file_lock, int device_index) {
