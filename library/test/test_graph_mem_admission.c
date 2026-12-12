@@ -46,6 +46,7 @@
  *   [Y] graphs running on more streams than a fixed table of 32 held are all counted
  *   [Z] a launch on a stream of a context that is not the current one is counted, and so
  *       is a graph's pool memory on its second device (needs 2 GPUs)
+ *   [AA] a completed graph free survives destruction of the context that submitted it
  *
  * Each case trims the graph pool first so it starts with nothing reserved.
  * Built twice (_ptsz variant) so the per-thread-default-stream hooks are
@@ -54,7 +55,11 @@
  * Run:
  *   LD_PRELOAD=<build>/libvgpu-control.so CUDA_MEM_LIMIT=4096m ./test_graph_mem_admission
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <cuda.h>
+#include <dlfcn.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -945,6 +950,118 @@ static int held_blocks_count(void) {
   }
   trim_pool();
   return failed;
+}
+
+/* Compare the same ordinary allocation through the hook and through libcuda.
+ * Synchronize the external graph free through libcuda. Leave the pool intact:
+ * the ordinary allocation must be able to trim what the free made idle. */
+static int external_graph_free_after_context_destroy(CUcontext origin) {
+  void *driver = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+  void *(*native_lookup)(void *, const char *) = NULL;
+  const char *versions[] = {"GLIBC_2.34", "GLIBC_2.22", "GLIBC_2.17", "GLIBC_2.2.5"};
+  for (size_t i = 0; i < sizeof(versions) / sizeof(versions[0]) && !native_lookup; i++) {
+    native_lookup = dlvsym(RTLD_NEXT, "dlsym", versions[i]);
+  }
+  if (!driver || !native_lookup) {
+    fprintf(stderr, "  FAIL: cannot resolve native CUDA entry points\n");
+    if (driver) dlclose(driver);
+    return 1;
+  }
+  CUresult (*native_sync)(CUstream) = native_lookup(driver, "cuStreamSynchronize");
+  CUresult (*native_alloc)(CUdeviceptr *, size_t) = native_lookup(driver, "cuMemAlloc_v2");
+  CUresult (*native_free)(CUdeviceptr) = native_lookup(driver, "cuMemFree_v2");
+  CUresult (*native_mem_info)(size_t *, size_t *) = native_lookup(driver, "cuMemGetInfo_v2");
+
+  CUcontext freeing_ctx = NULL;
+  CUstream freeing_stream = NULL;
+  CUgraphExec alloc_exec = NULL, free_exec = NULL;
+  CUdeviceptr graph_ptr = 0, ordinary_ptr = 0, native_ptr = 0;
+  int held = 0, verdict = 1;
+  if (!native_sync || !native_alloc || !native_free || !native_mem_info) {
+    fprintf(stderr, "  FAIL: missing native sync or memory entry point\n");
+    goto cleanup;
+  }
+
+#define REQUIRE_CUDA(call) do { \
+    CUresult status = (call); \
+    if (status != CUDA_SUCCESS) { describe(#call, status); goto cleanup; } \
+  } while (0)
+  REQUIRE_CUDA(CUCTX_CREATE(&freeing_ctx, 0, g_dev));
+  REQUIRE_CUDA(cuStreamCreate(&freeing_stream, CU_STREAM_NON_BLOCKING));
+  REQUIRE_CUDA(cuCtxSetCurrent(origin));
+  REQUIRE_CUDA(cuDeviceGraphMemTrim(g_dev));
+
+  size_t room = headroom();
+  size_t graph_bytes = (room / 3) * 2;
+  size_t ordinary_bytes = room / 2;
+  if (room < (64u << 20)) {
+    fprintf(stderr, "  FAIL: only %.0f MiB of quota headroom after creating both contexts\n", MIB(room));
+    goto cleanup;
+  }
+  size_t physical_free = 0, physical_total = 0;
+  REQUIRE_CUDA(native_mem_info(&physical_free, &physical_total));
+  if (physical_free < graph_bytes || physical_free - graph_bytes < ordinary_bytes) {
+    printf("  SKIP: %.0f MiB physically free, need %.0f MiB for the graph and native control\n",
+           MIB(physical_free), MIB(graph_bytes + ordinary_bytes));
+    verdict = VGPU_TEST_RC_SKIP;
+    goto cleanup;
+  }
+  printf("  headroom %.0f MiB, graph %.0f MiB, ordinary allocation %.0f MiB\n",
+         MIB(room), MIB(graph_bytes), MIB(ordinary_bytes));
+  alloc_exec = unfreed_graph(graph_bytes, 0, &graph_ptr);
+  if (!alloc_exec) {
+    fprintf(stderr, "  FAIL: cannot build the graph holding the allocation\n");
+    goto cleanup;
+  }
+  REQUIRE_CUDA(cuGraphLaunch(alloc_exec, g_stream));
+  held = 1;
+  REQUIRE_CUDA(cuStreamSynchronize(g_stream));
+
+  CUresult res = cuMemAlloc(&ordinary_ptr, ordinary_bytes);
+  describe("hooked allocation with graph memory held", res);
+  if (res != CUDA_ERROR_OUT_OF_MEMORY) goto cleanup;
+  res = native_alloc(&native_ptr, ordinary_bytes);
+  describe("native allocation with the same graph memory held", res);
+  if (res != CUDA_SUCCESS) goto cleanup;
+  REQUIRE_CUDA(native_free(native_ptr));
+  native_ptr = 0;
+
+  REQUIRE_CUDA(cuCtxSetCurrent(freeing_ctx));
+  free_exec = freeing_graph(graph_ptr);
+  if (!free_exec) {
+    fprintf(stderr, "  FAIL: cannot build the external free graph\n");
+    goto cleanup;
+  }
+  REQUIRE_CUDA(cuGraphLaunch(free_exec, freeing_stream));
+  REQUIRE_CUDA(native_sync(freeing_stream));
+  held = 0;
+  REQUIRE_CUDA(cuCtxDestroy(freeing_ctx));
+  freeing_ctx = NULL;
+  REQUIRE_CUDA(cuCtxSetCurrent(origin));
+
+  res = cuMemAlloc(&ordinary_ptr, ordinary_bytes);
+  describe("hooked allocation after freeing context destruction (automatic trim)", res);
+  if (res != CUDA_SUCCESS) goto cleanup;
+  REQUIRE_CUDA(cuMemFree(ordinary_ptr));
+  ordinary_ptr = 0;
+  verdict = 0;
+
+cleanup:
+  if (freeing_ctx) {
+    if (free_exec) cuGraphExecDestroy(free_exec);
+    if (freeing_stream) cuStreamDestroy(freeing_stream);
+    cuCtxDestroy(freeing_ctx);
+  }
+  cuCtxSetCurrent(origin);
+  if (!freeing_ctx && free_exec) cuGraphExecDestroy(free_exec);
+  if (native_ptr) native_free(native_ptr);
+  if (ordinary_ptr) cuMemFree(ordinary_ptr);
+  if (held) free_quietly(graph_ptr);
+  if (alloc_exec) cuGraphExecDestroy(alloc_exec);
+  trim_pool();
+  dlclose(driver);
+  return verdict;
+#undef REQUIRE_CUDA
 }
 
 /* --------------------------------------------------------------------- [P] */
@@ -1851,7 +1968,12 @@ static int other_context_and_device_count(CUcontext ctx) {
   return failed;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+  int context_free_only = argc == 2 && strcmp(argv[1], "--context-free") == 0;
+  if (argc != 1 && !context_free_only) {
+    fprintf(stderr, "Usage: %s [--context-free]\n", argv[0]);
+    return 1;
+  }
   if (!preloaded()) {
     printf("SKIP (needs LD_PRELOAD=libvgpu-control.so and a memory limit)\n");
     return VGPU_TEST_RC_SKIP;
@@ -1862,8 +1984,13 @@ int main(void) {
   CHECK_DRV_API(CUCTX_CREATE(&ctx, 0, g_dev));
   CHECK_DRV_API(cuStreamCreate(&g_stream, CU_STREAM_NON_BLOCKING));
 
-  int failures = 0, rc;
+  printf("[AA] a graph free survives destruction of the freeing context\n");
+  int context_free_result = external_graph_free_after_context_destroy(ctx);
+  int skipped = context_free_result == VGPU_TEST_RC_SKIP;
+  int failures = context_free_result != 0 && !skipped;
+  int rc;
 #define RUN_CASE(title, call) do { printf(title "\n"); rc = (call); failures += rc > 0 ? rc : 0; } while (0)
+  if (context_free_only) goto done;
   RUN_CASE("[A] launch refused while the headroom is taken, accepted once freed", launch_admission());
   RUN_CASE("[B] a replay of an already-mapped graph is never refused", steady_replay_not_refused());
   RUN_CASE("[C] cuGraphUpload refused / accepted", upload_admission());
@@ -1902,9 +2029,10 @@ int main(void) {
   RUN_CASE("[Y] graphs running on more than 32 streams are all counted", many_streams_count());
   RUN_CASE("[Z] another context's stream, and a graph's second device, are counted", other_context_and_device_count(ctx));
 #undef RUN_CASE
+done:
   trim_pool();
   cuStreamDestroy(g_stream);
   cuCtxDestroy(ctx);
-  int verdict = vgpu_test_verdict(failures, 0);
+  int verdict = vgpu_test_verdict(failures, skipped);
   return verdict;
 }

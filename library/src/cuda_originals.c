@@ -133,10 +133,6 @@ CUresult cuCtxGetCurrent(CUcontext *pctx) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxGetCurrent, pctx);
 }
 
-CUresult cuCtxDetach(CUcontext ctx) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxDetach, ctx);
-}
-
 CUresult cuCtxGetApiVersion(CUcontext ctx, unsigned int *version) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxGetApiVersion, ctx, version);
 }

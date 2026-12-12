@@ -1197,9 +1197,8 @@ static int self_ns_inode(const char *ns_type, unsigned slot, ino_t *ino) {
 /* Report that we were not allowed to inspect a pid, which is NOT the same
  * thing as that pid not being ours.
  *
- * /proc/<pid>/ns entries need PTRACE_MODE_READ, so a process owned by another uid
- * is unreadable from here and device_pid_in_same_container() has to answer
- * "not ours". Two cases hide behind that one answer, and they are opposites:
+ * /proc/<pid>/ns entries need PTRACE_MODE_READ. A failed lookup can mean either
+ * the process is gone or we cannot inspect it:
  *
  *   ENOENT -- the pid exited between NVML sampling it and us reading it. The
  *             common case on this path, and correctly "not ours".
@@ -1281,6 +1280,12 @@ int device_pid_in_same_container(unsigned int pid) {
         return PID_IN_CONTAINER_UNKNOWN;
       }
       return PID_IN_CONTAINER_NO;
+    }
+    /* A procfs regression resolved the link to its parent directory on a
+     * ptrace denial. Treat that result like an explicit permission error. */
+    if (unlikely(S_ISDIR(device_st.st_mode))) {
+      note_pid_inspect_denied(pid, g_ns_names[i], EACCES);
+      return PID_IN_CONTAINER_UNKNOWN;
     }
     ino_t self_ino;
     if (self_ns_inode(g_ns_names[i], i, &self_ino) != 0) {
