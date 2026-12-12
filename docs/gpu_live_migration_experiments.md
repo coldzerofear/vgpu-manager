@@ -156,3 +156,23 @@ export VGPU_MIGRATION_PID_PUBLISH=early
 bash migration-pods.sh
 bash migration-cross-pod.sh
 ```
+
+## 由库自行发现恢复
+
+CRIU 的 CUDA Driver API 后端在控制进程中用显式 `libcuda.so.1` handle 解析 checkpoint 符号，再将目标 PID 传给 API。CUDA 恢复需要唤醒目标进程中的驱动线程，这不会使公开的 `cuCheckpointProcessRestore` 调用经由目标应用的动态符号解析。CLI 后端同样由外部 helper 操作目标 PID。进程主动调用这些公开符号时，已有 hook 对照能拦截四个操作。基于这些调用的库内状态机只覆盖主动调用场景。 [CRIU CUDA Driver API 后端](https://github.com/checkpoint-restore/criu/blob/8b59b4b66742a10cd9ea77896e2bcd843d14e426/plugins/cuda/cuda_plugin_driver.c) · [NVIDIA CUDA Checkpoint API](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__CHECKPOINT.html)
+
+可以让库负责识别目标环境、重建缓存和校验自身用量。跨物理卡恢复仍由 CRIU 在调用驱动时提供源 UUID → 目标 UUID 的映射。映射应来自源和目标各自的实际分配；同型号、同额度是必要的兼容性约束，目标设备位置须由已验证的分配顺序或显式 UUID 对确定。驱动要在应用恢复运行之前消化映射，恢复完成后的 NVML 枚举用于复核结果。 [CRIU CUDA 设备映射](https://github.com/checkpoint-restore/criu/blob/criu-dev/plugins/cuda/README.md)
+
+库读取目标分配下发的 `vgpu.config`，根据目标配置和驱动 UUID 重建进程内的索引。源配置最多用作迁移元数据，完整配置文件包含 Pod 身份、注册身份、配额和设备状态。保留目标节点设备插件生成的文件可让宿主采集器、新进程及恢复进程共享同一个权威视图。若 CRIU 需要恢复有文件后端的 mmap，目标 runtime 应在恢复前提供对应挂载和文件。classic Allocate/PreStart 已生成配置，DRA 的环境惰性生成路径需要额外保证第一次 CUDA 调用前这些恢复所需文件已就绪。
+
+默认 cgroup 归属模式可从目标的 NVML 和 cgroup 重算普通显存，不使用 Client PID 名单。Client 模式的 `pids.config` 在 DRA 中只读挂载，保留了由节点侧验证实际归属的边界。可让恢复后的库调用已有的 device-client/registry 接口，使用目标配置中的 Pod 和注册身份，请已有管理进程生成名单。首轮验证还未覆盖自动重复注册、并发进程对同一个名单的等待或注册失败回退。仍可用迁移组件自身的 CRIU 回调发布该状态，无须另部署一个服务。
+
+SM、账本和缓存的恢复要按状态性质处理。普通显存重新查询；SM 时钟水位、lease、设备句柄与 namespace 缓存重新建立；确需保留的分配记录逐条验证目标设备和进程归属，再发布共享汇总。首轮继续限定普通 CUDA 显存、无 UVM、无活跃导出和无遗留 capture。
+
+自动重绑原型在源端首次读设备时记下配置中的 Pod UID，在恢复后第一次 CUDA 或 NVML 索引查询察觉目标 UID 改变，重建三张索引表。它仅验证 config 已由 CRIU 重映射到正确目标文件时，库能否在现有调用路径上自行重绑。生产还要核对文件身份、处理配置替换或加载失败、阻止并行 reader/watcher 进入旧绑定，并覆盖没有 Pod UID 或 UID 不变的恢复路径。源端若必须在 dump 之前主动释放不可恢复的 fd、锁或共享资源，首次调用检测的时机无法覆盖它，需要由现有迁移组件协调暂停。这个协调可由 CRIU 插件、RPC 回调或已有节点组件承担。
+
+实机实验中，同一 checkpoint 探针库在进程主动执行四步时命中四次；跨 Pod 恢复后在目标进程的 `/proc/<pid>/maps` 仍能看到 probe DSO，目标日志命中零次。CRIU 使用常规 CLI 的 Driver API 后端，未调用 action script 或 RPC 发布回调。目标配额 640 MiB、槽位 0 → 1 的对照禁用了之前实验用的保留字段标记，仅使用目标 Pod UID。恢复进程的首次 NVML 查询得到 640 MiB 总额和 110 MiB 用量，CUDA 从原指针读回内容；第二进程的 free 从 594 MiB 变为 484 MiB，562 MiB 请求从成功变为 CUDA OOM。
+
+第二轮使用相同 512 MiB 配额和设备插件原样生成的目标配置，既没有修改槽位，也没有添加迁移代次。库仍从 Pod UID 变化触发一次重绑；目标首次 NVML 查询为 512 MiB 总额、110 MiB 已用。第二进程的 free 从 466 MiB 变为 356 MiB，434 MiB 请求从成功变为 CUDA OOM。两轮均在同一张物理卡上完成，实际跨卡 UUID 映射还需兼容硬件验证。
+
+复现可用 `migration-rebind-prototype.py DISPOSABLE_LOADER_C --pod-identity` 构建独立实验版库，将其和 checkpoint 探针 DSO 放到 `pod-share/tool`。在 `slot` 对照中启用 `VGPU_MIGRATION_POD_IDENTITY=1`、`VGPU_MIGRATION_TRACE_CHECKPOINT=1` 和 `VGPU_MIGRATION_NVML_FIRST=1`。目标槽位变更工具会保持原型旧用的标记字段为零。

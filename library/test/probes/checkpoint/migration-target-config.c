@@ -66,12 +66,12 @@ int main(int argc, char **argv) {
   }
   if (slot < 0 || !config.devices[slot].memory_limit) return 2;
 
-  if (strcmp(argv[2], "slot") == 0) {
+  if (strcmp(argv[2], "slot") == 0 || strcmp(argv[2], "slot-no-marker") == 0) {
     int next = (slot + 1) % MAX_DEVICE_COUNT;
     config.devices[next] = config.devices[slot];
     memset(&config.devices[slot], 0, sizeof(device_t));
     /* The experimental library uses this byte to invalidate its index maps. */
-    config._hdr_reserved[0] = 1;
+    config._hdr_reserved[0] = strcmp(argv[2], "slot") == 0;
     printf("device slot %d -> %d\n", slot, next);
   } else if (strcmp(argv[2], "client") == 0) {
     config.compatibility_mode = CLIENT_COMPATIBILITY_MODE;

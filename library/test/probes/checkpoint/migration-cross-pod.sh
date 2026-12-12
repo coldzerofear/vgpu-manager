@@ -42,14 +42,18 @@ destination_free() {
         awk -F 'free=| total=' '/^budget /{print $2}'
 }
 test_config() {
+    local mutation=$state_case
+    if [[ $state_case == slot && ${VGPU_MIGRATION_POD_IDENTITY:-0} == 1 ]]; then
+        mutation=slot-no-marker
+    fi
     k destination -- sh -eu -c '
         target=/etc/vgpu-manager/config
         mkdir -m700 "$1/target-config"
         cp "$target/vgpu.config" "$1/target-config/vgpu.config"
-        if [ "$2" = slot ]; then /lab/tool/migration-target-config "$1/target-config/vgpu.config" "$2"; fi
+        case $2 in slot|slot-no-marker) /lab/tool/migration-target-config "$1/target-config/vgpu.config" "$2" ;; esac
         mount --bind "$1/target-config" "$target"
         test "$(stat -c "%d:%i" "$1/target-config/vgpu.config")" = "$(stat -c "%d:%i" "$target/vgpu.config")"
-    ' sh "$job" "$state_case"
+    ' sh "$job" "$mutation"
 }
 container_host_pid() {
     local role=$1 id
@@ -77,9 +81,10 @@ select_library source
 k source -- sh -c '
     cd "$1"
     if [ "$2" = 1 ]; then export VGPU_MIGRATION_NVML_FIRST=1; fi
+    if [ "$3" = 1 ]; then export LD_PRELOAD=/lab/tool/checkpoint-hook.so; fi
     setsid /lab/tool/probe_checkpoint >probe.log 2>&1 </dev/null &
     echo $! >source.pid
-' sh "$job" "${VGPU_MIGRATION_NVML_FIRST:-0}"
+' sh "$job" "${VGPU_MIGRATION_NVML_FIRST:-0}" "${VGPU_MIGRATION_TRACE_CHECKPOINT:-0}"
 for ((attempt=0; attempt<50; attempt++)); do
     if grep -q '^verified ' "$run/probe.log"; then break; fi
     sleep .1
@@ -207,6 +212,18 @@ for ((attempt=0; attempt<50; attempt++)); do
 done
 test "$(grep -c '^verified ' "$run/probe.log")" -gt "$count"
 tail -6 "$run/probe.log"
+if [[ ${VGPU_MIGRATION_TRACE_CHECKPOINT:-0} == 1 ]]; then
+    loaded_probe=$(cat "$run/restore.pid")
+    k destination -- sh -eu -c 'grep -q /lab/tool/checkpoint-hook.so "/proc/$1/maps"' sh "$loaded_probe"
+    if grep -q '^checkpoint_hook ' "$run/probe.log"; then
+        echo "target process called the checkpoint interposer"
+        exit 1
+    fi
+    echo "checkpoint interposer mapped in target process; zero checkpoint calls"
+fi
+if [[ ${VGPU_MIGRATION_POD_IDENTITY:-0} == 1 ]]; then
+    test "$(grep -c 'migration probe detected the target Pod identity' "$run/probe.log")" -eq 1
+fi
 if [[ ${VGPU_MIGRATION_NVML_FIRST:-0} == 1 ]]; then
     first_nvml=$(grep '^nvml ' "$run/probe.log" | sed -n "$((nvml_count + 1))p")
     expected_nvml_total=$((${VGPU_MIGRATION_DEST_MIB:-512} * 1024 * 1024))
