@@ -22,6 +22,47 @@
 
 #include "include/hook.h"
 
+static int create_config(int argc, char **argv) {
+  resource_data_t config = {
+    .magic = CONFIG_MAGIC,
+    .layout_version = CONFIG_LAYOUT_VERSION,
+    .region_size = sizeof(resource_data_t),
+    .device_count = MAX_DEVICE_COUNT,
+    .compatibility_mode = CGROUPV2_COMPATIBILITY_MODE,
+  };
+  if (argc < 7 || (argc - 4) % 3 != 0 || strlen(argv[3]) >= sizeof(config.pod_uid)) return 2;
+  strcpy(config.pod_uid, argv[3]);
+  int core_limit = 0;
+  const char *cores = getenv("VGPU_MIGRATION_PROBE_CORE_LIMIT");
+  if (cores) {
+    char *end;
+    const long value = strtol(cores, &end, 10);
+    if (end == cores || *end || value < 1 || value > 100) return 2;
+    core_limit = (int)value;
+  }
+  for (int i = 4; i < argc; i += 3) {
+    char *end;
+    long slot = strtol(argv[i], &end, 10);
+    if (end == argv[i] || *end || slot < 0 || slot >= MAX_DEVICE_COUNT || config.devices[slot].activate) return 2;
+    unsigned long memory_mib = strtoul(argv[i + 2], &end, 10);
+    if (end == argv[i + 2] || *end || !memory_mib || memory_mib > UINT32_MAX ||
+        strlen(argv[i + 1]) != 40 || strncmp(argv[i + 1], "GPU-", 4)) return 2;
+    device_t *device = &config.devices[slot];
+    strcpy(device->uuid, argv[i + 1]);
+    device->activate = 1;
+    device->memory_limit = 1;
+    device->total_memory = device->real_memory = (uint64_t)memory_mib << 20;
+    if (core_limit) {
+      device->core_limit = device->hard_limit = 1;
+      device->hard_core = device->soft_core = core_limit;
+    }
+  }
+  int fd = open(argv[1], O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+  if (fd < 0) return 2;
+  int ok = ftruncate(fd, CONFIG_FILE_SIZE) == 0 && pwrite(fd, &config, sizeof(config), 0) == sizeof(config);
+  return close(fd) == 0 && ok ? 0 : 2;
+}
+
 static int seed_ledger(const char *path, int pid, size_t bytes) {
   if (pid <= 0 || bytes == 0) return 2;
   FILE *file = fopen(path, "r+b");
@@ -47,7 +88,25 @@ static int seed_ledger(const char *path, int pid, size_t bytes) {
   return fclose(file) == 0 ? 0 : 2;
 }
 
+static int print_sm_state(const char *path) {
+  sm_node_region_t region;
+  FILE *file = fopen(path, "rb");
+  if (!file) return 2;
+  int ok = fread(&region, sizeof(region), 1, file) == 1;
+  fclose(file);
+  if (!ok || region.magic != SM_NODE_MAGIC || region.device_count != MAX_DEVICE_COUNT) return 2;
+  for (int slot = 0; slot < 4; slot++) {
+    const sm_node_dev_t *device = &region.devices[slot];
+    printf("sm slot=%d tokens=%lld refill_ns=%lld sample_ns=%lld\n", slot,
+           (long long)device->cur_cuda_cores, (long long)device->last_refill_ns,
+           (long long)device->sample_published_ns);
+  }
+  return 0;
+}
+
 int main(int argc, char **argv) {
+  if (argc >= 3 && strcmp(argv[2], "create") == 0) return create_config(argc, argv);
+  if (argc == 3 && strcmp(argv[2], "sm-state") == 0) return print_sm_state(argv[1]);
   if (argc == 5 && strcmp(argv[2], "ledger") == 0) {
     return seed_ledger(argv[1], atoi(argv[3]), (size_t)strtoull(argv[4], NULL, 10));
   }

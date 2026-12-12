@@ -199,3 +199,92 @@ SM、账本和缓存的恢复要按状态性质处理。普通显存重新查询
 Client 对照继续使用独立的目标配置和测试写入器，验证的是库在恢复时消费整组目标 TGID 的行为。自动重新登记、多节点、真实异 UUID、跨卡存量和 SM 运行状态没有通过本轮验证。
 
 复现使用 `VGPU_MIGRATION_WORKERS=2`。cgroup 对照设置 `VGPU_MIGRATION_TARGET_STATE=normal`。Client 对照设置 `VGPU_MIGRATION_TARGET_STATE=client`、`VGPU_MIGRATION_PID_PUBLISH=early` 与 `VGPU_MIGRATION_RESTORE_TRANSPORT=rpc`。
+
+## 双卡异 UUID 驱动实验
+
+2026-12-13，授权双 GPU 云主机运行 Ubuntu 24.04.3、Linux 7.0.0-28、NVIDIA 595.84、CUDA 13.0。两张 RTX 3080 均为 10240 MiB，经 PCIe 主机桥连接。实验启用驱动 persistence mode。以下按宿主 GPU index 把两张卡记为 A 和 B。探针在每个使用的 ordinal 保留原 primary context、stream 和 64 MiB 设备指针，各自写入不同值。宿主以独立的 `nvidia-smi` 查询物理卡上的进程用量。 [实验探针](../library/test/probes/checkpoint/migration-device-view.c) · [实验脚本](../library/test/probes/checkpoint/migration-device-map.sh)
+
+| 外部 `cuda-checkpoint` 对照 | 观测结果 |
+|---|---|
+| `CUDA_VISIBLE_DEVICES=A`，不传映射 | 同卡恢复成功，继续从原指针读回，宿主 A 报告该进程占用 280 MiB。 |
+| 两张均可见并使用，传 `A=B,B=A` | 两张都成功恢复。两个原 context、stream、指针和数据保留，ordinal 0 的 context UUID 变为 B，ordinal 1 变为 A。宿主每卡报告该进程占用 280 MiB。 |
+| 两张均可见，只用 A，传 `A=B,B=A` | 恢复后原数据在 B，宿主只在 B 上看到 280 MiB。进程仍能枚举两个 ordinal。 |
+| 两张均可见且使用，映射只列 `A=B` | Restore 返回 `invalid argument`，进程仍 `checkpointed`。 |
+| `CUDA_VISIBLE_DEVICES=A`，只传 `A=A` 或 `A=B` | 两者均返回 `invalid argument`，进程仍 `checkpointed`。控制工具采用目标 CUDA 可见视图也未使 `A=B` 成功。 |
+| `CUDA_VISIBLE_DEVICES=A`，传完整 `A=B,B=A` | 原指针、stream 和内容恢复。宿主 A 上没有该进程，B 上有 280 MiB。该实验的进程可以访问宿主两张卡的设备节点，不能用于证明有容器设备限制时也可传额外的映射。 |
+
+在最后一项的首次恢复验证中，`cuDeviceGetUuid_v2(cuDeviceGet(0))` 仍返回 A，保存的 NVML handle 已返回 B，按 A 查 NVML handle 返回 999。同一轮再通过恢复的 context 查询 UUID 已返回 B，下一轮 CUDA ordinal 查询也返回 B。后续采样中，目标 B 在恢复进程内的 NVML index 为 0，宿主 NVML index 为 1。恢复进程的 CUDA PCI Bus ID 仍报告 A 的 `00:08.0`，而按目标 UUID 取得的 NVML handle 报告 B 的 `00:09.0`。因此库的重绑以目标分配为预期，按进程视图完成交叉校验后才发布。旧 NVML handle 在这些对照中可继续使用并返回目标 UUID。
+
+### CRIU 后端与多个 CUDA 进程
+
+同一主机编译固定版本 `8b59b4b66742a10cd9ea77896e2bcd843d14e426`，`criu --version` 为 4.2.1，`criu check` 通过基本检查。本次构建缺少 libnftables，测试是主机进程树恢复，未覆盖 Pod 网络状态。Driver API 后端识别驱动 API 13020。对多进程用例，CRIU 的根是 CPU-only shell，所有 worker 使用相同的有序 CUDA 可见视图。
+
+| 用例 | 结果 |
+|---|---|
+| Driver API，两张均可见，一个进程使用两张，或只使用其中一张 | `A=B,B=A` 恢复成功，原指针数据与 stream 均可用。只用一张时，恢复后物理 B 上 280 MiB，物理 A 没有该进程。 |
+| Driver API，两个 worker 各用一张 | 每个 worker 从原指针读回自己的标记，宿主记录两个 PID 交换了物理 GPU，每卡 280 MiB。 |
+| Driver API，worker 0 只用 A，worker 1 同时用 A、B | 三笔数据均读回。恢复后物理 B 上是两个 worker，共 560 MiB，物理 A 上只有 worker 1，为 280 MiB。 |
+| `cuda-checkpoint` 后端，两个 worker 各用一张 | 和 Driver API 的同用例一样，两个 worker 的数据、指针与目标 GPU 均正确。 |
+| Driver API，CRIU 与 worker 都只通过 `CUDA_VISIBLE_DEVICES` 看见 A | 无映射的同卡恢复成功。`A=B` 通过插件的映射准备，但 late restore 返回 `CUDA_ERROR_INVALID_VALUE`。完整 `A=B,B=A` 在调用驱动前被插件拒绝，原因是 B 不在 checkpoint inventory。 |
+
+前述单卡可见用例说明，在这组驱动、硬件和实验设置中，仅通过环境变量得到的 CUDA 可见序列不足以确定驱动可接受的 checkpoint GPU 集合。正式方案需单独验证具有实际设备 cgroup 限制的跨卡 Pod 恢复，保持目标分配授权。库侧索引重建解决的是驱动成功恢复之后的进程视图。
+
+### 真实设备权限下的单卡换卡
+
+用 systemd cgroup v2 `DevicePolicy=closed` 启动 CUDA 进程。源仅允许 `/dev/nvidia0` 和 NVIDIA 公共控制设备，checkpoint 完成后将计算设备权限切换为仅允许 `/dev/nvidia1`。外部工具用 `A=B` 恢复成功，仍可使用原 stream 和指针读回内容，宿主只在 B 上看到该进程的 280 MiB。同一设备限制下传 `A=B,B=A` 返回 `invalid argument`，进程仍处于 `checkpointed`。这与仅设置 `CUDA_VISIBLE_DEVICES=A` 的试验结果相反。恢复首轮还复现了 CUDA ordinal 暂时报源 UUID，此时通过源 UUID 查 NVML 句柄返回 `NVML_ERROR_NOT_FOUND`，后续查询收敛到 B。 [设备 cgroup 实验脚本](../library/test/probes/checkpoint/migration-device-cgroup.sh)
+
+复测用 CRIU Driver API 后端分别在源、目标两个 systemd 设备 cgroup 执行 dump、restore。通过 `--manage-cgroups=ignore` 继承目标执行器的 cgroup，恢复后检查 `/proc/<pid>/cgroup` 已属于目标单元。`A=B` 成功，原 context、stream、指针和数据仍可用，宿主在 B 上记录 280 MiB。实验使用相同 PID namespace，目标 PID 与源相同。
+
+### 异构 CUDA 可见视图对照
+
+固定版本 CRIU 的 Driver API 后端以双卡视图运行，整个进程树实际获准访问两张卡，传完整显式映射 `A=B,B=A`。两个进程都跨两卡、分别设置 `CUDA_VISIBLE_DEVICES=A` 和 `B`、以及分别使用 `[A,B]` 和 `[B,A]` 三种对照均成功。后两种均使用各自的 ordinal 0。恢复后两个 worker 分别经原 context、stream 和指针读回自己的标记，宿主 NVML 验证物理设备互换。两个进程各只看见一张卡的用例仍各报告一个 CUDA ordinal。这组实验超出固定 CRIU 插件 README 声明的可见视图合同，且 worker 共享同一双卡设备授权，分别受不同设备 cgroup 限制的 worker 仍待验证。
+
+### 双卡 vGPU 配额和超额恢复
+
+在同一驱动上，以 CUDA 13.4 的开发头文件构建基线库和按 Pod 身份刷新三表的实验库，保留静态构建检查。测试在私有 mount namespace 中给探针挂载合成配置，并在外部 `cuda-checkpoint` 保存成功后更新该进程映射的配置文件。源是 A 槽 0、512 MiB 和 B 槽 1、768 MiB。目标换为 B 槽 2 和 A 槽 3，使用 `A=B,B=A`。此处保留同一进程和映射 inode，用于隔离 UUID、槽位变化和 quota 的影响。 [配额实验脚本](../library/test/probes/checkpoint/migration-device-budget.sh)
+
+| 库和目标配额 | 恢复进程结果 |
+|---|---|
+| 基线，B 640 MiB / A 896 MiB | 数据读回成功。两个 ordinal 的 CUDA 与 NVML 查询均回退到物理卡总量。 |
+| 实验版，B 640 MiB / A 896 MiB | 数据读回成功。两个 ordinal 的 CUDA 和 NVML 分别查询到 640 与 896 MiB。CUDA free 分别为 372,809,728 与 641,245,184 字节。 |
+| 实验版，B 128 MiB / A 896 MiB | 驱动 Restore 成功，数据读回。NVML 在物理 B 上仍记录该进程用量 280 MiB，库显示 B 总额 128 MiB、可用 0。恢复前准入及恢复后的组栅栏需要识别此状态。 |
+
+复测用独立 cgroup v2 归集恢复进程和第二进程，排除同机其他 GPU 进程。在 B 的 640 MiB 额度下，第二进程看到 144 MiB 可用，128 MiB 申请成功，256 MiB 返回 `CUDA_ERROR_OUT_OF_MEMORY`。B 额度降到 128 MiB 后，第二进程看到 0 可用，两次申请均返回 OOM。基线恢复进程仍可能报告物理容量，基线的新进程读取新配置后也能正确执行配额，因此第二进程通过不足以证明恢复进程已经重绑。
+
+有一轮中，刷新三张表的实验库仍在首轮报告错误的 NVML 配额。ordinal 0 的旧 CUDA UUID A 查到了合法目标 A，读出 896 MiB，而该 ordinal 的恢复 context 已归属 B，CUDA 查询得到正确的 640 MiB。下一轮才收敛。这验证了只检查 UUID 是否存在于目标配置会接错卡，需要逐 ordinal 与预期 UUID 核对并挡住首调，或由受控入口完成整组校验后再放行。
+
+### SM watcher 与目标槽位
+
+在两张卡上配置 40% SM 限额，保存各自已加载的 kernel、原 stream 和设备指针。换卡并把配置槽从 0、1 改为 2、3 后，刷新三张索引表的实验库能继续在两张卡上执行原 kernel 并核对输出。共享区显示，源 slot 0、1 在 checkpoint 前已发布采样与补给时间戳。恢复后目标 slot 2、3 各被扣 32 个 token，两个槽的采样和补给时间戳仍为 0，源槽至少有一轮新采样。该对照确认 kernel 能运行和显存配额正确时，目标 SM watcher 仍可能没有接管。正式验收须确认目标槽位采样与补给持续推进，再做持续负载和限速对照。
+
+### 双卡复现
+
+在两张兼容卡的 Linux 实验节点上，把探针和脚本放在 `VGPU_MIGRATION_LAB_DIR`，同目录准备与驱动匹配的 `cuda-checkpoint`、以上固定版本的 CRIU 和基线库。设备 cgroup 脚本适用于 `nvidia-smi` 中两张物理 GPU 对应 `/dev/nvidia0`、`/dev/nvidia1` 的 cgroup v2 节点。配额脚本使用私有 mount namespace 和单独的 cgroup v2，避免其他 GPU 进程计入实验预算。
+
+```bash
+gcc -O2 -Wall -Wextra -Werror -I"${CUDA_HOME:-/usr/local/cuda}/include" migration-device-view.c \
+    -o probe_device_view -l:libcuda.so.1 -l:libnvidia-ml.so.1
+gcc -D_GNU_SOURCE -O2 -I"$VGPU_SOURCE/library" migration-target-config.c -o migration-target-config
+bash migration-device-map.sh external one nomap
+bash migration-device-map.sh external one full-swap
+bash migration-device-map.sh driver-api both swap
+bash migration-device-map.sh driver-api split swap
+bash migration-device-map.sh driver-api shared swap
+bash migration-device-map.sh cuda-checkpoint split swap
+bash migration-device-cgroup.sh external subset
+bash migration-device-budget.sh "$VGPU_BASELINE_SO" fit
+bash migration-device-budget.sh "$VGPU_REBIND_PROTOTYPE_SO" fit
+bash migration-device-budget.sh "$VGPU_REBIND_PROTOTYPE_SO" under
+VGPU_MIGRATION_PROBE_CORE_LIMIT=40 VGPU_MIGRATION_PROBE_KERNEL=1 \
+    bash migration-device-budget.sh "$VGPU_REBIND_PROTOTYPE_SO" fit
+```
+
+### 临时绑定快照的无 GPU 回归
+
+在双卡实验节点用 CUDA 13.4 头文件完成库和启用的无 GPU 测试构建。`test_migration_binding` 验证源侧顺序仍返回两个目标合法 UUID 时报告 `EAGAIN`，输出快照保持原值。顺序收敛后，正确生成 CUDA ordinal 到目标配置槽的对应关系，包括 NVML index 为 28 的设备。用例还覆盖进程可见设备子集、NVML-only 视图、重复 UUID、目标缺失和 NVML index 冲突。`test_cuda_absent`、`test_gpu_device_lock`、`test_sm_node_shared`、`test_session_paths` 同轮通过。此次验证的是临时绑定生成，实际恢复时由业务栅栏发布快照和重启 watcher 的闭环仍待实现。
+
+### 显存查询栅栏回归
+
+双卡节点上的 CUDA 13.4 头文件构建通过。`test_migration_query_gate` 验证关闭阻挡新读者、在途查询未结束时拒绝放行、取消释放凭证、嵌套查询与 fork 的读者处理、以及重新开放后读取控制端写入的数据。`test_cuda_absent` 实际调用 CUDA 和 NVML v1/v2 四个入口，验证关闭时均返回各自的 `NOT_READY` 并保持输出参数原值，重开后 CUDA 恢复正常错误返回。绑定、设备锁和 SM 共享区回归均通过。
+
+双卡配额探针在栅栏保持默认开放时，源端两卡仍读到 512、768 MiB。更换配置后的新进程读到 640 MiB 和 144 MiB 可用，128 MiB 申请成功、256 MiB 返回 OOM。恢复进程仍会命中旧设备映射并读到物理容量，这是目标快照尚未接入控制端和业务发布路径的对照。
