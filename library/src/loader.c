@@ -1775,6 +1775,10 @@ static int sm_node_dir_is_mounted(void) {
   return dir_is_mount_point(SM_NODE_PATH, TMP_DIR);
 }
 
+static void sm_node_unmap_unpublished(void *region) {
+  munmap(region, SM_NODE_FILE_SIZE);
+}
+
 int map_sm_node_region(sm_node_region_t **data) {
   *data = NULL;
   if (unlikely(g_vgpu_config == NULL)) return 1;
@@ -1798,40 +1802,16 @@ int map_sm_node_region(sm_node_region_t **data) {
     }
   }
 
-  /* open(O_CREAT) unconditionally, no file_exist() pre-check -- that check is
-   * what makes a racy variant possible (two processes both conclude they
-   * created the file and both memset it). Wrong size gets ftruncate'd, wrong
-   * magic gets rebuilt, both idempotent and under the lock. */
-  int fd = open(SM_NODE_FILE_PATH, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-  if (unlikely(fd == -1)) {
-    LOGGER(WARNING, "can't open %s: %s", SM_NODE_FILE_PATH, strerror(errno));
-    return 1;
-  }
-  /* Best effort, after the guard: the fd is usable either way. */
-  relax_shared_file_mode(fd, SM_NODE_FILE_PATH);
+  /* A concurrent initializer waits until the whole region has been built. */
+  int ret = 1;
+  shared_file_t file = SHARED_FILE_INITIALIZER;
+  pthread_cleanup_push(shared_file_close, &file);
+  int fd = sm_node_file_write_lock(&file);
+  if (unlikely(fd < 0)) goto UNLOCK;
 
-  /* Blocking lock, no timeout, deliberately: a late arriver just sleeps in
-   * the kernel until the region is built, burning no CPU. Safe here (unlike
-   * lock_gpu_device) because the critical section is a bounded memset with
-   * no CUDA call and nothing that can block indefinitely -- and if the
-   * holder dies, the kernel releases the lock unconditionally. */
-  struct flock fl;
-  memset(&fl, 0, sizeof(fl));
-  fl.l_type = F_WRLCK;
-  fl.l_whence = SEEK_SET;
-  fl.l_start = 0;
-  fl.l_len = 0;                       /* whole file */
-  if (unlikely(ofd_fcntl(fd, 1, &fl) == -1)) {
-    LOGGER(WARNING, "can't lock %s: %s", SM_NODE_FILE_PATH, strerror(errno));
-    close(fd);
-    return 1;
-  }
-
-  int ret = 0;
   struct stat sb;
   if (unlikely(fstat(fd, &sb) == -1)) {
     LOGGER(WARNING, "fstat %s failed: %s", SM_NODE_FILE_PATH, strerror(errno));
-    ret = 1;
     goto UNLOCK;
   }
   /* Size is a permanent constant, so this runs for a fresh file (size 0) and
@@ -1840,33 +1820,28 @@ int map_sm_node_region(sm_node_region_t **data) {
   if (sb.st_size != SM_NODE_FILE_SIZE) {
     if (unlikely(ftruncate(fd, SM_NODE_FILE_SIZE) == -1)) {
       LOGGER(WARNING, "ftruncate %s failed: %s", SM_NODE_FILE_PATH, strerror(errno));
-      ret = 1;
       goto UNLOCK;
     }
   }
 
-  sm_node_region_t *region = (sm_node_region_t *)mmap(NULL, SM_NODE_FILE_SIZE,
-                                                      PROT_READ | PROT_WRITE,
-                                                      MAP_SHARED, fd, 0);
+  sm_node_region_t *region = sm_node_file_map(&file);
   if (unlikely(region == MAP_FAILED)) {
     LOGGER(WARNING, "mmap %s failed: %s", SM_NODE_FILE_PATH, strerror(errno));
-    ret = 1;
     goto UNLOCK;
   }
 
   /* Fresh (all-zero) and stale regions take the same path: magic doesn't
    * match, so we rebuild -- no "created" flag, no second branch to get wrong. */
+  pthread_cleanup_push(sm_node_unmap_unpublished, region);
   if (!sm_node_header_valid(region)) {
     sm_node_rebuild_locked(region);
   }
+  pthread_cleanup_pop(0);
   *data = region;
+  ret = 0;
 
 UNLOCK:
-  fl.l_type = F_UNLCK;
-  ofd_fcntl(fd, 1, &fl);
-  /* Closing the fd doesn't disturb the mapping -- it holds its own
-   * reference. The lock's lifetime ends here, entirely within init. */
-  close(fd);
+  pthread_cleanup_pop(1);
   return ret;
 }
 

@@ -422,6 +422,20 @@ if(BUILD_SM_NODE_TESTS)
     target_include_directories(test_session_pids_concurrency PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
+    add_executable(test_sm_node_init_lock
+        test/nogpu/test_sm_node_init_lock.c
+        src/cuda_originals.c
+        src/nvml_originals.c
+        src/cuda_hook.c
+        src/nvml_hook.c
+        src/loader.c
+        src/register.c
+        src/checkpoint_provider.c
+        ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_sm_node_init_lock PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_options(test_sm_node_init_lock PRIVATE -Wl,--wrap=fcntl -Wl,--wrap=sm_node_file_map)
+
     # Orphaned export accounting (include/orphan.h): the data codec and fdinfo
     # parser, the registry with real epolls over eventfds, and the accounting
     # path of get_used_gpu_memory_by_device() over a faked NVML, which needs the
@@ -650,6 +664,7 @@ endif()
 # Each target is guarded because most sit behind an option().
 foreach(vgpu_nogpu_test
         test_sm_node_shared
+        test_sm_node_init_lock
         test_vmem_region_concurrency
         test_gpu_device_lock
         test_session_paths

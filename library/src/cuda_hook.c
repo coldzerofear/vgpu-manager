@@ -2863,6 +2863,11 @@ static void balance_batches(int device_count) {
   }
 }
 
+static void sm_setup_unlock(void *unused) {
+  (void)unused;
+  pthread_mutex_unlock(&g_sm_setup_lock);
+}
+
 /* Everything SM limiting needs process-wide, before any watcher starts: the
  * controller tunables, the container-wide bucket, the sampling lock. Called by
  * initialization() (CUDA) and vgpu_sm_attach_host() (the Vulkan layer),
@@ -2870,10 +2875,8 @@ static void balance_batches(int device_count) {
  * flag (child_after_fork) and runs it again, as initialization() did. */
 static void sm_shared_setup(void) {
   pthread_mutex_lock(&g_sm_setup_lock);
-  if (g_sm_setup_done) {
-    pthread_mutex_unlock(&g_sm_setup_lock);
-    return;
-  }
+  pthread_cleanup_push(sm_setup_unlock, NULL);
+  if (g_sm_setup_done) goto DONE;
   /* Load the SM controller's tunables before watcher threads start. */
   sm_controller_init();
 
@@ -2934,7 +2937,8 @@ static void sm_shared_setup(void) {
   }
 
   g_sm_setup_done = 1;
-  pthread_mutex_unlock(&g_sm_setup_lock);
+DONE:
+  pthread_cleanup_pop(1);
 }
 
 /* One single-device batch per host device attached without CUDA. */

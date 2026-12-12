@@ -167,6 +167,8 @@ FORBIDDEN_HELPERS=(
   watcher_file_open
   shared_file_set_lock
   shared_file_close
+  sm_node_file_write_lock
+  sm_node_file_map
   malloc_gpu_virt_memory
   malloc_gpu_virt_memory_captured
   free_gpu_virt_memory

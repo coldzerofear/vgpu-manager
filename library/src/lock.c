@@ -194,6 +194,7 @@ static _Thread_local int g_lock_fork_cancel_state;
 
 static pthread_mutex_t g_config_file_guard = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_watcher_file_guard = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_sm_node_file_guard = PTHREAD_MUTEX_INITIALIZER;
 static void vmem_locks_after_fork(void);
 
 static void lock_fork_prepare(void) {
@@ -217,6 +218,7 @@ static void lock_fork_child(void) {
   memset(g_gpu_posix_busy, 0, sizeof(g_gpu_posix_busy));
   g_config_file_guard = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
   g_watcher_file_guard = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+  g_sm_node_file_guard = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
   vmem_locks_after_fork();
   lock_fork_parent();
 }
@@ -447,11 +449,32 @@ int watcher_file_open(shared_file_t *file, int flags) {
   return shared_file_open(file, &g_watcher_file_guard, CONTROLLER_SM_UTIL_FILE_PATH, flags);
 }
 
-int shared_file_set_lock(shared_file_t *file, off_t offset, short type) {
-  struct flock fl = {.l_type = type, .l_whence = SEEK_SET, .l_start = offset, .l_len = 1};
+static int shared_file_lock_range(shared_file_t *file, off_t offset, off_t length, short type) {
+  struct flock fl = {.l_type = type, .l_whence = SEEK_SET, .l_start = offset, .l_len = length};
   file->lock_offset = offset;
+  file->lock_length = length;
   file->unlock = 1;
   return ofd_fcntl(file->fd, 1, &fl);
+}
+
+int shared_file_set_lock(shared_file_t *file, off_t offset, short type) {
+  return shared_file_lock_range(file, offset, 1, type);
+}
+
+int sm_node_file_write_lock(shared_file_t *file) {
+  const char *path = SM_NODE_FILE_PATH;
+  /* Open without truncating. Size and initialize only under the file lock. */
+  int fd = shared_file_open(file, &g_sm_node_file_guard, path, O_RDWR | O_CREAT);
+  if (fd < 0) {
+    LOGGER(WARNING, "can't open %s: %s", path, strerror(errno));
+    return -1;
+  }
+  relax_shared_file_mode(fd, path);
+  if (shared_file_lock_range(file, 0, 0, F_WRLCK) < 0) {
+    LOGGER(WARNING, "can't lock %s: %s", path, strerror(errno));
+    return -1;
+  }
+  return fd;
 }
 
 void shared_file_close(void *arg) {
@@ -467,12 +490,12 @@ void shared_file_close(void *arg) {
     if (file->unlock) {
       /* A mapping from this fd can keep its OFD alive after close. */
       struct flock fl = {.l_type = F_UNLCK, .l_whence = SEEK_SET,
-                         .l_start = file->lock_offset, .l_len = 1};
+                         .l_start = file->lock_offset, .l_len = file->lock_length};
       ofd_fcntl(file->fd, 0, &fl);
     }
     pthread_mutex_lock(&g_lock_fds_mutex);
     close_tracked_lock_fd(file->fd);
-    file->fd = -1;
+    if (file->mapping_fd >= 0) close_tracked_lock_fd(file->mapping_fd);
     pthread_mutex_unlock(&g_lock_fds_mutex);
   }
   pthread_mutex_unlock(file->guard);
@@ -654,17 +677,17 @@ int vmem_header_write_lock(vmem_file_lock_t *file_lock) {
   return vmem_lock(file_lock, 0, F_WRLCK, -1);
 }
 
-void *vmem_header_map(vmem_file_lock_t *file_lock) {
+static void *map_region_with_separate_fd(const char *path, int lock_fd, int *mapping_fd, size_t size) {
   /* The mapping must use a fresh open file description. Otherwise a child
    * could inherit the mapping and pin the parent's OFD lock after a crash,
    * even after its atfork handler closes every inherited lock fd. */
-  const char *path = VMEMORY_NODE_FILE_PATH;
   int cancel_state;
   pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
   pthread_mutex_lock(&g_lock_fds_mutex);
   int fd = open_tracked_lock_fd(path, O_RDWR);
   int error = errno;
-  file_lock->mapping_fd = fd;
+  /* Keep this fd in the lock token so POSIX mode closes it after F_UNLCK. */
+  *mapping_fd = fd;
   pthread_mutex_unlock(&g_lock_fds_mutex);
   pthread_setcancelstate(cancel_state, NULL);
   pthread_testcancel();
@@ -674,12 +697,22 @@ void *vmem_header_map(vmem_file_lock_t *file_lock) {
   }
 
   struct stat locked, mapped;
-  if (fstat(file_lock->fd, &locked) < 0 || fstat(fd, &mapped) < 0) return MAP_FAILED;
+  if (fstat(lock_fd, &locked) < 0 || fstat(fd, &mapped) < 0) return MAP_FAILED;
   if (locked.st_dev != mapped.st_dev || locked.st_ino != mapped.st_ino) {
     errno = ESTALE;
     return MAP_FAILED;
   }
-  return mmap(NULL, VMEM_NODE_FILE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  return mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+}
+
+void *vmem_header_map(vmem_file_lock_t *file_lock) {
+  return map_region_with_separate_fd(VMEMORY_NODE_FILE_PATH, file_lock->fd,
+                                     &file_lock->mapping_fd, VMEM_NODE_FILE_SIZE);
+}
+
+void *sm_node_file_map(shared_file_t *file) {
+  return map_region_with_separate_fd(SM_NODE_FILE_PATH, file->fd,
+                                     &file->mapping_fd, SM_NODE_FILE_SIZE);
 }
 
 int device_vmem_read_lock(vmem_file_lock_t *file_lock, int device_index) {

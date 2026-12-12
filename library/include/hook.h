@@ -1046,17 +1046,21 @@ typedef struct {
   pthread_mutex_t *guard;
   unsigned long generation;
   off_t lock_offset;
+  off_t lock_length;
   int fd;
+  int mapping_fd;
   int unlock;
 } shared_file_t;
 
 /* Register shared_file_close as the cleanup handler before opening. Include
  * mapping-only opens in the same scope as record-lock operations:
  * even a close on an unlocked fd drops this process's POSIX locks. */
-#define SHARED_FILE_INITIALIZER { .fd = -1 }
+#define SHARED_FILE_INITIALIZER { .fd = -1, .mapping_fd = -1 }
 int config_file_open(shared_file_t *file, int flags);
 int watcher_file_open(shared_file_t *file, int flags);
 int shared_file_set_lock(shared_file_t *file, off_t offset, short type);
+int sm_node_file_write_lock(shared_file_t *file);
+void *sm_node_file_map(shared_file_t *file);
 void shared_file_close(void *arg);
 int config_device_read_lock(shared_file_t *file, int device_index);
 int device_util_read_lock(shared_file_t *file, int device_index);
