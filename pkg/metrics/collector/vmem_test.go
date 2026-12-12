@@ -32,11 +32,14 @@ func TestLiveLedgerPIDNamespace(t *testing.T) {
 	root := t.TempDir()
 	for host, blob := range map[string]string{
 		"901": "Name: app\nState: S (sleeping)\nNStgid: 901 10\nNSpid: 901 14\n",
-		"902": "State: Z (zombie)\nNStgid: 902 11\n",
+		"902": "State: Z (zombie)\nNStgid: 902 11\nThreads: 1\n",
 		"903": "State: T (stopped)\nNSpid: 903 12\n",
 		"904": "State: S (sleeping)\nNStgid: 904\n",
 		"905": "State: S (sleeping)\n",
 		"906": "State: S (sleeping)\nNStgid: 77 13\n",
+		"907": "State: Z (zombie)\nNStgid: 907 15\nThreads: 2\n",
+		"908": "State: Z (zombie)\nNStgid: 908 16\nThreads: unknown\n",
+		"909": "State: Z (zombie)\nNStgid: 909 17\n",
 	} {
 		dir := filepath.Join(root, host)
 		if err := os.Mkdir(dir, 0700); err != nil {
@@ -48,21 +51,22 @@ func TestLiveLedgerPIDNamespace(t *testing.T) {
 	}
 	entries := []vmem.ProcessUsedT{
 		{Pid: 10, Used: 20}, {Pid: 11, Used: 40}, {Pid: 12, Used: 3}, {Pid: 904, Used: 5}, {Pid: 82, Used: 80},
+		{Pid: 15, Used: 64}, {Pid: 16, Used: 8}, {Pid: 17, Used: 4},
 	}
-	live, err := liveLedgerPIDs(root, []uint32{901, 902, 903, 904})
+	live, err := liveLedgerPIDs(root, []uint32{901, 902, 903, 904, 907, 908, 909})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := sumLedgerEntries(entries, live); got != 28 {
-		t.Fatalf("live usage = %d, want 28", got)
+	if got := sumLedgerEntries(entries, live); got != 104 {
+		t.Fatalf("live usage = %d, want 104", got)
 	}
 	for _, unknown := range []uint32{905, 906} {
 		live, err = liveLedgerPIDs(root, []uint32{901, unknown})
 		if err == nil || live != nil {
 			t.Fatalf("partial namespace evidence should not filter PID %d", unknown)
 		}
-		if got := sumLedgerEntries(entries, live); got != 148 {
-			t.Fatalf("fallback usage = %d, want 148", got)
+		if got := sumLedgerEntries(entries, live); got != 224 {
+			t.Fatalf("fallback usage = %d, want 224", got)
 		}
 	}
 }

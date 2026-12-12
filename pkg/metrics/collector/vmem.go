@@ -191,6 +191,7 @@ func liveLedgerPIDs(procRoot string, hostPIDs []uint32) (map[int32]struct{}, err
 func parseLedgerPID(status []byte, hostPID uint32) (pid int32, alive bool, err error) {
 	var tgid, tid []string
 	var state byte
+	var threads string
 	for _, line := range bytes.Split(status, []byte{'\n'}) {
 		key, value, found := bytes.Cut(line, []byte{':'})
 		if !found {
@@ -201,6 +202,8 @@ func parseLedgerPID(status []byte, hostPID uint32) (pid int32, alive bool, err e
 			tgid = strings.Fields(string(value))
 		case "NSpid":
 			tid = strings.Fields(string(value))
+		case "Threads":
+			threads = strings.TrimSpace(string(value))
 		case "State":
 			if fields := bytes.Fields(value); len(fields) != 0 {
 				state = fields[0][0]
@@ -217,5 +220,15 @@ func parseLedgerPID(status []byte, hostPID uint32) (pid int32, alive bool, err e
 	if err != nil || local == 0 {
 		return 0, false, fmt.Errorf("invalid namespace PID for PID %d", hostPID)
 	}
-	return int32(local), state != 'Z' && state != 'X' && state != 'x', nil
+	switch state {
+	case 'Z':
+		// The thread-group leader can be a zombie while workers still use
+		// the GPU. Like the C ledger reaper, retain the charge if unsure.
+		count, err := strconv.ParseUint(threads, 10, 32)
+		return int32(local), err != nil || count > 1, nil
+	case 'X', 'x':
+		return int32(local), false, nil
+	default:
+		return int32(local), true, nil
+	}
 }
