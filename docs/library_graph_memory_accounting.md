@@ -1917,3 +1917,11 @@ CUDA、NVML 和 Vulkan 共用的设备分配锁按设备隔离。OFD 模式由�
 在 GTX 1050 Ti 节点上对照 `3cb560b`，以原生 OFD 测单线程设备文件锁加解锁。两个版本交错测试，各运行 5 轮，每轮 50,000 次。基线中位数是 5.876 µs，修复版是 5.871 µs。
 
 同样的方法用于虚拟显存账本的设备槽读锁。加取消清理前的 `50ef81e` 中位数为 4.385 µs，当前版本为 4.593 µs，每次相差约 0.21 µs。另在 ASan/UBSan 下让 48 个线程同时等待一把 OFD 设备锁，覆盖 fd 记录扩容。fork 子进程关闭所有继承的锁 fd，父进程能取消并回收全部等待线程。
+
+#### GTX 1050 Ti 回归及 CUDA fork 跳过判定
+
+这台节点的 CUDA 驱动在 fork 子进程中对 `cudaDeviceReset()` 返回 `cudaErrorInitializationError`。旧的 `test_fork_inherit` 在这里返回 0，导致总表计为通过。更新后，父进程断言通过且子进程遇到该初始化错误时，测试返回 77。其他 reset 错误或父进程断言失败仍按失败报告。复核早期双卡结果时，应查看子进程实际执行的断言。
+
+在同一节点用同一批 C/C++ 用例和 4 GiB 配额分别加载 `3cb560b` 和修复库，均为 32 项通过、3 项失败、1 项跳过。两版 Graph admission 的建图失败和 Graph pool trim 的闲置池断言一致，fork 项均因同一个初始化错误跳过。以 1536 MiB 配额独立执行时，普通与 `_ptsz` 的 Graph [AA]、Graph pool trim 的 [H] 和 [I]、`test_vmem_exit` 及 `test_gap_wait_bounded` 均通过。Python 框架测试和双卡回归留待后续运行。
+
+无 GPU 回归 36/36，Vulkan mock 10/10。设备锁、孤儿注册表和 vmem 并发定向用例通过 ASan/UBSan。hook 一致性、CUDA ABI 签名、session 路由、cppcheck、导出和动态依赖检查通过。CUDA SDK 布局检查在修复库和基线均报告同样的四处差异，真机构建关闭 CMake 的自动布局检查。
