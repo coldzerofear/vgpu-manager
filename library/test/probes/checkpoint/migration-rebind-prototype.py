@@ -4,14 +4,14 @@ from pathlib import Path
 import sys
 
 
-def patch_loader(path):
+def patch_loader(path, nvml_first):
     body = path.read_text()
-    anchor = "int get_host_device_index_by_cuda_device(CUdevice device) {"
-    if body.count(anchor) != 1:
+    cuda = "int get_host_device_index_by_cuda_device(CUdevice device) {"
+    nvml = "int get_host_device_index_by_nvml_device(nvmlDevice_t device) {"
+    if body.count(cuda) != 1 or body.count(nvml) != 1:
         raise SystemExit("unexpected loader revision")
-    body = body.replace(
-        anchor,
-        """/*
+    refresh = "\n  migration_probe_refresh_device_indices();"
+    helper = """/*
  * Single-process migration experiment. The marker is published while the
  * target is stopped. Production rebind must drain readers and publish the
  * new maps and shared resources together.
@@ -35,13 +35,15 @@ static void migration_probe_refresh_device_indices(void) {
 }
 
 """
-        + anchor
-        + "\n  migration_probe_refresh_device_indices();",
-    )
+    anchor = nvml if nvml_first else cuda
+    body = body.replace(anchor, helper + anchor)
+    if nvml_first:
+        body = body.replace(nvml, nvml + refresh)
+    body = body.replace(cuda, cuda + refresh)
     path.write_text(body)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: migration-rebind-prototype.py DISPOSABLE_LOADER_C")
-    patch_loader(Path(sys.argv[1]))
+    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] != "--nvml-first"):
+        raise SystemExit("usage: migration-rebind-prototype.py DISPOSABLE_LOADER_C [--nvml-first]")
+    patch_loader(Path(sys.argv[1]), len(sys.argv) == 3)

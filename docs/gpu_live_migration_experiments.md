@@ -121,3 +121,38 @@ gcc -D_GNU_SOURCE -O2 -Wall -Wextra -Wno-unused-variable -I"$BASELINE_SOURCE/lib
 ```
 
 Client 对照在 `post-restore` 阶段等待宿主脚本根据目标 PID namespace 对应宿主 PID，并提供 `VGPU_MIGRATION_PID_PUBLISH=early|late`。容量使用 512 → 640 MiB。若要验证实验版设备索引刷新，在一个独立的基线源码副本上运行 `migration-rebind-prototype.py` 后构建库，把产物放到 `pod-share/tool/vgpu-rebind.so`，使用 `VGPU_MIGRATION_LIBRARY=vgpu-rebind.so` 和 `VGPU_MIGRATION_EXPECT_REBIND=1` 运行 slot 对照。该原型只覆盖单进程探针的 CUDA 内存路径，用于验证缓存原因。
+
+### NVML 先于 CUDA 调用的边界
+
+探针提前获取 NVML device handle 和查询函数指针，每一轮先调 NVML，再调 CUDA。物理 GPU 保持不变，目标设备配置槽位从 0 移到 1。
+
+| 重绑触发位置 | 恢复进程第一次 NVML | 同一轮 CUDA | 新进程只调用 NVML |
+|---|---|---|---|
+| CUDA 索引查询 | 4 GiB total，约 183 MiB 物理 used | 640 MiB total，530 MiB free | 640 MiB total，110 MiB used |
+| CUDA 与 NVML 索引查询 | 640 MiB total，110 MiB used | 640 MiB total，530 MiB free | 640 MiB total，110 MiB used |
+
+双入口原型下，目标第二个 CUDA 进程的剩余配额仍从 594 MiB 降到 484 MiB，562 MiB 的请求由成功变为 CUDA OOM。生产上的重绑栅栏需要覆盖已经缓存的符号指针，以及 CUDA、NVML、watcher 等实际状态读取路径。该实验使用同一张卡的旧 NVML handle，仍需在异 UUID 下单独验证句柄失效与重建。
+
+复现时为探针提供 CUDA 工具链的 `cuda.h` 和 `nvml.h`，设置 `VGPU_MIGRATION_NVML_FIRST=1`。原型脚本的 `--nvml-first` 选项将检查入口同时放到两条映射查询路径。仅 CUDA 的原型可设置 `VGPU_MIGRATION_EXPECT_STALE_NVML=1` 验证负对照。
+
+### 恢复前的发布回调
+
+实验通过同一版本的 `libcriu` 启动 `swrk`，在 `post-restore` RPC 通知中取得目标容器内 PID。宿主协调器据此查找目标 host PID 后，可以确认或拒绝发布。接受对照先发布目标 PID，再确认回调。恢复进程首次查询即看到 640 MiB 配额、530 MiB free，且从原地址读回正确数据。拒绝对照实测返回恢复失败，探针的 CPU tick 和显存校验计数均未增长，恢复任务退出，NVML 未出现该任务，且未产生成功恢复的 PID 文件。该拒绝发生在 CUDA 恢复插件的 late resume 之前，不能据此推断 CUDA 恢复已经开始后的回滚语义。
+
+CLI action script 的一次试验在 `pre-restore` 发生异常，脚本退出 0，CRIU 自己的等待随后返回 `ECHILD`。重跑的 shell 拒绝试验到达了 `post-restore`，CRIU 记录子进程退出 42，并以内部错误码 -1 中止。RPC 通知直接用请求响应传递接受或拒绝，适合作为节点 agent 的直接集成接口。Shell 路径继续可用于手工诊断。
+
+生产发布协议应把每个通知与唯一迁移操作和目标容器绑定，在应答中关联目标分配代次、实际 PID 集合与目标配置校验结果。一次迁移应有独立连接或有明确代次的会话，使重试能区分上一次拒绝后的进程、旧名单和旧确认。实验里的文件信号只用于协调同节点测试。
+
+在实验目录构建并运行 RPC 对照。
+
+```bash
+make -C criu-clean lib
+gcc -O2 -Wall -Wextra -Icriu-clean/lib/c -iquote criu-clean/images \
+    -iquote criu-clean/criu/include migration-rpc-restore.c \
+    criu-clean/lib/c/libcriu.a -lprotobuf-c -o pod-share/tool/migration-rpc-restore
+export VGPU_MIGRATION_TARGET_STATE=client VGPU_MIGRATION_RESTORE_TRANSPORT=rpc
+export VGPU_MIGRATION_PID_PUBLISH=early
+# 额外设置 VGPU_MIGRATION_RESTORE_REJECT=1 可执行拒绝对照。
+bash migration-pods.sh
+bash migration-cross-pod.sh
+```

@@ -24,9 +24,36 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <nvml.h>
+
 static volatile sig_atomic_t stop;
 static const size_t bytes = 64 * 1024 * 1024;
 static const uint32_t pattern = 0x51474d31;
+static nvmlDevice_t nvml_device;
+static nvmlReturn_t (*nvml_memory_info)(nvmlDevice_t, nvmlMemory_t *);
+
+static void print_nvml_memory(void) {
+  nvmlMemory_t memory;
+  if (nvml_memory_info(nvml_device, &memory) != NVML_SUCCESS) {
+    fprintf(stderr, "nvmlDeviceGetMemoryInfo failed\n");
+    exit(4);
+  }
+  printf("nvml pid=%ld used=%llu free=%llu total=%llu\n", (long)getpid(),
+         memory.used, memory.free, memory.total);
+}
+
+static void setup_nvml(void) {
+  void *library = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_GLOBAL);
+  nvmlReturn_t (*init)(void) = dlsym(RTLD_DEFAULT, "nvmlInit_v2");
+  nvmlReturn_t (*handle)(unsigned int, nvmlDevice_t *) =
+      dlsym(RTLD_DEFAULT, "nvmlDeviceGetHandleByIndex_v2");
+  nvml_memory_info = dlsym(RTLD_DEFAULT, "nvmlDeviceGetMemoryInfo");
+  if (!library || !init || !handle || !nvml_memory_info ||
+      init() != NVML_SUCCESS || handle(0, &nvml_device) != NVML_SUCCESS) {
+    fprintf(stderr, "NVML initialization failed\n");
+    exit(4);
+  }
+}
 
 static void terminate(int sig) {
   (void)sig;
@@ -46,6 +73,7 @@ static void check(const char *name, CUresult result) {
 #define CHECK(call) check(#call, (call))
 
 static void verify(CUdeviceptr pointer) {
+  if (nvml_memory_info) print_nvml_memory();
   uint32_t actual = 0;
   CHECK(cuMemcpyDtoH(&actual, pointer + bytes - sizeof(actual), sizeof(actual)));
   if (actual != pattern) {
@@ -79,6 +107,12 @@ int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   signal(SIGTERM, terminate);
   signal(SIGINT, terminate);
+  if (argc == 2 && strcmp(argv[1], "nvml") == 0) {
+    setup_nvml();
+    print_nvml_memory();
+    return 0;
+  }
+  if (getenv("VGPU_MIGRATION_NVML_FIRST")) setup_nvml();
   CUdevice device;
   CUcontext context;
   CUdeviceptr pointer;

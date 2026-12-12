@@ -14,7 +14,7 @@ if [[ $role_mode != destination ]]; then
     mkdir -p pod-share/tool/lib pod-share/tool/plugin
     install -m755 checkpoint-updated pod-share/tool/probe_checkpoint.new
     mv -f pod-share/tool/probe_checkpoint.new pod-share/tool/probe_checkpoint
-    cp criu-clean/criu/criu pod-share/tool/
+    install -m755 criu-clean/criu/criu pod-share/tool/criu
     cp criu-clean/plugins/cuda/cuda_plugin.so pod-share/tool/plugin/
     cp cuda-checkpoint pod-share/tool/
     ldd criu-clean/criu/criu | awk '/=> \/.*\.so/ {print $3}' |

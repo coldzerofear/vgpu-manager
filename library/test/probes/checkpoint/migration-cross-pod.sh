@@ -76,9 +76,10 @@ lookup_host_pid() {
 select_library source
 k source -- sh -c '
     cd "$1"
+    if [ "$2" = 1 ]; then export VGPU_MIGRATION_NVML_FIRST=1; fi
     setsid /lab/tool/probe_checkpoint >probe.log 2>&1 </dev/null &
     echo $! >source.pid
-' sh "$job"
+' sh "$job" "${VGPU_MIGRATION_NVML_FIRST:-0}"
 for ((attempt=0; attempt<50; attempt++)); do
     if grep -q '^verified ' "$run/probe.log"; then break; fi
     sleep .1
@@ -96,6 +97,8 @@ k source -- env LD_LIBRARY_PATH=/lab/tool/lib /lab/tool/criu dump "${opts[@]}" -
     exit 1
 }
 count=$(grep -c '^verified ' "$run/probe.log")
+nvml_count=$(grep -c '^nvml ' "$run/probe.log" || :)
+tick_count=$(grep -c '^cpu tick=' "$run/probe.log" || :)
 kubectl -n "$ns" delete pod/source --wait=true --timeout=40s
 if ! kubectl -n "$ns" get pod destination >/dev/null 2>&1; then
     bash migration-pods.sh destination
@@ -127,6 +130,18 @@ if [[ $state_case == ledger ]]; then
     ' sh "$job"
 fi
 restore_job() {
+    if [[ ${VGPU_MIGRATION_RESTORE_TRANSPORT:-cli} == rpc ]]; then
+        cat >"$run/restore-rpc.conf" <<'CONFIG'
+libdir /lab/tool/plugin
+plugin-option cuda_plugin.backend=driver-api
+plugin-option cuda_plugin.device-map=auto
+CONFIG
+        k destination -- env LD_LIBRARY_PATH=/lab/tool/lib /lab/tool/migration-rpc-restore "$job" || {
+            tail -40 "$run/restore.log"
+            return 1
+        }
+        return
+    fi
     local args=(restore "${opts[@]}" "$@" --plugin-option=cuda_plugin.device-map=auto
                 -d --pidfile "$job/restore.pid" -o "$job/restore.log")
     k destination -- env LD_LIBRARY_PATH=/lab/tool/lib VGPU_MIGRATION_JOB="$job" /lab/tool/criu "${args[@]}" || {
@@ -147,6 +162,26 @@ if [[ $state_case == client ]]; then
     printf 'PID source=%s target=%s local=%s\n' "$source_host_pid" "$destination_host_pid" "$restored_pid"
     test "$source_host_pid" != "$destination_host_pid"
     test "$(grep -c '^verified ' "$run/probe.log")" -eq "$count"
+    if [[ ${VGPU_MIGRATION_RESTORE_REJECT:-0} == 1 ]]; then
+        touch "$run/publish-rejected"
+        if wait "$restore_job_pid"; then
+            echo "restore unexpectedly succeeded after publication rejection"
+            exit 1
+        fi
+        grep -q 'Aborting restore due to post-restore script' "$run/restore.log"
+        if [[ ${VGPU_MIGRATION_RESTORE_TRANSPORT:-cli} == rpc ]]; then
+            grep -q 'RPC client reported script error' "$run/restore.log"
+        else
+            grep -q 'post-restore.sh exited, status=42' "$run/restore.log"
+        fi
+        test "$(grep -c '^verified ' "$run/probe.log")" -eq "$count"
+        test "$(grep -c '^cpu tick=' "$run/probe.log" || :)" -eq "$tick_count"
+        test ! -e "$run/restore.pid"
+        test ! -e "/proc/$destination_host_pid/exe"
+        test -z "$(nvidia-smi --query-compute-apps=pid --format=csv,noheader | grep -Fx "$destination_host_pid" || :)"
+        echo "publication rejection stopped restore before application resumed"
+        exit 0
+    fi
     for name in /tmp/.vmem_node/vmem_node.config /tmp/.sm_node/sm_node.config; do
         mapped=$(awk -v name="$name" '$NF == name {print $5; exit}' "/proc/$destination_host_pid/maps")
         if [[ -n $mapped ]]; then
@@ -172,6 +207,24 @@ for ((attempt=0; attempt<50; attempt++)); do
 done
 test "$(grep -c '^verified ' "$run/probe.log")" -gt "$count"
 tail -6 "$run/probe.log"
+if [[ ${VGPU_MIGRATION_NVML_FIRST:-0} == 1 ]]; then
+    first_nvml=$(grep '^nvml ' "$run/probe.log" | sed -n "$((nvml_count + 1))p")
+    expected_nvml_total=$((${VGPU_MIGRATION_DEST_MIB:-512} * 1024 * 1024))
+    nvml_host_pid=$(lookup_host_pid "$(container_host_pid destination)" "$(cat "$run/restore.pid")")
+    used_mib=$(nvidia-smi --query-compute-apps=pid,used_gpu_memory --format=csv,noheader,nounits |
+        awk -F ', *' -v pid="$nvml_host_pid" '$1 == pid {print $2}')
+    test "$used_mib" -gt 0
+    expected_used=$((used_mib * 1024 * 1024))
+    echo "expected_nvml_total=$expected_nvml_total first_restored_$first_nvml"
+    k destination -- /lab/tool/probe_checkpoint nvml | tee "$run/fresh-nvml.log"
+    if [[ ${VGPU_MIGRATION_EXPECT_STALE_NVML:-0} == 1 ]]; then
+        [[ -n $first_nvml && $first_nvml != *" total=$expected_nvml_total" ]]
+    else
+        [[ $first_nvml == *" total=$expected_nvml_total" ]]
+        [[ $first_nvml == *" used=$expected_used "* ]]
+    fi
+    grep -q " used=$expected_used .* total=$expected_nvml_total$" "$run/fresh-nvml.log"
+fi
 if [[ $state_case != normal ]]; then
     expected_total=$((${VGPU_MIGRATION_DEST_MIB:-512} * 1024 * 1024))
     first_restored=$(grep '^verified ' "$run/probe.log" | sed -n "$((count + 1))p")
