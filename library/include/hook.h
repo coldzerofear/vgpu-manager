@@ -1024,6 +1024,12 @@ void check_cleanup_vmem_nodes_by_device(int host_index);
  */
 struct flock;
 int ofd_fcntl(int fd, int wait, struct flock *fl);
+int vmem_header_write_lock(void);
+void vmem_header_unlock(int fd);
+int device_vmem_read_lock(int device_index);
+int device_vmem_write_lock(int device_index);
+void device_vmem_unlock(int fd, int device_index);
+void vmem_locks_after_fork(void);
 
 /**
  * Map the container-wide sm_node shared region, creating or rebuilding it as

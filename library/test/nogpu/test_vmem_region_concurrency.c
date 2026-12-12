@@ -33,20 +33,21 @@
  *   [5] the MAX_PIDS guard refuses instead of writing one past the array, which
  *       would land on processes_size itself.
  *
- * Mirrors the protocol rather than linking it: the real functions live in
- * loader.c, which pulls in the whole CUDA surface. Same approach, and same
- * caveat, as test_sm_node_shared.c -- when loader.c's slot handling changes,
- * the mirrors below have to change with it.
+ * The slot tests mirror loader.c, which pulls in the CUDA surface. The
+ * POSIX fallback test calls the real ledger locks from lock.c.
  *
  * Run via `make test` or `make test-nogpu`.
  */
 #include "hook.h"
 
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <fcntl.h>
 #include <errno.h>
 #include <signal.h>
+#include <poll.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -76,6 +77,24 @@
 
 static const char *g_region_path;
 static device_vmemory_t *g_region;
+static int g_force_posix;
+static unsigned int g_ofd_rejected;
+
+int __real_fcntl(int fd, int cmd, ...);
+
+int __wrap_fcntl(int fd, int cmd, ...) {
+  if (cmd == F_GETFD) return __real_fcntl(fd, cmd);
+  if (g_force_posix && (cmd == F_OFD_SETLK || cmd == F_OFD_SETLKW)) {
+    g_ofd_rejected++;
+    errno = EINVAL;
+    return -1;
+  }
+  va_list args;
+  va_start(args, cmd);
+  struct flock *lock = va_arg(args, struct flock *);
+  va_end(args);
+  return __real_fcntl(fd, cmd, lock);
+}
 
 /* ---- mirrors of the production protocol -------------------------------- */
 
@@ -448,6 +467,91 @@ static int test_full_table_guard(void) {
   return ok ? 0 : 1;
 }
 
+static int probe_posix_lock(int expect_conflict) {
+  pid_t child = fork();
+  if (child == 0) {
+    alarm(5);
+    /* The child must be able to use the ledger even if the parent held
+     * its process-local guard at fork. The header is a different range. */
+    vmem_locks_after_fork();
+    int fd = vmem_header_write_lock();
+    if (fd < 0) _exit(1);
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET,
+                         .l_start = VMEM_LOCK_OFF(0), .l_len = 1};
+    int rc = fcntl(fd, F_SETLK, &lock);
+    int ok = expect_conflict ? rc < 0 && (errno == EACCES || errno == EAGAIN) : rc == 0;
+    vmem_header_unlock(fd);
+    _exit(ok ? 0 : 1);
+  }
+  int status;
+  return child > 0 && waitpid(child, &status, 0) == child &&
+         WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static void *read_other_device(void *arg) {
+  int notify = *(int *)arg;
+  if (write(notify, "R", 1) != 1) return NULL;
+  int fd = device_vmem_read_lock(1);
+  if (fd < 0) return NULL;
+  device_vmem_unlock(fd, 1);
+  if (write(notify, "D", 1) != 1) return NULL;
+  return NULL;
+}
+
+static int test_posix_fallback(void) {
+  char dir[] = "/tmp/vmem_posix_test_XXXXXX";
+  if (!mkdtemp(dir)) return 1;
+  char ledger_dir[sizeof(dir) + sizeof(VMEMORY_NODE_DIR)];
+  char ledger_file[sizeof(ledger_dir) + sizeof("/vmem_node.config")];
+  snprintf(ledger_dir, sizeof(ledger_dir), "%s%s", dir, VMEMORY_NODE_DIR);
+  snprintf(ledger_file, sizeof(ledger_file), "%s/vmem_node.config", ledger_dir);
+  int failed = 1;
+  if (mkdir(ledger_dir, 0700) != 0 || setenv(SESSION_PATH_ENV, dir, 1) != 0) goto done;
+  session_paths_reset();
+  if (strcmp(VMEMORY_NODE_FILE_PATH, ledger_file) != 0) goto done;
+  g_force_posix = 1;
+  int header = vmem_header_write_lock();
+  if (header < 0) goto done;
+  vmem_header_unlock(header);
+  if (g_ofd_rejected != 1) goto done;
+
+  int writer = device_vmem_write_lock(0);
+  if (writer < 0) goto done;
+  int notify[2];
+  if (pipe(notify) != 0) {
+    device_vmem_unlock(writer, 0);
+    goto done;
+  }
+  pthread_t reader;
+  if (pthread_create(&reader, NULL, read_other_device, &notify[1]) != 0) {
+    device_vmem_unlock(writer, 0);
+    close(notify[0]);
+    close(notify[1]);
+    goto done;
+  }
+  char event;
+  struct pollfd pollfd = {.fd = notify[0], .events = POLLIN};
+  int ready = poll(&pollfd, 1, 2000) == 1 && read(notify[0], &event, 1) == 1 && event == 'R';
+  int reader_waited = ready && poll(&pollfd, 1, 200) == 0;
+  int writer_excluded = probe_posix_lock(1);
+  device_vmem_unlock(writer, 0);
+  pthread_join(reader, NULL);
+  int reader_finished = poll(&pollfd, 1, 0) == 1 && read(notify[0], &event, 1) == 1 && event == 'D';
+  close(notify[0]);
+  close(notify[1]);
+  int other_process_finished = probe_posix_lock(0);
+  failed = !reader_waited || !writer_excluded || !reader_finished || !other_process_finished;
+  printf("  [6] forced POSIX: reader-waited=%d writer-excluded=%d reader-finished=%d "
+         "other-process-after-unlock=%d -> %s\n", reader_waited, writer_excluded, reader_finished,
+         other_process_finished, failed ? "FAIL" : "PASS");
+done:
+  g_force_posix = 0;
+  unlink(ledger_file);
+  rmdir(ledger_dir);
+  rmdir(dir);
+  return failed;
+}
+
 int main(void) {
   printf("vmem_node ledger checks (no GPU required)\n");
 
@@ -473,6 +577,7 @@ int main(void) {
   rc |= test_compaction_preserves_records();
   rc |= test_zombie_hazard_is_real();
   rc |= test_full_table_guard();
+  rc |= test_posix_fallback();
 
   munmap(p, VMEM_NODE_FILE_SIZE);
   unlink(path);

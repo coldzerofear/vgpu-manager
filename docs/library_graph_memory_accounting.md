@@ -1887,3 +1887,13 @@ CUDA 请求超限且设备有虚拟显存记账时，先回收失效 PID 并重�
 修复版完整 `test_graph_pool_trim` 连续通过 5 次，每轮 [H]、[I] 都执行。原有 `test_vmem_exit` 同配置复测通过。
 
 同节点的 4 GiB 配额 CUDA 全套为 33/36。[H] 和 [I] 仍通过，三个失败项与此前的基线对照一致。无 GPU 回归 35/35，Vulkan 模拟 10/10，库导出及依赖检查通过。回归构建关闭了该节点已有差异的 CUDA SDK 自动布局检查，hook 一致性、session 路由、构造器和 `dlsym` 检查单独通过。
+
+#### 虚拟显存账本使用 POSIX 记录锁时的进程内互斥
+
+账本首次加锁时选择 OFD 或 POSIX。OFD 保留按设备槽加锁。POSIX 模式额外用一把进程内互斥锁覆盖账本 `open()` 到 `close()`，包括头部初始化、设备槽读写、失效 PID 回收和退出清理。同一进程关闭账本的任意 fd 会释放该进程在账本文件上的全部 POSIX 记录锁，因此互斥范围覆盖整个文件。fork 后子进程重置互斥状态并重新探测锁模式。
+
+`test_vmem_region_concurrency` 的 [6] 将 OFD 加锁模拟为 `EINVAL`，使生产代码实际使用 POSIX 记录锁。负对照只移除进程内互斥，设备 1 的读线程提前完成并关闭 fd，另一进程随即获得仍应由父进程持有的设备 0 写锁。修复版连续 5 次通过，读线程等待父进程释放锁，子进程可在 fork 后使用账本，且在父进程主动解锁前始终无法取得设备 0 写锁。
+
+该用例通过 ASan/UBSan 复测。原生 OFD 探针同时持有两个设备槽的锁。GTX 1050 Ti 节点以 1536 MiB 配额运行 `test_graph_pool_trim` 和 `test_vmem_exit`，两者均通过，包括默认 SIGTERM 后回收、Graph 池 trim 及正常退出退账。
+
+无 GPU 回归 35/35，Vulkan 模拟 10/10，库导出及依赖、hook 一致性和 session 路由检查均通过。回归构建沿用该节点的 `-DVGPU_RUN_HOOK_CHECKS=OFF`，以跳过已有差异的 CUDA SDK 自动布局检查。

@@ -1041,9 +1041,6 @@ fp_dlsym real_dlsym = NULL;
 void* lib_control = NULL;
 
 // virtual memory node lock
-extern int device_vmem_write_lock(int ordinal);
-extern int device_vmem_read_lock(int ordinal);
-extern void device_vmem_unlock(int fd, int ordinal);
 
 resource_data_t vgpu_config_init = {
     .magic = CONFIG_MAGIC,
@@ -1654,27 +1651,8 @@ int mmap_file_to_vmem_node(device_vmemory_t** data) {
   /* Unconditional O_CREAT, no file_exist() pre-check -- checking first would
    * let two processes both think they created it and both memset the
    * mapping, each erasing what the other just wrote. */
-  int fd = open(VMEMORY_NODE_FILE_PATH, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+  int fd = vmem_header_write_lock();
   if (unlikely(fd == -1)) {
-    LOGGER(WARNING, "can't open %s: %s", VMEMORY_NODE_FILE_PATH, strerror(errno));
-    return ret;
-  }
-  /* Best effort, after the guard: the fd is usable either way. */
-  relax_shared_file_mode(fd, VMEMORY_NODE_FILE_PATH);
-
-  /* Lock only byte 0 of the header, not the whole file -- the per-device
-   * locks live at higher offsets, so a whole-file lock would needlessly
-   * contend with every per-device reader/writer. This only needs to exclude
-   * another process initialising concurrently. */
-  struct flock fl;
-  memset(&fl, 0, sizeof(fl));
-  fl.l_type = F_WRLCK;
-  fl.l_whence = SEEK_SET;
-  fl.l_start = 0;
-  fl.l_len = 1;
-  if (unlikely(ofd_fcntl(fd, 1, &fl) == -1)) {
-    LOGGER(WARNING, "can't lock %s: %s", VMEMORY_NODE_FILE_PATH, strerror(errno));
-    close(fd);
     return ret;
   }
 
@@ -1710,11 +1688,7 @@ int mmap_file_to_vmem_node(device_vmemory_t** data) {
   ret = 0;
 
 UNLOCK:
-  fl.l_type = F_UNLCK;
-  ofd_fcntl(fd, 1, &fl);
-  /* Safe to close here: the mapping holds its own reference, and this runs
-   * during init before this process has taken any per-device lock. */
-  close(fd);
+  vmem_header_unlock(fd);
   return ret;
 }
 
@@ -2152,8 +2126,7 @@ static void exit_cleanup_handler(void) {
     for (int index = 0; index < MAX_DEVICE_COUNT; index++) {
       int fd = device_vmem_write_lock(index);
       if (fd < 0) continue;
-      /* Keep the writer's lock order. The mutex also serializes threads
-       * when the file lock falls back to a process-owned POSIX lock. */
+      /* Keep the writer's lock order. */
       pthread_mutex_lock(&g_memory_node_lock);
       rm_vmem_node_by_device_pid(index, pid);
       pthread_mutex_unlock(&g_memory_node_lock);
@@ -2167,13 +2140,9 @@ static void exit_cleanup_handler(void) {
 void check_cleanup_vmem_nodes_by_device(int host_index) {
   if (host_index < 0 || host_index >= MAX_DEVICE_COUNT) return;
   if (g_device_vmem != NULL) {
-    if (g_device_vmem->devices[host_index].processes_size == 0) {
-      return;
-    }
     int fd = device_vmem_write_lock(host_index);
     if (fd < 0) return;
     rm_vmem_node_by_non_existent_device_pid(host_index, -1);
-//    __sync_synchronize();
     device_vmem_unlock(fd, host_index);
   }
 }
@@ -2183,9 +2152,6 @@ void check_cleanup_vmem_nodes() {
   if (g_device_vmem != NULL) {
     int pid = getpid();
     for (int index = 0; index < MAX_DEVICE_COUNT; index++) {
-      if (g_device_vmem->devices[index].processes_size == 0) {
-        continue;
-      }
       int fd = device_vmem_write_lock(index);
       if (fd < 0) continue;
       rm_vmem_node_by_non_existent_device_pid(index, pid);
@@ -2912,6 +2878,7 @@ void loader_child_after_fork(void) {
    * need, and it is the only place that can tell, since the child's session
    * env is not set yet at this point. */
   session_paths_reset();
+  vmem_locks_after_fork();
   pthread_mutex_init(&g_memory_node_lock, NULL);
   pthread_mutex_init(&device_index_mutex, NULL);
 

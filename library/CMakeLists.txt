@@ -350,9 +350,10 @@ if(BUILD_SM_NODE_TESTS)
     target_include_directories(test_sm_node_shared PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
-    add_executable(test_vmem_region_concurrency test/nogpu/test_vmem_region_concurrency.c)
+    add_executable(test_vmem_region_concurrency test/nogpu/test_vmem_region_concurrency.c ${VGPU_NODRIVER_SRCS})
     target_include_directories(test_vmem_region_concurrency PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_options(test_vmem_region_concurrency PRIVATE -Wl,--wrap=fcntl)
 
     # Unlike the two above -- which reimplement the region semantics against
     # their own temp files -- this one exercises the real path derivation and
