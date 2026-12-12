@@ -186,3 +186,16 @@ SM、账本和缓存的恢复要按状态性质处理。普通显存重新查询
 保留原检查点并重建目标 Pod 后，同一个检查点恢复成功。新的尝试获得不同 host PID，容器内 PID 保持原值。发布本次 PID 名单后，原 CUDA 指针读回正确，首次查询显示 640 MiB 配额、530 MiB free。生产流程把未成功的目标尝试与 PID namespace 绑定，上层依据底层失败结果重建 sandbox 或确认 PID 已回收后才复用。该结果适用于 CUDA late resume 前拒绝。
 
 复现沿用 RPC Client 实验，设置 `VGPU_MIGRATION_RESTORE_REJECT=1` 和 `VGPU_MIGRATION_RETRY_AFTER_REJECT=1`。脚本会用临时实验 Pod 执行拒绝、验证、重建目标和重试，并保留第一次拒绝日志。
+
+## 单卡双进程检查点和恢复
+
+2026-12-13，继续使用同一实体 GPU、同一驱动和精确基线 `23a7371`。用一个 CPU-only 进程启动两个 CUDA 子进程，每个 GPU 进程持有一块 64 MiB 的普通设备分配。CRIU Driver API 后端按整棵树执行一次 dump 和 restore。源、目标配额分别为 512 和 640 MiB。每个 worker 在恢复前后的 log 都要出现自己的 PID 和对原 GPU 指针的内容验证。
+
+| 对照 | 结果 |
+|---|---|
+| 目标沿用 cgroup 模式 | 两个 CUDA 进程均恢复。宿主 NVML 分别报告 110 MiB。目标新进程可用量从 594 MiB 降到 374 MiB，差值为两名 worker 的 220 MiB。562 MiB 请求恢复前成功，恢复后返回 CUDA OOM。 |
+| 目标使用 Client 模式的归属逻辑 | CRIU RPC 回调给出 CPU 进程树的根 PID。实验代码在目标 PID namespace 找到根进程和两个 worker 的 host TGID，在放行前一次写入完整的三个 TGID。两个 worker 各自第一次查询就得到 640 MiB 总额和 420 MiB 可用，均正确扣除两者的 220 MiB。 |
+
+Client 对照继续使用独立的目标配置和测试写入器，验证的是库在恢复时消费整组目标 TGID 的行为。自动重新登记、多节点、真实异 UUID、跨卡存量和 SM 运行状态没有通过本轮验证。
+
+复现使用 `VGPU_MIGRATION_WORKERS=2`。cgroup 对照设置 `VGPU_MIGRATION_TARGET_STATE=normal`。Client 对照设置 `VGPU_MIGRATION_TARGET_STATE=client`、`VGPU_MIGRATION_PID_PUBLISH=early` 与 `VGPU_MIGRATION_RESTORE_TRANSPORT=rpc`。

@@ -5,6 +5,12 @@ ns=vgpu-migration-lab
 state_case=${VGPU_MIGRATION_TARGET_STATE:-normal}
 target_config_dir=target-config
 case $state_case in normal|slot|client|ledger) ;; *) exit 2 ;; esac
+workers=${VGPU_MIGRATION_WORKERS:-1}
+if [[ $workers != 1 ]]; then
+    [[ $workers == 2 && ${VGPU_MIGRATION_NVML_FIRST:-0} == 0 ]]
+    [[ $state_case == normal || ( $state_case == client && ${VGPU_MIGRATION_PID_PUBLISH:-late} == early &&
+        ${VGPU_MIGRATION_RESTORE_REJECT:-0} == 0 ) ]]
+fi
 run=$(mktemp -d "$PWD/pod-share/cross.XXXXXX")
 job=/lab/${run##*/}
 chmod 700 "$run"
@@ -30,10 +36,12 @@ cleanup() {
         if [[ -s "$run/$file" ]]; then
             if ! kubectl -n "$ns" get pod "$role" >/dev/null 2>&1; then continue; fi
             k "$role" -- sh -c '
-                if [ "$(readlink "/proc/$1/exe")" = /lab/tool/probe_checkpoint ]; then
-                    kill -TERM "$1"
-                fi
-            ' sh "$(cat "$run/$file")" || :
+                for pid; do
+                    if [ "$(readlink "/proc/$pid/exe")" = /lab/tool/probe_checkpoint ]; then
+                        kill -TERM "$pid"
+                    fi
+                done
+            ' sh "${worker_pids[@]:-$(cat "$run/$file")}" || :
         fi
     done
 }
@@ -88,14 +96,36 @@ k source -- sh -c '
     cd "$1"
     if [ "$2" = 1 ]; then export VGPU_MIGRATION_NVML_FIRST=1; fi
     if [ "$3" = 1 ]; then export LD_PRELOAD=/lab/tool/checkpoint-hook.so; fi
-    setsid /lab/tool/probe_checkpoint >probe.log 2>&1 </dev/null &
+    if [ "$4" = 2 ]; then
+        setsid sh -c '\''
+            /lab/tool/probe_checkpoint & first=$!
+            /lab/tool/probe_checkpoint & second=$!
+            printf "%s\n" "$first" "$second" >workers.pid
+            wait "$first"
+            wait "$second"
+        '\'' >>probe.log 2>&1 </dev/null &
+    else
+        setsid /lab/tool/probe_checkpoint >probe.log 2>&1 </dev/null &
+    fi
     echo $! >source.pid
-' sh "$job" "${VGPU_MIGRATION_NVML_FIRST:-0}" "${VGPU_MIGRATION_TRACE_CHECKPOINT:-0}"
+' sh "$job" "${VGPU_MIGRATION_NVML_FIRST:-0}" "${VGPU_MIGRATION_TRACE_CHECKPOINT:-0}" "$workers"
 for ((attempt=0; attempt<50; attempt++)); do
-    if grep -q '^verified ' "$run/probe.log"; then break; fi
+    if [[ -f $run/probe.log ]]; then
+        verified_workers=$(awk '/^verified / {seen[$2]=1} END {print length(seen)}' "$run/probe.log")
+        if [[ $verified_workers -eq $workers ]]; then break; fi
+    fi
     sleep .1
 done
-grep -m1 '^verified ' "$run/probe.log"
+test "$attempt" -lt 50
+if [[ $workers == 2 ]]; then
+    mapfile -t worker_pids <"$run/workers.pid"
+    test "${#worker_pids[@]}" -eq 2
+    for worker_pid in "${worker_pids[@]}"; do
+        grep -m1 "^verified pid=$worker_pid " "$run/probe.log"
+    done
+else
+    grep -m1 '^verified ' "$run/probe.log"
+fi
 pid=$(cat "$run/source.pid")
 if [[ $state_case == client ]]; then
     source_host_pid=$(lookup_host_pid "$(container_host_pid source)" "$pid")
@@ -173,6 +203,19 @@ start_client_restore() {
     test "$source_host_pid" != "$destination_host_pid"
     test "$(grep -c '^verified ' "$run/probe.log")" -eq "$count"
 }
+publish_client_members() {
+    local members=("$destination_host_pid") worker_pid
+    if [[ $workers == 2 ]]; then
+        for worker_pid in "${worker_pids[@]}"; do
+            members+=("$(lookup_host_pid "$target_init" "$worker_pid")")
+        done
+    fi
+    local ordered_members
+    ordered_members=$(printf '%s\n' "${members[@]}" | sort -nu)
+    test "$(wc -l <<<"$ordered_members")" -eq "${#members[@]}"
+    ( flock -x 9; printf '%s\n' "$ordered_members" >"$pids_file"; ) 9<>"$pids_file"
+    echo "published ${#members[@]} target TGIDs"
+}
 if [[ $state_case == client ]]; then
     start_client_restore
     if [[ ${VGPU_MIGRATION_RESTORE_REJECT:-0} == 1 ]]; then
@@ -224,7 +267,8 @@ if [[ $state_case == client ]]; then
     # this lab Pod and must use the original cgroup-mode configuration.
     pod-share/tool/migration-target-config "$run/$target_config_dir/vgpu.config" client
     if [[ ${VGPU_MIGRATION_PID_PUBLISH:-late} == early || ${VGPU_MIGRATION_RETRY_AFTER_REJECT:-0} == 1 ]]; then
-        ( flock -x 9; printf '%s\n' "$destination_host_pid" >"$pids_file"; ) 9<>"$pids_file"
+        target_init=$(container_host_pid destination)
+        publish_client_members
     fi
     touch "$run/publish-ready"
     wait "$restore_job_pid"
@@ -236,7 +280,30 @@ for ((attempt=0; attempt<50; attempt++)); do
     sleep .1
 done
 test "$(grep -c '^verified ' "$run/probe.log")" -gt "$count"
+if [[ $workers == 2 ]]; then
+    for worker_pid in "${worker_pids[@]}"; do
+        for ((attempt=0; attempt<50; attempt++)); do
+            if awk -v count="$count" -v pid="pid=$worker_pid" '
+                /^verified / {if (++verified > count && $2 == pid) found=1} END {exit !found}
+            ' "$run/probe.log"; then break; fi
+            sleep .1
+        done
+        test "$attempt" -lt 50
+    done
+fi
 tail -6 "$run/probe.log"
+if [[ $workers == 2 ]]; then
+    target_init=$(container_host_pid destination)
+    worker_used_mib=0
+    for worker_pid in "${worker_pids[@]}"; do
+        worker_host_pid=$(lookup_host_pid "$target_init" "$worker_pid")
+        used_mib=$(nvidia-smi --query-compute-apps=pid,used_gpu_memory --format=csv,noheader,nounits |
+            awk -F ', *' -v pid="$worker_host_pid" '$1 == pid {print $2}')
+        test "$used_mib" -gt 0
+        echo "worker PID $worker_pid uses $used_mib MiB"
+        worker_used_mib=$((worker_used_mib + used_mib))
+    done
+fi
 if [[ ${VGPU_MIGRATION_TRACE_CHECKPOINT:-0} == 1 ]]; then
     loaded_probe=$(cat "$run/restore.pid")
     k destination -- sh -eu -c 'grep -q /lab/tool/checkpoint-hook.so "/proc/$1/maps"' sh "$loaded_probe"
@@ -300,6 +367,17 @@ if [[ $state_case != normal ]]; then
         sleep 2
     fi
     if [[ $state_case == client ]]; then
+        if [[ $workers == 2 ]]; then
+            expected_free=$((expected_total - worker_used_mib * 1024 * 1024))
+            for worker_pid in "${worker_pids[@]}"; do
+                worker_first=$(awk -v count="$count" -v pid="pid=$worker_pid" '
+                    /^verified / && ++verified > count && $2 == pid {print; exit}
+                ' "$run/probe.log")
+                echo "first_restored_$worker_first"
+                [[ $worker_first == *"free=$expected_free total=$expected_total" ]]
+            done
+            exit
+        fi
         restored=$(grep '^verified ' "$run/probe.log" | tail -1)
         echo "published=$restored"
         [[ $restored == *" total=$expected_total" && $restored != *"free=$expected_total "* ]]
@@ -308,6 +386,9 @@ if [[ $state_case != normal ]]; then
 fi
 after=$(destination_free)
 nvidia-smi --query-compute-apps=pid,used_gpu_memory --format=csv,noheader
+if [[ $workers == 2 ]]; then
+    test "$((before - after))" -eq "$((worker_used_mib * 1024 * 1024))"
+fi
 test "$after" -lt "$request"
 if k destination -- /lab/tool/probe_checkpoint budget "$request" >"$run/refusal.log" 2>&1; then
     echo "destination accepted an allocation that should be refused"
