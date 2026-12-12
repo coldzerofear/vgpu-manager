@@ -17,10 +17,12 @@ limitations under the License.
 package vmem
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/coldzerofear/vgpu-manager/pkg/util"
@@ -69,7 +71,7 @@ type DeviceVMemoryT struct {
 
 func (d *DeviceVMemUsedT) GetTotalUsed() uint64 {
 	used := uint64(0)
-	for index := uint32(0); index < d.ProcessesSize; index++ {
+	for index := uint32(0); index < min(d.ProcessesSize, uint32(len(d.Processes))); index++ {
 		used += d.Processes[index].Used
 	}
 	return used
@@ -99,43 +101,28 @@ func (m *MmapDeviceVMemory) Close() error {
 }
 
 func (m *MmapDeviceVMemory) RLock(deviceIndex int) (unlock func() error, err error) {
+	return m.RLockTimeout(deviceIndex, util.RecordLockTimeout)
+}
+
+func (m *MmapDeviceVMemory) RLockTimeout(deviceIndex int, timeout time.Duration) (func() error, error) {
 	if deviceIndex < 0 || deviceIndex >= util.MaxDeviceCount {
-		return util.NilUnlock, fmt.Errorf("device index %d out of range [0, %v)", deviceIndex, util.MaxDeviceCount)
+		return util.NilUnlock, fmt.Errorf("device index %d out of range [0, %d)", deviceIndex, util.MaxDeviceCount)
 	}
-	// The RWMutex read lock only guards the mmap lifetime: it keeps Reload/Close
-	// (which take the exclusive lock) from unmapping m.vMemory while a reader is
-	// dereferencing it. It does NOT stand in for the fcntl lock.
 	m.mutex.RLock()
 	if m.closed {
 		m.mutex.RUnlock()
 		return util.NilUnlock, fmt.Errorf("vMemory mapping of %q is closed", m.mmapFile.Path)
 	}
-
-	// Open a dedicated fd per reader for the cross-process fcntl lock. fcntl
-	// record locks are not refcounted per open-file-description, so a shared fd
-	// would let one reader's F_UNLCK drop a concurrent same-device reader's lock
-	// and expose it to a torn read from the writer. A private fd gives each
-	// reader an independent OFD lock; with OFD, closing it never disturbs others.
-	file, err := os.Open(m.mmapFile.Path)
+	unlock, err := m.mmapFile.LockRecord(context.Background(), timeout, syscall.F_RDLCK, getVmemoryLockOffset(deviceIndex))
 	if err != nil {
 		m.mutex.RUnlock()
 		return util.NilUnlock, err
 	}
-	offset := getVmemoryLockOffset(deviceIndex)
-	if err = util.FcntlRecordLock(file.Fd(), syscall.F_RDLCK, true, offset); err != nil {
-		_ = file.Close()
-		m.mutex.RUnlock()
-		return util.NilUnlock, fmt.Errorf("fcntl read lock device %d at offset %d: %w", deviceIndex, offset, err)
-	}
-
-	var unlockOnce sync.Once
+	var once sync.Once
 	var unlockErr error
 	return func() error {
-		// Guard the whole teardown with Once so a second call is a no-op instead
-		// of double-closing the fd or unlocking an unlocked mutex.
-		unlockOnce.Do(func() {
-			unlockErr = util.FcntlRecordLock(file.Fd(), syscall.F_UNLCK, false, offset)
-			_ = file.Close()
+		once.Do(func() {
+			unlockErr = unlock()
 			m.mutex.RUnlock()
 		})
 		return unlockErr

@@ -17,6 +17,7 @@ limitations under the License.
 package vgpu
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"runtime"
@@ -194,7 +195,16 @@ func NewMmapResourceData(filePath string) (*MmapResourceData, error) {
 		return nil, fmt.Errorf("vGPU config file size mismatch")
 	}
 	data := (*ResourceDataT)(unsafe.Pointer(&mmapFile.Data[0]))
-	if err := validateHeader(data); err != nil {
+	unlock, err := mmapFile.LockRecord(context.Background(), util.RecordLockTimeout, syscall.F_RDLCK, 0)
+	if err != nil {
+		_ = mmapFile.Close()
+		return nil, err
+	}
+	err = validateHeader(data)
+	if unlockErr := unlock(); err == nil {
+		err = unlockErr
+	}
+	if err != nil {
 		_ = mmapFile.Close()
 		return nil, err
 	}
@@ -499,8 +509,8 @@ func GetComputePolicy(policy string) util.ComputePolicy {
 }
 
 // WriteResourceDataToDisk writes the fixed-size ResourceDataT to filePath as a
-// raw byte image, matching the C setting_to_disk (O_CREAT|O_TRUNC|O_WRONLY,
-// mode 0777). The Go struct layout is byte-for-byte identical to the C
+// raw byte image, under a whole-file write lock. The Go struct layout is
+// byte-for-byte identical to the C
 // resource_data_t (asserted by CheckResourceDataSize and the mmap round-trip
 // test), so the bytes are interchangeable with the C reader.
 func WriteResourceDataToDisk(filePath string, data *ResourceDataT) error {
@@ -513,22 +523,18 @@ func WriteResourceDataToDisk(filePath string, data *ResourceDataT) error {
 
 	size := int(unsafe.Sizeof(ResourceDataT{}))
 	buf := unsafe.Slice((*byte)(unsafe.Pointer(data)), size)
-	file, err := os.OpenFile(filePath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0777)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = file.Close() }()
-	if n, err := file.Write(buf); err != nil {
-		return err
-	} else if n != size {
-		return fmt.Errorf("short write for config %s: wrote %d of %d bytes", filePath, n, size)
-	}
-	// Pad to the permanently reserved size so the map length is fixed and a later
-	// larger struct never has to resize the file (which would SIGBUS old maps).
-	if err := file.Truncate(int64(ConfigFileSize)); err != nil {
-		return fmt.Errorf("can't size config %s to %d: %w", filePath, ConfigFileSize, err)
-	}
-	return nil
+	return util.WriteLockedRecordFile(filePath, 0777, func(file *os.File) error {
+		if n, err := file.Write(buf); err != nil {
+			return err
+		} else if n != size {
+			return fmt.Errorf("short write for config %s: wrote %d of %d bytes", filePath, n, size)
+		}
+		// The reserved size is fixed for readers across library versions.
+		if err := file.Truncate(int64(ConfigFileSize)); err != nil {
+			return fmt.Errorf("can't size config %s to %d: %w", filePath, ConfigFileSize, err)
+		}
+		return nil
+	})
 }
 
 // getConfigLockOffset mirrors C GET_CONFIG_LOCK_OFFSET (library/include/hook.h):
@@ -569,16 +575,12 @@ func (r *MmapResourceData) ModifyDevice(deviceIndex int, mutation func(*DeviceT)
 		return fmt.Errorf("resource mapping already closed")
 	}
 
-	f, err := os.OpenFile(r.mmapFile.Path, os.O_RDWR, 0644)
+	unlock, err := r.mmapFile.LockRecord(context.Background(), util.RecordLockTimeout,
+		syscall.F_WRLCK, getConfigLockOffset(deviceIndex))
 	if err != nil {
-		return fmt.Errorf("open %q for device %d lock: %w", r.mmapFile.Path, deviceIndex, err)
+		return err
 	}
-	defer func() { _ = f.Close() }()
-	offset := getConfigLockOffset(deviceIndex)
-	if err = util.FcntlRecordLock(f.Fd(), syscall.F_WRLCK, true, offset); err != nil {
-		return fmt.Errorf("fcntl wlock device %d at offset %d: %w", deviceIndex, offset, err)
-	}
-	defer func() { _ = util.FcntlRecordLock(f.Fd(), syscall.F_UNLCK, false, offset) }()
+	defer func() { _ = unlock() }()
 
 	d := &r.resource.Devices[deviceIndex]
 	atomic.AddUint32(&d.Seq, 1) // even -> odd: write in progress
@@ -587,19 +589,14 @@ func (r *MmapResourceData) ModifyDevice(deviceIndex int, mutation func(*DeviceT)
 	return nil
 }
 
-// configSeqSpinLimit bounds the seqlock reader's retry loop; past it we assume a
-// writer died mid-update (seq stuck odd) and give up rather than spin forever.
+// configSeqSpinLimit bounds the lock-free retries before the record-lock fallback.
 const configSeqSpinLimit = 1024
 
 // GetDeviceSnapshot returns a tear-free copy of devices[deviceIndex], read via
-// the per-device seqlock -- the lock-free reader path mirroring the C
-// get_device_snapshot(). Unlike ModifyDevice it is a READER: it takes NO fcntl
-// lock (no per-read syscalls) and never bumps Seq. Advancing the version on a
-// read would be wrong twice over -- it would make every read look like a write
-// to concurrent C readers and force them to retry, and it is simply not a
-// writer. A copy taken while a writer is mid-update is detected by the seq
-// change and retried. r.mutex is held only so a concurrent Reload() cannot
-// munmap the mapping out from under the copy.
+// the per-device seqlock. The fast path reads without a syscall. After the
+// spin limit, the reader tries the per-device record lock with a time limit
+// and checks whether a complete update was published. r.mutex protects mmap
+// lifetime during the read.
 //
 // Returns nil when the index is out of range, or (astronomically rare) a writer
 // left the seqlock odd past the spin cap; callers treat nil as "no fresh data".
@@ -632,19 +629,16 @@ func (r *MmapResourceData) GetDeviceSnapshot(deviceIndex int) *DeviceT {
 		runtime.Gosched()
 	}
 	if spins == configSeqSpinLimit {
-		f, err := os.OpenFile(r.mmapFile.Path, os.O_RDWR, 0644)
+		unlock, err := r.mmapFile.LockRecord(context.Background(), util.RecordLockTimeout,
+			syscall.F_RDLCK, getConfigLockOffset(deviceIndex))
 		if err != nil {
-			klog.Errorf("open %q for device %d lock: %v", r.mmapFile.Path, deviceIndex, err)
+			klog.V(3).ErrorS(err, "config snapshot lock failed", "device", deviceIndex)
 			return nil
 		}
-		defer func() { _ = f.Close() }()
-
-		offset := getConfigLockOffset(deviceIndex)
-		if err = util.FcntlRecordLock(f.Fd(), syscall.F_RDLCK, true, offset); err != nil {
-			klog.Errorf("fcntl wlock device %d at offset %d: %v", deviceIndex, offset, err)
+		defer func() { _ = unlock() }()
+		if atomic.LoadUint32(&d.Seq)&1 != 0 {
 			return nil
 		}
-		defer func() { _ = util.FcntlRecordLock(f.Fd(), syscall.F_UNLCK, false, offset) }()
 		snap := *d
 		return &snap
 	}

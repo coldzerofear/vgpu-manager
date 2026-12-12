@@ -17,11 +17,13 @@ limitations under the License.
 package watcher
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
@@ -56,6 +58,8 @@ type DeviceUtilT struct {
 }
 
 type MmapDeviceUtil struct {
+	mutex      sync.RWMutex
+	closed     bool
 	deviceUtil *DeviceUtilT
 	mmapFile   *util.MmapFile
 }
@@ -79,65 +83,56 @@ func getDeviceLockOffset(deviceIndex int) int64 {
 	return int64(deviceIndex)*deviceSize + lockByteOffset
 }
 
-func (d *MmapDeviceUtil) lock(deviceIndex int, lockType int16, flags int) (*os.File, error) {
+// Keep one unavailable device from consuming the batch's sampling interval.
+const watcherLockTimeout = 10 * time.Millisecond
+
+func (d *MmapDeviceUtil) lock(ctx context.Context, deviceIndex int, lockType int16) (func() error, error) {
 	if deviceIndex < 0 || deviceIndex >= util.MaxDeviceCount {
-		return nil, fmt.Errorf("device index %d out of range [0, %v)", deviceIndex, util.MaxDeviceCount)
+		return util.NilUnlock, fmt.Errorf("device index %d out of range [0, %d)", deviceIndex, util.MaxDeviceCount)
 	}
-	f, err := os.OpenFile(d.mmapFile.Path, flags, 0644)
+	d.mutex.RLock()
+	if d.closed {
+		d.mutex.RUnlock()
+		return util.NilUnlock, os.ErrClosed
+	}
+	unlock, err := d.mmapFile.LockRecord(ctx, watcherLockTimeout, lockType, getDeviceLockOffset(deviceIndex))
 	if err != nil {
-		return nil, fmt.Errorf("open %q failed: %w", d.mmapFile.Path, err)
-	}
-	offset := getDeviceLockOffset(deviceIndex)
-	if err = util.FcntlRecordLock(f.Fd(), lockType, true, offset); err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("fcntl lock device %d at offset %d: %w", deviceIndex, offset, err)
-	}
-	return f, nil
-}
-
-func (d *MmapDeviceUtil) RLock(deviceIndex int) (unlock func() error, err error) {
-	file, err := d.lock(deviceIndex, syscall.F_RDLCK, os.O_RDONLY)
-	if err != nil {
+		d.mutex.RUnlock()
 		return util.NilUnlock, err
 	}
-	var unlockOnce sync.Once
+	var once sync.Once
 	var unlockErr error
 	return func() error {
-		// Guard the whole teardown with Once so a second call is a no-op instead
-		// of double-closing the fd or unlocking an unlocked mutex.
-		unlockOnce.Do(func() {
-			offset := getDeviceLockOffset(deviceIndex)
-			unlockErr = util.FcntlRecordLock(file.Fd(), syscall.F_UNLCK, false, offset)
-			_ = file.Close()
+		once.Do(func() {
+			unlockErr = unlock()
+			d.mutex.RUnlock()
 		})
 		return unlockErr
 	}, nil
 }
 
-func (d *MmapDeviceUtil) WLock(deviceIndex int) (unlock func() error, err error) {
-	file, err := d.lock(deviceIndex, syscall.F_WRLCK, os.O_RDWR|os.O_CREATE)
-	if err != nil {
-		return util.NilUnlock, err
-	}
-	var unlockOnce sync.Once
-	var unlockErr error
-	return func() error {
-		// Guard the whole teardown with Once so a second call is a no-op instead
-		// of double-closing the fd or unlocking an unlocked mutex.
-		unlockOnce.Do(func() {
-			offset := getDeviceLockOffset(deviceIndex)
-			unlockErr = util.FcntlRecordLock(file.Fd(), syscall.F_UNLCK, false, offset)
-			_ = file.Close()
-		})
-		return unlockErr
-	}, nil
+func (d *MmapDeviceUtil) RLock(deviceIndex int) (func() error, error) {
+	return d.lock(context.Background(), deviceIndex, syscall.F_RDLCK)
+}
+
+func (d *MmapDeviceUtil) WLock(deviceIndex int) (func() error, error) {
+	return d.WLockContext(context.Background(), deviceIndex)
+}
+
+func (d *MmapDeviceUtil) WLockContext(ctx context.Context, deviceIndex int) (func() error, error) {
+	return d.lock(ctx, deviceIndex, syscall.F_WRLCK)
 }
 
 func (d *MmapDeviceUtil) Sync() error {
+	d.mutex.RLock()
+	defer d.mutex.RUnlock()
 	return d.mmapFile.Sync()
 }
 
 func (d *MmapDeviceUtil) Close() error {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	d.closed = true
 	return d.mmapFile.Close()
 }
 
@@ -160,25 +155,16 @@ func NewMmapDeviceUtil(filePath string) (*MmapDeviceUtil, error) {
 }
 
 func CreateDeviceUtilFile(filePath string) error {
-	f, err := os.Create(filePath)
-	if err != nil {
-		klog.ErrorS(err, "Failed to create device util file", "filepath", filePath)
-		return err
-	}
-	defer func() {
-		_ = f.Close()
-	}()
-
-	dataSize := int64(unsafe.Sizeof(DeviceUtilT{}))
-	err = f.Truncate(dataSize)
-	if err != nil {
-		klog.ErrorS(err, "Failed to truncate device util file", "filepath", filePath)
-		return err
-	}
-	if err = f.Sync(); err != nil {
-		klog.Warningf("Failed to sync file: %s, error: %v", filePath, err)
-	}
-	return nil
+	return util.WriteLockedRecordFile(filePath, 0666, func(f *os.File) error {
+		dataSize := int64(unsafe.Sizeof(DeviceUtilT{}))
+		if err := f.Truncate(dataSize); err != nil {
+			return fmt.Errorf("size device util file: %w", err)
+		}
+		if err := f.Sync(); err != nil {
+			klog.Warningf("Failed to sync file: %s, error: %v", filePath, err)
+		}
+		return nil
+	})
 }
 
 func PrepareDeviceUtilFile(filePath string) error {

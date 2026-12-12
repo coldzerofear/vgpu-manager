@@ -370,6 +370,8 @@ static int ofd_fcntl(int fd, int wait, struct flock *fl) {
 
 初始化通过 `F_OFD_SETLKW` 等待，旧内核回退到 `F_SETLKW`。后到进程在内核等待建区完成，取得锁后校验已经发布的区域头。等待期间发生延迟取消时，清理函数释放初始化 fd 和进程内互斥锁。
 
+初始化允许等待建区完成，使并发启动的进程采用同一个共享桶。设置超时会让超时进程退到私有桶，在同一容器内形成两套限额。持锁进程被冻结时，等待也会持续到它恢复或退出。Go 监控读取其他共享文件时有独立的等待上限，单次采样可以跳过锁争用的文件。
+
 #### 4.4.2b 初始化锁与采样权锁的文件范围
 
 初始化锁位于 `sm_node.config`，并覆盖整个文件。共享区映射通过第二次 `open` 建立，两个 fd 必须指向同一个设备和 inode。采样权使用独立的 `sm_node.lock`。
@@ -657,7 +659,7 @@ g_dev_hot[host_index].cur_cuda_cores = g_sm_controller(...);   // SET，非累�
 | `pthread_mutex` + `PTHREAD_PROCESS_SHARED` on shm | —— | **语义上就被否决**：持有者猝死 → 死锁（§3.3） |
 | C11 `<stdatomic.h>` / `_Atomic` | —— | **语义上就被否决**：跨进程共享内存的 lock-free 退化风险（§4.10） |
 
-> **注意 OFD 锁不是新增门槛**：`lock.c` 的 `ofd_fcntl` 在内核返回 `EINVAL` 时自动回退到经典 POSIX 锁，所以**低于 3.15 的内核照样能跑**；且经典锁对本用途够用（§4.4.2）。这也是本设计坚持复用它、而不是自己写锁的原因之一。
+> `lock.c` 的 `ofd_fcntl` 在内核返回 `EINVAL` 时回退到 POSIX 记录锁。`sm_node.config` 的进程内互斥覆盖打开、加锁、映射和关闭，以保护回退路径上的锁生命周期（§4.4.2）。
 
 ### 4.12 开销核算
 
