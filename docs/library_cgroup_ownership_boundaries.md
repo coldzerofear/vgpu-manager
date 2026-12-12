@@ -839,3 +839,21 @@ v1 的 6+4+6 是 **DinD** 加 **v1+cgroupns=host 下的本格**，两者都是�
   `/sys/fs/cgroup` 就是宿主根，`mkdir` 出来的 `/x`、`/y`、`/docker/abc123` 是宿主顶层
   cgroup，进程真的离开了容器 cgroup，所以 `cgL=0` 是正确答案而非漏算。这些行已从统计中剔除
   （v2 共 4 行；v1 下 Docker 绑挂的是容器自己的控制器目录，构造有效，保留）。
+
+## 17 procfs 返回目录时回退到 cgroup 判定（2026-12-12）
+
+Linux `7.0.0-31-generic` 上，普通 UID 检查 root 进程的 `/proc/<pid>/ns/mnt` 时，
+`stat()` 成功返回，但结果是 `/proc/<pid>/ns` 目录的 inode。原逻辑将这个 inode 与
+自身的 namespace inode 比较，返回 `NO`，跳过了 cgroup 回退。此行为符合
+[Linux 上游的 procfs 权限检查回归](https://lkml.iu.edu/2607.0/11435.html)。
+
+库先检查 `stat()` 结果的文件类型。目录结果按权限受限处理，返回 `UNKNOWN` 并发出已有的
+限频警告。调用方继续按现有 cgroup 规则判断归属。检查复用已读取的 `st_mode`。
+
+在同一节点运行 `test_container_pid` 做前后对照。修复前，真实跨 UID 场景返回 `NO` 且无警告，
+模拟 `mnt` 和 `cgroup` 查到目录的两个场景也返回 `NO`。修复后这三种场景均返回 `UNKNOWN`，
+跨 UID 权限警告恢复。普通 UID 运行及 ASan/UBSan 构建运行该测试也通过。
+
+`make test-nogpu` 通过 35/35，`make test-vulkan` 通过 10/10，库导出和依赖检查通过。
+该节点的 CUDA SDK 布局检查报告 4 项差异，在分支切出前的 `main`（`094f882`）上亦可复现。
+回归构建使用 `-DVGPU_RUN_HOOK_CHECKS=OFF`，并单独运行了 hook 一致性和 session 路径检查。

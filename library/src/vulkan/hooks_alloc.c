@@ -26,14 +26,10 @@
 #include "include/vulkan/physdev.h"
 #include "include/vulkan/vk_budget.h"
 
-/* lock.c */
-extern int lock_gpu_device(int host_index);
-extern void unlock_gpu_device(int fd);
-
 typedef struct {
   int host_index;
   uint64_t total; /* the container's total, total_memory */
-  int lock_fd;
+  gpu_device_lock_t lock;
 } limited_t;
 
 /* The members of d under a limit, ascending and distinct by host index: the
@@ -62,7 +58,7 @@ static int limited_members(const vgpu_vk_device_t *d, limited_t out[VGPU_VK_MAX_
     memmove(&out[at + 1], &out[at], (size_t)(n - at) * sizeof(out[0]));
     out[at] = (limited_t){.host_index = host_index,
                           .total = get_device_snapshot(host_index).total_memory,
-                          .lock_fd = -1};
+                          .lock = GPU_DEVICE_LOCK_INITIALIZER};
     n++;
   }
   return n;
@@ -145,14 +141,14 @@ VKAPI_ATTR VkResult VKAPI_CALL vgpu_vk_AllocateMemory(VkDevice device, const VkM
      * the CUDA path, a lock that cannot be had is logged by lock_gpu_device
      * and the check goes on without it. */
     for (int i = 0; i < n; i++) {
-      m[i].lock_fd = lock_gpu_device(m[i].host_index);
+      lock_gpu_device(&m[i].lock, m[i].host_index);
     }
     result = check_members(m, n, info->allocationSize);
     if (result == VK_SUCCESS) {
       result = d.next_allocate(device, info, allocator, memory);
     }
     for (int i = n - 1; i >= 0; i--) {
-      unlock_gpu_device(m[i].lock_fd);
+      unlock_gpu_device(&m[i].lock);
     }
   }
   /* Exportable device memory of the container: remembered, so that an fd

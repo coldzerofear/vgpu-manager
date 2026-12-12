@@ -1815,3 +1815,158 @@ trim 会不会等正在运行的 graph：[D] 里 graph 被 `cuStreamWaitValue32`
 | `test_graph_mem_admission` 与 `_ptsz` 交替各 3 次 | 6/6，每次 59–61 s；连同全量里的各 1 次共 8 次，[Z] 的前置检查都没有再失败（V100/550 上那一次仍未复现，记为待查） |
 | main 的库跑两个新用例（对照） | `test_graph_pool_trim` 5 处失败、`test_graph_capture_running` [A] 越限放行，与 550 上一致 |
 | `xmode` 探针（不加载库） | 与 550 完全一致：默认模式下查询/同步/`cuMemAlloc` 弄坏别的线程的 GLOBAL 捕获，前后切 RELAXED 则不会，切回后恢复；本线程自己的 GLOBAL 捕获同样；`cuDeviceGetGraphMemAttribute`、`cuDeviceGraphMemTrim` 在默认模式下也不破坏。切换一次 26.7 ns，`cuEventQuery`（已完成）229 ns |
+
+### Managed Memory 随 CUDA context 销毁的退账
+
+本节对应 HAMi-core #475。实际通过 `cuMemAllocManaged` 得到的 `UVA_SYNC` 和 `UVA_ASYNC` 会记入虚拟显存。分配成功后查询 `CU_POINTER_ATTRIBUTE_CONTEXT`，把归属记入进程私有记录。查询失败仍按已通过预算检查的设备入账，由显式 free 或进程退出清理。只有实际以 `GLOBAL` 分配的指针入账，`ATTACH_HOST` 保留原有口径。
+
+`ctx` 决定哪次销毁结束记录的生命周期，`host_index` 决定退回原先扣过的设备槽位。显式 free 记录调用前的分配序号，context 销毁记录调用前的序号上界，避免旧操作消费后来复用地址或 context 句柄的记录。私有表在互斥锁内维护每卡总量，持共享区写锁后发布最新总量。这样还能处理同地址在不同设备槽位重新登记，避免把差值全部记到新槽位。共享区写锁获取失败时保留待发布的总量。共享文件布局保持原样，fork 子进程仅清空继承的私有记录、序号和各卡总量。
+
+#### 双卡实测
+
+两张 RTX 3080 10 GiB，驱动 595.84，CUDA 13.0 工具链。基线为 `094f882`，开启 `VMEMORY_NODE_ENABLED=1`，总配额 4 GiB，用例设置超卖比例 2。测试先检查指针确实来自 Managed 回退，再检查分配 context、各设备槽位和销毁后的指针状态。
+
+| 场景 | 基线 | 修复版 |
+|---|---|---|
+| 设备 0 的 context 为当前 context，设备 1 上的 stream 成功走 async Managed 回退 | 指针归属设备 0，设备 1 入账 2,576,980,374 字节。显式 async free 归零。再次分配，省略 free 并销毁设备 0 的分配 context 后，指针查询返回 `CUDA_ERROR_INVALID_VALUE`，设备 1 仍保留整笔账 | 显式 free 和销毁分配 context 都使设备 1 归零，其他槽位保持原值，设备 1 的 stream 仍可同步 |
+| 显式 `GLOBAL` 分配 32 MiB 后直接 `cuCtxDestroy` | 驱动已释放指针，旧账保留 32 MiB | 恢复分配前账本值 |
+| primary reset 与最后一次 primary release | 驱动已释放指针。在同一进程反复执行时，地址复用与旧记录叠加，新分配的增量也出现错误 | reset 和最后一次 release 各退清 32 MiB，非最后一次 release 保留原账 |
+
+跨设备回退沿用按请求 stream 设备做预算和记账的行为。分配 context 用于生命周期清理，因此修复退账时可以保留这个已能成功执行的调用路径。
+
+#### 回归方法
+
+- `test_alloc_pool_async` 与 `test_alloc_pool_async_ptsz` 使用同一份用例源码。修复前返回 1，修复后两版均返回 0，新增用例均实际执行。`ATTACH_HOST` 申请和释放前后账本一致。
+- legacy `cuCtxDetach` 由原生探针确认：非最后一次 detach 后，context ID 和 Managed 指针都还可查询；最后一次之后，`cuCtxGetId` 返回 `CUDA_ERROR_CONTEXT_IS_DESTROYED`，指针属性返回 `CUDA_ERROR_INVALID_VALUE`。修复版以驱动确认销毁为条件退清 32 MiB。
+- 无 GPU 测试 35 项与 Vulkan mock 10 项通过；vmem 表与共享区并发测试及上述两版 CUDA 定向用例通过 ASan/UBSan。fork 探针 60 轮，0 挂起、0 异常。
+- 该节点的 CUDA 13.0 头文件对基线和修复版均报四个未修改的 CUDA 类型大小不匹配。真机构建因此关闭 CMake 的自动检查，另外核对 hook 注册一致性、session 路径、cppcheck、导出符号与动态依赖。
+- CUDA C/C++ 回归 35/35 通过，无跳过。首轮用 60 秒上限时 Graph admission 普通与 _ptsz 超时；最终使用 150 秒上限完成全套。框架侧 Python smoke 不在本次运行范围。CUDA wrapper ABI 签名也单独检查通过。
+
+合并前复核补了三个边界：UVA async free 在同步 stream 前就确定记录序号，等待后沿用同一个序号；legacy detach 只退实际 Managed 分配，既有 Graph 清理入口继续负责捕获账；双卡和 legacy 子用例缺少运行条件时单独报告，单卡基础回归仍有独立的通过或失败结果。复核用同一节点跑普通和 _ptsz 两版：双卡定向用例通过 ASan/UBSan；只暴露一张卡时，两版均通过，跨卡子用例明确报告未运行。
+复核后的双卡 CUDA 全套 35/35 通过，无跳过，含 Graph capture/admission、fork 继承、VMM 和运行时用例；hook 一致性、session 路径和 cppcheck 也通过。
+
+### 跨 context 的 Graph free 回归
+
+`test_graph_mem_admission` 的 [AA] 在同一 GPU 上创建两个 context。第一个 Graph 留下显存占用，同一笔普通分配经 vGPU 返回 OOM，经原生 libcuda 成功，证明物理显存仍充足。第二个 context 提交 free node，经原生 libcuda 同步后销毁该 context。回到第一个 context 直接重试普通分配，由 vGPU 自动 trim 已可回收的 Graph 池。用例在重试前保留池，以便检测外部 free 后仍将该块视为占用的回归。
+
+2026-12-11 在 GTX 1050 Ti 4 GiB、驱动 580.173.02、CUDA 12.9 工具链上构建 Release 版。测试进程在独立挂载命名空间内使用私有配置和临时目录。以 `CUDA_MEM_LIMIT=1024m` 和 `--context-free` 运行普通版和 `_ptsz` 版，两版均通过。建好两个 context 后剩余预算约 928 MiB，Graph 持有约 618 MiB，普通分配请求约 464 MiB。两版均实际观察到持有期间 vGPU 返回 OOM、原生分配成功，释放方 context 销毁后 vGPU 分配成功。
+
+- 负对照仅在临时构建中屏蔽外部 free 移除持有记录的逻辑。普通版与 `_ptsz` 版的原生分配仍成功，两版均在 context 销毁后的重试处返回 OOM，进程退出码为 1。
+- 2 GiB 配额下，`test_graph_pool_trim`、`test_graph_capture_running`、`test_runtime_graph_launch` 和 `test_runtime_capture_accounting` 通过。两版完整 Graph admission 都通过 [AA]，但在既有的 [I] 处只创建了 252 个活跃 Graph，未达到测试所需的 300 个，随后部分子用例也无法创建 Graph。同节点、同配额下，未包含 [AA] 的 `342ffe1` 测试在 [I] 同样只创建了 252 个并失败。双卡场景在该单卡节点未运行。
+
+#### 信号与进程退出的账本清理
+
+应用收到信号后可以继续处理 CUDA 调用，账本条目需保留到正常退出。库用 `atexit` 删除本 PID 的记录。进入退出清理即标记停止发布，清理和发布按相同顺序获取设备文件锁和进程内表锁，发布持锁后再检查状态。这样，已经通过状态检查的写入先完成，再由清理删除；等待锁的发布者看到退出标记后跳过。未经 `atexit` 终止的进程沿用失效 PID 回收，fork 子进程重置退出标记。
+
+回归使用 GTX 1050 Ti 4 GiB、驱动 580.173.02、CUDA 12.9。`test_vmem_exit` 由子进程安装一个返回的 `SIGTERM` handler，分配两笔 32 MiB Managed Memory，发送信号并释放一笔。父进程等待它正常退出后直接读共享账本，避免 CUDA 初始化顺带回收失效 PID 而掩盖问题。
+
+| 阶段 | 基线 `bccea25` | 修复后 |
+|---|---:|---:|
+| 发送信号前 | 64 MiB | 64 MiB |
+| handler 返回后 | 0 MiB | 64 MiB |
+| 显式释放一笔后 | 32 MiB | 32 MiB |
+| 子进程真正退出后 | 残留 PID 和 32 MiB | PID 条目消失 |
+
+基线回归返回 1，最终修复版连续 10 次返回 0。
+
+- 定向用例使用与插桩库链接一致的 ASan 运行时复测通过。第一次从默认 `gcc` 取到不同版本的 ASan，进程在用例执行前因 shadow memory 映射冲突退出。fork 探针 60 轮，0 挂起、0 异常。
+- 4 GiB 配额下，CUDA C/C++ 回归 33 项通过、3 项失败。失败为 `test_graph_mem_admission` 普通与 `_ptsz` 的建图失败，以及 `test_graph_pool_trim` 的 idle pool 断言。用同一批测试二进制换回基线库，三项均复现。修复版以 2 GiB 配额复测时，pool trim 通过，两项 Graph admission 仍有建图失败。Python 框架 smoke 未运行。
+- 无 GPU 回归 34/35 通过，`test_container_pid` 的权限拒绝断言在基线与修复版均失败。Vulkan mock 10/10 通过。CUDA hook 一致性、构造器和 `dlsym` 检查、session 路由、导出符号与动态依赖检查通过。
+
+#### 默认 SIGTERM 后的退账与 Graph 池回收
+
+CUDA 请求超限且设备有虚拟显存记账时，先回收失效 PID 并重读用量，再按剩余缺口判断能否归还空闲 Graph 池。两步各自只能补足一部分缺口时，同一次分配仍可通过。配额内请求沿用原路径。
+
+在同一台 GTX 1050 Ti 上用 `CUDA_MEM_LIMIT=1536m` 运行 `test_graph_pool_trim`。新增 [H] 和 [I] 分别启动一个记录了 256 MiB Managed Memory 的 worker，确认它由默认 SIGTERM 终止，且第一次分配前账本里仍有其记录。用 NVML 的虚拟余量计算请求。[I] 另有 384 MiB 空闲 Graph 池，初始缺口超过池容量，退账后剩余缺口可由池覆盖。
+
+| 场景 | 修复前 `dcc48dc` | 修复后 |
+| --- | --- | --- |
+| [H] 只需回收失效 PID | 第一次分配成功，残账归零 | 第一次分配成功，残账归零 |
+| [I] 同时需要退账和 trim | 第一次分配返回 OOM，残账 256 MiB，池保持 384 MiB | 第一次分配成功，残账归零，池从 384 MiB 降到 0 |
+
+修复版完整 `test_graph_pool_trim` 连续通过 5 次，每轮 [H]、[I] 都执行。原有 `test_vmem_exit` 同配置复测通过。
+
+同节点的 4 GiB 配额 CUDA 全套为 33/36。[H] 和 [I] 仍通过，三个失败项与此前的基线对照一致。无 GPU 回归 35/35，Vulkan 模拟 10/10，库导出及依赖检查通过。回归构建关闭了该节点已有差异的 CUDA SDK 自动布局检查，hook 一致性、session 路由、构造器和 `dlsym` 检查单独通过。
+
+#### 虚拟显存账本使用 POSIX 记录锁时的进程内互斥
+
+账本首次加锁时选择 OFD 或 POSIX。OFD 保留按设备槽加锁。POSIX 模式额外用一把进程内互斥锁覆盖账本 `open()` 到 `close()`，包括头部初始化、设备槽读写、失效 PID 回收和退出清理。同一进程关闭账本的任意 fd 会释放该进程在账本文件上的全部 POSIX 记录锁，因此互斥范围覆盖整个文件。fork 后子进程重置互斥状态并重新探测锁模式。
+
+`test_vmem_region_concurrency` 的 [6] 将 OFD 加锁模拟为 `EINVAL`，使生产代码实际使用 POSIX 记录锁。负对照只移除进程内互斥，设备 1 的读线程提前完成并关闭 fd，另一进程随即获得仍应由父进程持有的设备 0 写锁。修复版连续 5 次通过，读线程等待父进程释放锁，子进程可在 fork 后使用账本，且在父进程主动解锁前始终无法取得设备 0 写锁。
+
+该用例通过 ASan/UBSan 复测。原生 OFD 探针同时持有两个设备槽的锁。GTX 1050 Ti 节点以 1536 MiB 配额运行 `test_graph_pool_trim` 和 `test_vmem_exit`，两者均通过，包括默认 SIGTERM 后回收、Graph 池 trim 及正常退出退账。
+
+无 GPU 回归 35/35，Vulkan 模拟 10/10，库导出及依赖、hook 一致性和 session 路由检查均通过。回归构建沿用该节点的 `-DVGPU_RUN_HOOK_CHECKS=OFF`，以跳过已有差异的 CUDA SDK 自动布局检查。
+
+#### 账本操作中的线程取消
+
+在 `50ef81e` 上强制走 POSIX 锁。一个线程在 `F_SETLKW` 等待设备 0 的写锁时被取消；外部持锁进程退出后，同一进程仍无法读取设备 1，探针在 7 秒后超时。账本现在在加锁前注册取消清理，覆盖 fd、文件锁及进程内互斥锁的整个生命周期。`open()` 返回 fd 后先登记所有权，清理时先关闭 fd 再释放互斥锁。初始化取消时回收尚未发布的映射。回收失效 PID 时，单次 `/proc/<pid>/stat` 的读取及关闭完成后再处理取消。
+
+`test_vmem_region_concurrency` 的 [7] 分别取消正在等待文件锁和已持锁的线程。两种场景都断言线程已取消、账本 fd 已关闭、外部进程可重新取锁、同进程可继续读取其他设备槽。两种场景均连续通过 5 次，并通过 ASan/UBSan。单卡 CUDA 定向用例 `test_graph_pool_trim` 和 `test_vmem_exit` 通过。`test_fork_inherit` 父进程正常完成，子进程的 CUDA 初始化被驱动拒绝，该部分未执行。
+
+故障探针确认 `open()` 失败和 `F_SETLKW` 返回 `EINTR` 后均可重新取锁，原生 OFD 模式仍可同时持有不同设备槽。无 GPU 回归 35/35，Vulkan 模拟 10/10，导出和动态依赖检查通过。
+
+#### 设备分配锁和共享配置文件的生命周期
+
+CUDA、NVML 和 Vulkan 共用的设备分配锁按设备隔离。OFD 模式由内核互斥，POSIX 回退模式在打开每张卡的锁文件之前先在进程内占用这个设备槽，关闭 fd 后才放开。等待期间支持延迟取消，取到锁后延迟处理取消，直至完成分配和锁内记账。Graph launch 在设备锁释放后提交运行记录并完成 GAP 清理，再恢复调用线程的取消状态。fork 子进程关闭继承的设备锁和共享配置锁 fd，父进程持续持有自己的锁。子进程重置锁模式和本地状态，fork 前的锁记录按代次失效。
+
+`vgpu.config` 和 SM watcher 文件分别保护本进程内从打开到关闭的全过程，包括仅用来建立映射的 fd。`vgpu.config` 的 seqlock 快路径仍然不加锁。配置映射建立后会显式释放文件头的读锁，避免映射存活期间一直阻塞另一进程的写锁。虚拟显存账本的初始化失败恢复原有 WARNING 级别，按设备加锁失败保留 ERROR 级别，并恢复非法设备号诊断。
+
+`test_gpu_device_lock` 对照原生 OFD 和强制 POSIX 回退，检查同卡互斥、不同卡独立、等待线程被取消后释放 fd、持锁线程完成事务后响应取消，以及 fork 后 fd 数字复用。配置和 watcher 用例在同进程用另一个线程尝试打开文件，并用另一进程探测原持有的锁是否仍有效。另用外部写锁验证配置文件头读锁在映射存活期间已释放。基线探针确认设备 POSIX 锁会被同一进程的第二个线程提前释放，配置映射也会一直阻塞外部写锁至 `munmap()`。
+
+在 GTX 1050 Ti 节点上对照 `3cb560b`，以原生 OFD 测单线程设备文件锁加解锁。两个版本交错测试，各运行 5 轮，每轮 50,000 次。基线中位数是 5.876 µs，修复版是 5.871 µs。
+
+同样的方法用于虚拟显存账本的设备槽读锁。加取消清理前的 `50ef81e` 中位数为 4.385 µs，当前版本为 4.593 µs，每次相差约 0.21 µs。另在 ASan/UBSan 下让 48 个线程同时等待一把 OFD 设备锁，覆盖 fd 记录扩容。fork 子进程关闭所有继承的锁 fd，父进程能取消并回收全部等待线程。
+
+#### GTX 1050 Ti 回归及 CUDA fork 跳过判定
+
+这台节点的 CUDA 驱动在 fork 子进程中对 `cudaDeviceReset()` 返回 `cudaErrorInitializationError`。旧的 `test_fork_inherit` 在这里返回 0，导致总表计为通过。更新后，父进程断言通过且子进程遇到该初始化错误时，测试返回 77。其他 reset 错误或父进程断言失败仍按失败报告。复核早期双卡结果时，应查看子进程实际执行的断言。
+
+在同一节点用同一批 C/C++ 用例和 4 GiB 配额分别加载 `3cb560b` 和修复库，均为 32 项通过、3 项失败、1 项跳过。两版 Graph admission 的建图失败和 Graph pool trim 的闲置池断言一致，fork 项均因同一个初始化错误跳过。以 1536 MiB 配额独立执行时，普通与 `_ptsz` 的 Graph [AA]、Graph pool trim 的 [H] 和 [I]、`test_vmem_exit` 及 `test_gap_wait_bounded` 均通过。Python 框架测试和双卡回归留待后续运行。
+
+无 GPU 回归 36/36，Vulkan mock 10/10。设备锁、孤儿注册表和 vmem 并发定向用例通过 ASan/UBSan。hook 一致性、CUDA ABI 签名、session 路由、cppcheck、导出和动态依赖检查通过。CUDA SDK 布局检查在修复库和基线均报告同样的四处差异，真机构建关闭 CMake 的自动布局检查。
+
+#### 账本锁的 fork 引用和初始化映射
+
+账本 fd 加入现有的 fork 登记，子进程关闭继承的副本并重新探测锁模式。代次号区分 fork 前后的锁记录。初始化在持有文件头锁时用独立的文件描述建立账本映射，核对两次打开访问的是同一个 inode。POSIX 回退在显式解锁后关闭两个 fd，随后放开进程内互斥锁。
+
+`test_vmem_region_concurrency` 使用生产锁接口覆盖日常设备槽和文件头初始化两条路径。父进程持锁时 fork，第三进程确认冲突并向父进程发送 SIGKILL，随后在子进程仍存活时取得锁。文件头用例还确认子进程继承的映射可读。去掉账本锁 fd 登记，两项都能复现阻塞。保留登记但用持锁 fd 直接建立映射，设备槽通过，文件头仍阻塞。强制 POSIX 的用例确认文件头锁在映射建立后继续有效，并在映射存活时释放。
+
+定向用例连续 5 次通过，ASan/UBSan 复测通过。GTX 1050 Ti 上以原生 OFD 测量单线程账本设备槽读锁加解锁，基线 `7a78bd2` 与修复版各运行 5 轮，每轮 50,000 次交错运行。中位数分别为 7.096 µs 和 6.817 µs。
+
+无 GPU 回归 36/36，Vulkan mock 10/10。GTX 1050 Ti 的 CUDA C/C++ 全套为 32 项通过、3 项失败、1 项跳过，与 `3cb560b` 和 `7a78bd2` 的记录一致。两个 Graph admission 建图用例及 Graph 池 trim 的失败断言与基线一致。1536 MiB 配额下，普通版和 `_ptsz` 的 [AA]、Graph 池 trim 的 [H]/[I] 及退出退账均通过。CUDA SDK 布局检查仍报告四处已知差异，hook 一致性、ABI 签名、session 路由、cppcheck、导出和动态依赖检查通过。
+
+#### Go 侧的共享文件锁和失效进程用量
+
+Go 侧通过设备号和 inode 识别共享文件。等锁时用 `O_PATH` 固定 inode，取得本地互斥后才打开数据 fd。POSIX 模式在操作完成并关闭 fd 后释放本地互斥。OFD 模式允许独立的 fd 并行持有不同记录锁。映射建立后关闭对应 fd，后续加锁校验文件身份，文件替换时由既有的重载路径处理。
+
+Go 侧单次账本或配置记录锁等待上限为 100 ms。每个抓取周期有 1 s 的账本记录锁等待预算，包含 DRA 的映射头部锁和账本槽位锁，预算用完后仍尝试立即加锁。watcher 单卡记录锁等待上限为 10 ms，超时保留该卡上一次采样并继续处理其他卡。
+
+已有的 classic 和 DRA 显存指标在取得账本快照后，按容器 cgroup 或对应会话重新获取 PID，并通过 procfs 核对进程状态和 PID namespace。证据缺失时按账本原值汇总。账本条目只有 PID，PID 复用时可能保留同号历史用量。容器内的 NVML 和 `cuMemGetInfo` 查询仍可能在失效 PID 回收前看到残账。容器内查询的回收策略涉及显存查询热路径。
+
+Go 判活与 C 库的僵尸进程判定一致。线程组首线程状态为 `Z` 时，只有 `Threads` 明确不超过 1 才排除该进程。较旧的内核可能没有 `NStgid` 或 `NSpid`（例如审计环境中的 RHEL 7 3.10），此时使用账本原值。读取账本锁超时时，本轮指标省略受影响的虚拟显存部分，采集器保留详细级别日志。
+
+Linux 7.0 节点的 pthread 探针确认，主线程退出后可观察到 `State=Z`、`Threads=2`，且 `cgroup.procs` 仍包含该进程。工作线程也退出后变为 `State=Z`、`Threads=1`。新增回归断言在基线得到 28，修复后得到预期的 104。真实 procfs 的账本快照测试、PID 判活及会话名单测试均在 `-race` 下通过且实际执行。指标和 remote-agent 相关包的测试、构建和 `go vet` 通过。
+
+##### Go 工具与 C 文件锁协议
+
+| 文件 | 两侧协作的锁范围 | Go 入口 |
+| --- | --- | --- |
+| `vgpu.config` | 头部字节 0，每卡 `device_t.seq` 的首字节 | 构造器和大小检查先取头部读锁。`ModifyDevice` 用每卡写锁发布 seqlock 更新。创建或更换完整配置使用覆盖上述范围的整文件写锁，供容器启动前调用。 |
+| `vmem_node.config` | 初始化锁为字节 0，每卡锁为槽位的 `lock_byte` | 构造器读取头部时持读锁，`RLockContext` 和 `SnapshotDeviceMemory` 读指定卡。 |
+| `sm_util.config` | 每卡锁为槽位的 `lock_byte` | 采样按卡加锁。建区和修复使用整文件写锁，Go 的建映射路径持字节 0 的读锁。修复在原 inode 完成。 |
+| `pids.config` | 整文件 BSD `flock` | `LockFlock` 提供共享或独占锁。采集和 DRA 重置共用原语，保留各自等待上限。 |
+| `vgpu_<index>.lock`、`sm_node.config`、`orphan_registry.v2.config` | 整文件记录锁 | 独立工具可用 `WithRecordLock`，传入 `RecordRange{}`。 |
+| `sm_node.lock` | 按物理卡号加一字节采样权锁 | 独立工具可用 `WithRecordLock`，传入 `RecordRange{Offset: int64(hostIndex), Length: 1}`。 |
+
+`WithRecordLock` 通过回调借用 fd。POSIX 回退要求同一个进程对该 inode 的常规 fd 开关都走同一份保护，因此回调内不能重新打开、关闭或复制该 fd。Go 和 C 运行在独立进程时由内核对同一 inode 的同一范围做互斥。若同一工具进程通过 cgo 同时访问这些文件，POSIX 模式下应由同一侧负责该 inode 的全部访问。映射校验使用独立 fd，显式解锁后才关闭它，保留下来的映射不会延长 OFD 锁的寿命。
+
+保留 `FcntlRecordLock` 的函数签名供已有下游编译。这一接口只能操作调用者持有的 OFD fd。内核不支持 OFD 时返回 `EOPNOTSUPP`，需要兼容 POSIX 的调用方可以迁移到 `WithRecordLock`。共享区的只读构造器适用于只读挂载。`GetResource` 返回完整配置的副本，运行时写入走 `ModifyDevice`。watcher 和账本的 `SnapshotDevice*` 可在解锁后继续使用，旧的借用指针要在对应锁释放前读完。
+
+配置快照在 amd64 上保留 seqlock 快路径。其他架构使用每卡读锁，避免普通数据拷贝与第二次序号加载在弱内存序上重排。写端在发布奇数序号前完成回调，即使回调 panic 也不会发布半笔更新。
+
+外部组件要与分配路径协作更新已有设备的配额，可以在同一个容器或会话对应的锁目录中用 `util.WithGPUDeviceLock`，随后在回调里调用 `MmapResourceData.ModifyDeviceContext`。设备号是物理卡索引，配置映射和锁目录要指向与 C 库相同的文件。正常持锁的分配按设备锁、配置或账本锁的顺序执行。外部更新回调返回错误或在发布前发现取消时，保留原配置。
+
+运行时可发布当前有效设备的配额数值。降低显存上限影响后续分配判定，已经完成的分配需要由使用者释放。算力控制器会在后续周期读取配置。设备 UUID、激活设备集合、文件布局和影响启动时初始化的开关仍按容器或会话生命周期管理。配置工具不应该删除或替换运行中的配置和锁文件。
+
+在 GTX 1050 Ti 的 Linux amd64 节点上，`go build ./...` 和 `go vet ./...` 通过，`go test -count=1 ./...` 有 45 个包实际运行测试并通过。7 个包的定向 `go test -race -v` 通过，实际执行了原生 OFD 和强制 POSIX 的跨进程互斥、映射后解锁、按卡分配锁、失败或 panic 的配置更新、账本初始化争用、watcher 原 inode 修复和 PID 文件超时。ARM64 真机及外部调额与 CUDA 调用的联合验证仍待运行。

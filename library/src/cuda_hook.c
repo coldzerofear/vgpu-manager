@@ -52,11 +52,7 @@ extern device_vmemory_t* g_device_vmem;
 extern entry_t cuda_library_entry[];
 extern entry_t nvml_library_entry[];
 
-extern int lock_gpu_device(int device);
-extern void unlock_gpu_device(int fd);
 
-extern int device_util_read_lock(int ordinal);
-extern void device_util_unlock(int fd, int ordinal);
 
 extern fp_dlsym real_dlsym;
 extern void *lib_control;
@@ -424,7 +420,7 @@ typedef enum {
 static void get_used_gpu_memory(void *, CUdevice);
 static void note_unsized_array(const char *api, int format, int sized);
 static int load_limited_memory_view(CUdevice device, int *host_index,
-                                    int *lock_fd, size_t *used,
+                                    gpu_device_lock_t *lock, size_t *used,
                                     size_t *vmem_used);
 
 /* What of a graph allocation the device's idle graph pool would hold. NVML reports the
@@ -504,11 +500,11 @@ static memory_path_t prepare_allocation(CUdevice device,
                                         CUstream stream,
                                         int ptsz,
                                         int *host_index,
-                                        int *lock_fd) {
+                                        gpu_device_lock_t *lock) {
   size_t used = 0;
   size_t vmem_used = 0;
 
-  if (!load_limited_memory_view(device, host_index, lock_fd, &used, &vmem_used)) {
+  if (!load_limited_memory_view(device, host_index, lock, &used, &vmem_used)) {
     return MEMORY_PATH_GPU;
   }
 
@@ -526,8 +522,9 @@ static memory_path_t prepare_allocation(CUdevice device,
     wanted = wanted > absorbed ? wanted - absorbed : 0;
   }
   if (wanted > d.total_memory) {
-    // It is necessary to check and clean up virtual memory usage
-    if (vmem_used > 0 && (used + request_size) <= d.total_memory) {
+    /* Reap stale charges before sizing a trim: neither reclaim may cover
+     * the original shortfall on its own. */
+    if (vmem_used > 0) {
       check_cleanup_vmem_nodes_by_device(*host_index);
       get_used_gpu_virt_memory((void *)&vmem_used, *host_index);
       wanted = used + vmem_used + request_size;
@@ -562,16 +559,15 @@ static memory_path_t prepare_memory_allocation(CUdevice device,
                                                size_t request_size,
                                                int allow_uva,
                                                int *host_index,
-                                               int *lock_fd) {
-  return prepare_allocation(device, request_size, allow_uva, 0, NULL, 0, host_index, lock_fd);
+                                               gpu_device_lock_t *lock) {
+  return prepare_allocation(device, request_size, allow_uva, 0, NULL, 0, host_index, lock);
 }
 
 static int load_limited_memory_view(CUdevice device,
                                     int *host_index,
-                                    int *lock_fd,
+                                    gpu_device_lock_t *lock,
                                     size_t *used,
                                     size_t *vmem_used) {
-  *lock_fd = -1;
   *host_index = get_host_device_index_by_cuda_device(device);
   if (*host_index < 0) {
     return 0;
@@ -580,7 +576,7 @@ static int load_limited_memory_view(CUdevice device,
     return 0;
   }
 
-  *lock_fd = lock_gpu_device(*host_index);
+  lock_gpu_device(lock, *host_index);
   get_used_gpu_memory((void *)used, device);
   get_used_gpu_virt_memory((void *)vmem_used, *host_index);
   return 1;
@@ -801,6 +797,7 @@ CUresult cuStreamBeginCaptureToGraph_ptsz(CUstream hStream, CUgraph hGraph,
                                           size_t numDependencies, CUstreamCaptureMode mode);
 CUresult cuCtxDestroy_v2(CUcontext ctx);
 CUresult cuCtxDestroy(CUcontext ctx);
+CUresult cuCtxDetach(CUcontext ctx);
 CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev);
 CUresult cuDevicePrimaryCtxRelease(CUdevice dev);
 CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev);
@@ -885,6 +882,7 @@ entry_t cuda_hooks_entry[] = {
     {.name = "cuStreamBeginCaptureToGraph_ptsz", .fn_ptr = cuStreamBeginCaptureToGraph_ptsz},
     {.name = "cuCtxDestroy_v2", .fn_ptr = cuCtxDestroy_v2},
     {.name = "cuCtxDestroy", .fn_ptr = cuCtxDestroy},
+    {.name = "cuCtxDetach", .fn_ptr = cuCtxDetach},
     {.name = "cuDevicePrimaryCtxRelease_v2", .fn_ptr = cuDevicePrimaryCtxRelease_v2},
     {.name = "cuDevicePrimaryCtxRelease", .fn_ptr = cuDevicePrimaryCtxRelease},
     {.name = "cuDevicePrimaryCtxReset_v2", .fn_ptr = cuDevicePrimaryCtxReset_v2},
@@ -2552,8 +2550,8 @@ static CUresult async_alloc_device(CUstream stream, int ptsz, CUdevice *device) 
 
 /* An allocation on a stream in capture comes out of the graph pool: graph_pool_absorbs(). */
 static memory_path_t prepare_async_allocation(CUdevice device, size_t request_size, int allow_uva,
-                                              CUstream stream, int ptsz, int *host_index, int *lock_fd) {
-  return prepare_allocation(device, request_size, allow_uva, 2, stream, ptsz, host_index, lock_fd);
+                                              CUstream stream, int ptsz, int *host_index, gpu_device_lock_t *lock) {
+  return prepare_allocation(device, request_size, allow_uva, 2, stream, ptsz, host_index, lock);
 }
 
 static void capture_reg_reset_after_fork(void) {
@@ -2865,6 +2863,11 @@ static void balance_batches(int device_count) {
   }
 }
 
+static void sm_setup_unlock(void *unused) {
+  (void)unused;
+  pthread_mutex_unlock(&g_sm_setup_lock);
+}
+
 /* Everything SM limiting needs process-wide, before any watcher starts: the
  * controller tunables, the container-wide bucket, the sampling lock. Called by
  * initialization() (CUDA) and vgpu_sm_attach_host() (the Vulkan layer),
@@ -2872,10 +2875,8 @@ static void balance_batches(int device_count) {
  * flag (child_after_fork) and runs it again, as initialization() did. */
 static void sm_shared_setup(void) {
   pthread_mutex_lock(&g_sm_setup_lock);
-  if (g_sm_setup_done) {
-    pthread_mutex_unlock(&g_sm_setup_lock);
-    return;
-  }
+  pthread_cleanup_push(sm_setup_unlock, NULL);
+  if (g_sm_setup_done) goto DONE;
   /* Load the SM controller's tunables before watcher threads start. */
   sm_controller_init();
 
@@ -2936,7 +2937,8 @@ static void sm_shared_setup(void) {
   }
 
   g_sm_setup_done = 1;
-  pthread_mutex_unlock(&g_sm_setup_lock);
+DONE:
+  pthread_cleanup_pop(1);
 }
 
 /* One single-device batch per host device attached without CUDA. */
@@ -3753,32 +3755,35 @@ int is_expired(unsigned long long lastTs) {
 static nvmlReturn_t get_gpu_process_from_external_watcher(
   utilization_t *top_result, nvmlProcessUtilizationSample_t *processes_sample,
   unsigned int *processes_size, int cuda_index, int host_index, nvmlDevice_t dev) {
-  int fd = device_util_read_lock(host_index);
-  if (fd < 0) {
+  shared_file_t file = SHARED_FILE_INITIALIZER;
+  int locked, expired = 0;
+  pthread_cleanup_push(shared_file_close, &file);
+  locked = device_util_read_lock(&file, host_index) >= 0;
+  if (locked) {
+    expired = is_expired(g_device_util->devices[host_index].lastSeenTimeStamp);
+    if (!expired) {
+      unsigned int actual_size = g_device_util->devices[host_index].process_util_samples_size;
+      unsigned int copy_size = (*processes_size < actual_size) ? *processes_size : actual_size;
+      if (copy_size > 0 && processes_sample != NULL) {
+        memcpy(processes_sample, g_device_util->devices[host_index].process_util_samples,
+               copy_size * sizeof(nvmlProcessUtilizationSample_t));
+      }
+      *processes_size = copy_size;
+
+      if (g_device_util->devices[host_index].compute_processes_size >= g_device_util->devices[host_index].graphics_processes_size) {
+        top_result->sys_process_num = g_device_util->devices[host_index].compute_processes_size;
+      } else {
+        top_result->sys_process_num = g_device_util->devices[host_index].graphics_processes_size;
+      }
+      top_result->checktime = (uint64_t)g_device_util->devices[host_index].lastSeenTimeStamp;
+    }
+  }
+  pthread_cleanup_pop(1);
+  if (!locked) {
     metrics_record_watcher_miss(host_index, METRICS_WATCHER_LOCK_MISS);
     LOGGER(WARNING, "failed to acquire read lock for host device %d, fallback to nvml driver", host_index);
     return get_gpu_process_from_local_nvml_driver(top_result, processes_sample, processes_size, cuda_index, host_index, dev);
   }
-  int expired = is_expired(g_device_util->devices[host_index].lastSeenTimeStamp);
-  if (expired) {
-    goto DONE;
-  }
-  unsigned int actual_size = g_device_util->devices[host_index].process_util_samples_size;
-  unsigned int copy_size = (*processes_size < actual_size) ? *processes_size : actual_size;
-  if (copy_size > 0 && processes_sample != NULL) {
-    memcpy(processes_sample, g_device_util->devices[host_index].process_util_samples, copy_size * sizeof(nvmlProcessUtilizationSample_t));
-  }
-  *processes_size = copy_size;
-
-  if (g_device_util->devices[host_index].compute_processes_size >= g_device_util->devices[host_index].graphics_processes_size) {
-    top_result->sys_process_num = g_device_util->devices[host_index].compute_processes_size;
-  } else {
-    top_result->sys_process_num = g_device_util->devices[host_index].graphics_processes_size;
-  }
-  top_result->checktime = (uint64_t)g_device_util->devices[host_index].lastSeenTimeStamp;
-
-DONE:
-  device_util_unlock(fd, host_index);
   if (expired) {
      metrics_record_watcher_miss(host_index, METRICS_WATCHER_EXPIRED);
      // Print tags for reuse utilization logs to prevent external SM Watcher from flashing logs after stopping.
@@ -4169,7 +4174,7 @@ DONE:
 CUresult cuMemAllocManaged(CUdeviceptr *dptr, size_t bytesize, unsigned int flags) {
   CUresult ret;
   CUdevice device;
-  int lock_fd = -1;
+  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   int host_index = -1;
   memory_path_t path;
   /* NULL-arg fast path; same rationale as _cuMemAlloc above. */
@@ -4180,7 +4185,7 @@ CUresult cuMemAllocManaged(CUdeviceptr *dptr, size_t bytesize, unsigned int flag
   if (unlikely(ret != CUDA_SUCCESS)) {
     goto DONE;
   }
-  path = prepare_memory_allocation(device, bytesize, 1, &host_index, &lock_fd);
+  path = prepare_memory_allocation(device, bytesize, 1, &host_index, &lock);
   if (path == MEMORY_PATH_OOM) {
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     ret = CUDA_ERROR_OUT_OF_MEMORY;
@@ -4199,7 +4204,7 @@ CALL:
     metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
   }
 DONE:
-  unlock_gpu_device(lock_fd);
+  unlock_gpu_device(&lock);
   return ret;
 }
 
@@ -4337,7 +4342,7 @@ CUresult _cuMemAlloc(CUdeviceptr *dptr, size_t bytesize) {
   size_t hint_bytes = 0;   /* non-zero => advise after unlocking */
   CUresult ret;
   CUdevice device;
-  int lock_fd = -1;
+  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   int host_index = -1;
   size_t request_size = bytesize;
   memory_path_t path;
@@ -4353,7 +4358,7 @@ CUresult _cuMemAlloc(CUdeviceptr *dptr, size_t bytesize) {
   if (unlikely(ret != CUDA_SUCCESS)) {
     goto DONE;
   }
-  path = prepare_memory_allocation(device, request_size, 1, &host_index, &lock_fd);
+  path = prepare_memory_allocation(device, request_size, 1, &host_index, &lock);
   if (path == MEMORY_PATH_OOM) {
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     ret = CUDA_ERROR_OUT_OF_MEMORY;
@@ -4396,7 +4401,7 @@ ALLOCATED_TO_UVA:
     metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
   }
 DONE:
-  unlock_gpu_device(lock_fd);
+  unlock_gpu_device(&lock);
   if (hint_bytes) {
     uva_apply_residency_hint(*dptr, hint_bytes, device, host_index);
   }
@@ -4416,7 +4421,7 @@ CUresult _cuMemAllocPitch(CUdeviceptr *dptr, size_t *pPitch, size_t WidthInBytes
   size_t hint_bytes = 0;   /* non-zero => advise after unlocking */
   CUresult ret;
   CUdevice device;
-  int lock_fd = -1;
+  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   int host_index = -1;
   // size_t request_size = ROUND_UP(WidthInBytes * Height, ElementSizeBytes);
   size_t guess_pitch = (ElementSizeBytes == 0 || WidthInBytes == 0) ? 0 :
@@ -4433,7 +4438,7 @@ CUresult _cuMemAllocPitch(CUdeviceptr *dptr, size_t *pPitch, size_t WidthInBytes
   if (unlikely(ret != CUDA_SUCCESS)) {
     goto DONE;
   }
-  path = prepare_memory_allocation(device, request_size, 1, &host_index, &lock_fd);
+  path = prepare_memory_allocation(device, request_size, 1, &host_index, &lock);
   if (path == MEMORY_PATH_OOM) {
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     ret = CUDA_ERROR_OUT_OF_MEMORY;
@@ -4477,7 +4482,7 @@ ALLOCATED_TO_UVA:
     metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
   }
 DONE:
-  unlock_gpu_device(lock_fd);
+  unlock_gpu_device(&lock);
   if (hint_bytes) {
     uva_apply_residency_hint(*dptr, hint_bytes, device, host_index);
   }
@@ -4499,7 +4504,7 @@ CUresult cuMemAllocAsync(CUdeviceptr *dptr, size_t bytesize, CUstream hStream) {
   size_t hint_bytes = 0;   /* non-zero => advise after unlocking */
   CUresult ret;
   CUdevice device;
-  int lock_fd = -1;
+  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   int host_index = -1;
   size_t request_size = bytesize;
   memory_path_t path;
@@ -4511,7 +4516,7 @@ CUresult cuMemAllocAsync(CUdeviceptr *dptr, size_t bytesize, CUstream hStream) {
   if (unlikely(ret != CUDA_SUCCESS)) {
     goto DONE;
   }
-  path = prepare_async_allocation(device, request_size, 1, hStream, __CUDA_API_IS_PTSZ, &host_index, &lock_fd);
+  path = prepare_async_allocation(device, request_size, 1, hStream, __CUDA_API_IS_PTSZ, &host_index, &lock);
   if (path == MEMORY_PATH_OOM) {
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     ret = CUDA_ERROR_OUT_OF_MEMORY;
@@ -4533,7 +4538,7 @@ ALLOCATED_TO_GPU:
     } else {
       goto DONE;
     }
-  } else if (ret == CUDA_SUCCESS && lock_fd >= 0) {
+  } else if (ret == CUDA_SUCCESS && lock.fd >= 0) {
     /* Outside a capture nothing is charged: the driver has the memory by the time the
      * call returns, however busy the stream, and NVML reports it (docs 6.16). */
     if (stream_is_capturing(hStream, __CUDA_API_IS_PTSZ)) {
@@ -4563,7 +4568,7 @@ ALLOCATED_TO_UVA:
     metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
   }
 DONE:
-  unlock_gpu_device(lock_fd);
+  unlock_gpu_device(&lock);
   if (hint_bytes) {
     uva_apply_residency_hint(*dptr, hint_bytes, device, host_index);
   }
@@ -4574,7 +4579,7 @@ CUresult cuMemAllocAsync_ptsz(CUdeviceptr *dptr, size_t bytesize, CUstream hStre
   size_t hint_bytes = 0;   /* non-zero => advise after unlocking */
   CUresult ret;
   CUdevice device;
-  int lock_fd = -1;
+  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   int host_index = -1;
   size_t request_size = bytesize;
   memory_path_t path;
@@ -4586,7 +4591,7 @@ CUresult cuMemAllocAsync_ptsz(CUdeviceptr *dptr, size_t bytesize, CUstream hStre
   if (unlikely(ret != CUDA_SUCCESS)) {
     goto DONE;
   }
-  path = prepare_async_allocation(device, request_size, 1, hStream, 1, &host_index, &lock_fd);
+  path = prepare_async_allocation(device, request_size, 1, hStream, 1, &host_index, &lock);
   if (path == MEMORY_PATH_OOM) {
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     ret = CUDA_ERROR_OUT_OF_MEMORY;
@@ -4607,7 +4612,7 @@ ALLOCATED_TO_GPU:
     } else {
       goto DONE;
     }
-  } else if (ret == CUDA_SUCCESS && lock_fd >= 0) {
+  } else if (ret == CUDA_SUCCESS && lock.fd >= 0) {
     /* Outside a capture nothing is charged: the driver has the memory by the time the
      * call returns, however busy the stream, and NVML reports it (docs 6.16). */
     if (stream_is_capturing(hStream, 1)) {
@@ -4637,7 +4642,7 @@ ALLOCATED_TO_UVA:
     metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
   }
 DONE:
-  unlock_gpu_device(lock_fd);
+  unlock_gpu_device(&lock);
   if (hint_bytes) {
     uva_apply_residency_hint(*dptr, hint_bytes, device, host_index);
   }
@@ -4648,7 +4653,7 @@ DONE:
 CUresult _cuArrayCreate(CUarray *pHandle, const CUDA_ARRAY_DESCRIPTOR *pAllocateArray) {
   CUresult ret;
   CUdevice device;
-  int lock_fd = -1;
+  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   memory_path_t path;
   /* Declared before the NULL-arg `goto CALL` below: that jump skips any
    * initializer between it and the label, and the driver-OOM metric at CALL
@@ -4680,7 +4685,7 @@ CUresult _cuArrayCreate(CUarray *pHandle, const CUDA_ARRAY_DESCRIPTOR *pAllocate
   if (unlikely(!vgpu_array_format_is_known((int)pAllocateArray->Format))) {
     note_unsized_array("cuArrayCreate", (int)pAllocateArray->Format, 1);
   }
-  path = prepare_memory_allocation(device, request_size, 0, &host_index, &lock_fd);
+  path = prepare_memory_allocation(device, request_size, 0, &host_index, &lock);
   if (path == MEMORY_PATH_OOM) {
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     ret = CUDA_ERROR_OUT_OF_MEMORY;
@@ -4698,7 +4703,7 @@ CALL:
     metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
   }
 DONE:
-  unlock_gpu_device(lock_fd);
+  unlock_gpu_device(&lock);
   return ret;
 }
 
@@ -4713,7 +4718,7 @@ CUresult cuArrayCreate(CUarray *pHandle, const CUDA_ARRAY_DESCRIPTOR *pAllocateA
 CUresult _cuArray3DCreate(CUarray *pHandle, const CUDA_ARRAY3D_DESCRIPTOR *pAllocateArray) {
   CUresult ret;
   CUdevice device;
-  int lock_fd = -1;
+  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   memory_path_t path;
   /* Declared before `goto CALL`; see _cuArrayCreate. */
   int host_index = -1;
@@ -4734,7 +4739,7 @@ CUresult _cuArray3DCreate(CUarray *pHandle, const CUDA_ARRAY3D_DESCRIPTOR *pAllo
   if (unlikely(!vgpu_array_format_is_known((int)pAllocateArray->Format))) {
     note_unsized_array("cuArray3DCreate", (int)pAllocateArray->Format, 1);
   }
-  path = prepare_memory_allocation(device, request_size, 0, &host_index, &lock_fd);
+  path = prepare_memory_allocation(device, request_size, 0, &host_index, &lock);
   if (path == MEMORY_PATH_OOM) {
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     ret = CUDA_ERROR_OUT_OF_MEMORY;
@@ -4752,7 +4757,7 @@ CALL:
     metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
   }
 DONE:
-  unlock_gpu_device(lock_fd);
+  unlock_gpu_device(&lock);
   return ret;
 }
 
@@ -4769,7 +4774,7 @@ CUresult cuMipmappedArrayCreate(CUmipmappedArray *pHandle,
                                 unsigned int numMipmapLevels) {
   CUresult ret;
   CUdevice device;
-  int lock_fd = -1;
+  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   memory_path_t path;
   /* Declared before `goto CALL`; see _cuArrayCreate. */
   int host_index = -1;
@@ -4791,7 +4796,7 @@ CUresult cuMipmappedArrayCreate(CUmipmappedArray *pHandle,
   if (unlikely(!vgpu_array_format_is_known((int)pMipmappedArrayDesc->Format))) {
     note_unsized_array("cuMipmappedArrayCreate", (int)pMipmappedArrayDesc->Format, 1);
   }
-  path = prepare_memory_allocation(device, request_size, 0, &host_index, &lock_fd);
+  path = prepare_memory_allocation(device, request_size, 0, &host_index, &lock);
   if (path == MEMORY_PATH_OOM) {
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     ret = CUDA_ERROR_OUT_OF_MEMORY;
@@ -4804,14 +4809,14 @@ CALL:
     metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
   }
 DONE:
-  unlock_gpu_device(lock_fd);
+  unlock_gpu_device(&lock);
   return ret;
 }
 
 CUresult cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
                     const CUmemAllocationProp *prop, unsigned long long flags) {
   CUresult ret;
-  int lock_fd = -1;
+  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   memory_path_t path;
   /* Declared before the `goto CALL`s below: a jump skips any initializer
    * between it and the label, and the driver-OOM metric at CALL reads
@@ -4856,7 +4861,7 @@ CUresult cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
   CUdevice device = (CUdevice)prop->location.id;
 
   size_t request_size = size;
-  path = prepare_memory_allocation(device, request_size, 0, &host_index, &lock_fd);
+  path = prepare_memory_allocation(device, request_size, 0, &host_index, &lock);
   if (path == MEMORY_PATH_OOM) {
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     ret = CUDA_ERROR_OUT_OF_MEMORY;
@@ -4876,7 +4881,7 @@ CALL:
     (void)orphan_track(ORPHAN_KIND_CUDA, (uint64_t)*handle, (uint32_t)host_index, size);
   }
 DONE:
-  unlock_gpu_device(lock_fd);
+  unlock_gpu_device(&lock);
   return ret;
 }
 
@@ -4962,7 +4967,7 @@ CUresult cuDeviceTotalMem(size_t *bytes, CUdevice dev) {
 
 CUresult _cuMemGetInfo(size_t *free, size_t *total) {
   CUdevice device;
-  int lock_fd = -1;
+  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   CUresult ret = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device);
   if (unlikely(ret != CUDA_SUCCESS)) {
     goto DONE;
@@ -4985,7 +4990,7 @@ CUresult _cuMemGetInfo(size_t *free, size_t *total) {
   load_necessary_data();
   int host_index = -1;
   size_t used = 0, vmem_used = 0;
-  if (load_limited_memory_view(device, &host_index, &lock_fd, &used, &vmem_used)) {
+  if (load_limited_memory_view(device, &host_index, &lock, &used, &vmem_used)) {
     device_t dsnap = get_device_snapshot(host_index);
     size_t configured = dsnap.total_memory;
     size_t actual_total = 0, actual_free = 0;
@@ -5011,7 +5016,7 @@ CUresult _cuMemGetInfo(size_t *free, size_t *total) {
     if (free != NULL) *free = actual_free;
   }
 DONE:
-  unlock_gpu_device(lock_fd);
+  unlock_gpu_device(&lock);
   return ret;
 }
 
@@ -6441,14 +6446,13 @@ static void graph_launched(CUgraphExec exec, const graph_mem_t *mem, CUstream st
  *    checked device before the launch maps it (a known boundary, narrow: only
  *    the first mapping of a multi-device graph). */
 
-/* One device: *lock_fd is set (-1 = not held) on CUDA_SUCCESS; on
- * CUDA_ERROR_OUT_OF_MEMORY nothing is held. exec relaunched with its blocks still held
+/* One device: CUDA_SUCCESS may return with lock held. On
+ * CUDA_ERROR_OUT_OF_MEMORY the lock is released. exec relaunched with its blocks still held
  * gets them back first (AUTO_FREE_ON_LAUNCH; otherwise the driver refuses it). With t,
  * the launch's record is claimed with the check (see graph_pool_available), and given
  * back if refused. */
 static CUresult graph_mem_admit_dev(const graph_mem_dev_t *d, const graph_mem_t *mem, const graph_skey_t *k,
-                                    CUgraphExec exec, int *lock_fd, graph_run_ticket_t *t) {
-  *lock_fd = -1;
+                                    CUgraphExec exec, gpu_device_lock_t *lock, graph_run_ticket_t *t) {
   if (d->need == 0) return CUDA_SUCCESS;
   int host_index = get_host_device_index_by_cuda_device((CUdevice)d->dev);
   if (!get_device_flag(host_index, memory_limit)) return CUDA_SUCCESS;
@@ -6460,31 +6464,29 @@ static CUresult graph_mem_admit_dev(const graph_mem_dev_t *d, const graph_mem_t 
   size_t available = graph_pool_available(d->dev, (size_t)reserved, k, exec, d->own_held, t, mem);
   size_t growth = d->need > available ? d->need - available : 0;
   if (growth == 0) return CUDA_SUCCESS;
-  if (prepare_allocation((CUdevice)d->dev, growth, 0, 3, NULL, 0, &host_index, lock_fd) == MEMORY_PATH_OOM) {
+  if (prepare_allocation((CUdevice)d->dev, growth, 0, 3, NULL, 0, &host_index, lock) == MEMORY_PATH_OOM) {
     graph_running_cancel(t);
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     LOGGER(VERBOSE, "graph upload/launch refused: device %d pool would grow by %zu bytes",
            d->dev, growth);
-    unlock_gpu_device(*lock_fd);
-    *lock_fd = -1;
+    unlock_gpu_device(lock);
     return CUDA_ERROR_OUT_OF_MEMORY;
   }
   return CUDA_SUCCESS;
 }
 
-/* Sets *lock_fd (-1 = not held; only ever set for a single-device graph) and
- * returns CUDA_SUCCESS, or returns CUDA_ERROR_OUT_OF_MEMORY holding nothing, t given back.
+/* Only a successful single-device admission can return with lock held.
+ * On CUDA_ERROR_OUT_OF_MEMORY the claim is also released.
  * t (a launch's, or NULL) claims the stream's record at the first device checked, with
  * the pool memory of every device the graph uses. */
 static CUresult graph_mem_admit(const graph_mem_t *mem, const graph_skey_t *k, CUgraphExec exec,
-                                int *lock_fd, graph_run_ticket_t *t) {
-  *lock_fd = -1;
+                                gpu_device_lock_t *lock, graph_run_ticket_t *t) {
   if (likely(mem->n == 0)) return CUDA_SUCCESS;
-  if (likely(mem->n == 1)) return graph_mem_admit_dev(&mem->d[0], mem, k, exec, lock_fd, t);
+  if (likely(mem->n == 1)) return graph_mem_admit_dev(&mem->d[0], mem, k, exec, lock, t);
   for (int i = 0; i < mem->n; i++) {
-    int fd = -1;
-    CUresult r = graph_mem_admit_dev(&mem->d[i], mem, k, exec, &fd, t);
-    unlock_gpu_device(fd);   /* released at once: never two locks held */
+    gpu_device_lock_t device_lock = GPU_DEVICE_LOCK_INITIALIZER;
+    CUresult r = graph_mem_admit_dev(&mem->d[i], mem, k, exec, &device_lock, t);
+    unlock_gpu_device(&device_lock);   /* released at once: never two locks held */
     if (r != CUDA_SUCCESS) {
       graph_running_cancel(t);   /* a later device refused: the claim goes */
       return r;
@@ -6568,7 +6570,7 @@ CUresult cuGraphInstantiateWithFlags(CUgraphExec *phGraphExec, CUgraph hGraph,
 static CUresult instantiate_with_params(CUgraphExec *phGraphExec, CUgraph hGraph,
                                         CUDA_GRAPH_INSTANTIATE_PARAMS *instantiateParams,
                                         int ptsz) {
-  int lock_fd = -1;
+  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   if (instantiateParams != NULL && (instantiateParams->flags & CUDA_GRAPH_INSTANTIATE_FLAG_UPLOAD)) {
     int64_t tokens = 0;
     graph_mem_t mem;
@@ -6577,7 +6579,7 @@ static CUresult instantiate_with_params(CUgraphExec *phGraphExec, CUgraph hGraph
     walk_graph_cost(hGraph, &tokens, &mem, NULL);
     graph_skey_t k;
     graph_skey_of(instantiateParams->hUploadStream, ptsz, &k);
-    CUresult admit = graph_mem_admit(&mem, &k, NULL, &lock_fd, NULL);
+    CUresult admit = graph_mem_admit(&mem, &k, NULL, &lock, NULL);
     if (unlikely(admit != CUDA_SUCCESS)) {
       instantiateParams->result_out = CUDA_GRAPH_INSTANTIATE_ERROR;
       return admit;
@@ -6588,7 +6590,7 @@ static CUresult instantiate_with_params(CUgraphExec *phGraphExec, CUgraph hGraph
                          phGraphExec, hGraph, instantiateParams)
       : CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphInstantiateWithParams,
                          phGraphExec, hGraph, instantiateParams);
-  unlock_gpu_device(lock_fd);
+  unlock_gpu_device(&lock);
   if (ret == CUDA_SUCCESS && phGraphExec) {
     capture_graph_cost(*phGraphExec, hGraph, 0);
   }
@@ -6625,25 +6627,33 @@ CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
    * run before it and drop the lock, since another process could then take
    * the headroom while this one sleeps. */
   launch_rate_limiter(tokens, host_index, hStream, __CUDA_API_IS_PTSZ);
-  int lock_fd = -1;
+  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
+  /* The running record spans device admission, including the waits in
+   * a multi-device graph. Settle its ticket before allowing cancellation. */
+  int cancel_state;
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
   graph_run_ticket_t ticket;
   graph_run_ticket_t *t = graph_run_ticket(&ticket, &mem, hStream, __CUDA_API_IS_PTSZ);
   graph_skey_t k = ticket.k;
   if (t == NULL && mem.n > 0) graph_skey_of(hStream, __CUDA_API_IS_PTSZ, &k);
-  ret = graph_mem_admit(&mem, &k, hGraphExec, &lock_fd, t);
-  if (unlikely(ret != CUDA_SUCCESS)) goto DONE;
+  ret = graph_mem_admit(&mem, &k, hGraphExec, &lock, t);
+  if (unlikely(ret != CUDA_SUCCESS)) {
+    pthread_setcancelstate(cancel_state, NULL);
+    goto DONE;
+  }
   int gap = graph_gap_begin(host_index, hStream, __CUDA_API_IS_PTSZ, current == device);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuGraphLaunch),
                          hGraphExec, hStream);
   /* The mapping is done once the call returns; gap_end may synchronize and
    * sleep, which must not happen under the device lock. */
-  unlock_gpu_device(lock_fd);
+  unlock_gpu_device(&lock);
   if (ret == CUDA_SUCCESS && (mem.n > 0 || mem.side)) {
     graph_launched(hGraphExec, &mem, hStream, __CUDA_API_IS_PTSZ, t);
   } else {
     graph_running_cancel(t);
   }
   if (gap) gap_end(host_index, hStream, __CUDA_API_IS_PTSZ, ret);
+  pthread_setcancelstate(cancel_state, NULL);
 DONE:
   return ret;
 }
@@ -6668,25 +6678,33 @@ CUresult cuGraphLaunch_ptsz(CUgraphExec hGraphExec, CUstream hStream) {
    * run before it and drop the lock, since another process could then take
    * the headroom while this one sleeps. */
   launch_rate_limiter(tokens, host_index, hStream, 1);
-  int lock_fd = -1;
+  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
+  /* The running record spans device admission, including the waits in
+   * a multi-device graph. Settle its ticket before allowing cancellation. */
+  int cancel_state;
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
   graph_run_ticket_t ticket;
   graph_run_ticket_t *t = graph_run_ticket(&ticket, &mem, hStream, 1);
   graph_skey_t k = ticket.k;
   if (t == NULL && mem.n > 0) graph_skey_of(hStream, 1, &k);
-  ret = graph_mem_admit(&mem, &k, hGraphExec, &lock_fd, t);
-  if (unlikely(ret != CUDA_SUCCESS)) goto DONE;
+  ret = graph_mem_admit(&mem, &k, hGraphExec, &lock, t);
+  if (unlikely(ret != CUDA_SUCCESS)) {
+    pthread_setcancelstate(cancel_state, NULL);
+    goto DONE;
+  }
   int gap = graph_gap_begin(host_index, hStream, 1, current == device);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphLaunch_ptsz,
                          hGraphExec, hStream);
   /* The mapping is done once the call returns; gap_end may synchronize and
    * sleep, which must not happen under the device lock. */
-  unlock_gpu_device(lock_fd);
+  unlock_gpu_device(&lock);
   if (ret == CUDA_SUCCESS && (mem.n > 0 || mem.side)) {
     graph_launched(hGraphExec, &mem, hStream, 1, t);
   } else {
     graph_running_cancel(t);
   }
   if (gap) gap_end(host_index, hStream, 1, ret);
+  pthread_setcancelstate(cancel_state, NULL);
 DONE:
   return ret;
 }
@@ -6698,14 +6716,14 @@ static CUresult graph_upload_admitted(CUgraphExec hGraphExec, CUstream hStream, 
   mem.n = 0;   /* only n needs initialising: entries past it are never read */
   mem.side = 0;
   graph_cost_lookup(hGraphExec, &tokens, &mem, NULL);
-  int lock_fd = -1;
+  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   graph_skey_t k;
   graph_skey_of(hStream, ptsz, &k);
-  CUresult ret = graph_mem_admit(&mem, &k, hGraphExec, &lock_fd, NULL);
+  CUresult ret = graph_mem_admit(&mem, &k, hGraphExec, &lock, NULL);
   if (unlikely(ret != CUDA_SUCCESS)) return ret;
   ret = ptsz ? CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphUpload_ptsz, hGraphExec, hStream)
              : CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphUpload, hGraphExec, hStream);
-  unlock_gpu_device(lock_fd);
+  unlock_gpu_device(&lock);
   return ret;
 }
 
@@ -6892,7 +6910,7 @@ CUresult cuMemAllocFromPoolAsync(CUdeviceptr *dptr, size_t bytesize,
                                  CUmemoryPool pool, CUstream hStream) {
   CUresult ret;
   CUdevice device;
-  int lock_fd = -1;
+  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   memory_path_t path;
   /* Declared before `goto CALL`; see _cuArrayCreate. */
   int host_index = -1;
@@ -6905,7 +6923,7 @@ CUresult cuMemAllocFromPoolAsync(CUdeviceptr *dptr, size_t bytesize,
     goto DONE;
   }
   size_t request_size = bytesize;
-  path = prepare_async_allocation(device, request_size, 0, hStream, __CUDA_API_IS_PTSZ, &host_index, &lock_fd);
+  path = prepare_async_allocation(device, request_size, 0, hStream, __CUDA_API_IS_PTSZ, &host_index, &lock);
   if (path == MEMORY_PATH_OOM) {
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     ret = CUDA_ERROR_OUT_OF_MEMORY;
@@ -6913,7 +6931,7 @@ CUresult cuMemAllocFromPoolAsync(CUdeviceptr *dptr, size_t bytesize,
   }
 CALL:
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuMemAllocFromPoolAsync), dptr, bytesize, pool, hStream);
-  if (ret == CUDA_SUCCESS && lock_fd >= 0) {
+  if (ret == CUDA_SUCCESS && lock.fd >= 0) {
     /* Outside a capture nothing is charged: the driver has the memory by the time the
      * call returns, however busy the stream, and NVML reports it (docs 6.16). */
     if (stream_is_capturing(hStream, __CUDA_API_IS_PTSZ)) {
@@ -6929,7 +6947,7 @@ CALL:
     metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
   }
 DONE:
-  unlock_gpu_device(lock_fd);
+  unlock_gpu_device(&lock);
   return ret;
 }
 
@@ -6937,7 +6955,7 @@ CUresult cuMemAllocFromPoolAsync_ptsz(CUdeviceptr *dptr, size_t bytesize,
                                       CUmemoryPool pool, CUstream hStream) {
   CUresult ret;
   CUdevice device;
-  int lock_fd = -1;
+  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   memory_path_t path;
   /* Declared before `goto CALL`; see _cuArrayCreate. */
   int host_index = -1;
@@ -6950,7 +6968,7 @@ CUresult cuMemAllocFromPoolAsync_ptsz(CUdeviceptr *dptr, size_t bytesize,
     goto DONE;
   }
   size_t request_size = bytesize;
-  path = prepare_async_allocation(device, request_size, 0, hStream, 1, &host_index, &lock_fd);
+  path = prepare_async_allocation(device, request_size, 0, hStream, 1, &host_index, &lock);
   if (path == MEMORY_PATH_OOM) {
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     ret = CUDA_ERROR_OUT_OF_MEMORY;
@@ -6959,7 +6977,7 @@ CUresult cuMemAllocFromPoolAsync_ptsz(CUdeviceptr *dptr, size_t bytesize,
 CALL:
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemAllocFromPoolAsync_ptsz, dptr, bytesize, pool, hStream);
   // Confirm successful locking and waive the cost of unopened containers
-  if (ret == CUDA_SUCCESS && lock_fd >= 0) {
+  if (ret == CUDA_SUCCESS && lock.fd >= 0) {
     /* Outside a capture nothing is charged: the driver has the memory by the time the
      * call returns, however busy the stream, and NVML reports it (docs 6.16). */
     if (stream_is_capturing(hStream, 1)) {
@@ -6975,7 +6993,7 @@ CALL:
     metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
   }
 DONE:
-  unlock_gpu_device(lock_fd);
+  unlock_gpu_device(&lock);
   return ret;
 }
 
@@ -6992,7 +7010,7 @@ CUresult cuGraphAddMemAllocNode(CUgraphNode *phGraphNode, CUgraph hGraph,
                                 const CUgraphNode *dependencies, size_t numDependencies,
                                 CUDA_MEM_ALLOC_NODE_PARAMS *nodeParams) {
   CUresult ret;
-  int lock_fd = -1;
+  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   memory_path_t path;
   /* Declared before `goto CALL`; see _cuArrayCreate. */
   int host_index = -1;
@@ -7002,7 +7020,7 @@ CUresult cuGraphAddMemAllocNode(CUgraphNode *phGraphNode, CUgraph hGraph,
     goto CALL;
   }
   CUdevice device = (CUdevice)nodeParams->poolProps.location.id;
-  path = prepare_allocation(device, nodeParams->bytesize, 0, 1, NULL, 0, &host_index, &lock_fd);
+  path = prepare_allocation(device, nodeParams->bytesize, 0, 1, NULL, 0, &host_index, &lock);
   if (path == MEMORY_PATH_OOM) {
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     ret = CUDA_ERROR_OUT_OF_MEMORY;
@@ -7015,11 +7033,11 @@ CALL:
     metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
   }
 DONE:
-  unlock_gpu_device(lock_fd);
+  unlock_gpu_device(&lock);
   return ret;
 }
 
-CUresult _cuMemFree(CUdeviceptr dptr) {
+static CUresult mem_free_with_sequence(CUdeviceptr dptr, uint64_t sequence) {
   CUresult ret;
   CUdevice device;
   ret = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device);
@@ -7034,11 +7052,17 @@ CUresult _cuMemFree(CUdeviceptr dptr) {
     ret = CUDA_ERROR_NOT_FOUND;
   }
   if (likely(ret == CUDA_SUCCESS)) {
-    free_gpu_virt_memory(dptr);
+    free_gpu_virt_memory(dptr, sequence);
     graph_held_release(dptr);
   }
 DONE:
   return ret;
+}
+
+static CUresult _cuMemFree(CUdeviceptr dptr) {
+  uint64_t sequence;
+  get_gpu_virt_memory_type(dptr, &sequence);
+  return mem_free_with_sequence(dptr, sequence);
 }
 
 CUresult cuMemFree_v2(CUdeviceptr dptr) {
@@ -7057,7 +7081,8 @@ CUresult cuMemFree(CUdeviceptr dptr) {
 /* ptsz selects which default stream hStream==0 denotes, so both the capture
  * query and the synchronize must come from the same family as the
  * cuMemFreeAsync entry point we intercepted. */
-static CUresult free_virt_memory_uva_on_stream(CUdeviceptr dptr, CUstream hStream, int ptsz) {
+static CUresult free_virt_memory_uva_on_stream(CUdeviceptr dptr, CUstream hStream, int ptsz,
+                                             uint64_t sequence) {
   CUresult ret;
   /* The pointer reached us from the oversold UVA fallback, so the only way
    * to release it is the non-stream-ordered cuMemFree, which has to drain
@@ -7085,20 +7110,21 @@ static CUresult free_virt_memory_uva_on_stream(CUdeviceptr dptr, CUstream hStrea
   }
   LOGGER(VERBOSE, "cuMemFreeAsync on unified memory (oversold), dptr %lld, "
                   "falling back to cuMemFree", dptr);
-  return _cuMemFree(dptr);
+  return mem_free_with_sequence(dptr, sequence);
 }
 
 CUresult cuMemFreeAsync(CUdeviceptr dptr, CUstream hStream) {
   CUresult ret;
-  int type = get_gpu_virt_memory_type(dptr);
+  uint64_t sequence;
+  int type = get_gpu_virt_memory_type(dptr, &sequence);
   if (type == MEMORY_TYPE_UVA_ASYNC) {
     // If the memory type is asynchronous UVA memory record, go this branch
-    return free_virt_memory_uva_on_stream(dptr, hStream, __CUDA_API_IS_PTSZ);
+    return free_virt_memory_uva_on_stream(dptr, hStream, __CUDA_API_IS_PTSZ, sequence);
   }
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuMemFreeAsync), dptr, hStream);
   if (likely(ret == CUDA_SUCCESS)) {
     if (type != 0) {
-      free_gpu_virt_memory(dptr);
+      free_gpu_virt_memory(dptr, sequence);
     }
     /* In a capture it becomes a free node, which gives the block back when its graph runs. */
     if (unlikely(__atomic_load_n(&g_graph_held_count, __ATOMIC_RELAXED) != 0) &&
@@ -7111,15 +7137,16 @@ CUresult cuMemFreeAsync(CUdeviceptr dptr, CUstream hStream) {
 
 CUresult cuMemFreeAsync_ptsz(CUdeviceptr dptr, CUstream hStream) {
   CUresult ret;
-  int type = get_gpu_virt_memory_type(dptr);
+  uint64_t sequence;
+  int type = get_gpu_virt_memory_type(dptr, &sequence);
   if (type == MEMORY_TYPE_UVA_ASYNC) {
     // If the memory type is asynchronous UVA memory record, go this branch
-    return free_virt_memory_uva_on_stream(dptr, hStream, 1);
+    return free_virt_memory_uva_on_stream(dptr, hStream, 1, sequence);
   }
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemFreeAsync_ptsz, dptr, hStream);
   if (likely(ret == CUDA_SUCCESS)) {
     if (type != 0) {
-      free_gpu_virt_memory(dptr);
+      free_gpu_virt_memory(dptr, sequence);
     }
     /* In a capture it becomes a free node, which gives the block back when its graph runs. */
     if (unlikely(__atomic_load_n(&g_graph_held_count, __ATOMIC_RELAXED) != 0) &&
@@ -7378,7 +7405,7 @@ static int primary_ctx_active(CUdevice dev) {
   unsigned int flags = 0;
   int active = 0;
   if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuDevicePrimaryCtxGetState, dev, &flags, &active) != CUDA_SUCCESS) {
-    return 0;
+    return -1;
   }
   return active;
 }
@@ -7388,7 +7415,7 @@ static int primary_ctx_active(CUdevice dev) {
  * The retain is undone at once, so the reference count is unchanged. */
 static CUcontext primary_ctx_handle(CUdevice dev) {
   CUcontext ctx = NULL;
-  if (!primary_ctx_active(dev) ||
+  if (primary_ctx_active(dev) != 1 ||
       CUDA_INTERNAL_CHECK(cuda_library_entry, cuDevicePrimaryCtxRetain, &ctx, dev) != CUDA_SUCCESS) {
     return NULL;
   }
@@ -7402,13 +7429,14 @@ CUresult _cuCtxDestroy(CUcontext ctx) {
    * new one of the application's at the same address. Should the destroy fail, the
    * records are lost and their events leak, both harmless. */
   graph_use_forget_ctx(ctx);
+  uint64_t through = gpu_virt_memory_sequence();
   if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuCtxDestroy_v2))) {
     ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxDestroy_v2, ctx);
   } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuCtxDestroy))) {
     ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxDestroy, ctx);
   }
   if (ret == CUDA_SUCCESS) {
-    free_gpu_virt_memory_by_ctx(ctx);
+    free_gpu_virt_memory_by_ctx(ctx, through, 1);
     capture_reg_forget(NULL, ctx);
     graph_cost_forget_ctx(ctx);
   }
@@ -7423,19 +7451,36 @@ CUresult cuCtxDestroy(CUcontext ctx) {
   return _cuCtxDestroy(ctx);
 }
 
+CUresult cuCtxDetach(CUcontext ctx) {
+  uint64_t through = ctx != NULL ? gpu_virt_memory_sequence() : 0;
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxDetach, ctx);
+  /* A successful detach can leave the context live. Only retire charges if
+   * the driver confirms that this was the final detach. */
+  if (ret == CUDA_SUCCESS && through != 0) {
+    unsigned long long id;
+    if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetId, ctx, &id) == CUDA_ERROR_CONTEXT_IS_DESTROYED) {
+      /* Graph teardown state has its own lifecycle. The legacy wrapper
+       * only reconciles actual managed allocations. */
+      free_gpu_virt_memory_by_ctx(ctx, through, 0);
+    }
+  }
+  return ret;
+}
+
 /* The handle is looked up BEFORE the call: the primary context reads as
  * inactive right after a reset or the last release (RTX 3080, driver 595),
  * and an inactive one is never looked up -- retaining it would create it. */
 CUresult _cuDevicePrimaryCtxRelease(CUdevice dev) {
   CUcontext ctx = primary_ctx_handle(dev);
+  uint64_t through = ctx != NULL ? gpu_virt_memory_sequence() : 0;
   CUresult ret = CUDA_ERROR_NOT_FOUND;
   if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuDevicePrimaryCtxRelease_v2))) {
     ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuDevicePrimaryCtxRelease_v2, dev);
   } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuDevicePrimaryCtxRelease))) {
     ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuDevicePrimaryCtxRelease, dev);
   }
-  if (ret == CUDA_SUCCESS && ctx != NULL && !primary_ctx_active(dev)) {
-    free_gpu_virt_memory_by_ctx(ctx);
+  if (ret == CUDA_SUCCESS && ctx != NULL && primary_ctx_active(dev) == 0) {
+    free_gpu_virt_memory_by_ctx(ctx, through, 1);
     capture_reg_forget(NULL, ctx);
     graph_cost_forget_ctx(ctx);
     graph_use_forget_ctx(ctx);
@@ -7458,13 +7503,14 @@ CUresult _cuDevicePrimaryCtxReset(CUdevice dev) {
   CUcontext ctx = primary_ctx_handle(dev);
   CUresult ret = CUDA_ERROR_NOT_FOUND;
   graph_use_forget_ctx(ctx);   /* before its events go: see _cuCtxDestroy() */
+  uint64_t through = ctx != NULL ? gpu_virt_memory_sequence() : 0;
   if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuDevicePrimaryCtxReset_v2))) {
     ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuDevicePrimaryCtxReset_v2, dev);
   } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuDevicePrimaryCtxReset))) {
     ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuDevicePrimaryCtxReset, dev);
   }
   if (ret == CUDA_SUCCESS && ctx != NULL) {
-    free_gpu_virt_memory_by_ctx(ctx);
+    free_gpu_virt_memory_by_ctx(ctx, through, 1);
     capture_reg_forget(NULL, ctx);
     graph_cost_forget_ctx(ctx);
   }
@@ -7480,7 +7526,7 @@ CUresult cuDevicePrimaryCtxReset(CUdevice dev) {
 }
 
 CUresult _cuMemHostRegister(void *p, size_t bytesize, unsigned int Flags) {
-  int lock_fd = -1;
+  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   CUresult ret = CUDA_ERROR_NOT_FOUND;
   if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemHostRegister_v2))) {
     ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemHostRegister_v2, p, bytesize, Flags);
@@ -7494,14 +7540,14 @@ CUresult _cuMemHostRegister(void *p, size_t bytesize, unsigned int Flags) {
     }
     // Post check for exceeding memory limit.
     int host_index = -1;
-    if (prepare_memory_allocation(device, 0, 0, &host_index, &lock_fd) == MEMORY_PATH_OOM) {
+    if (prepare_memory_allocation(device, 0, 0, &host_index, &lock) == MEMORY_PATH_OOM) {
       metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
       CUDA_INTERNAL_CHECK(cuda_library_entry, cuMemHostUnregister, p);
       ret = CUDA_ERROR_OUT_OF_MEMORY;
     }
   }
 DONE:
-  unlock_gpu_device(lock_fd);
+  unlock_gpu_device(&lock);
   return ret;
 }
 
@@ -7514,7 +7560,7 @@ CUresult cuMemHostRegister(void *p, size_t bytesize, unsigned int Flags) {
 }
 
 CUresult cuMemHostAlloc(void **pp, size_t bytesize, unsigned int Flags) {
-  int lock_fd = -1;
+  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemHostAlloc, pp, bytesize, Flags);
   if (likely(ret == CUDA_SUCCESS)) {
     CUdevice device;
@@ -7523,7 +7569,7 @@ CUresult cuMemHostAlloc(void **pp, size_t bytesize, unsigned int Flags) {
     }
     // Post check for exceeding memory limit.
     int host_index = -1;
-    if (prepare_memory_allocation(device, 0, 0, &host_index, &lock_fd) == MEMORY_PATH_OOM) {
+    if (prepare_memory_allocation(device, 0, 0, &host_index, &lock) == MEMORY_PATH_OOM) {
       metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
       if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuMemFreeHost, *pp) == CUDA_SUCCESS) {
         *pp = NULL;
@@ -7532,7 +7578,7 @@ CUresult cuMemHostAlloc(void **pp, size_t bytesize, unsigned int Flags) {
     }
   }
 DONE:
-  unlock_gpu_device(lock_fd);
+  unlock_gpu_device(&lock);
   return ret;
 }
 

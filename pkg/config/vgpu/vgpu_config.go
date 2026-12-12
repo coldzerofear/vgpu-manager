@@ -17,6 +17,8 @@ limitations under the License.
 package vgpu
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -24,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/coldzerofear/vgpu-manager/pkg/device"
@@ -112,6 +115,7 @@ type ResourceDataT struct {
 type MmapResourceData struct {
 	resource *ResourceDataT
 	mmapFile *util.MmapFile
+	readOnly bool
 	mutex    sync.Mutex
 	// closed guards against use-after-munmap: the lister Close()s and munmaps an
 	// entry (removeResourceData/removeContainer) while a metrics scrape may still
@@ -120,13 +124,29 @@ type MmapResourceData struct {
 	closed bool
 }
 
+// GetResource returns a detached copy of the region, or nil if it is closed
+// or an update could not be excluded before the lock deadline.
 func (r *MmapResourceData) GetResource() *ResourceDataT {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	if r.closed {
 		return nil
 	}
-	return r.resource
+	unlock, err := r.mmapFile.LockRecordRange(context.Background(), util.RecordLockTimeout, syscall.F_RDLCK, util.RecordRange{})
+	if err != nil {
+		return nil
+	}
+	for i := range r.resource.Devices {
+		if r.resource.Devices[i].Seq&1 != 0 {
+			_ = unlock()
+			return nil
+		}
+	}
+	snapshot := *r.resource
+	if unlock() != nil {
+		return nil
+	}
+	return &snapshot
 }
 
 func (r *MmapResourceData) Close() error {
@@ -141,16 +161,21 @@ func (r *MmapResourceData) Close() error {
 
 func (r *MmapResourceData) NeedsReload() (reload bool, err error) {
 	r.mutex.Lock()
-	reload, err = r.mmapFile.NeedsReload()
-	r.mutex.Unlock()
-	return reload, err
+	defer r.mutex.Unlock()
+	if r.closed {
+		return false, os.ErrClosed
+	}
+	return r.mmapFile.NeedsReload()
 }
 
 func (r *MmapResourceData) Reload() error {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
+	if r.closed {
+		return os.ErrClosed
+	}
 
-	data, err := NewMmapResourceData(r.mmapFile.Path)
+	data, err := newMmapResourceData(r.mmapFile.Path, r.readOnly)
 	if err != nil {
 		return fmt.Errorf("reload %q failed: %w", r.mmapFile.Path, err)
 	}
@@ -161,12 +186,17 @@ func (r *MmapResourceData) Reload() error {
 }
 
 func CheckResourceDataSize(filePath string) error {
-	if fileInfo, err := os.Stat(filePath); err != nil {
-		return err
-	} else if fileInfo.Size() != ConfigFileSize {
-		return fmt.Errorf("vGPU config file size mismatch, expected: %d, actual: %d", ConfigFileSize, fileInfo.Size())
-	}
-	return nil
+	return util.WithRecordLock(context.Background(), filePath, util.RecordLockTimeout, syscall.F_RDLCK,
+		util.RecordRange{Length: 1}, func(f *os.File) error {
+			info, err := f.Stat()
+			if err != nil {
+				return err
+			}
+			if info.Size() != ConfigFileSize {
+				return fmt.Errorf("vGPU config file size mismatch, expected: %d, actual: %d", ConfigFileSize, info.Size())
+			}
+			return nil
+		})
 }
 
 // validateHeader rejects a config whose frozen header does not match this
@@ -184,23 +214,36 @@ func validateHeader(r *ResourceDataT) error {
 }
 
 func NewMmapResourceData(filePath string) (*MmapResourceData, error) {
-	mmapFile, err := util.OpenMmap(filePath, util.DefaultReadWriteMmap)
+	return newMmapResourceData(filePath, false)
+}
+
+// NewMmapResourceDataReadOnly maps the configuration as a reader, including
+// on mounts where the process cannot open the file for writing.
+func NewMmapResourceDataReadOnly(filePath string) (*MmapResourceData, error) {
+	return newMmapResourceData(filePath, true)
+}
+
+func newMmapResourceData(filePath string, readOnly bool) (*MmapResourceData, error) {
+	opt := util.DefaultReadWriteMmap
+	if readOnly {
+		opt = util.DefaultReadOnlyMmap
+	}
+	var data *ResourceDataT
+	mmapFile, err := util.OpenMmapWithRecordLock(context.Background(), filePath, opt,
+		util.RecordLockTimeout, util.RecordRange{Length: 1}, func(mmapFile *util.MmapFile) error {
+			if size := mmapFile.FileInfo.Size(); size != ConfigFileSize {
+				return fmt.Errorf("vGPU config file size mismatch: got %d, want %d", size, ConfigFileSize)
+			}
+			data = (*ResourceDataT)(unsafe.Pointer(&mmapFile.Data[0]))
+			return validateHeader(data)
+		})
 	if err != nil {
-		return nil, err
-	}
-	if mmapFile.FileInfo.Size() != ConfigFileSize {
-		klog.Errorf("File size mismatch, expected: %d, actual: %d", ConfigFileSize, mmapFile.FileInfo.Size())
-		_ = mmapFile.Close()
-		return nil, fmt.Errorf("vGPU config file size mismatch")
-	}
-	data := (*ResourceDataT)(unsafe.Pointer(&mmapFile.Data[0]))
-	if err := validateHeader(data); err != nil {
-		_ = mmapFile.Close()
 		return nil, err
 	}
 	return &MmapResourceData{
 		resource: data,
 		mmapFile: mmapFile,
+		readOnly: readOnly,
 	}, nil
 }
 
@@ -499,11 +542,16 @@ func GetComputePolicy(policy string) util.ComputePolicy {
 }
 
 // WriteResourceDataToDisk writes the fixed-size ResourceDataT to filePath as a
-// raw byte image, matching the C setting_to_disk (O_CREAT|O_TRUNC|O_WRONLY,
-// mode 0777). The Go struct layout is byte-for-byte identical to the C
+// raw byte image, under a whole-file write lock. Use it before publishing
+// the configuration to readers. Use ModifyDevice for live device updates.
+// The Go struct layout is
+// byte-for-byte identical to the C
 // resource_data_t (asserted by CheckResourceDataSize and the mmap round-trip
 // test), so the bytes are interchangeable with the C reader.
 func WriteResourceDataToDisk(filePath string, data *ResourceDataT) error {
+	if data == nil {
+		return fmt.Errorf("missing vGPU config data: %w", syscall.EINVAL)
+	}
 	// Stamp the frozen header unconditionally so any writer path produces a file
 	// the C validator (mmap_file_to_config_path) accepts.
 	data.Magic = ConfigMagic
@@ -513,22 +561,18 @@ func WriteResourceDataToDisk(filePath string, data *ResourceDataT) error {
 
 	size := int(unsafe.Sizeof(ResourceDataT{}))
 	buf := unsafe.Slice((*byte)(unsafe.Pointer(data)), size)
-	file, err := os.OpenFile(filePath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0777)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = file.Close() }()
-	if n, err := file.Write(buf); err != nil {
-		return err
-	} else if n != size {
-		return fmt.Errorf("short write for config %s: wrote %d of %d bytes", filePath, n, size)
-	}
-	// Pad to the permanently reserved size so the map length is fixed and a later
-	// larger struct never has to resize the file (which would SIGBUS old maps).
-	if err := file.Truncate(int64(ConfigFileSize)); err != nil {
-		return fmt.Errorf("can't size config %s to %d: %w", filePath, ConfigFileSize, err)
-	}
-	return nil
+	return util.WriteLockedRecordFile(filePath, 0777, func(file *os.File) error {
+		if n, err := file.Write(buf); err != nil {
+			return err
+		} else if n != size {
+			return fmt.Errorf("short write for config %s: wrote %d of %d bytes", filePath, n, size)
+		}
+		// The reserved size is fixed for readers across library versions.
+		if err := file.Truncate(int64(ConfigFileSize)); err != nil {
+			return fmt.Errorf("can't size config %s to %d: %w", filePath, ConfigFileSize, err)
+		}
+		return nil
+	})
 }
 
 // getConfigLockOffset mirrors C GET_CONFIG_LOCK_OFFSET (library/include/hook.h):
@@ -559,47 +603,96 @@ func getConfigLockOffset(deviceIndex int) int64 {
 // OFD lock releases on fd close). The C fast reader path takes no lock, so this
 // adds no per-read cost. r.mutex is held so a concurrent Reload() cannot munmap
 // the mapping out from under the in-place write.
+// The mutation runs on a private copy. It must not reenter this mapping.
 func (r *MmapResourceData) ModifyDevice(deviceIndex int, mutation func(*DeviceT)) error {
+	if mutation == nil {
+		return fmt.Errorf("missing device mutation: %w", syscall.EINVAL)
+	}
+	return r.ModifyDeviceContext(context.Background(), deviceIndex, util.RecordLockTimeout, func(d *DeviceT) error {
+		mutation(d)
+		return nil
+	})
+}
+
+// ModifyDeviceContext publishes an update only after mutation returns nil.
+// The timeout bounds lock acquisition, and zero tries once. mutation must
+// not reenter the mapping or acquire the GPU allocation lock. Callers that
+// need that lock must acquire it first using util.WithGPUDeviceLock.
+func (r *MmapResourceData) ModifyDeviceContext(ctx context.Context, deviceIndex int, timeout time.Duration, mutation func(*DeviceT) error) (err error) {
 	if deviceIndex < 0 || deviceIndex >= MaxDeviceCount {
 		return fmt.Errorf("device index %d out of range [0, %d)", deviceIndex, MaxDeviceCount)
 	}
-	r.mutex.Lock()
+	if mutation == nil {
+		return fmt.Errorf("missing device mutation: %w", syscall.EINVAL)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(timeout)
+	if !r.mutex.TryLock() {
+		if timeout <= 0 {
+			return util.ErrRecordLockTimeout
+		}
+		waitCtx, cancel := context.WithDeadline(ctx, deadline)
+		defer cancel()
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for !r.mutex.TryLock() {
+			select {
+			case <-waitCtx.Done():
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				return util.ErrRecordLockTimeout
+			case <-ticker.C:
+			}
+		}
+	}
 	defer r.mutex.Unlock()
 	if r.closed {
-		return fmt.Errorf("resource mapping already closed")
+		return os.ErrClosed
+	}
+	if r.readOnly {
+		return os.ErrPermission
 	}
 
-	f, err := os.OpenFile(r.mmapFile.Path, os.O_RDWR, 0644)
+	unlock, err := r.mmapFile.LockRecord(ctx, max(0, time.Until(deadline)),
+		syscall.F_WRLCK, getConfigLockOffset(deviceIndex))
 	if err != nil {
-		return fmt.Errorf("open %q for device %d lock: %w", r.mmapFile.Path, deviceIndex, err)
+		return err
 	}
-	defer func() { _ = f.Close() }()
-	offset := getConfigLockOffset(deviceIndex)
-	if err = util.FcntlRecordLock(f.Fd(), syscall.F_WRLCK, true, offset); err != nil {
-		return fmt.Errorf("fcntl wlock device %d at offset %d: %w", deviceIndex, offset, err)
-	}
-	defer func() { _ = util.FcntlRecordLock(f.Fd(), syscall.F_UNLCK, false, offset) }()
+	defer func() { err = errors.Join(err, unlock()) }()
 
 	d := &r.resource.Devices[deviceIndex]
-	atomic.AddUint32(&d.Seq, 1) // even -> odd: write in progress
-	mutation(d)
-	atomic.AddUint32(&d.Seq, 1) // odd -> even: publish
+	seq := atomic.LoadUint32(&d.Seq)
+	if seq&1 != 0 {
+		return fmt.Errorf("device %d has an unfinished config update", deviceIndex)
+	}
+	// The callback only edits the private copy. A panic cannot leave an odd
+	// seq or publish part of a mutation. Keep Seq under the protocol's control.
+	updated := *d
+	if err := mutation(&updated); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	const payloadOffset = unsafe.Offsetof(DeviceT{}.UUID)
+	destination := unsafe.Slice((*byte)(unsafe.Pointer(d)), unsafe.Sizeof(*d))
+	source := unsafe.Slice((*byte)(unsafe.Pointer(&updated)), unsafe.Sizeof(updated))
+	odd := atomic.AddUint32(&d.Seq, 1)
+	copy(destination[payloadOffset:], source[payloadOffset:])
+	atomic.StoreUint32(&d.Seq, odd+1)
 	return nil
 }
 
-// configSeqSpinLimit bounds the seqlock reader's retry loop; past it we assume a
-// writer died mid-update (seq stuck odd) and give up rather than spin forever.
+// configSeqSpinLimit bounds the lock-free retries before the record-lock fallback.
 const configSeqSpinLimit = 1024
 
 // GetDeviceSnapshot returns a tear-free copy of devices[deviceIndex], read via
-// the per-device seqlock -- the lock-free reader path mirroring the C
-// get_device_snapshot(). Unlike ModifyDevice it is a READER: it takes NO fcntl
-// lock (no per-read syscalls) and never bumps Seq. Advancing the version on a
-// read would be wrong twice over -- it would make every read look like a write
-// to concurrent C readers and force them to retry, and it is simply not a
-// writer. A copy taken while a writer is mid-update is detected by the seq
-// change and retried. r.mutex is held only so a concurrent Reload() cannot
-// munmap the mapping out from under the copy.
+// the per-device seqlock on amd64. Other architectures and a contended fast
+// path take the per-device record lock with a time limit. r.mutex protects
+// mmap lifetime during the read.
 //
 // Returns nil when the index is out of range, or (astronomically rare) a writer
 // left the seqlock odd past the spin cap; callers treat nil as "no fresh data".
@@ -613,8 +706,10 @@ func (r *MmapResourceData) GetDeviceSnapshot(deviceIndex int) *DeviceT {
 		return nil // mapping already munmapped by the lister
 	}
 	d := &r.resource.Devices[deviceIndex]
-	spins := 0
-	for ; spins < configSeqSpinLimit; spins++ {
+	// x86 preserves the order of the payload loads and the second seq load.
+	// Other architectures need a read fence before the second load, so use
+	// the same record lock as the writer there.
+	for spins := 0; runtime.GOARCH == "amd64" && spins < configSeqSpinLimit; spins++ {
 		s1 := atomic.LoadUint32(&d.Seq)
 		if s1&1 != 0 { // odd: a writer is mid-update, retry
 			runtime.Gosched()
@@ -631,24 +726,18 @@ func (r *MmapResourceData) GetDeviceSnapshot(deviceIndex int) *DeviceT {
 		}
 		runtime.Gosched()
 	}
-	if spins == configSeqSpinLimit {
-		f, err := os.OpenFile(r.mmapFile.Path, os.O_RDWR, 0644)
-		if err != nil {
-			klog.Errorf("open %q for device %d lock: %v", r.mmapFile.Path, deviceIndex, err)
-			return nil
-		}
-		defer func() { _ = f.Close() }()
-
-		offset := getConfigLockOffset(deviceIndex)
-		if err = util.FcntlRecordLock(f.Fd(), syscall.F_RDLCK, true, offset); err != nil {
-			klog.Errorf("fcntl wlock device %d at offset %d: %v", deviceIndex, offset, err)
-			return nil
-		}
-		defer func() { _ = util.FcntlRecordLock(f.Fd(), syscall.F_UNLCK, false, offset) }()
-		snap := *d
-		return &snap
+	unlock, err := r.mmapFile.LockRecord(context.Background(), util.RecordLockTimeout,
+		syscall.F_RDLCK, getConfigLockOffset(deviceIndex))
+	if err != nil {
+		klog.V(3).ErrorS(err, "config snapshot lock failed", "device", deviceIndex)
+		return nil
 	}
-	return nil
+	defer func() { _ = unlock() }()
+	if atomic.LoadUint32(&d.Seq)&1 != 0 {
+		return nil
+	}
+	snap := *d
+	return &snap
 }
 
 func WriteVGPUConfigFile(

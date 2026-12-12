@@ -571,11 +571,12 @@ typedef struct memory_node_s {
    * only ever charged when this is known, so every charge can be retired at
    * cuStreamEndCapture. */
   CUgraph graph;
-  /* Context current when a MEMORY_TYPE_CAPTURE record was charged; NULL
-   * otherwise. The fallback retirement point: destroying or resetting the
-   * context destroys its graphs without a cuGraphDestroy, so a capture that
-   * never ended would otherwise hold its charge until the process exits. */
+  /* Allocating context for managed memory, or the capture's context.
+   * NULL when ownership could not be established. */
   CUcontext ctx;
+  /* Process-local identity. A reused address or context handle may already
+   * refer to a new allocation when a driver teardown returns. */
+  uint64_t sequence;
   /* Device the record was charged against, or -1 if it was never charged.
    * Retiring a capture charge must not depend on being able to ask the driver
    * which device is current -- by then the context may be gone, and failing to
@@ -1024,6 +1025,66 @@ void check_cleanup_vmem_nodes_by_device(int host_index);
 struct flock;
 int ofd_fcntl(int fd, int wait, struct flock *fl);
 
+typedef struct {
+  unsigned long generation;
+  int fd;
+  int device_index;
+  int cancel_state;
+  int holds_posix_guard;
+  int defer_cancel;
+} gpu_device_lock_t;
+
+/* Initialize the token before use. Waiting supports deferred cancellation.
+ * After acquisition cancellation is disabled until unlock so the allocation can
+ * commit its bookkeeping before the next cancellation point. Release on the same thread
+ * and in reverse order when taking multiple device locks. */
+#define GPU_DEVICE_LOCK_INITIALIZER { .fd = -1 }
+int lock_gpu_device(gpu_device_lock_t *lock, int device_index);
+void unlock_gpu_device(gpu_device_lock_t *lock);
+
+typedef struct {
+  pthread_mutex_t *guard;
+  unsigned long generation;
+  off_t lock_offset;
+  off_t lock_length;
+  int fd;
+  int mapping_fd;
+  int unlock;
+} shared_file_t;
+
+/* Register shared_file_close as the cleanup handler before opening. Include
+ * mapping-only opens in the same scope as record-lock operations:
+ * even a close on an unlocked fd drops this process's POSIX locks. */
+#define SHARED_FILE_INITIALIZER { .fd = -1, .mapping_fd = -1 }
+int config_file_open(shared_file_t *file, int flags);
+int watcher_file_open(shared_file_t *file, int flags);
+int shared_file_set_lock(shared_file_t *file, off_t offset, short type);
+int sm_node_file_write_lock(shared_file_t *file);
+void *sm_node_file_map(shared_file_t *file);
+void shared_file_close(void *arg);
+int config_device_read_lock(shared_file_t *file, int device_index);
+int device_util_read_lock(shared_file_t *file, int device_index);
+int device_util_write_lock(shared_file_t *file, int device_index);
+
+typedef struct {
+  unsigned long generation;
+  off_t offset;
+  int fd;
+  int mapping_fd;
+  int unlock_cmd;
+  int guarded;
+} vmem_file_lock_t;
+
+/* Install vmem_file_unlock with pthread_cleanup_push before acquiring a
+ * ledger lock. Run it on normal completion and acquisition failure too. */
+#define VMEM_FILE_LOCK_INITIALIZER { .fd = -1, .mapping_fd = -1 }
+int vmem_header_write_lock(vmem_file_lock_t *file_lock);
+/* Map while the header lock is held. The mapping outlives the lock token. */
+void *vmem_header_map(vmem_file_lock_t *file_lock);
+int device_vmem_read_lock(vmem_file_lock_t *file_lock, int device_index);
+int device_vmem_write_lock(vmem_file_lock_t *file_lock, int device_index);
+void vmem_file_unlock(void *arg);
+
 /**
  * Map the container-wide sm_node shared region, creating or rebuilding it as
  * needed. Returns 0 and sets *data on success. On ANY failure returns non-zero
@@ -1059,7 +1120,7 @@ void malloc_gpu_virt_memory(CUdeviceptr dptr, size_t bytes, int type, int device
  */
 void malloc_gpu_virt_memory_captured(CUdeviceptr dptr, size_t bytes, CUgraph graph, int device_id);
 
-void free_gpu_virt_memory(CUdeviceptr dptr);
+void free_gpu_virt_memory(CUdeviceptr dptr, uint64_t sequence);
 
 /**
  * Retire every capture record belonging to graph, discharging the shared
@@ -1070,16 +1131,18 @@ void free_gpu_virt_memory(CUdeviceptr dptr);
 void free_gpu_virt_memory_by_graph(CUgraph graph);
 
 /**
- * Retire every capture record charged under ctx. The fallback for a capture
- * that never reached cuStreamEndCapture: destroying or resetting a context
- * destroys its graphs with no cuGraphDestroy to retire them by.
+ * Snapshot the record sequence before asking the driver to destroy a
+ * context. On success, retire its managed records through that sequence.
+ * Callers handling graph teardown also include capture charges. Later
+ * allocations may reuse the same context handle.
  */
-void free_gpu_virt_memory_by_ctx(CUcontext ctx);
+uint64_t gpu_virt_memory_sequence(void);
+void free_gpu_virt_memory_by_ctx(CUcontext ctx, uint64_t through, int include_capture);
 
 /* Bytes this process has charged to captures still open on the host device. */
 size_t get_captured_gpu_virt_memory(int host_index);
 
-int get_gpu_virt_memory_type(CUdeviceptr dptr);
+int get_gpu_virt_memory_type(CUdeviceptr dptr, uint64_t *sequence);
 
 /* Results of device_pid_in_same_container() (src/util.c). Three-valued because
  * "we may not look at this pid" is a different answer from "this pid is not

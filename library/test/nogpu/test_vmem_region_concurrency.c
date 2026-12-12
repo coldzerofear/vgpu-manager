@@ -33,20 +33,23 @@
  *   [5] the MAX_PIDS guard refuses instead of writing one past the array, which
  *       would land on processes_size itself.
  *
- * Mirrors the protocol rather than linking it: the real functions live in
- * loader.c, which pulls in the whole CUDA surface. Same approach, and same
- * caveat, as test_sm_node_shared.c -- when loader.c's slot handling changes,
- * the mirrors below have to change with it.
+ * The slot tests mirror loader.c, which pulls in the CUDA surface. The
+ * POSIX fallback test calls the real ledger locks from lock.c.
  *
  * Run via `make test` or `make test-nogpu`.
  */
 #include "hook.h"
 
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <fcntl.h>
 #include <errno.h>
 #include <signal.h>
+#include <poll.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -76,6 +79,36 @@
 
 static const char *g_region_path;
 static device_vmemory_t *g_region;
+static int g_force_posix;
+static unsigned int g_ofd_rejected;
+
+typedef struct {
+  int notify;
+  int wait_for_lock;
+  int fd;
+} cancel_trial_t;
+
+static _Thread_local cancel_trial_t *g_waiting_trial;
+
+int __real_fcntl(int fd, int cmd, ...);
+
+int __wrap_fcntl(int fd, int cmd, ...) {
+  if (cmd == F_GETFD) return __real_fcntl(fd, cmd);
+  if (g_force_posix && (cmd == F_OFD_SETLK || cmd == F_OFD_SETLKW)) {
+    g_ofd_rejected++;
+    errno = EINVAL;
+    return -1;
+  }
+  va_list args;
+  va_start(args, cmd);
+  struct flock *lock = va_arg(args, struct flock *);
+  va_end(args);
+  if (g_waiting_trial != NULL && cmd == F_SETLKW) {
+    g_waiting_trial->fd = fd;
+    if (write(g_waiting_trial->notify, "W", 1) != 1) return -1;
+  }
+  return __real_fcntl(fd, cmd, lock);
+}
 
 /* ---- mirrors of the production protocol -------------------------------- */
 
@@ -448,6 +481,307 @@ static int test_full_table_guard(void) {
   return ok ? 0 : 1;
 }
 
+static int probe_posix_lock(int expect_conflict) {
+  pid_t child = fork();
+  if (child == 0) {
+    alarm(5);
+    /* The child must be able to use the ledger even if the parent held
+     * its process-local guard at fork. The header is a different range. */
+    vmem_file_lock_t token = VMEM_FILE_LOCK_INITIALIZER;
+    int ok = 0;
+    pthread_cleanup_push(vmem_file_unlock, &token);
+    int fd = vmem_header_write_lock(&token);
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET,
+                         .l_start = VMEM_LOCK_OFF(0), .l_len = 1};
+    if (fd >= 0) {
+      int rc = fcntl(fd, F_SETLK, &lock);
+      ok = expect_conflict ? rc < 0 && (errno == EACCES || errno == EAGAIN) : rc == 0;
+    }
+    pthread_cleanup_pop(1);
+    _exit(ok ? 0 : 1);
+  }
+  int status;
+  return child > 0 && waitpid(child, &status, 0) == child &&
+         WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static void *read_other_device(void *arg) {
+  int notify = *(int *)arg;
+  if (write(notify, "R", 1) != 1) return NULL;
+  int fd;
+  vmem_file_lock_t lock = VMEM_FILE_LOCK_INITIALIZER;
+  pthread_cleanup_push(vmem_file_unlock, &lock);
+  fd = device_vmem_read_lock(&lock, 1);
+  pthread_cleanup_pop(1);
+  if (fd >= 0 && write(notify, "D", 1) != 1) return NULL;
+  return NULL;
+}
+
+static int expect_event(int fd, char expected) {
+  struct pollfd pfd = {.fd = fd, .events = POLLIN};
+  char event;
+  return poll(&pfd, 1, 2000) == 1 && read(fd, &event, 1) == 1 && event == expected;
+}
+
+/* A separate process holds the lock so a successful try cannot be attributed
+ * to the POSIX same-process exemption. */
+static int try_ledger_lock(off_t offset, int command) {
+  int fd = open(VMEMORY_NODE_FILE_PATH, O_RDWR | O_CLOEXEC);
+  if (fd < 0) return -1;
+  struct flock fl = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = offset, .l_len = 1};
+  int rc = fcntl(fd, command, &fl);
+  int err = errno;
+  close(fd);
+  if (rc == 0) return 1;
+  if (err == EAGAIN || err == EACCES) return 0;
+  errno = err;
+  return -1;
+}
+
+static void hold_ledger_lock_across_fork(int control, int with_mapping) {
+  alarm(10);
+  vmem_file_lock_t lock = VMEM_FILE_LOCK_INITIALIZER;
+  pthread_cleanup_push(vmem_file_unlock, &lock);
+  const int fd = with_mapping ? vmem_header_write_lock(&lock) : device_vmem_write_lock(&lock, 0);
+  if (fd < 0 || lock.unlock_cmd != F_OFD_SETLK) _exit(1);
+  device_vmemory_t *region = NULL;
+  if (with_mapping) {
+    if (ftruncate(fd, VMEM_NODE_FILE_SIZE) != 0) _exit(1);
+    region = vmem_header_map(&lock);
+    if (region == MAP_FAILED) _exit(1);
+    region->magic = VMEM_NODE_MAGIC;
+  }
+
+  pid_t child = fork();
+  if (child < 0) _exit(1);
+  if (child == 0) {
+    alarm(8);
+    /* Keep the inherited mapping live while the third process tries the lock. */
+    if (write(control, "R", 1) != 1) _exit(1);
+    char stop;
+    if (read(control, &stop, 1) != 0) _exit(1);
+    if (region != NULL && (region->magic != VMEM_NODE_MAGIC ||
+                           munmap(region, VMEM_NODE_FILE_SIZE) != 0)) _exit(1);
+    _exit(0);
+  }
+  /* The parent test kills this owner without running vmem_file_unlock. */
+  for (;;) pause();
+  pthread_cleanup_pop(1);
+}
+
+static int test_fork_owner_exit(int with_mapping) {
+  int control[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, control) != 0) return 1;
+  pid_t owner = fork();
+  if (owner == 0) {
+    close(control[0]);
+    hold_ledger_lock_across_fork(control[1], with_mapping);
+    _exit(1);
+  }
+  close(control[1]);
+  if (owner < 0) {
+    close(control[0]);
+    return 1;
+  }
+
+  off_t offset = with_mapping ? 0 : VMEM_LOCK_OFF(0);
+  int ready = expect_event(control[0], 'R');
+  int excluded = ready && try_ledger_lock(offset, F_OFD_SETLK) == 0;
+  int killed = kill(owner, SIGKILL) == 0;
+  int status;
+  killed = waitpid(owner, &status, 0) == owner && killed &&
+           WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
+  int acquired = ready && killed && try_ledger_lock(offset, F_OFD_SETLK) == 1;
+  close(control[0]);
+  int child_ok = waitpid(-1, &status, 0) > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  int ok = excluded && acquired && child_ok;
+  printf("  [fork] OFD %s: parent-excluded=%d acquired-after-SIGKILL=%d child-ok=%d -> %s\n",
+         with_mapping ? "mapped header" : "device slot", excluded, acquired, child_ok, ok ? "PASS" : "FAIL");
+  return !ok;
+}
+
+static int test_ofd_fork(void) {
+  int supported = try_ledger_lock(0, F_OFD_SETLK);
+  if (supported < 0 && errno == EINVAL) {
+    puts("  [fork] SKIP: native OFD locks are unavailable");
+    return 0;
+  }
+  if (supported != 1) return 1;
+  int subreaper;
+  if (prctl(PR_GET_CHILD_SUBREAPER, &subreaper) != 0 || prctl(PR_SET_CHILD_SUBREAPER, 1) != 0) return 1;
+  int failed = test_fork_owner_exit(0);
+  failed |= test_fork_owner_exit(1);
+  if (prctl(PR_SET_CHILD_SUBREAPER, subreaper) != 0) return 1;
+  return failed;
+}
+
+static int test_posix_header_mapping(void) {
+  vmem_file_lock_t lock = VMEM_FILE_LOCK_INITIALIZER;
+  void *region = MAP_FAILED;
+  int excluded = 0;
+  pthread_cleanup_push(vmem_file_unlock, &lock);
+  int fd = vmem_header_write_lock(&lock);
+  if (fd >= 0 && ftruncate(fd, VMEM_NODE_FILE_SIZE) == 0) region = vmem_header_map(&lock);
+  if (region != MAP_FAILED) {
+    pid_t child = fork();
+    if (child == 0) _exit(try_ledger_lock(0, F_SETLK) == 0 ? 0 : 1);
+    int status;
+    excluded = child > 0 && waitpid(child, &status, 0) == child &&
+               WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  }
+  pthread_cleanup_pop(1);
+  int released = try_ledger_lock(0, F_SETLK) == 1;
+  if (region != MAP_FAILED) munmap(region, VMEM_NODE_FILE_SIZE);
+  int ok = excluded && released;
+  printf("  [mapping] POSIX header: held-after-mmap=%d released-before-unmap=%d -> %s\n",
+         excluded, released, ok ? "PASS" : "FAIL");
+  return !ok;
+}
+
+static void *cancel_writer(void *arg) {
+  cancel_trial_t *trial = arg;
+  vmem_file_lock_t lock = VMEM_FILE_LOCK_INITIALIZER;
+  pthread_cleanup_push(vmem_file_unlock, &lock);
+  if (trial->wait_for_lock) g_waiting_trial = trial;
+  int fd = device_vmem_write_lock(&lock, 0);
+  g_waiting_trial = NULL;
+  if (fd >= 0 && !trial->wait_for_lock) {
+    trial->fd = fd;
+    if (write(trial->notify, "H", 1) == 1) for (;;) pause();
+  }
+  pthread_cleanup_pop(1);
+  return NULL;
+}
+
+static pid_t start_posix_holder(int *control_fd) {
+  int connection[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, connection) != 0) return -1;
+  pid_t child = fork();
+  if (child == 0) {
+    close(connection[0]);
+    int fd = open(VMEMORY_NODE_FILE_PATH, O_RDWR);
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET,
+                         .l_start = VMEM_LOCK_OFF(0), .l_len = 1};
+    if (fd < 0 || fcntl(fd, F_SETLK, &lock) != 0 || write(connection[1], "L", 1) != 1) _exit(1);
+    char stop;
+    _exit(read(connection[1], &stop, 1) == 0 ? 0 : 1);
+  }
+  close(connection[1]);
+  if (child < 0) {
+    close(connection[0]);
+    return -1;
+  }
+  *control_fd = connection[0];
+  return child;
+}
+
+static int test_posix_cancellation(int wait_for_lock) {
+  int control_fd = -1;
+  pid_t holder = wait_for_lock ? start_posix_holder(&control_fd) : -1;
+  if (wait_for_lock && holder < 0) return 1;
+  int notify[2];
+  int cancelled = 0, closed = 0;
+  if ((!wait_for_lock || expect_event(control_fd, 'L')) && pipe(notify) == 0) {
+    pthread_t worker;
+    cancel_trial_t trial = {.notify = notify[1], .wait_for_lock = wait_for_lock, .fd = -1};
+    if (pthread_create(&worker, NULL, cancel_writer, &trial) == 0) {
+      int ready = expect_event(notify[0], wait_for_lock ? 'W' : 'H');
+      int conflicted = ready && probe_posix_lock(1);
+      void *result = NULL;
+      int sent = pthread_cancel(worker);
+      cancelled = pthread_join(worker, &result) == 0 && sent == 0 &&
+                  ready && conflicted && result == PTHREAD_CANCELED;
+      closed = trial.fd >= 0 && __real_fcntl(trial.fd, F_GETFD) == -1 && errno == EBADF;
+    }
+    close(notify[0]);
+    close(notify[1]);
+  }
+  int holder_released = 1;
+  if (holder > 0) {
+    close(control_fd);
+    int status;
+    holder_released = waitpid(holder, &status, 0) == holder &&
+                      WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  }
+  int external_can_lock = probe_posix_lock(0);
+  int local_can_lock;
+  vmem_file_lock_t lock = VMEM_FILE_LOCK_INITIALIZER;
+  /* Bound the test even if cancellation left the process mutex held. */
+  alarm(5);
+  pthread_cleanup_push(vmem_file_unlock, &lock);
+  local_can_lock = device_vmem_read_lock(&lock, 1) >= 0;
+  pthread_cleanup_pop(1);
+  alarm(0);
+  int ok = cancelled && closed && holder_released && external_can_lock && local_can_lock;
+  printf("  [7] cancel %s: cancelled=%d fd-closed=%d cross-process=%d other-slot=%d -> %s\n",
+         wait_for_lock ? "while waiting" : "while holding", cancelled, closed,
+         external_can_lock, local_can_lock, ok ? "PASS" : "FAIL");
+  return !ok;
+}
+
+static int test_production_ledger_locks(void) {
+  char dir[] = "/tmp/vmem_posix_test_XXXXXX";
+  if (!mkdtemp(dir)) return 1;
+  char ledger_dir[sizeof(dir) + sizeof(VMEMORY_NODE_DIR)];
+  char ledger_file[sizeof(ledger_dir) + sizeof("/vmem_node.config")];
+  snprintf(ledger_dir, sizeof(ledger_dir), "%s%s", dir, VMEMORY_NODE_DIR);
+  snprintf(ledger_file, sizeof(ledger_file), "%s/vmem_node.config", ledger_dir);
+  int failed = 1;
+  if (mkdir(ledger_dir, 0700) != 0 || setenv(SESSION_PATH_ENV, dir, 1) != 0) goto done;
+  session_paths_reset();
+  if (strcmp(VMEMORY_NODE_FILE_PATH, ledger_file) != 0) goto done;
+  int seed = open(ledger_file, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+  if (seed < 0) goto done;
+  close(seed);
+  if (test_ofd_fork() != 0) goto done;
+
+  g_force_posix = 1;
+  vmem_file_lock_t header_lock = VMEM_FILE_LOCK_INITIALIZER;
+  int header;
+  pthread_cleanup_push(vmem_file_unlock, &header_lock);
+  header = vmem_header_write_lock(&header_lock);
+  pthread_cleanup_pop(1);
+  if (header < 0 || g_ofd_rejected != 1) goto done;
+
+  int notify[2];
+  if (pipe(notify) != 0) goto done;
+  int ready = 0, reader_waited = 0, writer_excluded = 0;
+  int started = 0;
+  pthread_t reader;
+  char event;
+  struct pollfd pollfd = {.fd = notify[0], .events = POLLIN};
+  vmem_file_lock_t writer = VMEM_FILE_LOCK_INITIALIZER;
+  pthread_cleanup_push(vmem_file_unlock, &writer);
+  if (device_vmem_write_lock(&writer, 0) >= 0 &&
+      pthread_create(&reader, NULL, read_other_device, &notify[1]) == 0) {
+    started = 1;
+    ready = poll(&pollfd, 1, 2000) == 1 && read(notify[0], &event, 1) == 1 && event == 'R';
+    reader_waited = ready && poll(&pollfd, 1, 200) == 0;
+    writer_excluded = probe_posix_lock(1);
+  }
+  pthread_cleanup_pop(1);
+  int reader_finished = started && pthread_join(reader, NULL) == 0 &&
+                        poll(&pollfd, 1, 0) == 1 && read(notify[0], &event, 1) == 1 && event == 'D';
+  close(notify[0]);
+  close(notify[1]);
+  int other_process_finished = probe_posix_lock(0);
+  failed = !reader_waited || !writer_excluded || !reader_finished || !other_process_finished;
+  printf("  [6] forced POSIX: reader-waited=%d writer-excluded=%d reader-finished=%d "
+         "other-process-after-unlock=%d -> %s\n", reader_waited, writer_excluded, reader_finished,
+         other_process_finished, failed ? "FAIL" : "PASS");
+  if (!failed) {
+    failed |= test_posix_cancellation(1);
+    failed |= test_posix_cancellation(0);
+    failed |= test_posix_header_mapping();
+  }
+done:
+  g_force_posix = 0;
+  unlink(ledger_file);
+  rmdir(ledger_dir);
+  rmdir(dir);
+  return failed;
+}
+
 int main(void) {
   printf("vmem_node ledger checks (no GPU required)\n");
 
@@ -473,6 +807,7 @@ int main(void) {
   rc |= test_compaction_preserves_records();
   rc |= test_zombie_hazard_is_real();
   rc |= test_full_table_guard();
+  rc |= test_production_ledger_locks();
 
   munmap(p, VMEM_NODE_FILE_SIZE);
   unlink(path);

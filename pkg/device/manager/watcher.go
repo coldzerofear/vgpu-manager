@@ -186,7 +186,7 @@ func smWatcherBatchWithContext(
 			gpuDevice := devices[i]
 			gpuHandle := handles[i]
 
-			if err := smWatcherSingleDevice(utilAdapter, mmapUtil, gpuDevice, gpuHandle); err != nil {
+			if err := smWatcherSingleDevice(ctx, utilAdapter, mmapUtil, gpuDevice, gpuHandle); err != nil {
 				klog.ErrorS(err, "sm watcher single device failed")
 				return err
 			}
@@ -199,7 +199,7 @@ func smWatcherBatchWithContext(
 }
 
 func smWatcherSingleDevice(
-	utilAdapter watcher.DeviceUtilInterface, mmapUtil *watcher.MmapDeviceUtil, info *GPUDevice, d device.Device,
+	ctx context.Context, utilAdapter watcher.DeviceUtilInterface, mmapUtil *watcher.MmapDeviceUtil, info *GPUDevice, d device.Device,
 ) error {
 	if !info.Healthy {
 		return nil
@@ -230,8 +230,15 @@ func smWatcherSingleDevice(
 		klog.V(3).ErrorS(errors.New(rt.Error()), "DeviceGetProcessUtilSamples failed", "device", i)
 	}
 
-	unlock, err := mmapUtil.WLock(i)
+	unlock, err := mmapUtil.WLockContext(ctx, i)
 	if err != nil {
+		if errors.Is(err, util.ErrRecordLockTimeout) {
+			klog.V(4).InfoS("Skipping contended watcher update", "device", i, "err", err)
+			return nil
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
 		klog.V(3).ErrorS(err, "DeviceUtil WLock failed", "device", i)
 		return err
 	}

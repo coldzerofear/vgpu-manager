@@ -137,10 +137,11 @@ FORBIDDEN_HELPERS=(
   check_cleanup_vmem_nodes_by_device
   device_util_read_lock
   device_util_write_lock
-  device_util_unlock
   device_vmem_read_lock
   device_vmem_write_lock
-  device_vmem_unlock
+  vmem_file_unlock
+  vmem_header_write_lock
+  vmem_header_map
   init_devices_mapping
   init_g_vgpu_config_by_env
   get_real_dlsym
@@ -162,7 +163,12 @@ FORBIDDEN_HELPERS=(
   note_unhooked_symbol
   get_device_snapshot
   config_device_read_lock
-  config_device_unlock
+  config_file_open
+  watcher_file_open
+  shared_file_set_lock
+  shared_file_close
+  sm_node_file_write_lock
+  sm_node_file_map
   malloc_gpu_virt_memory
   malloc_gpu_virt_memory_captured
   free_gpu_virt_memory
