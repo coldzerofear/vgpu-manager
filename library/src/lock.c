@@ -169,39 +169,189 @@ static void ensure_create_lock_dir(void) {
   /* fall through; lock_gpu_device's open() will surface the real error */
 }
 
-/* Arm the lock on an already-open descriptor. Returns 0 on acquisition, or
- * -1 with errno set; *retryable then reports whether this was mere
- * contention (spin and try again) or a hard error.
- *
- * The caller opens the fd once per lock_gpu_device() call, not once per
- * attempt: re-arming the same descriptor is equivalent to re-opening (an
- * OFD lock belongs to the open file description), and nothing ever unlinks
- * these files, so the descriptor can't go stale under a long wait. This
- * drops a retry from three syscalls to one, which is what pays for the
- * much shorter spin interval, and also shrinks the legacy-kernel hazard
- * where closing any descriptor on the inode drops the whole process's lock. */
-static int try_lock_fd(int fd, int *retryable) {
-  struct flock fl = {
-    .l_type = F_WRLCK,
-    .l_whence = SEEK_SET,
-    .l_start = 0,
-    .l_len = 0, // lock entire file
-  };
-  // OFD lock (non-blocking): gives intra-process mutual exclusion too, which a
-  // classic per-process lock on this per-device file would not (same-process
-  // fds never conflict). lock_gpu_device() backs off and retries on contention.
-  // .l_pid is zero-initialized above, as OFD requires.
-  if (ofd_fcntl(fd, 0, &fl) == -1) {
-    // A held lock surfaces as EACCES or EAGAIN (POSIX allows either).
-    *retryable = (errno == EACCES || errno == EAGAIN || errno == EINTR);
-    return -1;
+/* POSIX locks belong to the process, and a close of any fd for the
+ * inode drops its locks. Reserve each device before open in POSIX mode,
+ * keeping access to different devices independent. The mutex covers fd
+ * registration and close so fork sees all live descriptors. It is never
+ * held while backing off, taking a blocking lock or calling the driver. */
+enum gpu_lock_mode {
+  GPU_LOCK_UNKNOWN,
+  GPU_LOCK_OFD,
+  GPU_LOCK_POSIX,
+};
+
+static pthread_mutex_t g_lock_fds_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t g_lock_fork_once = PTHREAD_ONCE_INIT;
+static int g_lock_fork_error;
+static int g_initial_lock_fds[MAX_DEVICE_COUNT];
+static int *g_lock_fds = g_initial_lock_fds;
+static size_t g_lock_fd_count;
+static size_t g_lock_fd_capacity = MAX_DEVICE_COUNT;
+static unsigned long g_lock_generation;
+static enum gpu_lock_mode g_gpu_lock_modes[MAX_DEVICE_COUNT];
+static unsigned char g_gpu_posix_busy[MAX_DEVICE_COUNT];
+static _Thread_local int g_lock_fork_cancel_state;
+
+static pthread_mutex_t g_config_file_guard = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_watcher_file_guard = PTHREAD_MUTEX_INITIALIZER;
+
+static void lock_fork_prepare(void) {
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &g_lock_fork_cancel_state);
+  pthread_mutex_lock(&g_lock_fds_mutex);
+}
+
+static void lock_fork_parent(void) {
+  pthread_mutex_unlock(&g_lock_fds_mutex);
+  pthread_setcancelstate(g_lock_fork_cancel_state, NULL);
+}
+
+static void lock_fork_child(void) {
+  /* The child shares each OFD with the parent. Only close the copies;
+   * an explicit unlock would release the parent's lock. Use just the fd
+   * registry, since another thread's stack might not be mapped in the child. */
+  for (size_t i = 0; i < g_lock_fd_count; ++i) close(g_lock_fds[i]);
+  g_lock_fd_count = 0;
+  g_lock_generation++;
+  memset(g_gpu_lock_modes, 0, sizeof(g_gpu_lock_modes));
+  memset(g_gpu_posix_busy, 0, sizeof(g_gpu_posix_busy));
+  g_config_file_guard = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+  g_watcher_file_guard = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+  lock_fork_parent();
+}
+
+static void register_lock_atfork(void) {
+  g_lock_fork_error = pthread_atfork(lock_fork_prepare, lock_fork_parent, lock_fork_child);
+}
+
+static int init_lock_fork_handler(void) {
+  pthread_once(&g_lock_fork_once, register_lock_atfork);
+  return g_lock_fork_error;
+}
+
+/* With g_lock_fds_mutex held and cancellation disabled. */
+static int track_lock_fd(int fd) {
+  if (g_lock_fd_count == g_lock_fd_capacity) {
+    if (g_lock_fd_capacity > SIZE_MAX / sizeof(*g_lock_fds) / 2) return -1;
+    size_t capacity = 2 * g_lock_fd_capacity;
+    int *fds = malloc(capacity * sizeof(*fds));
+    if (fds == NULL) return -1;
+    memcpy(fds, g_lock_fds, g_lock_fd_count * sizeof(*fds));
+    if (g_lock_fds != g_initial_lock_fds) free(g_lock_fds);
+    g_lock_fds = fds;
+    g_lock_fd_capacity = capacity;
   }
+  g_lock_fds[g_lock_fd_count++] = fd;
   return 0;
 }
 
-int lock_gpu_device(int device_index) {
+static void close_tracked_lock_fd(int fd) {
+  for (size_t i = g_lock_fd_count; i > 0; --i) {
+    if (g_lock_fds[i - 1] == fd) {
+      g_lock_fds[i - 1] = g_lock_fds[--g_lock_fd_count];
+      break;
+    }
+  }
+  close(fd);
+}
+
+static void gpu_lock_close(void *arg) {
+  gpu_device_lock_t *lock = arg;
+  if (lock->fd < 0) return;
+  if (lock->generation != g_lock_generation) {
+    lock->fd = -1;
+    lock->holds_posix_guard = 0;
+    return;
+  }
+  int cancel_state;
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+  pthread_mutex_lock(&g_lock_fds_mutex);
+  if (!lock->holds_posix_guard) {
+    struct flock fl = {.l_type = F_UNLCK, .l_whence = SEEK_SET};
+    fcntl(lock->fd, F_OFD_SETLK, &fl);
+  }
+  close_tracked_lock_fd(lock->fd);
+  lock->fd = -1;
+  if (lock->holds_posix_guard) {
+    g_gpu_posix_busy[lock->device_index] = 0;
+    lock->holds_posix_guard = 0;
+  }
+  pthread_mutex_unlock(&g_lock_fds_mutex);
+  pthread_setcancelstate(cancel_state, NULL);
+}
+
+/* Returns an errno value. On the first open, probe OFD with a nonblocking
+ * lock under the same mutex that protects the POSIX reservation. Once an
+ * fd has been opened, further attempts reuse it. */
+static int gpu_lock_attempt(gpu_device_lock_t *lock, const char *path, int *open_failed) {
+  const int device_index = lock->device_index;
+  struct flock fl = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+  if (lock->fd >= 0) {
+    int cmd = lock->holds_posix_guard ? F_SETLK : F_OFD_SETLK;
+    return fcntl(lock->fd, cmd, &fl) == 0 ? 0 : errno;
+  }
+
+  int cancel_state;
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+  pthread_mutex_lock(&g_lock_fds_mutex);
+  enum gpu_lock_mode mode = g_gpu_lock_modes[device_index];
+  int error = EAGAIN;
+  if (!g_gpu_posix_busy[device_index]) {
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) {
+      *open_failed = 1;
+      error = errno;
+    } else if (track_lock_fd(fd) < 0) {
+      close(fd);
+      *open_failed = 1;
+      error = ENOMEM;
+    } else {
+      if (mode == GPU_LOCK_UNKNOWN) {
+        error = fcntl(fd, F_OFD_SETLK, &fl) == 0 ? 0 : errno;
+        if (error == EINVAL) {
+          mode = GPU_LOCK_POSIX;
+          g_gpu_lock_modes[device_index] = mode;
+        } else if (error == 0 || error == EAGAIN || error == EACCES) {
+          g_gpu_lock_modes[device_index] = GPU_LOCK_OFD;
+        } else {
+          /* A failed probe leaves the mode unresolved. Close before another
+           * thread can probe and acquire a process-owned lock. */
+          close_tracked_lock_fd(fd);
+          fd = -1;
+        }
+      }
+      if (fd >= 0) {
+        lock->fd = fd;
+        lock->generation = g_lock_generation;
+      }
+      if (mode == GPU_LOCK_POSIX) {
+        g_gpu_posix_busy[device_index] = 1;
+        lock->holds_posix_guard = 1;
+      }
+    }
+  }
+  pthread_mutex_unlock(&g_lock_fds_mutex);
+  pthread_setcancelstate(cancel_state, NULL);
+  pthread_testcancel();
+
+  if (lock->fd >= 0) {
+    static unsigned char relaxed[MAX_DEVICE_COUNT];
+    relax_shared_file_mode_once(lock->fd, path, &relaxed[device_index]);
+    if (mode != GPU_LOCK_UNKNOWN) {
+      int cmd = mode == GPU_LOCK_POSIX ? F_SETLK : F_OFD_SETLK;
+      error = fcntl(lock->fd, cmd, &fl) == 0 ? 0 : errno;
+    }
+  }
+  return error;
+}
+
+int lock_gpu_device(gpu_device_lock_t *lock, int device_index) {
   if (unlikely(device_index < 0 || device_index >= MAX_DEVICE_COUNT)) {
     LOGGER(ERROR, "invalid device index %d", device_index);
+    return -1;
+  }
+  int fork_error = init_lock_fork_handler();
+  if (unlikely(fork_error != 0)) {
+    LOGGER(ERROR, "cannot register GPU lock fork handler: %s", strerror(fork_error));
     return -1;
   }
 
@@ -210,177 +360,168 @@ int lock_gpu_device(int device_index) {
   snprintf(lock_path, sizeof(lock_path), LOCK_FILE_FORMAT,
            session_path(SESSION_LOCK_DIR), device_index);
 
-  /* Opened once for the whole wait. Every path out of this function either
-   * hands the descriptor to the caller -- locked, for unlock_gpu_device() to
-   * close -- or closes it here. */
-  int fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-  if (unlikely(fd == -1)) {
-    /* A missing or unwritable lock dir is not contention. Spinning on it for
-     * the full 10s would only delay the caller and bury the real errno behind
-     * a misleading "lock timeout". */
-    LOGGER(ERROR, "cannot open lock file for device %d: %s", device_index, strerror(errno));
-    return -1;
-  }
-  /* Best effort, and only on this process's first open of this file:
-   * this path runs per allocation, not once at startup. */
-  static unsigned char relaxed[MAX_DEVICE_COUNT];
-  relax_shared_file_mode_once(fd, lock_path, &relaxed[device_index]);
-
   struct timespec start, now;
   clock_gettime(CLOCK_MONOTONIC, &start);
   long interval_us = SPIN_INTERVAL_MIN_US;
+  lock->device_index = device_index;
 
+  pthread_cleanup_push(gpu_lock_close, lock);
   for (int attempt = 0; ; attempt++) {
-    int retryable = 0;
-    int acquired = try_lock_fd(fd, &retryable);
-    int err = errno; // capture before clock_gettime() can touch errno
-    // Sampled after the attempt, so the elapsed time covers it: a leading
-    // sample credits the acquire's own cost to the next iteration and reports
-    // ~0ns of wait whenever the very first attempt succeeds.
+    int open_failed = 0;
+    int error = gpu_lock_attempt(lock, lock_path, &open_failed);
     clock_gettime(CLOCK_MONOTONIC, &now);
     uint64_t waited_ns = elapsed_time_ns(&start, &now);
 
-    if (acquired == 0) {
+    if (error == 0) {
+      pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &lock->cancel_state);
+      lock->defer_cancel = 1;
       metrics_record_lock_wait(device_index, waited_ns, 0);
-      return fd; // success
+      break;
     }
-    if (unlikely(!retryable)) {
-      LOGGER(ERROR, "lock failed for device %d: %s", device_index, strerror(err));
-      close(fd);
-      return -1;
+    if (unlikely(open_failed)) {
+      LOGGER(ERROR, "cannot open lock file for device %d: %s", device_index, strerror(error));
+      break;
+    }
+    if (unlikely(error != EACCES && error != EAGAIN && error != EINTR)) {
+      LOGGER(ERROR, "lock failed for device %d: %s", device_index, strerror(error));
+      break;
     }
 
     long elapsed_ms = (long)(waited_ns / MILLISEC);
     if (unlikely(elapsed_ms >= LOCK_TIMEOUT_MS)) {
       metrics_record_lock_wait(device_index, waited_ns, 1);
       LOGGER(ERROR, "lock timeout for device %d", device_index);
-      close(fd);
-      return -1;
+      break;
     }
     backoff_spin(&interval_us, attempt, elapsed_ms, LOCK_TIMEOUT_MS - elapsed_ms);
   }
+  pthread_cleanup_pop(!lock->defer_cancel);
+  return lock->fd;
 }
 
-void unlock_gpu_device(int fd) {
-  if (fd < 0) return;
-
-  struct flock fl = {
-    .l_type = F_UNLCK,
-    .l_whence = SEEK_SET,
-    .l_start = 0,
-    .l_len = 0,
-  };
-  ofd_fcntl(fd, 0, &fl);
-  close(fd);
+void unlock_gpu_device(gpu_device_lock_t *lock) {
+  gpu_lock_close(lock);
+  if (lock->defer_cancel) {
+    lock->defer_cancel = 0;
+    pthread_setcancelstate(lock->cancel_state, NULL);
+  }
 }
 
-int device_util_read_lock(int device_index) {
+/* The header and seqlock fallback both open vgpu.config. The watcher
+ * has a mapping-only open as well as the per-device record locks. These
+ * paths are infrequent, so guard each entire file even on OFD kernels.
+ * The config seqlock fast path still performs no lock or syscall. */
+static int shared_file_open(shared_file_t *file, pthread_mutex_t *guard, const char *path, int flags) {
+  int fork_error = init_lock_fork_handler();
+  if (unlikely(fork_error != 0)) {
+    errno = fork_error;
+    return -1;
+  }
+  pthread_mutex_lock(guard);
+  file->guard = guard;
+  file->generation = g_lock_generation;
+  int cancel_state;
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+  pthread_mutex_lock(&g_lock_fds_mutex);
+  file->fd = open(path, flags | O_CLOEXEC, 0644);
+  int error = errno;
+  if (file->fd >= 0 && track_lock_fd(file->fd) < 0) {
+    close(file->fd);
+    file->fd = -1;
+    error = ENOMEM;
+  }
+  pthread_mutex_unlock(&g_lock_fds_mutex);
+  pthread_setcancelstate(cancel_state, NULL);
+  pthread_testcancel();
+  errno = error;
+  return file->fd;
+}
+
+int config_file_open(shared_file_t *file, int flags) {
+  return shared_file_open(file, &g_config_file_guard, CONTROLLER_CONFIG_FILE_PATH, flags);
+}
+
+int watcher_file_open(shared_file_t *file, int flags) {
+  return shared_file_open(file, &g_watcher_file_guard, CONTROLLER_SM_UTIL_FILE_PATH, flags);
+}
+
+int shared_file_set_lock(shared_file_t *file, off_t offset, short type) {
+  struct flock fl = {.l_type = type, .l_whence = SEEK_SET, .l_start = offset, .l_len = 1};
+  file->lock_offset = offset;
+  file->unlock = 1;
+  return ofd_fcntl(file->fd, 1, &fl);
+}
+
+void shared_file_close(void *arg) {
+  shared_file_t *file = arg;
+  if (file->guard == NULL) return;
+  if (file->generation != g_lock_generation) {
+    *file = (shared_file_t)SHARED_FILE_INITIALIZER;
+    return;
+  }
+  int cancel_state;
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+  if (file->fd >= 0) {
+    if (file->unlock) {
+      /* A mapping from this fd can keep its OFD alive after close. */
+      struct flock fl = {.l_type = F_UNLCK, .l_whence = SEEK_SET,
+                         .l_start = file->lock_offset, .l_len = 1};
+      ofd_fcntl(file->fd, 0, &fl);
+    }
+    pthread_mutex_lock(&g_lock_fds_mutex);
+    close_tracked_lock_fd(file->fd);
+    file->fd = -1;
+    pthread_mutex_unlock(&g_lock_fds_mutex);
+  }
+  pthread_mutex_unlock(file->guard);
+  *file = (shared_file_t)SHARED_FILE_INITIALIZER;
+  pthread_setcancelstate(cancel_state, NULL);
+}
+
+static int device_util_lock(shared_file_t *file, int device_index, short type) {
   if (unlikely(device_index < 0 || device_index >= MAX_DEVICE_COUNT)) {
     LOGGER(ERROR, "(SMWatcher) invalid device index %d", device_index);
     return -1;
   }
-  int fd = open(CONTROLLER_SM_UTIL_FILE_PATH, O_RDONLY | O_CLOEXEC);
-  if (fd == -1) {
+  int flags = type == F_WRLCK ? O_RDWR | O_CREAT : O_RDONLY;
+  if (watcher_file_open(file, flags) < 0) {
     LOGGER(ERROR, "(SMWatcher) failed to open shared file: %s", strerror(errno));
     return -1;
   }
-  struct flock lock;
-  lock.l_type = F_RDLCK;
-  lock.l_whence = SEEK_SET;
-  lock.l_start = GET_DEVICE_LOCK_OFFSET(device_index);
-  lock.l_len = 1;
-  lock.l_pid = 0;
-  if (ofd_fcntl(fd, 1, &lock) == -1) {
-    LOGGER(ERROR, "(SMWatcher) fcntl read lock failed for device %d: %s",
-               device_index, strerror(errno));
-    close(fd);
+  if (type == F_WRLCK) {
+    static unsigned char relaxed[MAX_DEVICE_COUNT];
+    relax_shared_file_mode_once(file->fd, CONTROLLER_SM_UTIL_FILE_PATH, &relaxed[device_index]);
+  }
+  if (shared_file_set_lock(file, GET_DEVICE_LOCK_OFFSET(device_index), type) < 0) {
+    LOGGER(ERROR, "(SMWatcher) fcntl lock failed for device %d: %s", device_index, strerror(errno));
     return -1;
   }
-  return fd;
+  return file->fd;
 }
 
-int device_util_write_lock(int device_index) {
-  if (unlikely(device_index < 0 || device_index >= MAX_DEVICE_COUNT)) {
-    LOGGER(ERROR, "(SMWatcher) invalid device index %d", device_index);
-    return -1;
-  }
-  int fd = open(CONTROLLER_SM_UTIL_FILE_PATH, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-  if (fd == -1) {
-    LOGGER(ERROR, "(SMWatcher) failed to open shared file: %s", strerror(errno));
-    return -1;
-  }
-  /* Best effort, and only on this process's first open of this file:
-   * this path runs per allocation, not once at startup. */
-  static unsigned char relaxed[MAX_DEVICE_COUNT];
-  relax_shared_file_mode_once(fd, CONTROLLER_SM_UTIL_FILE_PATH, &relaxed[device_index]);
-  struct flock lock;
-  lock.l_type = F_WRLCK;
-  lock.l_whence = SEEK_SET;
-  lock.l_start = GET_DEVICE_LOCK_OFFSET(device_index);
-  lock.l_len = 1;
-  lock.l_pid = 0;
-  if (ofd_fcntl(fd, 1, &lock) == -1) {
-    LOGGER(ERROR, "(SMWatcher) fcntl write lock failed for device %d: %s",
-           device_index, strerror(errno));
-    close(fd);
-    return -1;
-  }
-  return fd;
+int device_util_read_lock(shared_file_t *file, int device_index) {
+  return device_util_lock(file, device_index, F_RDLCK);
 }
 
-void device_util_unlock(int fd, int device_index) {
-  if (fd < 0) return;
-  if (unlikely(device_index < 0 || device_index >= MAX_DEVICE_COUNT)) return;
-  struct flock lock;
-  lock.l_type = F_UNLCK;
-  lock.l_whence = SEEK_SET;
-  lock.l_start = GET_DEVICE_LOCK_OFFSET(device_index);
-  lock.l_len = 1;
-  lock.l_pid = 0;
-  ofd_fcntl(fd, 0, &lock);
-  close(fd);
+int device_util_write_lock(shared_file_t *file, int device_index) {
+  return device_util_lock(file, device_index, F_WRLCK);
 }
 
-/* Per-device byte-range lock on vgpu.config's devices[i].seq word. Only the
- * slow-path fallback in get_device_snapshot() (F_RDLCK) and the Go writer
- * (F_WRLCK) take it; the seqlock fast path is lock-free. See
- * docs/resource_data_seqlock_versioning_design.md. */
-int config_device_read_lock(int device_index) {
+/* Only the seqlock's slow path calls this. */
+int config_device_read_lock(shared_file_t *file, int device_index) {
   if (unlikely(device_index < 0 || device_index >= MAX_DEVICE_COUNT)) {
     LOGGER(ERROR, "(config) invalid device index %d", device_index);
     return -1;
   }
-  int fd = open(CONTROLLER_CONFIG_FILE_PATH, O_RDONLY | O_CLOEXEC);
-  if (fd == -1) {
+  if (config_file_open(file, O_RDONLY) < 0) {
     LOGGER(ERROR, "(config) failed to open %s: %s", CONTROLLER_CONFIG_FILE_PATH, strerror(errno));
     return -1;
   }
-  struct flock lock;
-  lock.l_type = F_RDLCK;
-  lock.l_whence = SEEK_SET;
-  lock.l_start = GET_CONFIG_LOCK_OFFSET(device_index);
-  lock.l_len = 1;
-  lock.l_pid = 0;
-  if (ofd_fcntl(fd, 1, &lock) == -1) {
-    LOGGER(ERROR, "(config) fcntl read lock failed for device %d: %s",
-           device_index, strerror(errno));
-    close(fd);
+  if (shared_file_set_lock(file, GET_CONFIG_LOCK_OFFSET(device_index), F_RDLCK) < 0) {
+    LOGGER(ERROR, "(config) fcntl read lock failed for device %d: %s", device_index, strerror(errno));
     return -1;
   }
-  return fd;
-}
-
-void config_device_unlock(int fd, int device_index) {
-  if (fd < 0) return;
-  if (unlikely(device_index < 0 || device_index >= MAX_DEVICE_COUNT)) return;
-  struct flock lock;
-  lock.l_type = F_UNLCK;
-  lock.l_whence = SEEK_SET;
-  lock.l_start = GET_CONFIG_LOCK_OFFSET(device_index);
-  lock.l_len = 1;
-  lock.l_pid = 0;
-  ofd_fcntl(fd, 0, &lock);
-  close(fd);
+  return file->fd;
 }
 
 /* POSIX locks are process-owned. A close on this inode can drop locks for
@@ -415,6 +556,7 @@ static int vmem_lock(vmem_file_lock_t *file_lock, off_t offset, short type, int 
   }
 
   int flags = type == F_WRLCK ? O_RDWR | O_CREAT : O_RDONLY;
+  int log_level = device_index < 0 ? WARNING : ERROR;
   /* open may create an fd before delivering a pending cancellation. Record
    * ownership before re-enabling cancellation so the caller can close it. */
   int cancel_state;
@@ -424,7 +566,7 @@ static int vmem_lock(vmem_file_lock_t *file_lock, off_t offset, short type, int 
   pthread_setcancelstate(cancel_state, NULL);
   pthread_testcancel();
   if (fd < 0) {
-    LOGGER(ERROR, "(VMemNode) failed to open shared file: %s", strerror(errno));
+    LOGGER(log_level, "(VMemNode) failed to open shared file: %s", strerror(errno));
     return -1;
   }
   if (type == F_WRLCK) {
@@ -460,7 +602,7 @@ static int vmem_lock(vmem_file_lock_t *file_lock, off_t offset, short type, int 
   }
   if (rc == 0) return fd;
 
-  LOGGER(ERROR, "(VMemNode) fcntl lock failed at offset %lld: %s", (long long)offset, strerror(errno));
+  LOGGER(log_level, "(VMemNode) fcntl lock failed at offset %lld: %s", (long long)offset, strerror(errno));
   return -1;
 }
 
@@ -493,11 +635,17 @@ int vmem_header_write_lock(vmem_file_lock_t *file_lock) {
 }
 
 int device_vmem_read_lock(vmem_file_lock_t *file_lock, int device_index) {
-  if (device_index < 0 || device_index >= MAX_DEVICE_COUNT) return -1;
+  if (unlikely(device_index < 0 || device_index >= MAX_DEVICE_COUNT)) {
+    LOGGER(ERROR, "(VMemNode) invalid device index %d", device_index);
+    return -1;
+  }
   return vmem_lock(file_lock, GET_VMEMORY_LOCK_OFFSET(device_index), F_RDLCK, device_index);
 }
 
 int device_vmem_write_lock(vmem_file_lock_t *file_lock, int device_index) {
-  if (device_index < 0 || device_index >= MAX_DEVICE_COUNT) return -1;
+  if (unlikely(device_index < 0 || device_index >= MAX_DEVICE_COUNT)) {
+    LOGGER(ERROR, "(VMemNode) invalid device index %d", device_index);
+    return -1;
+  }
   return vmem_lock(file_lock, GET_VMEMORY_LOCK_OFFSET(device_index), F_WRLCK, device_index);
 }

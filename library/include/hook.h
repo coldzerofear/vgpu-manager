@@ -1024,6 +1024,44 @@ void check_cleanup_vmem_nodes_by_device(int host_index);
  */
 struct flock;
 int ofd_fcntl(int fd, int wait, struct flock *fl);
+
+typedef struct {
+  unsigned long generation;
+  int fd;
+  int device_index;
+  int cancel_state;
+  int holds_posix_guard;
+  int defer_cancel;
+} gpu_device_lock_t;
+
+/* Initialize the token before use. Waiting supports deferred cancellation.
+ * After acquisition cancellation is disabled until unlock so the allocation can
+ * commit its bookkeeping before the next cancellation point. Release on the same thread
+ * and in reverse order when taking multiple device locks. */
+#define GPU_DEVICE_LOCK_INITIALIZER { .fd = -1 }
+int lock_gpu_device(gpu_device_lock_t *lock, int device_index);
+void unlock_gpu_device(gpu_device_lock_t *lock);
+
+typedef struct {
+  pthread_mutex_t *guard;
+  unsigned long generation;
+  off_t lock_offset;
+  int fd;
+  int unlock;
+} shared_file_t;
+
+/* Register shared_file_close as the cleanup handler before opening. Include
+ * mapping-only opens in the same scope as record-lock operations:
+ * even a close on an unlocked fd drops this process's POSIX locks. */
+#define SHARED_FILE_INITIALIZER { .fd = -1 }
+int config_file_open(shared_file_t *file, int flags);
+int watcher_file_open(shared_file_t *file, int flags);
+int shared_file_set_lock(shared_file_t *file, off_t offset, short type);
+void shared_file_close(void *arg);
+int config_device_read_lock(shared_file_t *file, int device_index);
+int device_util_read_lock(shared_file_t *file, int device_index);
+int device_util_write_lock(shared_file_t *file, int device_index);
+
 typedef struct {
   off_t offset;
   int fd;

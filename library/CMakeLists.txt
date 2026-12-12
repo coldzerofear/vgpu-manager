@@ -355,9 +355,14 @@ if(BUILD_SM_NODE_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_options(test_vmem_region_concurrency PRIVATE -Wl,--wrap=fcntl)
 
-    # Unlike the two above -- which reimplement the region semantics against
-    # their own temp files -- this one exercises the real path derivation and
-    # the real config writer, so it links the driver-free sources.
+    add_executable(test_gpu_device_lock test/nogpu/test_gpu_device_lock.c ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_gpu_device_lock PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_options(test_gpu_device_lock PRIVATE
+        -Wl,--wrap=fcntl -Wl,--wrap=nanosleep -Wl,--wrap=pthread_mutex_lock)
+
+    # Exercise production path derivation and the config writer against a
+    # temporary session using the driver-free sources.
     add_executable(test_session_paths test/nogpu/test_session_paths.c ${VGPU_NODRIVER_SRCS})
     target_include_directories(test_session_paths PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -645,6 +650,7 @@ endif()
 foreach(vgpu_nogpu_test
         test_sm_node_shared
         test_vmem_region_concurrency
+        test_gpu_device_lock
         test_session_paths
         test_session_pids_concurrency
         test_cuda_absent

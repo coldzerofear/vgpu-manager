@@ -22,8 +22,6 @@ limitations under the License.
 extern entry_t nvml_library_entry[];
 extern resource_data_t* g_vgpu_config;
 
-extern int lock_gpu_device(int host_index);
-extern void unlock_gpu_device(int fd);
 extern int get_nvml_device_index_by_host_index(int host_index);
 
 nvmlReturn_t nvmlInit(void);
@@ -100,7 +98,8 @@ nvmlReturn_t nvmlDeviceGetMemoryInfo(nvmlDevice_t device, nvmlMemory_t *memory) 
   }
   device_t dsnap = get_device_snapshot(host_index);
   if (dsnap.memory_limit && memory != NULL) {
-    int lock_fd = lock_gpu_device(host_index);
+    gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
+    lock_gpu_device(&lock, host_index);
 
     size_t used = 0, vmem_used = 0;
     get_used_gpu_memory_by_device((void *)&used, device);
@@ -111,7 +110,7 @@ nvmlReturn_t nvmlDeviceGetMemoryInfo(nvmlDevice_t device, nvmlMemory_t *memory) 
     memory->used = (used + vmem_used) >= total_memory ? total_memory : (used + vmem_used);
     memory->free = memory->total - memory->used;
 
-    unlock_gpu_device(lock_fd);
+    unlock_gpu_device(&lock);
   }
   return ret;
 }
@@ -132,7 +131,8 @@ nvmlReturn_t nvmlDeviceGetMemoryInfo_v2(nvmlDevice_t device, nvmlMemory_v2_t *me
   }
   device_t dsnap = get_device_snapshot(host_index);
   if (dsnap.memory_limit && memory != NULL) {
-    int lock_fd = lock_gpu_device(host_index);
+    gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
+    lock_gpu_device(&lock, host_index);
 
     size_t used = 0, vmem_used = 0;
     get_used_gpu_memory_by_device((void *)&used, device);
@@ -145,7 +145,7 @@ nvmlReturn_t nvmlDeviceGetMemoryInfo_v2(nvmlDevice_t device, nvmlMemory_v2_t *me
     //memory->free = (memory->used + memory->reserved) >= memory->total ? 0 : memory->total - (memory->used + memory->reserved);
     memory->free = memory->total - memory->used;
 
-    unlock_gpu_device(lock_fd);
+    unlock_gpu_device(&lock);
   }
   return ret;
 }

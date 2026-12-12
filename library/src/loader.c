@@ -1509,18 +1509,21 @@ device_t get_device_snapshot(int host_index) {
 
 int mmap_file_to_util_path(device_util_t** data) {
   int ret = 1;
+  shared_file_t file = SHARED_FILE_INITIALIZER;
+  pthread_cleanup_push(shared_file_close, &file);
   /* No file_exist() pre-check: it only duplicated what open already reports,
    * and the gap between the two was a time-of-check/time-of-use window. */
-  int fd = open(CONTROLLER_SM_UTIL_FILE_PATH, O_RDONLY | O_CLOEXEC);
+  int fd = watcher_file_open(&file, O_RDONLY);
   if (unlikely(fd == -1)) {
     /* An absent file means the external SM watcher is simply not deployed,
      * which is a supported configuration rather than an error. Keep the 0
      * the file_exist() pre-check returned for it, and keep it unlogged. */
     if (errno == ENOENT) {
-      return 0;
+      ret = 0;
+      goto DONE;
     }
     LOGGER(ERROR, "can't open %s, error %s", CONTROLLER_SM_UTIL_FILE_PATH, strerror(errno));
-    return ret;
+    goto DONE;
   }
   struct stat sb;
   if (fstat(fd, &sb) == -1) {
@@ -1539,7 +1542,7 @@ int mmap_file_to_util_path(device_util_t** data) {
   }
   ret = 0;
 DONE:
-  close(fd);
+  pthread_cleanup_pop(1);
   return ret;
 }
 
