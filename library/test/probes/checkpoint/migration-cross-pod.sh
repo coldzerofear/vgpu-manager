@@ -2,6 +2,8 @@
 set -euo pipefail
 cd "${VGPU_MIGRATION_LAB_DIR:-/root/vgpu-migration-lab}"
 ns=vgpu-migration-lab
+state_case=${VGPU_MIGRATION_TARGET_STATE:-normal}
+case $state_case in normal|slot|client|ledger) ;; *) exit 2 ;; esac
 run=$(mktemp -d "$PWD/pod-share/cross.XXXXXX")
 job=/lab/${run##*/}
 chmod 700 "$run"
@@ -15,10 +17,10 @@ select_library() {
         target=/etc/vgpu-manager/driver/libvgpu-control.so
         grep -Fx "$target" /etc/ld.so.preload
         awk -v target="$target" '\''$5 == target && $0 !~ / shared:/ {found=1} END {exit !found}'\'' /proc/self/mountinfo
-        mount --bind /lab/tool/vgpu-baseline.so "$target"
-        cmp /lab/tool/vgpu-baseline.so "$target"
+        mount --bind "/lab/tool/$1" "$target"
+        cmp "/lab/tool/$1" "$target"
         sha256sum "$target"
-    '
+    ' sh "${VGPU_MIGRATION_LIBRARY:-vgpu-baseline.so}"
 }
 cleanup() {
     for pair in "source:source.pid" "destination:restore.pid"; do
@@ -39,6 +41,38 @@ destination_free() {
     k destination -- /lab/tool/probe_checkpoint budget 0 | tee /dev/stderr |
         awk -F 'free=| total=' '/^budget /{print $2}'
 }
+test_config() {
+    k destination -- sh -eu -c '
+        target=/etc/vgpu-manager/config
+        mkdir -m700 "$1/target-config"
+        cp "$target/vgpu.config" "$1/target-config/vgpu.config"
+        if [ "$2" = slot ]; then /lab/tool/migration-target-config "$1/target-config/vgpu.config" "$2"; fi
+        mount --bind "$1/target-config" "$target"
+        test "$(stat -c "%d:%i" "$1/target-config/vgpu.config")" = "$(stat -c "%d:%i" "$target/vgpu.config")"
+    ' sh "$job" "$state_case"
+}
+container_host_pid() {
+    local role=$1 id
+    id=$(kubectl -n "$ns" get pod "$role" -o jsonpath='{.status.containerStatuses[0].containerID}')
+    crictl inspect "${id#*://}" | jq -er '.info.pid'
+}
+lookup_host_pid() {
+    local anchor=$1 local_pid=$2 ns_inode path host_pid
+    ns_inode=$(readlink "/proc/$anchor/ns/pid")
+    test -n "$ns_inode"
+    for path in /proc/[0-9]*/status; do
+        if ! awk -v pid="$local_pid" '$1 == "NSpid:" && $NF == pid {found=1} END {exit !found}' "$path" 2>/dev/null; then
+            continue
+        fi
+        host_pid=${path#/proc/}
+        host_pid=${host_pid%/status}
+        if [[ $(readlink "/proc/$host_pid/ns/pid" 2>/dev/null) == "$ns_inode" ]]; then
+            printf '%s\n' "$host_pid"
+            return
+        fi
+    done
+    return 1
+}
 select_library source
 k source -- sh -c '
     cd "$1"
@@ -51,6 +85,9 @@ for ((attempt=0; attempt<50; attempt++)); do
 done
 grep -m1 '^verified ' "$run/probe.log"
 pid=$(cat "$run/source.pid")
+if [[ $state_case == client ]]; then
+    source_host_pid=$(lookup_host_pid "$(container_host_pid source)" "$pid")
+fi
 opts=(--no-default-config --libdir /lab/tool/plugin --shell-job -v4
       --plugin-option=cuda_plugin.backend=driver-api
       -D "$job/images")
@@ -60,6 +97,9 @@ k source -- env LD_LIBRARY_PATH=/lab/tool/lib /lab/tool/criu dump "${opts[@]}" -
 }
 count=$(grep -c '^verified ' "$run/probe.log")
 kubectl -n "$ns" delete pod/source --wait=true --timeout=40s
+if ! kubectl -n "$ns" get pod destination >/dev/null 2>&1; then
+    bash migration-pods.sh destination
+fi
 kubectl -n "$ns" wait --for=condition=Ready pod/destination --timeout=90s
 select_library destination
 before=$(destination_free)
@@ -67,16 +107,109 @@ test -n "$before"
 request=$((before - 32 * 1024 * 1024))
 test "$request" -gt 0
 k destination -- /lab/tool/probe_checkpoint budget "$request"
-k destination -- env LD_LIBRARY_PATH=/lab/tool/lib /lab/tool/criu restore "${opts[@]}" --plugin-option=cuda_plugin.device-map=auto -d --pidfile "$job/restore.pid" -o "$job/restore.log" || {
-    tail -40 "$run/restore.log"
-    exit 1
+if [[ $state_case == slot || $state_case == client ]]; then
+    test_config
+fi
+if [[ $state_case == slot ]]; then
+    k destination -- /lab/tool/probe_checkpoint budget 0 | tee "$run/fresh-slot.log"
+fi
+if [[ $state_case == client ]]; then
+    pids_file=$run/target-config/pids.config
+    printf '%s\n' "$source_host_pid" >"$pids_file"
+    install -m755 migration-post-restore.sh "$run/post-restore.sh"
+fi
+if [[ $state_case == ledger ]]; then
+    k destination -- sh -eu -c '
+        target=/tmp/.vmem_node/vmem_node.config
+        cp "$target" "$1/target.ledger"
+        mount --bind "$1/target.ledger" "$target"
+        test "$(stat -c "%d:%i" "$1/target.ledger")" = "$(stat -c "%d:%i" "$target")"
+    ' sh "$job"
+fi
+restore_job() {
+    local args=(restore "${opts[@]}" "$@" --plugin-option=cuda_plugin.device-map=auto
+                -d --pidfile "$job/restore.pid" -o "$job/restore.log")
+    k destination -- env LD_LIBRARY_PATH=/lab/tool/lib VGPU_MIGRATION_JOB="$job" /lab/tool/criu "${args[@]}" || {
+        tail -40 "$run/restore.log"
+        return 1
+    }
 }
+if [[ $state_case == client ]]; then
+    restore_job --action-script "$job/post-restore.sh" &
+    restore_job_pid=$!
+    for ((attempt=0; attempt<80; attempt++)); do
+        if [[ -s "$run/post-restore.pid" ]]; then break; fi
+        kill -0 "$restore_job_pid"
+        sleep .1
+    done
+    restored_pid=$(cat "$run/post-restore.pid")
+    destination_host_pid=$(lookup_host_pid "$(container_host_pid destination)" "$restored_pid")
+    printf 'PID source=%s target=%s local=%s\n' "$source_host_pid" "$destination_host_pid" "$restored_pid"
+    test "$source_host_pid" != "$destination_host_pid"
+    test "$(grep -c '^verified ' "$run/probe.log")" -eq "$count"
+    for name in /tmp/.vmem_node/vmem_node.config /tmp/.sm_node/sm_node.config; do
+        mapped=$(awk -v name="$name" '$NF == name {print $5; exit}' "/proc/$destination_host_pid/maps")
+        if [[ -n $mapped ]]; then
+            path_inode=$(stat -Lc '%i' "/proc/$destination_host_pid/root$name")
+            printf 'mapping %s inode=%s target=%s\n' "$name" "$mapped" "$path_inode"
+            test "$mapped" = "$path_inode"
+        fi
+    done
+    # Isolate the PID reader test. CRIU's GPU enumeration helper runs inside
+    # this lab Pod and must use the original cgroup-mode configuration.
+    pod-share/tool/migration-target-config "$run/target-config/vgpu.config" client
+    if [[ ${VGPU_MIGRATION_PID_PUBLISH:-late} == early ]]; then
+        ( flock -x 9; printf '%s\n' "$destination_host_pid" >"$pids_file"; ) 9<>"$pids_file"
+    fi
+    touch "$run/publish-ready"
+    wait "$restore_job_pid"
+else
+    restore_job
+fi
 for ((attempt=0; attempt<50; attempt++)); do
     if [[ $(grep -c '^verified ' "$run/probe.log") -gt $count ]]; then break; fi
     sleep .1
 done
 test "$(grep -c '^verified ' "$run/probe.log")" -gt "$count"
 tail -6 "$run/probe.log"
+if [[ $state_case != normal ]]; then
+    expected_total=$((${VGPU_MIGRATION_DEST_MIB:-512} * 1024 * 1024))
+    first_restored=$(grep '^verified ' "$run/probe.log" | sed -n "$((count + 1))p")
+    echo "expected_total=$expected_total recovered=$first_restored"
+    if [[ $state_case == slot && ${VGPU_MIGRATION_EXPECT_REBIND:-0} != 1 ]]; then
+        awk -v expected="$expected_total" '$0 ~ ("total=" expected "$") {found=1} END {exit !found}' "$run/fresh-slot.log"
+        [[ $first_restored != *" total=$expected_total" ]]
+        exit
+    fi
+    if [[ $state_case == ledger ]]; then
+        restored_pid=$(cat "$run/restore.pid")
+        k destination -- sh -eu -c 'grep -F /tmp/.vmem_node/vmem_node.config "/proc/$1/maps"' sh "$restored_pid"
+        vmem_bytes=$((32 * 1024 * 1024))
+        pod-share/tool/migration-target-config "$run/target.ledger" ledger "$restored_pid" "$vmem_bytes"
+        before_seed=$(awk -F 'free=| total=' '{print $2}' <<<"$first_restored")
+        for ((attempt=0; attempt<50; attempt++)); do
+            restored=$(grep '^verified ' "$run/probe.log" | tail -1)
+            if [[ $restored == *"free=$((before_seed - vmem_bytes)) total=$expected_total" ]]; then
+                echo "target_ledger_bytes=$vmem_bytes verified=$restored"
+                exit 0
+            fi
+            sleep .1
+        done
+        tail -10 "$run/probe.log"
+        exit 1
+    fi
+    if [[ $state_case == client && ${VGPU_MIGRATION_PID_PUBLISH:-late} == late ]]; then
+        [[ $first_restored == *"free=$expected_total total=$expected_total" ]]
+        ( flock -x 9; printf '%s\n' "$destination_host_pid" >"$pids_file"; ) 9<>"$pids_file"
+        sleep 2
+    fi
+    if [[ $state_case == client ]]; then
+        restored=$(grep '^verified ' "$run/probe.log" | tail -1)
+        echo "published=$restored"
+        [[ $restored == *" total=$expected_total" && $restored != *"free=$expected_total "* ]]
+        exit
+    fi
+fi
 after=$(destination_free)
 nvidia-smi --query-compute-apps=pid,used_gpu_memory --format=csv,noheader
 test "$after" -lt "$request"

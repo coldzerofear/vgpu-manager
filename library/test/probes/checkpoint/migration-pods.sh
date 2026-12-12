@@ -3,21 +3,29 @@ set -euo pipefail
 cd "${VGPU_MIGRATION_LAB_DIR:-/root/vgpu-migration-lab}"
 lab=$PWD
 ns=vgpu-migration-lab
+role_mode=${1:-source}
+case $role_mode in
+    source|destination) roles=("$role_mode") ;;
+    both) roles=(source destination) ;;
+    *) exit 2 ;;
+esac
 
-mkdir -p pod-share/tool/lib pod-share/tool/plugin
-install -m755 checkpoint-updated pod-share/tool/probe_checkpoint.new
-mv -f pod-share/tool/probe_checkpoint.new pod-share/tool/probe_checkpoint
-cp criu-clean/criu/criu pod-share/tool/
-cp criu-clean/plugins/cuda/cuda_plugin.so pod-share/tool/plugin/
-cp cuda-checkpoint pod-share/tool/
-ldd criu-clean/criu/criu | awk '/=> \/.*\.so/ {print $3}' |
-    while read -r lib; do
-        case $lib in */libc.so.*) continue ;; esac
-        cp -L "$lib" pod-share/tool/lib/
-    done
+if [[ $role_mode != destination ]]; then
+    mkdir -p pod-share/tool/lib pod-share/tool/plugin
+    install -m755 checkpoint-updated pod-share/tool/probe_checkpoint.new
+    mv -f pod-share/tool/probe_checkpoint.new pod-share/tool/probe_checkpoint
+    cp criu-clean/criu/criu pod-share/tool/
+    cp criu-clean/plugins/cuda/cuda_plugin.so pod-share/tool/plugin/
+    cp cuda-checkpoint pod-share/tool/
+    ldd criu-clean/criu/criu | awk '/=> \/.*\.so/ {print $3}' |
+        while read -r lib; do
+            case $lib in */libc.so.*) continue ;; esac
+            cp -L "$lib" pod-share/tool/lib/
+        done
+fi
 
 kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f -
-for role in source destination; do
+for role in "${roles[@]}"; do
     memory=512
     if [[ $role == destination ]]; then memory=${VGPU_MIGRATION_DEST_MIB:-512}; fi
     cat <<YAML | kubectl -n "$ns" apply -f -

@@ -1,0 +1,47 @@
+"""Patch a disposable baseline checkout for the single-threaded slot experiment."""
+
+from pathlib import Path
+import sys
+
+
+def patch_loader(path):
+    body = path.read_text()
+    anchor = "int get_host_device_index_by_cuda_device(CUdevice device) {"
+    if body.count(anchor) != 1:
+        raise SystemExit("unexpected loader revision")
+    body = body.replace(
+        anchor,
+        """/*
+ * Single-process migration experiment. The marker is published while the
+ * target is stopped. Production rebind must drain readers and publish the
+ * new maps and shared resources together.
+ */
+void init_nvml_to_host_device_index(void);
+
+static void migration_probe_refresh_device_indices(void) {
+  static unsigned char binding;
+  unsigned char current = g_vgpu_config ? g_vgpu_config->_hdr_reserved[0] : 0;
+  if (current == binding) return;
+
+  binding = current;
+  pthread_mutex_lock(&device_index_mutex);
+  for (int i = 0; i < MAX_DEVICE_COUNT; i++) {
+    cuda_to_host_device_index[i] = -1;
+    cuda_to_nvml_device_index[i] = -1;
+    nvml_to_host_device_index[i] = -1;
+  }
+  pthread_mutex_unlock(&device_index_mutex);
+  init_nvml_to_host_device_index();
+}
+
+"""
+        + anchor
+        + "\n  migration_probe_refresh_device_indices();",
+    )
+    path.write_text(body)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: migration-rebind-prototype.py DISPOSABLE_LOADER_C")
+    patch_loader(Path(sys.argv[1]))

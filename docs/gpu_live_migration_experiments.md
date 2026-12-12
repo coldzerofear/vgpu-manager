@@ -72,3 +72,52 @@ kubectl -n vgpu-migration-lab delete pod/source pod/destination --ignore-not-fou
 第一版锁定单进程、单张 vGPU、普通 CUDA 显存。源端在驱动 lock 前排空库调用并停止后台采样。目标侧在驱动恢复和应用运行前完成设备分配与 UUID map。Client 模式应按目标实际 PID 发布 `pids.config`。共享文件从目标分配创建，并检查恢复后的文件身份、进程归属和配额。设备索引、NVML 句柄以及按 namespace 或时钟缓存的状态需要可重新初始化。已证明正常重绑的配置映射可继续使用，在文件身份或设备绑定变化时走明确的重新绑定路径。
 
 整 Pod 生产交付仍需支持受信任检查点与目标 Pod 安全上下文的运行时接口，同时补上流量切换、容量预留和失败语义。当前结果支持开始实现库侧与节点 agent 的最小协作协议，并把第二进程的配额断言作为验收条件。跨物理 GPU 和跨节点需要两张兼容的卡，另外需验证多进程、Client 模式和 SM watcher。UVM/Managed Memory 的支持随 NVIDIA 驱动能力单独验证。 [CRIU CUDA 设备映射与限制](https://github.com/checkpoint-restore/criu/blob/criu-dev/plugins/cuda/README.md) · [NVIDIA CUDA Checkpoint API](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__CHECKPOINT.html)
+
+## 跨节点状态变更的隔离实验
+
+实验仍在原授权节点执行，使用同一块 GTX 1050 Ti 和相同驱动。每次为恢复进程准备独立的目标 Pod，源配额 512 MiB，目标 640 MiB。不同 UUID、真实 PCI/设备节点变化、跨节点时钟和不同驱动组合留待真机验证。
+
+### 设备索引与共享账本
+
+| 对照 | 观察 |
+|---|---|
+| 相同物理 UUID，目标配置槽位 0 → 1，精确基线库 | 全新的进程在槽位 1 看到 640 MiB。已在源端缓存槽位 0 的恢复进程读回正确数据，但返回 4,227,727,360 字节的物理 total。目标配置本身正确，旧 CUDA ordinal → 槽位缓存仍生效。 |
+| 相同槽位变更，实验版库按目标标记重建三张索引表 | 恢复进程看到 640 MiB 并读回原内容。目标第二进程的 free 从 594 MiB 降到 484 MiB；562 MiB 请求在恢复前成功、恢复后返回 CUDA OOM。验证了索引刷新能修复本次设备槽位变更。 |
+| 目标独立 vmem 文件，槽位不变 | 恢复进程的共享映射匹配目标文件。向目标槽位写入 32 MiB 合成账目后，恢复进程的 free 从 530 MiB 降至 498 MiB。真实 GPU 仍只运行普通设备分配。这个对照验证共享账本的映射和读取，未验证存活的 Managed Memory 分配可迁移，亦未重放进程内的分配记录。 |
+| CRIU `--leave-stopped` | 两次均在 CUDA 插件恢复阶段失败。CUDA 恢复线程收到 SIGSTOP，驱动随后报告 `CUDA_ERROR_OPERATING_SYSTEM`。因此这套插件和驱动组合的恢复栅栏需要保留 CUDA 恢复线程的正常恢复时序。 |
+
+`post-restore` 对照使用独立目标配置，在 CRIU 恢复业务线程前从目标 PID namespace 取得本地 PID，再从宿主机校验对应的 host PID。容器内 PID 保持不变，host PID 改变。为隔离 Client 的读取逻辑，实验由宿主脚本直接生成目标 PID 名单，未启用全局 Client feature gate。
+
+| Client PID 名单发布时间 | 恢复进程首次查询 | 后续观察 |
+|---|---:|---|
+| 先保留源 host PID，业务已运行后再更新 | 640 MiB free | 更新为新 host PID 后，无须重启，下一次查询变为 530 MiB free |
+| `post-restore` 已写入新 host PID，再放行业务线程 | 530 MiB free | 首次查询便计入恢复进程的 110 MiB |
+
+在 PID 晚发布对照中，宿主 `/proc/<pid>/maps` 显示 vmem 与 SM 共享区实际都已经指向目标 inode。恢复进程仍打印“映射旧账本／共享桶分裂”的告警，因为 `g_vmem_node_ino`、`g_sm_node_ino` 保留源端标识。重绑应验证实际映射与目标文件身份后刷新缓存。这个结果只验证了文件映射和文件身份缓存，未验证 SM 令牌、采样 owner 和限流速度。
+
+`reset_cuda_index_mapping()` 当前只清理两张 CUDA 相关索引表。若要重建，还需要清理并重填 NVML index → 配置槽位，随后按目标分配生成新的 NVML 设备句柄及 watcher 状态。清理期间须挡住所有已缓存函数指针的调用者，否则可能读取到半完成的绑定。
+
+### 生产端状态协议
+
+| 状态 | 目标侧权威来源 | 恢复时处理 |
+|---|---|---|
+| 设备身份与分配 | 目标节点实际分配和 NVIDIA 的源 UUID → 目标 UUID map | 先验证目标 UUID、芯片类型、容量及设备可见性。库按恢复后 CUDA/NVML 返回的身份解析目标槽位，重新构建三张索引表。检查设备恢复前后保持的是逻辑分配及额度。 |
+| Pod 元数据、配置和锁 | 目标分配生成的 `vgpu.config`、共享 inode 和锁目录 | 记录一个明确的绑定代次。进程通过 agent 协作入口获知代次变化，并核对实际映射和锁句柄的文件身份。相同容器路径可以成功恢复 mmap，也可能仍需显式重绑缓存和旧 fd。缺少目标绑定时保持业务调用暂停。 |
+| 普通设备显存 | 目标 NVML 进程清单及目标 workload 的实际 cgroup | 用目标节点实时结果重算归属和用量。Client 模式用实际 cgroup 进程集合生成排序 host PID 名单，发布前核对 Pod/容器身份与进程存活。PID 列表应在业务线程可运行之前发布，避免空名单退出或陈旧非空名单漏计。 |
+| 虚拟显存 | 进程内分配记录和目标共享 vmem 文件 | 首版仅允许没有存活 UVM 和未完成 capture 的工作负载，验证目标 vmem 起始为空及普通显存计入。将来支持迁移存活的库内记录时，需要同时翻译进程私有的 `host_index`、缓存汇总和共享区的 `(slot, PID, charge)`，按迁移代次一次性发布。Client 名单用 host PID，vmem 现有记录用本地 PID。 |
+| SM 与导出账本 | 目标设备能力、目标时钟和目标进程 | SM 令牌、采样 lease、宿主时间水位和 watcher fd 在目标重新建立。首版限制活跃导出、跨进程 IPC 等复杂对象，并把 Graph、orphan registry 和缓存的 driver 对象放入独立实机矩阵。 |
+
+节点 agent 顺序为预留目标资源 → 源进程断流并排空库调用 → CRIU dump → 校验目标分配并建立挂载 → CRIU 恢复 CPU 进程 → `post-restore` 核对身份并发布目标配置和 PID → CUDA 插件正常恢复 → 库完成绑定并校验用量 → 发布目标服务。读取新绑定的慢路径必须在应用 CUDA/NVML 调用前生效，验证失败时继续保持业务闸门关闭。源和目标的容量保留与释放按编排状态管理，冻结期间的 NVML 用量归零不能作为释放依据。
+
+生产的第一个 CUDA 调用前就要能验证 `目标分配 ID + 目标启动代次 + GPU UUID map + 目标配置文件身份`。可以在所有库入口和 watcher 之外复用一个进程内的发布闸门，先在独立对象准备完整的新绑定，在旧读者全部退出后发布。不要在其他线程仍能访问索引、共享映射或 fd 时原地重置 `pthread_once`。目标配置覆盖挂载后，首次打开或重映射要核对 fd 的 dev/inode，避免恢复后的内存还指向旧文件，而锁却拿在新文件上。
+
+跨节点还要检查以下条件。目标 CRIU 需要能恢复 CPU 指令集和进程 ABI。目标 runtime 必须用自己的 mount、cgroup 和 GPU 设备注入信息建立环境，并保持镜像库、vGPU 库和 NVIDIA 用户态驱动版本相容。CUDA UUID 映射应来自已预留的源目标分配，不能依赖 `auto` 在多卡节点碰巧按相同顺序枚举。真机验收需要确认映射成功、目标 host PID 归属、目标配额和 NVML 用量一致，再验证第二进程在同一码字节数上恢复前成功、恢复后按预期拒绝。 [NVIDIA CUDA Checkpoint API](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__CHECKPOINT.html) · [CRIU CUDA 设备映射](https://github.com/checkpoint-restore/criu/blob/criu-dev/plugins/cuda/README.md)
+
+新增对照使用 `VGPU_MIGRATION_TARGET_STATE=slot|client|ledger`。把 `migration-target-config.c`、`migration-post-restore.sh` 也复制到实验目录，使用对应基线的 `library/include/hook.h` 编译目标文件工具。
+
+```bash
+gcc -D_GNU_SOURCE -O2 -Wall -Wextra -Wno-unused-variable -I"$BASELINE_SOURCE/library" \
+    migration-target-config.c -o pod-share/tool/migration-target-config
+```
+
+Client 对照在 `post-restore` 阶段等待宿主脚本根据目标 PID namespace 对应宿主 PID，并提供 `VGPU_MIGRATION_PID_PUBLISH=early|late`。容量使用 512 → 640 MiB。若要验证实验版设备索引刷新，在一个独立的基线源码副本上运行 `migration-rebind-prototype.py` 后构建库，把产物放到 `pod-share/tool/vgpu-rebind.so`，使用 `VGPU_MIGRATION_LIBRARY=vgpu-rebind.so` 和 `VGPU_MIGRATION_EXPECT_REBIND=1` 运行 slot 对照。该原型只覆盖单进程探针的 CUDA 内存路径，用于验证缓存原因。
