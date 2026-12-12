@@ -439,6 +439,7 @@ if(BUILD_SM_NODE_TESTS)
     add_executable(test_orphan_checker_lock test/nogpu/test_orphan_checker_lock.c ${VGPU_NODRIVER_SRCS})
     target_include_directories(test_orphan_checker_lock PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_options(test_orphan_checker_lock PRIVATE -Wl,--wrap=fcntl -Wl,--wrap=close)
     add_executable(test_orphan_accounting
         test/nogpu/test_orphan_accounting.c
         src/cuda_originals.c
