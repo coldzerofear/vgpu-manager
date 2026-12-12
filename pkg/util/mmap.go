@@ -18,6 +18,7 @@ package util
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"math"
@@ -29,6 +30,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// MmapFile owns a mapping. Coordinate uses of Data and FileInfo with Close.
+// Use a typed mapping or externally synchronize the mapping's lifetime.
 type MmapFile struct {
 	Path     string
 	Data     []byte
@@ -62,10 +65,6 @@ var DefaultReadWriteMmap = MmapOption{
 }
 
 func OpenMmap(path string, opt MmapOption) (*MmapFile, error) {
-	flags := os.O_RDONLY
-	if opt.Prot&syscall.PROT_WRITE != 0 {
-		flags = os.O_RDWR
-	}
 	t, err := pinRecordTarget(path)
 	if err != nil {
 		return nil, err
@@ -79,11 +78,65 @@ func OpenMmap(path string, opt MmapOption) (*MmapFile, error) {
 		}
 	}
 	defer t.guard.mutex.Unlock()
-	f, err := t.open(flags)
+	f, err := t.open(mmapOpenFlags(opt))
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	return mmapRecordFile(path, f, t.inode, opt)
+}
+
+// OpenMmapWithRecordLock opens an existing file, maps it, and runs validate
+// while holding a shared record lock. The mapping uses a different open file
+// description, so its lifetime cannot pin the lock. validate may be nil.
+func OpenMmapWithRecordLock(ctx context.Context, path string, opt MmapOption, timeout time.Duration, region RecordRange, validate func(*MmapFile) error) (m *MmapFile, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	fl, err := region.flock(unix.F_RDLCK)
+	if err != nil {
+		return nil, err
+	}
+	t, err := pinRecordTarget(path)
+	if err != nil {
+		return nil, err
+	}
+	_, unlock, err := t.openLocked(ctx, timeout, os.O_RDONLY, fl)
+	if err != nil {
+		t.close()
+		return nil, fmt.Errorf("lock mapping %q: %w", path, err)
+	}
+	var mapping *MmapFile
+	completed := false
+	defer func() {
+		if unlockErr := unlock(); unlockErr != nil {
+			err = errors.Join(err, unlockErr)
+		}
+		if mapping != nil && (!completed || err != nil) {
+			err = errors.Join(err, mapping.Close())
+			m = nil
+		}
+	}()
+	t.mappingFile, err = t.open(mmapOpenFlags(opt))
+	if err != nil {
+		return nil, err
+	}
+	mapping, err = mmapRecordFile(path, t.mappingFile, t.inode, opt)
+	if err == nil && validate != nil {
+		err = validate(mapping)
+	}
+	completed = true
+	return mapping, err
+}
+
+func mmapOpenFlags(opt MmapOption) int {
+	if opt.Prot&syscall.PROT_WRITE != 0 && opt.Flags&syscall.MAP_PRIVATE == 0 {
+		return os.O_RDWR
+	}
+	return os.O_RDONLY
+}
+
+func mmapRecordFile(path string, f *os.File, inode recordInode, opt MmapOption) (*MmapFile, error) {
 	fi, err := f.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("FStat %q failed: %w", path, err)
@@ -99,7 +152,7 @@ func OpenMmap(path string, opt MmapOption) (*MmapFile, error) {
 	if err != nil {
 		return nil, fmt.Errorf("MmapFile %q failed: %w", path, err)
 	}
-	return &MmapFile{Path: path, Data: data, FileInfo: fi, Inode: t.inode.ino, DevID: t.inode.dev}, nil
+	return &MmapFile{Path: path, Data: data, FileInfo: fi, Inode: inode.ino, DevID: inode.dev}, nil
 }
 
 func (mf *MmapFile) NeedsReload() (reload bool, err error) {
@@ -113,12 +166,17 @@ func (mf *MmapFile) NeedsReload() (reload bool, err error) {
 // LockRecord locks one byte on a fresh fd and verifies that it protects the
 // mapped inode. A zero timeout makes a single attempt without waiting.
 func (mf *MmapFile) LockRecord(ctx context.Context, timeout time.Duration, lockType int16, offset int64) (func() error, error) {
+	return mf.LockRecordRange(ctx, timeout, lockType, RecordRange{Offset: offset, Length: 1})
+}
+
+// LockRecordRange is LockRecord for a byte range, including whole-file locks.
+func (mf *MmapFile) LockRecordRange(ctx context.Context, timeout time.Duration, lockType int16, region RecordRange) (func() error, error) {
 	if err := ctx.Err(); err != nil {
 		return NilUnlock, err
 	}
-	flags := os.O_RDONLY
-	if lockType == syscall.F_WRLCK {
-		flags = os.O_RDWR
+	fl, err := region.flock(lockType)
+	if err != nil {
+		return NilUnlock, err
 	}
 	t, err := pinRecordTarget(mf.Path)
 	if err != nil {
@@ -128,10 +186,10 @@ func (mf *MmapFile) LockRecord(ctx context.Context, timeout time.Duration, lockT
 		t.close()
 		return NilUnlock, fmt.Errorf("mapped file %q was replaced: %w", mf.Path, syscall.ESTALE)
 	}
-	_, unlock, err := t.openLocked(ctx, timeout, flags, unix.Flock_t{Type: lockType, Whence: unix.SEEK_SET, Start: offset, Len: 1})
+	_, unlock, err := t.openLocked(ctx, timeout, recordOpenFlags(lockType), fl)
 	if err != nil {
 		t.close()
-		return NilUnlock, fmt.Errorf("lock %q at offset %d: %w", mf.Path, offset, err)
+		return NilUnlock, fmt.Errorf("lock %q at offset %d: %w", mf.Path, region.Offset, err)
 	}
 	return unlock, nil
 }

@@ -207,15 +207,20 @@ func testRecordMapping(t *testing.T) (*MmapFile, string) {
 	return m, path
 }
 
-func TestPOSIXRecordLockTimeoutPreservesPeerExclusion(t *testing.T) {
+func forcePOSIXRecordLocks(t *testing.T) {
+	t.Helper()
 	previous := recordFcntl
 	recordFcntl = func(fd uintptr, cmd int, fl *unix.Flock_t) error {
-		if cmd == unix.F_OFD_SETLK {
+		if cmd == unix.F_OFD_SETLK || cmd == unix.F_OFD_SETLKW {
 			return unix.EINVAL
 		}
 		return unix.FcntlFlock(fd, cmd, fl)
 	}
 	t.Cleanup(func() { recordFcntl = previous })
+}
+
+func TestPOSIXRecordLockTimeoutPreservesPeerExclusion(t *testing.T) {
+	forcePOSIXRecordLocks(t)
 	m, path := testRecordMapping(t)
 	alias := filepath.Join(filepath.Dir(path), "alias")
 	if err := os.Link(path, alias); err != nil {
@@ -253,6 +258,131 @@ func TestPOSIXRecordLockTimeoutPreservesPeerExclusion(t *testing.T) {
 	}
 	if out, err := recordLockPeer(ctx, path, "free").CombinedOutput(); err != nil {
 		t.Fatalf("the lock was not released: %v\n%s", err, out)
+	}
+}
+
+func TestRecordRangeAndMappingRelease(t *testing.T) {
+	for _, mode := range []string{"native", "forced-POSIX"} {
+		t.Run(mode, func(t *testing.T) {
+			if mode == "forced-POSIX" {
+				forcePOSIXRecordLocks(t)
+			}
+			_, path := testRecordMapping(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			probe := func(mode string) {
+				t.Helper()
+				if out, err := recordLockPeer(ctx, path, mode).CombinedOutput(); err != nil {
+					t.Fatalf("peer %s: %v\n%s", mode, err, out)
+				}
+			}
+			// A lock from byte 32 through EOF includes the peer's byte 64.
+			region := RecordRange{Offset: 32}
+			if err := WithRecordLock(ctx, path, 0, unix.F_WRLCK, region, func(*os.File) error {
+				probe("probe")
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			mapping, err := OpenMmapWithRecordLock(ctx, path, DefaultReadOnlyMmap, 0, region, func(*MmapFile) error {
+				probe("probe")
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mapping.Close()
+			probe("free")
+			if _, err := OpenMmapWithRecordLock(ctx, path, DefaultReadOnlyMmap, 0, region, func(*MmapFile) error {
+				return unix.EIO
+			}); !errors.Is(err, unix.EIO) {
+				t.Fatalf("validation error = %v", err)
+			}
+			probe("free")
+		})
+	}
+}
+
+func TestFcntlRecordLockCompatibility(t *testing.T) {
+	_, path := testRecordMapping(t)
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	ctx := context.Background()
+	if err := FcntlRecordLock(f.Fd(), unix.F_WRLCK, false, 64); errors.Is(err, unix.EOPNOTSUPP) {
+		t.Log("kernel did not provide OFD locks")
+	} else if err != nil {
+		t.Fatal(err)
+	} else {
+		checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if out, err := recordLockPeer(checkCtx, path, "probe").CombinedOutput(); err != nil {
+			t.Fatalf("native lock: %v\n%s", err, out)
+		}
+		if err := FcntlRecordLock(f.Fd(), unix.F_UNLCK, false, 64); err != nil {
+			t.Fatal(err)
+		}
+	}
+	forcePOSIXRecordLocks(t)
+	if err := FcntlRecordLock(f.Fd(), unix.F_WRLCK, true, 64); !errors.Is(err, unix.EOPNOTSUPP) {
+		t.Fatalf("caller-owned fd must not silently take a POSIX lock: %v", err)
+	}
+}
+
+func TestLockFlockBoundAndRelease(t *testing.T) {
+	_, path := testRecordMapping(t)
+	first, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	second, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	ctx := context.Background()
+	unlock, err := LockFlock(ctx, int(first.Fd()), unix.LOCK_EX, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	if _, err := LockFlock(ctx, int(second.Fd()), unix.LOCK_SH, time.Millisecond); !errors.Is(err, ErrFlockTimeout) {
+		t.Fatalf("shared flock acquired before exclusive release: %v", err)
+	}
+	if err := unlock(); err != nil {
+		t.Fatal(err)
+	}
+	release, err := LockFlock(ctx, int(second.Fd()), unix.LOCK_SH, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := release(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGPUDeviceLockMatchesLibraryRange(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	path := filepath.Join(dir, "vgpu_2.lock")
+	if err := WithGPUDeviceLock(ctx, dir, 2, 0, func() error {
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != 0666 {
+			t.Fatalf("GPU lock file mode: %v, %v", info, err)
+		}
+		if out, err := recordLockPeer(ctx, path, "probe").CombinedOutput(); err != nil {
+			t.Fatalf("whole-file GPU lock: %v\n%s", err, out)
+		}
+		return WithGPUDeviceLock(ctx, dir, 3, 0, func() error { return nil })
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := recordLockPeer(ctx, path, "free").CombinedOutput(); err != nil {
+		t.Fatalf("GPU lock release: %v\n%s", err, out)
 	}
 }
 
