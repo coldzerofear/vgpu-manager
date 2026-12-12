@@ -334,6 +334,7 @@ func ContainerDeviceProcUtilEach(procUtils procUtilList,
 
 // Collect device indicators
 func (c nodeGPUCollector) Collect(ch chan<- prometheus.Metric) {
+	vmemUsage := vmemScrape{waitRemaining: vmemScrapeLockBudget}
 	klog.V(4).Infof("Starting to collect metrics for vGPU on node <%s>", c.nodeName)
 	var (
 		devTypeMap     = make(map[string]string)
@@ -492,12 +493,14 @@ func (c nodeGPUCollector) Collect(ch chan<- prometheus.Metric) {
 
 			klog.V(4).Infoln("Container matching: using resource data", "pod", klog.KObj(pod), "container", containerName)
 			var containerPids []uint32
+			var ledgerPIDs *ledgerPIDSource
 			if remoteSession {
 				// The pod runs on a consumer node: the GPU work is done here
 				// by lupine-server children, which the session lists -- this
 				// node has no cgroup of that container to ask.
-				pids, err := GetPidsByFilepath(remotegpu.SessionPidsFile(c.sessionBase,
-					remotegpu.SessionToken(string(pod.UID), containerName)))
+				pidsFile := remotegpu.SessionPidsFile(c.sessionBase, remotegpu.SessionToken(string(pod.UID), containerName))
+				ledgerPIDs = sessionLedgerPIDs(pidsFile)
+				pids, err := GetPidsByFilepath(pidsFile)
 				if err != nil {
 					klog.V(2).ErrorS(err, "read remote session pids failed",
 						"pod", klog.KObj(pod), "container", containerName)
@@ -519,6 +522,9 @@ func (c nodeGPUCollector) Collect(ch chan<- prometheus.Metric) {
 				}
 				_ = cgroup.GetContainerPidsFunc(pod, containerName, getFullPath, func(pid int) {
 					containerPids = append(containerPids, uint32(pid))
+				})
+				ledgerPIDs = cgroupLedgerPIDs(func() []int {
+					return cgroup.GetContainerPidsFunc(pod, containerName, getFullPath)
 				})
 			}
 
@@ -571,35 +577,15 @@ func (c nodeGPUCollector) Collect(ch chan<- prometheus.Metric) {
 					containerVGPUPhysicalMemoryLimit, prometheus.GaugeValue, float64(realMemBytes), pod.Namespace,
 					pod.Name, containerName, vDevIndex, deviceUUID, c.nodeName, accessMode, pod.Spec.NodeName)
 
-				// TODO handler Virtual Memory Cache node.
-				if c.featureGate.Enabled(util.VirtualMemoryTracking) {
-					// Calculate virtual memory, if any.
-					func() {
-						// TODO Prevent gpu task from exiting unexpectedly, and fail to clean up the virtual cache in time.
-						if len(contGPUPids) == 0 {
-							return
-						}
-						vMemory, exists := c.contLister.GetResourceVMem(contKey)
-						if !exists {
-							return
-						}
-						unlock, err := vMemory.RLock(devHostIndex)
+				if c.featureGate.Enabled(util.VirtualMemoryTracking) && len(contGPUPids) > 0 {
+					if mapping, exists := c.contLister.GetResourceVMem(contKey); exists {
+						used, err := vmemUsage.usage(mapping, devHostIndex, ledgerPIDs)
 						if err != nil {
-							klog.V(3).ErrorS(err, "virtual memory RLock failed", "devHostIndex", devHostIndex)
-							return
+							klog.V(3).ErrorS(err, "virtual memory unavailable", "devHostIndex", devHostIndex)
+						} else {
+							deviceVMemUsage = used
 						}
-						defer func() {
-							if err := unlock(); err != nil {
-								klog.ErrorS(err, "vMemory unlock failed", "devHostIndex", devHostIndex)
-							}
-						}()
-						deviceUsed, err := vMemory.GetDeviceMemory(devHostIndex)
-						if err != nil {
-							klog.V(3).ErrorS(err, "get device vMemory failed", "devHostIndex", devHostIndex)
-							return
-						}
-						deviceVMemUsage += deviceUsed.GetTotalUsed()
-					}()
+					}
 				}
 
 				ch <- prometheus.MustNewConstMetric(containerVGPUMemoryUsage,

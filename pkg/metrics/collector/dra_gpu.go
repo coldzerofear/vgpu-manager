@@ -720,6 +720,7 @@ func (c draGPUCollector) resolvePodAllocations(pod *corev1.Pod, devInfoNameMap m
 
 // Collect device indicators
 func (c draGPUCollector) Collect(ch chan<- prometheus.Metric) {
+	vmemUsage := vmemScrape{waitRemaining: vmemScrapeLockBudget}
 	klog.V(4).Infof("Starting to collect metrics for vGPU on node <%s>", c.nodeName)
 	var (
 		devTypeMap     = make(map[string]string)
@@ -978,11 +979,11 @@ func (c draGPUCollector) Collect(ch chan<- prometheus.Metric) {
 				"pod", klog.KObj(pod), "container", alloc.name)
 
 			var containerPids []uint32
-			var vmemNodeFiles []string
+			vmemSources := make(map[string]*ledgerPIDSource)
 			if c.remoteEnabled() && alloc.remote() {
 				// Remote consumer: the GPU processes are lupine-server children
 				// on this node, listed by the session, not by the pod's cgroup.
-				containerPids, vmemNodeFiles = c.remoteSessionPIDs(alloc, partitionCache)
+				containerPids, vmemSources = c.remoteSessionPIDs(alloc, partitionCache)
 			} else {
 				_ = cgroup.GetContainerPidsFunc(pod, alloc.name, getFullPath, func(pid int) {
 					containerPids = append(containerPids, uint32(pid))
@@ -990,13 +991,16 @@ func (c draGPUCollector) Collect(ch chan<- prometheus.Metric) {
 				// Local partition layout: <manager>/claims/<claimUID>/<partitionKey>/vmem_node.
 				// TODO only the NRI-mode partition key (<podUID>_<container>) is
 				// derivable here; resolver-based keys need the partition cache.
+				ledgerPIDs := cgroupLedgerPIDs(func() []int {
+					return cgroup.GetContainerPidsFunc(pod, alloc.name, getFullPath)
+				})
 				partitionKey := remote.NRIPartitionKey(string(alloc.podUID), alloc.name)
 				for _, ref := range alloc.claims {
 					if ref.claim == nil {
 						continue
 					}
-					vmemNodeFiles = append(vmemNodeFiles,
-						filepath.Join(c.managerRoot, util.Claims, string(ref.claim.UID), partitionKey, util.VMemNode, util.VMemNodeFile))
+					path := filepath.Join(c.managerRoot, util.Claims, string(ref.claim.UID), partitionKey, util.VMemNode, util.VMemNodeFile)
+					vmemSources[path] = ledgerPIDs
 				}
 			}
 
@@ -1018,6 +1022,8 @@ func (c draGPUCollector) Collect(ch chan<- prometheus.Metric) {
 				return results[i].request < results[j].request
 			})
 
+			vmemPaths := maps.Keys(vmemSources)
+			slices.Sort(vmemPaths)
 			for deviceCount, result := range results {
 				var (
 					deviceUUID      = result.devInfo.uuid
@@ -1057,44 +1063,24 @@ func (c draGPUCollector) Collect(ch chan<- prometheus.Metric) {
 					containerVGPUPhysicalMemoryLimit, prometheus.GaugeValue, float64(realMemBytes), pod.Namespace, pod.Name,
 					alloc.name, vDevIndex, deviceUUID, c.nodeName, result.devInfo.accessMode, pod.Spec.NodeName)
 
-				// TODO Unable to track virtual memory usage temporarily.
-				// The device-plugin path reads the per-container vMemory ledger
-				// through its ContainerLister; the DRA path has no equivalent
-				// handle on the container's manager directory yet, so the
-				// unified-memory component stays 0 and the two usage metrics
-				// below coincide.
 				if c.featureGate.Enabled(util.VirtualMemoryTracking) && len(contGPUPids) > 0 {
-					// Sum this device's slot across the container's vmem
-					// regions (one per partition/session directory). A stale
-					// region of a crashed task inflates the sum until its
-					// directory is cleaned up — same as the device-plugin path.
-					for _, vmemFile := range vmemNodeFiles {
-						func(configFile string) {
-							vMemory, err := vmem.NewMmapDeviceVMemory(configFile)
-							if err != nil {
-								if !os.IsNotExist(err) {
-									klog.V(4).ErrorS(err, "Failed to mmap device vMemory", "filePath", configFile)
-								}
-								return
+					for _, path := range vmemPaths {
+						mapping, err := vmem.NewMmapDeviceVMemory(path)
+						if err != nil {
+							if !os.IsNotExist(err) {
+								klog.V(4).ErrorS(err, "Failed to mmap device vMemory", "filePath", path)
 							}
-							defer func() { _ = vMemory.Close() }()
-							unlock, err := vMemory.RLock(devHostIndex)
-							if err != nil {
-								klog.V(3).ErrorS(err, "virtual memory RLock failed", "devHostIndex", devHostIndex)
-								return
-							}
-							defer func() {
-								if err = unlock(); err != nil {
-									klog.ErrorS(err, "vMemory unlock failed", "devHostIndex", devHostIndex)
-								}
-							}()
-							deviceUsed, err := vMemory.GetDeviceMemory(devHostIndex)
-							if err != nil {
-								klog.V(3).ErrorS(err, "get device vMemory failed", "devHostIndex", devHostIndex)
-								return
-							}
-							deviceVMemUsage += deviceUsed.GetTotalUsed()
-						}(vmemFile)
+							continue
+						}
+						used, err := vmemUsage.usage(mapping, devHostIndex, vmemSources[path])
+						if closeErr := mapping.Close(); closeErr != nil {
+							klog.ErrorS(closeErr, "close vMemory mapping", "filePath", path)
+						}
+						if err != nil {
+							klog.V(3).ErrorS(err, "virtual memory unavailable", "devHostIndex", devHostIndex, "filePath", path)
+						} else {
+							deviceVMemUsage += used
+						}
 					}
 				}
 

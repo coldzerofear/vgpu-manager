@@ -134,10 +134,10 @@ func (a draContainerAlloc) remote() bool {
 // request the container references, the partition the request belongs to, its
 // token from the claim annotation, and the session's pids.config.
 // partitionCache is per-scrape (claim UID -> info).
-func (c draGPUCollector) remoteSessionPIDs(alloc draContainerAlloc, partitionCache map[types.UID]*claimresolve.PartitionInfo) ([]uint32, []string) {
+func (c draGPUCollector) remoteSessionPIDs(alloc draContainerAlloc, partitionCache map[types.UID]*claimresolve.PartitionInfo) ([]uint32, map[string]*ledgerPIDSource) {
 	ctx := context.Background()
 	pidSet := sets.New[uint32]()
-	vmemNodeFileSet := sets.New[string]()
+	vmemSources := make(map[string]*ledgerPIDSource)
 	for _, ref := range alloc.claims {
 		if ref.claim == nil {
 			continue
@@ -188,16 +188,17 @@ func (c draGPUCollector) remoteSessionPIDs(alloc draContainerAlloc, partitionCac
 				}
 				continue
 			}
-			if pids, err := GetPidsByFilepath(remotegpu.SessionPidsFile(c.sessionBase, token)); err != nil {
+			pidsFile := remotegpu.SessionPidsFile(c.sessionBase, token)
+			if pids, err := GetPidsByFilepath(pidsFile); err != nil {
 				klog.V(2).ErrorS(err, "GetPidsByFilepath failed", "partitionKey", partitionKey, "token", token)
 			} else if len(pids) > 0 {
 				pidSet.Insert(pids...)
 			}
 
-			vmemNodeFileSet.Insert(remotegpu.SessionVMemFile(c.sessionBase, token))
+			vmemSources[remotegpu.SessionVMemFile(c.sessionBase, token)] = sessionLedgerPIDs(pidsFile)
 		}
 	}
-	return sets.List(pidSet), vmemNodeFileSet.UnsortedList()
+	return sets.List(pidSet), vmemSources
 }
 
 const (
