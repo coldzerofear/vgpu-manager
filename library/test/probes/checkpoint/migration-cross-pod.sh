@@ -3,6 +3,7 @@ set -euo pipefail
 cd "${VGPU_MIGRATION_LAB_DIR:-/root/vgpu-migration-lab}"
 ns=vgpu-migration-lab
 state_case=${VGPU_MIGRATION_TARGET_STATE:-normal}
+target_config_dir=target-config
 case $state_case in normal|slot|client|ledger) ;; *) exit 2 ;; esac
 run=$(mktemp -d "$PWD/pod-share/cross.XXXXXX")
 job=/lab/${run##*/}
@@ -48,12 +49,17 @@ test_config() {
     fi
     k destination -- sh -eu -c '
         target=/etc/vgpu-manager/config
-        mkdir -m700 "$1/target-config"
-        cp "$target/vgpu.config" "$1/target-config/vgpu.config"
-        case $2 in slot|slot-no-marker) /lab/tool/migration-target-config "$1/target-config/vgpu.config" "$2" ;; esac
-        mount --bind "$1/target-config" "$target"
-        test "$(stat -c "%d:%i" "$1/target-config/vgpu.config")" = "$(stat -c "%d:%i" "$target/vgpu.config")"
-    ' sh "$job" "$mutation"
+        mkdir -m700 "$1/$3"
+        cp "$target/vgpu.config" "$1/$3/vgpu.config"
+        case $2 in slot|slot-no-marker) /lab/tool/migration-target-config "$1/$3/vgpu.config" "$2" ;; esac
+        mount --bind "$1/$3" "$target"
+        test "$(stat -c "%d:%i" "$1/$3/vgpu.config")" = "$(stat -c "%d:%i" "$target/vgpu.config")"
+    ' sh "$job" "$mutation" "$target_config_dir"
+}
+prepare_client_config() {
+    test_config
+    pids_file=$run/$target_config_dir/pids.config
+    printf '%s\n' "$source_host_pid" >"$pids_file"
 }
 container_host_pid() {
     local role=$1 id
@@ -115,15 +121,14 @@ test -n "$before"
 request=$((before - 32 * 1024 * 1024))
 test "$request" -gt 0
 k destination -- /lab/tool/probe_checkpoint budget "$request"
-if [[ $state_case == slot || $state_case == client ]]; then
+if [[ $state_case == slot ]]; then
     test_config
 fi
 if [[ $state_case == slot ]]; then
     k destination -- /lab/tool/probe_checkpoint budget 0 | tee "$run/fresh-slot.log"
 fi
 if [[ $state_case == client ]]; then
-    pids_file=$run/target-config/pids.config
-    printf '%s\n' "$source_host_pid" >"$pids_file"
+    prepare_client_config
     install -m755 migration-post-restore.sh "$run/post-restore.sh"
 fi
 if [[ $state_case == ledger ]]; then
@@ -154,7 +159,7 @@ CONFIG
         return 1
     }
 }
-if [[ $state_case == client ]]; then
+start_client_restore() {
     restore_job --action-script "$job/post-restore.sh" &
     restore_job_pid=$!
     for ((attempt=0; attempt<80; attempt++)); do
@@ -167,6 +172,9 @@ if [[ $state_case == client ]]; then
     printf 'PID source=%s target=%s local=%s\n' "$source_host_pid" "$destination_host_pid" "$restored_pid"
     test "$source_host_pid" != "$destination_host_pid"
     test "$(grep -c '^verified ' "$run/probe.log")" -eq "$count"
+}
+if [[ $state_case == client ]]; then
+    start_client_restore
     if [[ ${VGPU_MIGRATION_RESTORE_REJECT:-0} == 1 ]]; then
         touch "$run/publish-rejected"
         if wait "$restore_job_pid"; then
@@ -185,7 +193,24 @@ if [[ $state_case == client ]]; then
         test ! -e "/proc/$destination_host_pid/exe"
         test -z "$(nvidia-smi --query-compute-apps=pid --format=csv,noheader | grep -Fx "$destination_host_pid" || :)"
         echo "publication rejection stopped restore before application resumed"
-        exit 0
+        if [[ ${VGPU_MIGRATION_RETRY_AFTER_REJECT:-0} != 1 ]]; then exit 0; fi
+        rejected_host_pid=$destination_host_pid
+        cp -- "$run/restore.log" "$run/rejected-restore.log"
+        if [[ -e /proc/$rejected_host_pid/status ]]; then
+            grep '^State:' "/proc/$rejected_host_pid/status"
+        fi
+        # The old PID namespace can retain a zombie with the image's PID.
+        kubectl -n "$ns" delete pod/destination --wait=true --timeout=40s
+        bash migration-pods.sh destination
+        kubectl -n "$ns" wait --for=condition=Ready pod/destination --timeout=90s
+        select_library destination
+        destination_free
+        target_config_dir=retry-config
+        prepare_client_config
+        rm -f -- "$run/post-restore.pid" "$run/publish-rejected"
+        start_client_restore
+        test "$destination_host_pid" != "$rejected_host_pid"
+        echo "same checkpoint opened in a fresh destination Pod"
     fi
     for name in /tmp/.vmem_node/vmem_node.config /tmp/.sm_node/sm_node.config; do
         mapped=$(awk -v name="$name" '$NF == name {print $5; exit}' "/proc/$destination_host_pid/maps")
@@ -197,8 +222,8 @@ if [[ $state_case == client ]]; then
     done
     # Isolate the PID reader test. CRIU's GPU enumeration helper runs inside
     # this lab Pod and must use the original cgroup-mode configuration.
-    pod-share/tool/migration-target-config "$run/target-config/vgpu.config" client
-    if [[ ${VGPU_MIGRATION_PID_PUBLISH:-late} == early ]]; then
+    pod-share/tool/migration-target-config "$run/$target_config_dir/vgpu.config" client
+    if [[ ${VGPU_MIGRATION_PID_PUBLISH:-late} == early || ${VGPU_MIGRATION_RETRY_AFTER_REJECT:-0} == 1 ]]; then
         ( flock -x 9; printf '%s\n' "$destination_host_pid" >"$pids_file"; ) 9<>"$pids_file"
     fi
     touch "$run/publish-ready"
@@ -268,7 +293,8 @@ if [[ $state_case != normal ]]; then
         tail -10 "$run/probe.log"
         exit 1
     fi
-    if [[ $state_case == client && ${VGPU_MIGRATION_PID_PUBLISH:-late} == late ]]; then
+    if [[ $state_case == client && ${VGPU_MIGRATION_PID_PUBLISH:-late} == late &&
+          ${VGPU_MIGRATION_RETRY_AFTER_REJECT:-0} != 1 ]]; then
         [[ $first_restored == *"free=$expected_total total=$expected_total" ]]
         ( flock -x 9; printf '%s\n' "$destination_host_pid" >"$pids_file"; ) 9<>"$pids_file"
         sleep 2

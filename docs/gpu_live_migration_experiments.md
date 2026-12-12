@@ -1,5 +1,7 @@
 # GPU 热迁移实验记录
 
+本期的代码阶段与验收要求见 [vGPU 检查点与恢复实施方案](gpu_live_migration_implementation.md)。
+
 ## 研究范围
 
 - 跟踪 HAMi-core #474。基线为 `fix/gpu-lock-lifecycle` 的 `23a7371`，研究分支为 `research/gpu-live-migration`。
@@ -176,3 +178,11 @@ SM、账本和缓存的恢复要按状态性质处理。普通显存重新查询
 第二轮使用相同 512 MiB 配额和设备插件原样生成的目标配置，既没有修改槽位，也没有添加迁移代次。库仍从 Pod UID 变化触发一次重绑；目标首次 NVML 查询为 512 MiB 总额、110 MiB 已用。第二进程的 free 从 466 MiB 变为 356 MiB，434 MiB 请求从成功变为 CUDA OOM。两轮均在同一张物理卡上完成，实际跨卡 UUID 映射还需兼容硬件验证。
 
 复现可用 `migration-rebind-prototype.py DISPOSABLE_LOADER_C --pod-identity` 构建独立实验版库，将其和 checkpoint 探针 DSO 放到 `pod-share/tool`。在 `slot` 对照中启用 `VGPU_MIGRATION_POD_IDENTITY=1`、`VGPU_MIGRATION_TRACE_CHECKPOINT=1` 和 `VGPU_MIGRATION_NVML_FIRST=1`。目标槽位变更工具会保持原型旧用的标记字段为零。
+
+## 恢复发布拒绝后的检查点复用
+
+2026-12-13，在原本地 GPU 节点测试 CRIU RPC `post-restore` 拒绝。源配额 512 MiB，目标配额 640 MiB。拒绝后业务进程没有运行，NVML 没有恢复任务，但目标 namespace 里还存在 zombie。同一目标 namespace 原地恢复返回 `Can't fork ...: File exists`，CRIU 要求重建镜像内的 PID，该 PID 尚未释放。
+
+保留原检查点并重建目标 Pod 后，同一个检查点恢复成功。新的尝试获得不同 host PID，容器内 PID 保持原值。发布本次 PID 名单后，原 CUDA 指针读回正确，首次查询显示 640 MiB 配额、530 MiB free。生产流程把未成功的目标尝试与 PID namespace 绑定，上层依据底层失败结果重建 sandbox 或确认 PID 已回收后才复用。该结果适用于 CUDA late resume 前拒绝。
+
+复现沿用 RPC Client 实验，设置 `VGPU_MIGRATION_RESTORE_REJECT=1` 和 `VGPU_MIGRATION_RETRY_AFTER_REJECT=1`。脚本会用临时实验 Pod 执行拒绝、验证、重建目标和重试，并保留第一次拒绝日志。
