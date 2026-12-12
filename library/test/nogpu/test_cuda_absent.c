@@ -28,10 +28,15 @@
 
 #include "include/cuda-helper.h"
 #include "include/hook.h"
+#include "include/migration_query_gate.h"
 
 extern entry_t cuda_library_entry[];
 extern void load_cuda_libraries(void);
 extern char driver_version[];
+extern CUresult cuMemGetInfo(size_t *free, size_t *total);
+extern CUresult cuMemGetInfo_v2(size_t *free, size_t *total);
+extern nvmlReturn_t nvmlDeviceGetMemoryInfo(nvmlDevice_t device, nvmlMemory_t *memory);
+extern nvmlReturn_t nvmlDeviceGetMemoryInfo_v2(nvmlDevice_t device, nvmlMemory_v2_t *memory);
 
 static int checks, failures;
 #define CHECK(cond, ...)                                                       \
@@ -55,6 +60,18 @@ int main(void) {
   load_cuda_libraries();
   load_cuda_libraries();
   CHECK(cuda_library_open_attempts() == 1, "libcuda tried again: %lu times", cuda_library_open_attempts());
+  CHECK(vgpu_memory_query_close(), "cannot close an idle memory query gate");
+  size_t free_bytes = 123, total_bytes = 456;
+  CHECK(cuMemGetInfo_v2(&free_bytes, &total_bytes) == CUDA_ERROR_NOT_READY, "CUDA v2 bypassed the gate");
+  CHECK(cuMemGetInfo(&free_bytes, &total_bytes) == CUDA_ERROR_NOT_READY, "CUDA v1 bypassed the gate");
+  CHECK(free_bytes == 123 && total_bytes == 456, "closed CUDA query changed its outputs");
+  nvmlMemory_t memory = {.total = 456};
+  nvmlMemory_v2_t memory_v2 = {.total = 456};
+  CHECK(nvmlDeviceGetMemoryInfo(NULL, &memory) == NVML_ERROR_NOT_READY, "NVML v1 bypassed the gate");
+  CHECK(nvmlDeviceGetMemoryInfo_v2(NULL, &memory_v2) == NVML_ERROR_NOT_READY, "NVML v2 bypassed the gate");
+  CHECK(memory.total == 456 && memory_v2.total == 456, "closed NVML query changed its outputs");
+  CHECK(vgpu_memory_query_open(), "cannot reopen a drained memory query gate");
+  CHECK(cuMemGetInfo_v2(&free_bytes, &total_bytes) == CUDA_ERROR_NOT_FOUND, "CUDA did not resume normal errors");
   fprintf(stderr, "test_cuda_absent: %d checks, %d failures\n", checks, failures);
   return failures == 0 ? 0 : 1;
 }

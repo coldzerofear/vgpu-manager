@@ -122,6 +122,8 @@ add_library(vgpu-control SHARED
     src/cuda_hook.c
     src/nvml_hook.c
     src/loader.c
+    src/migration_binding.c
+    src/migration_query_gate.c
     src/dlsym_entry.S
     src/register.c
     src/session.c
@@ -342,10 +344,14 @@ find_package(Threads REQUIRED)
 # the session-config tool so neither has to restate the library's own file
 # handling (region layout, locking, path derivation).
 set(VGPU_NODRIVER_SRCS
-    src/session.c src/config_io.c src/util.c src/lock.c src/metrics.c src/orphan.c)
+    src/session.c src/config_io.c src/util.c src/lock.c src/metrics.c src/orphan.c
+    src/migration_binding.c src/migration_query_gate.c)
 
 option(BUILD_SM_NODE_TESTS "Build the GPU-less shared-region checks" OFF)
 if(BUILD_SM_NODE_TESTS)
+    add_executable(test_migration_binding test/nogpu/test_migration_binding.c src/migration_binding.c)
+    add_executable(test_migration_query_gate test/nogpu/test_migration_query_gate.c src/migration_query_gate.c)
+
     add_executable(test_sm_node_shared test/nogpu/test_sm_node_shared.c)
     target_include_directories(test_sm_node_shared PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -668,6 +674,8 @@ foreach(vgpu_nogpu_test
         test_vmem_region_concurrency
         test_gpu_device_lock
         test_session_paths
+        test_migration_binding
+        test_migration_query_gate
         test_session_pids_concurrency
         test_cuda_absent
         test_cgroup_match

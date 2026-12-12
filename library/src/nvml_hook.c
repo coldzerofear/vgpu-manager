@@ -15,9 +15,11 @@ limitations under the License.
 */
 
 #include <assert.h>
+#include <pthread.h>
 
 #include "include/hook.h"
 #include "include/nvml-helper.h"
+#include "include/migration_query_gate.h"
 
 extern entry_t nvml_library_entry[];
 extern resource_data_t* g_vgpu_config;
@@ -77,7 +79,7 @@ nvmlReturn_t nvmlInit(void) {
   return NVML_ENTRY_CHECK(nvml_library_entry, nvmlInit);
 }
 
-nvmlReturn_t nvmlDeviceGetMemoryInfo(nvmlDevice_t device, nvmlMemory_t *memory) {
+static nvmlReturn_t read_nvml_memory_info(nvmlDevice_t device, nvmlMemory_t *memory) {
   /* Ask NVML first, then override. The previous form returned NVML_SUCCESS from
    * the limited branch without ever calling NVML, so a device NVML would have
    * refused was reported as healthy with a configured size. Calling first also
@@ -115,7 +117,7 @@ nvmlReturn_t nvmlDeviceGetMemoryInfo(nvmlDevice_t device, nvmlMemory_t *memory) 
   return ret;
 }
 
-nvmlReturn_t nvmlDeviceGetMemoryInfo_v2(nvmlDevice_t device, nvmlMemory_v2_t *memory) {
+static nvmlReturn_t read_nvml_memory_info_v2(nvmlDevice_t device, nvmlMemory_v2_t *memory) {
   nvmlReturn_t ret = NVML_ENTRY_CHECK(nvml_library_entry, nvmlDeviceGetMemoryInfo_v2, device, memory);
   if (unlikely(ret != NVML_SUCCESS)) {
     return ret;
@@ -147,6 +149,24 @@ nvmlReturn_t nvmlDeviceGetMemoryInfo_v2(nvmlDevice_t device, nvmlMemory_v2_t *me
 
     unlock_gpu_device(&lock);
   }
+  return ret;
+}
+
+nvmlReturn_t nvmlDeviceGetMemoryInfo(nvmlDevice_t device, nvmlMemory_t *memory) {
+  if (!vgpu_memory_query_enter()) return NVML_ERROR_NOT_READY;
+  nvmlReturn_t ret;
+  pthread_cleanup_push(vgpu_memory_query_leave, NULL);
+  ret = read_nvml_memory_info(device, memory);
+  pthread_cleanup_pop(1);
+  return ret;
+}
+
+nvmlReturn_t nvmlDeviceGetMemoryInfo_v2(nvmlDevice_t device, nvmlMemory_v2_t *memory) {
+  if (!vgpu_memory_query_enter()) return NVML_ERROR_NOT_READY;
+  nvmlReturn_t ret;
+  pthread_cleanup_push(vgpu_memory_query_leave, NULL);
+  ret = read_nvml_memory_info_v2(device, memory);
+  pthread_cleanup_pop(1);
   return ret;
 }
 

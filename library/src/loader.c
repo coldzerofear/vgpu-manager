@@ -34,6 +34,8 @@
 #include "include/cuda-helper.h"
 #include "include/nvml-helper.h"
 #include "include/vmem_table.h"
+#include "include/migration_binding.h"
+#include "include/migration_query_gate.h"
 
 entry_t cuda_library_entry[] = {
     {.name = "cuInit"},
@@ -2225,17 +2227,55 @@ void formatUuid(CUuuid uuid, char* uuid_str, int len) {
                             b[0x8], b[0x9], b[0xA], b[0xB], b[0xC], b[0xD], b[0xE], b[0xF]);
 }
 
+static CUresult query_cuda_device_uuid(CUdevice device, CUuuid *uuid) {
+  if (CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetUuid_v2)) {
+    return CUDA_INTERNAL_CHECK(cuda_library_entry, cuDeviceGetUuid_v2, uuid, device);
+  }
+  return CUDA_INTERNAL_CHECK(cuda_library_entry, cuDeviceGetUuid, uuid, device);
+}
+
+int vgpu_binding_query(const resource_data_t *config, const vgpu_device_uuid_t *expected,
+                       size_t expected_count, vgpu_binding_t *output) {
+  if (!config || !output || expected_count > MAX_DEVICE_COUNT || (expected_count && !expected)) return EINVAL;
+
+  vgpu_binding_device_t devices[MAX_DEVICE_COUNT] = {0};
+  for (int slot = 0; slot < MAX_DEVICE_COUNT; slot++) {
+    device_t config_device = get_device_snapshot_of(config, slot);
+    if (!config_device.activate) continue;
+    if (!config_device.uuid[0] || !memchr(config_device.uuid, '\0', sizeof(config_device.uuid))) return EINVAL;
+
+    vgpu_binding_device_t *device = &devices[slot];
+    if (NVML_INTERNAL_CHECK(nvml_library_entry, nvmlDeviceGetHandleByUUID,
+                           config_device.uuid, &device->handle) != NVML_SUCCESS ||
+        NVML_INTERNAL_CHECK(nvml_library_entry, nvmlDeviceGetUUID, device->handle,
+                           device->uuid, sizeof(device->uuid)) != NVML_SUCCESS ||
+        NVML_INTERNAL_CHECK(nvml_library_entry, nvmlDeviceGetIndex, device->handle,
+                           &device->nvml_index) != NVML_SUCCESS ||
+        strncmp(config_device.uuid, device->uuid, sizeof(device->uuid)) != 0) return EAGAIN;
+  }
+
+  int count = 0;
+  vgpu_device_uuid_t observed[MAX_DEVICE_COUNT] = {0};
+  if (expected_count != 0) {
+    if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuDeviceGetCount, &count) != CUDA_SUCCESS ||
+        count < 0 || (size_t)count != expected_count) return EAGAIN;
+    for (int ordinal = 0; ordinal < count; ordinal++) {
+      CUdevice device;
+      CUuuid uuid;
+      if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuDeviceGet, &device, ordinal) != CUDA_SUCCESS ||
+          query_cuda_device_uuid(device, &uuid) != CUDA_SUCCESS) return EAGAIN;
+      formatUuid(uuid, observed[ordinal], sizeof(observed[ordinal]));
+    }
+  }
+  return vgpu_binding_build(devices, expected, expected_count, observed, (size_t)count, output);
+}
+
 static int _get_host_device_index_by_cuda_device(CUdevice device) {
   int cuda_index = (int) device;
   int host_index = cuda_to_host_device_index[cuda_index];
   if (host_index < 0) {
     CUuuid cu_uuid;
-    CUresult ret = CUDA_ERROR_NOT_FOUND;
-    if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetUuid_v2))) {
-      ret = CUDA_INTERNAL_CHECK(cuda_library_entry, cuDeviceGetUuid_v2, &cu_uuid, device);
-    } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetUuid))){
-      ret = CUDA_INTERNAL_CHECK(cuda_library_entry, cuDeviceGetUuid, &cu_uuid, device);
-    }
+    CUresult ret = query_cuda_device_uuid(device, &cu_uuid);
     if (unlikely(ret)) {
       LOGGER(VERBOSE, "cuDeviceGetUuid can't get uuid on cuda device %d, return %d, str: %s",
                        cuda_index, ret, CUDA_ERROR(cuda_library_entry, ret));
@@ -2864,6 +2904,7 @@ void init_nvml_to_host_device_index() {
  * atfork list, so re-registering it in the child would just accumulate a
  * duplicate atfork handler per fork generation. */
 void loader_child_after_fork(void) {
+  vgpu_memory_query_after_fork();
   // After forking, it is necessary to use it to trigger nvmlInit again to ensure that
   // subsequent steps that require nvml will not fail due to lack of initialization.
   g_cuda_ver_init = (pthread_once_t)PTHREAD_ONCE_INIT;

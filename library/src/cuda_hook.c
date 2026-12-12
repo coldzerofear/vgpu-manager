@@ -37,6 +37,7 @@
 #include "include/sm_delta.h"
 #include "include/capture_charge.h"
 #include "include/sm_vk_charge.h"
+#include "include/migration_query_gate.h"
 #include "include/array_size.h"
 #include "include/cgroup_match.h"
 #include "include/slot_table.h"
@@ -4965,7 +4966,7 @@ CUresult cuDeviceTotalMem(size_t *bytes, CUdevice dev) {
   return _cuDeviceTotalMem(bytes, dev);
 }
 
-CUresult _cuMemGetInfo(size_t *free, size_t *total) {
+static CUresult read_cuda_memory_info(size_t *free, size_t *total) {
   CUdevice device;
   gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   CUresult ret = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device);
@@ -5017,6 +5018,15 @@ CUresult _cuMemGetInfo(size_t *free, size_t *total) {
   }
 DONE:
   unlock_gpu_device(&lock);
+  return ret;
+}
+
+CUresult _cuMemGetInfo(size_t *free, size_t *total) {
+  if (!vgpu_memory_query_enter()) return CUDA_ERROR_NOT_READY;
+  CUresult ret;
+  pthread_cleanup_push(vgpu_memory_query_leave, NULL);
+  ret = read_cuda_memory_info(free, total);
+  pthread_cleanup_pop(1);
   return ret;
 }
 

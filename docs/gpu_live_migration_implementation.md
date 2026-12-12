@@ -72,21 +72,27 @@ int vgpu_migration_status(struct vgpu_migration_status *);
 ### 变更 1：配置与设备绑定快照
 
 - 在 `library/src/config_io.c` 增加可显式打开、校验、释放的目标配置载入路径。按一次打开的 fd 校验大小、magic、布局、身份及 dev/inode。初始配置仍使用现有加载方式。恢复路径校验失败应返回到调用方，由迁移状态决定拒绝恢复。
-- 在 `library/src/loader.c` 拆出设备绑定快照构建，使用真实 CUDA/NVML 函数查询并填充三张表，即 CUDA ordinal→配置槽、CUDA ordinal→NVML index、NVML index→配置槽，同时生成 watcher 使用的 NVML handle 列表。完整校验后再发布。将稳定的逻辑 ordinal、物理 UUID 和本地配置槽明确区分。已有 NVML handle 的 API 输入通过驱动复核 UUID，旧句柄失效返回 NVML 错误。支持旧句柄继续使用要以双卡实测为前提。
+- 在 `library/src/loader.c` 拆出设备绑定快照构建，按[每进程的索引重建](#每进程的索引重建)生成三张表、反查和 watcher 使用的 NVML handles。完整校验后再发布。
 - 源端记录当前绑定身份。实验里的 Pod UID 差异作为可复核信号，正式恢复使用迁移操作和目标绑定代次验证身份。恢复与现有 atfork 分开，避免丢弃仍有 CUDA 生命周期的私有记录或重复初始化驱动。
 - 本变更通过无 GPU 的交换槽位、坏配置、缺失/重复 UUID、重新尝试和原子发布测试。GPU 回归复用现有 512→640 MiB 双入口探针。
+
+已落地构建与校验入口 `vgpu_binding_query()`。调用方提供已打开的目标配置及按 CUDA ordinal 排列的预期目标 UUID，由入口直接读取真实驱动视图。`vgpu_binding_build()` 校验后才写入输出，使用目标 slot 上的 UUID、NVML index 和 handle 作为设备记录。CUDA ordinal 通过 slot 查 NVML index，NVML index 可在同一快照中反查 slot，允许 index 大于配置槽位上限。`EAGAIN` 表示驱动视图未就绪或与预期不一致，`EINVAL` 表示已判定的无效绑定。当前入口用于构建临时快照，后续调用栅栏负责初始化驱动、在截止时间内重新采样、复核目标代次并提交。现有 CUDA/NVML 业务入口仍依赖原来的设备索引路径。 [绑定校验回归](../library/test/nogpu/test_migration_binding.c)
 
 ### 变更 2：可恢复的调用栅栏
 
 - 增加 `library/src/migration.c` 和内部头文件管理进程状态 `RUNNING → PREPARING → QUIESCED → REBINDING → RUNNING`，另有明确的失败状态。外部报告 GPU 阶段，内部只允许拥有本次操作的控制方推进。普通模式维持一条廉价的默认分支。
 - 新的外层 CUDA/NVML 调用获取一次该代次的读者凭证，覆盖读配额、调驱动和更新账本的完整边界，嵌套调用复用凭证。后台 watcher 进入同一边界。线程进入后复核状态，退出释放凭证。准备阶段先关闭新读者，再排空在途操作和后台任务，随后允许驱动 Lock。控制调用和真实内部驱动调用分别走专用通路。
 - 修改 `cuda_hook.c` 的分配、free、Graph、kernel/SM 路径以及 `nvml_hook.c` 的查询入口。检查直接绑定、`dlsym`、`cuGetProcAddress` 以及已缓存 function pointer 都能进入同一个受保护的 wrapper。更新静态 hook 检查覆盖主要入口。验证阻塞、超时、线程退出、嵌套调用、fork、重复 resume、失败后 reader 的行为。
+
+首次显存查询已接入进程级栅栏，覆盖 CUDA/NVML 的 v1、v2 入口。关闭后，新查询在访问驱动和输出参数前返回 `NOT_READY`，已经进入的查询完成后释放读者凭证。嵌套查询复用外层凭证，线程取消释放凭证，fork 后只保留派生线程自己的凭证。栅栏内的绑定更新由控制端串行执行，等读者排空才允许安装快照并放行。当前入口默认开放。恢复控制协议接入、快照发布、分配和 kernel 路径及 watcher 的排空仍待实现。 [查询栅栏源码](../library/src/migration_query_gate.c)
 - 对外控制入口初版用仅受权的节点工具能访问的每容器控制端点。将请求绑定到 Pod/容器、操作 ID 与代次，校验 Unix peer 身份，设有限时应答。源监听 fd 若需关闭，控制端应验证 quiesce 已完成和 fd 已释放后才 dump。恢复后的控制端点在目标侧重建。支持条件不满足时返回失败，并保持业务 GPU 请求状态可判定。
 
 ### 变更 3：共享区域、锁与 SM 生命周期
 
 - 在 `library/src/lock.c` 增加显式迁移的排空/解绑接口，统计迁移过程中本进程是否仍有在途设备锁。核对 fd 的 inode 和命名路径。源端只释放本进程拥有的 fd、lease 和本地 watchdog。共享计数与其他进程的锁按原有生命周期处理。对已经恢复到目标 inode 的 mmap 也刷新缓存的文件标识。
 - 在 `cuda_hook.c` 把 watcher 的线程停止、等待退出以及新绑定启动拆成可调用阶段。目标重建 NVML handles、进程归属条件、采样时间基准、AIMD/delta 状态、SM owner 和初始 token。目标共享桶由目标的分配创建。同一配额单元多个进程恢复时，使用已有采样所有权机制并验证只选一个 owner。
+- 对每个启用算力限额的目标槽，先确认目标 watcher 已接管。由采样和补给选主机制确认当前代次的 owner，校验目标设备、进程归属和桶位置。已有有效目标采样时用正常补给。空闲设备暂无利用率样本时，复用限流器的冷启动计算，按目标配额与补给上限初始化一次 token，允许首个 kernel 走同一限流入口。多进程对同一共享桶只执行一次初始化，得到有效采样后切换到正常反馈控制。采样查询失败、设备身份不一致或 watcher 未接管时保持栅栏关闭并在截止时间内报错。 [现有空闲补给逻辑](../library/src/cuda_hook.c#L1938)
+- 验收包含空闲设备恢复后提交首个 kernel、共享卡上多个进程同时发出首个 kernel，以及持续负载下目标槽采样和补给推进、限速符合目标配额。双卡原型换槽后能运行旧 kernel，但目标槽只有 token 扣减，采样和补给时间戳均为零。 [SM watcher 双卡负对照](gpu_live_migration_experiments.md#sm-watcher-与目标槽位)
 - 在 `loader.c`、`util.c` 区分进程内账本、共享 vmem、PID/namespace 缓存及 fd 对象。普通显存根据目标 NVML 和归属重算。v1 不接纳仍有存活 UVM、未完成 capture 或 orphan/导出账的检查点。未来支持的账项按源逻辑设备和目标槽位翻译，在内部记录与共享汇总同时就绪时一次性发布。vmem 本地 PID 与 `pids.config` 的宿主 PID 分别验证。
 - 在本地用持续 kernel 和同机空载/有竞争对照验证，恢复后测 SM 限额区间、补给存活和第二进程共享隔离。验证目标出现新 inode、源 watcher 正在采样、source abort 后恢复及目标失败时 fd 清理。
 
@@ -129,7 +135,9 @@ int vgpu_migration_status(struct vgpu_migration_status *);
 
 显卡数量大于实际使用数量也要单独验证。CRIU 插件把设备清单记录成有序 CUDA 可见视图，NVIDIA 恢复要求映射覆盖相应 checkpoint GPU。首版要求一棵 CRIU 树中的 CUDA 进程具有一致的可见设备顺序，CRIU 在源端和目标端分别以对应的可见视图运行，设备映射按真实 UUID 生成。实际使用集合可不同。使用两张卡、只初始化其中一张的进程仍保留完整可见视图，供恢复后启用另一张卡。 [CRIU GPU 映射约束](https://github.com/checkpoint-restore/criu/blob/criu-dev/plugins/cuda/README.md) · [NVIDIA Checkpoint API](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__CHECKPOINT.html)
 
-如果多个 worker 各自把不同的物理卡映射成自己的 CUDA ordinal 0，便存在多个可见视图。当前 CRIU CUDA 插件文档要求同一镜像内的 CUDA 进程使用一致视图。首版在 Prepare 拒绝这种异构视图。后续需要上游插件按进程记录可见视图并传入不同 UUID 子集，或在没有共享 IPC、文件、CPU 进程关系与配额依赖且能做组提交时，研究多个镜像的协调恢复。允许的硬件拓扑还要单独验证 P2P/NVLink、跨卡复制、CUDA IPC 导入/导出和 NCCL 通信组。相同型号和相同 UUID 映射验证仅覆盖设备本身。
+单卡分配的验收同时核对设备节点权限和 CUDA 可见性。在双卡主机上，只设置 `CUDA_VISIBLE_DEVICES=A` 时，`A=B` 被驱动拒绝。用设备 cgroup 把源进程实际限制在 A，并在驱动 Restore 前切换到仅允许 B 后，单对 `A=B` 成功，额外加入反向映射则被拒绝。目标运行时应在 late restore 前确认目标进程已经进入目标设备 cgroup，CRIU 的设备 inventory 与显式 UUID 映射也需对应实际分配。 [双卡异 UUID 实验](gpu_live_migration_experiments.md#双卡异-uuid-驱动实验)
+
+如果多个 worker 各自把不同的物理卡映射成自己的 CUDA ordinal 0，便存在多个可见视图。固定版本 CRIU CUDA 插件的文档要求同一镜像中的进程使用一致视图。双卡实验发现，在同一设备授权范围且使用完整显式 UUID 映射时，按进程设置不同 `CUDA_VISIBLE_DEVICES` 可以恢复。首版仍按插件文档准入，把这种异构视图列为待扩展能力。优先验证相同设备授权下的跨 Pod 和库侧重绑，再验证每进程设备授权不同的情形，再决定是否需要修改插件映射接口。P2P/NVLink、跨卡复制、CUDA IPC 和 NCCL 单独验收。 [异构视图对照](gpu_live_migration_experiments.md#异构-cuda-可见视图对照)
 
 ### 进程组准备、两级提交和失败
 
@@ -159,6 +167,46 @@ int vgpu_migration_status(struct vgpu_migration_status *);
 
 目标配额组设备全集来自目标节点的设备插件实际分配。设备插件按目标 UUID、配置槽位和配额创建一份完整的 `vgpu.config`。NVML 可以按该文件里已经授权的 UUID 查找和校验设备，也可以按 UUID 取得实时用量。原始 NVML 的枚举范围受驱动和权限影响，`nvmlDeviceGetCount_v2` 甚至可能计入当前调用者无权获取句柄的设备。NVML index 和 CUDA ordinal 是独立的。恢复路径应先确定目标 UUID，再查询 NVML 句柄，禁止以枚举结果生成或扩大配额授权。 [NVIDIA NVML 设备查询](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlDeviceQueries.html)
 
-每个恢复进程使用恢复后的 CUDA 实际可见序列重建私有映射，覆盖所有可见设备，包括当前没有分配的设备。假设目标配额组有 A′ 和 B′，进程 P1 可见 A′，P2 可见 B′，则它们的 CUDA ordinal 0 分别映射到不同 UUID 和目标槽位。两个进程都读取包含 A′、B′ 的同一份 `vgpu.config`。共享配置只由目标分配者生成，进程各自提交绑定确认。这个例子描述未来支持进程异构视图时的库侧行为。现有 CRIU 插件仍要求同一镜像的 CUDA 进程共享有序可见视图，验证异构视图需要相应的驱动恢复接口与插件支持。 [CUDA 可见设备和顺序](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html) · [CRIU CUDA GPU 映射限制](https://github.com/checkpoint-restore/criu/blob/criu-dev/plugins/cuda/README.md)
+每个恢复进程读取同一份目标 `vgpu.config`，按自己恢复后的 CUDA 视图重建私有映射并提交绑定确认。映射覆盖该进程所有可见的目标分配设备，包括当前未使用的卡。现有 CRIU 插件要求同一镜像的 CUDA 进程共享有序可见视图，进程间 CUDA 视图不同的场景还需验证驱动和插件支持。 [CUDA 可见设备和顺序](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html) · [CRIU CUDA GPU 映射限制](https://github.com/checkpoint-restore/criu/blob/criu-dev/plugins/cuda/README.md)
 
 目标 Client 登记单元在 CUDA late restore 放行前发布完整的可验证 host TGID 集合。普通设备显存按 `NVML 目标 UUID × 属于该配额组的目标进程` 实时求和。A′ 的查询自然只计入 NVML 在 A′ 上列出的成员，B′ 同理。虚拟显存如果后续可迁移，则进程只发布自己持有的条目，对应到目标共享账本的槽位，按代次和进程身份做幂等更新。其他进程的账目、共享挂载和 PID 名单由各自权威路径管理。标准 CRIU 路径的库重绑触发仍来自业务入口或受控恢复入口。
+
+### 每进程的索引重建
+
+库内 `host_index` 表示 `vgpu.config.devices[]` 的配置槽位。CUDA ordinal、真实 NVML index 和配置槽位分别由进程 CUDA 视图、目标驱动和目标分配决定。`loader.c` 的三张表及反查均是进程内状态。现有 `reset_cuda_index_mapping()` 只清除两张 CUDA 表，`init_devices_mapping()` 依靠 `pthread_once` 初始化 NVML 表。迁移走显式的快照构建和发布，避免在运行中的进程重置初始化守卫或原地刷新部分表项。 [现有索引映射](../library/src/loader.c#L2163) · [初始化入口](../library/src/loader.c#L2934)
+
+| 进程私有映射 | 目标数据来源 |
+|---|---|
+| `nvml_to_host_device_index` 与槽位反查 | 遍历目标 `vgpu.config` 中已启用的 UUID，调用真实 `nvmlDeviceGetHandleByUUID`、`nvmlDeviceGetUUID` 和 `nvmlDeviceGetIndex`，校验 UUID 后建立双向关系，按槽位缓存目标 NVML handle。以真实 NVML index 为键保存分配设备的条目，允许稀疏索引及 index 大于配置槽位上限。 |
+| `cuda_to_host_device_index` | CUDA 驱动恢复就绪后，通过真实 `cuDeviceGetCount`、`cuDeviceGet`、`cuDeviceGetUuid_v2`（兼容已有 UUID 查询回退）读取当前进程的可见序列。用 UUID 查目标配置槽位。 |
+| `cuda_to_nvml_device_index` | 用同一目标 UUID 对应的 NVML 条目填表，校验经 NVML index 反查得到的配置槽位与 CUDA 直接映射一致。 |
+
+检查点记录每个 CUDA 进程有序的源 UUID 序列。驱动恢复使用外部提供的源 UUID→目标 UUID 对应关系。库在驱动就绪后逐 ordinal 核对期望的目标 UUID，覆盖空闲可见设备。发现顺序不符、应有 UUID 缺失或设备映射冲突时，拒绝发布本进程绑定。需要迁移的旧账项按 `源槽位 → 源 UUID → 目标 UUID → 目标槽位` 翻译。没有 CUDA 状态的 NVML-only 进程可以建立同代次的 NVML 绑定，等正常初始化 CUDA 时再补全其 CUDA 视图。
+
+双卡试验表明，解锁后的首次 CUDA ordinal 查询可能暂时返回源 UUID，而原 context 和 NVML 已指向目标设备。恢复端以声明的目标 UUID 和实际分配为预期，在同一校验轮次核对 CUDA ordinal、目标 NVML UUID 及进程归属。只读采样暂不一致时保持栅栏关闭，在受控截止时间内重查；超时后报告映射未就绪。NVML index 由恢复进程自己按 UUID 查询，宿主 NVML index 只用于节点侧观测。CUDA PCI Bus ID 在观测窗口内仍可能报告源值。 [双卡驱动实验](gpu_live_migration_experiments.md#双卡异-uuid-驱动实验)
+
+CUDA/NVML 业务入口先取得已通过校验的绑定代次，再访问设备索引和配额。首次 NVML 显存查询同样走此入口，按已验证的目标 handle 和 UUID 查槽。预期受管设备映射不一致时由库的恢复状态返回明确错误，避免查询继续返回物理显存视图或同组另一张卡的配额。 [首调串卡对照](gpu_live_migration_experiments.md#双卡-vgpu-配额和超额恢复)
+
+例如目标 A′ 位于配置槽 3、真实 NVML index 6，B′ 位于配置槽 8、真实 NVML index 2。看见 `[A′, B′]` 的进程将 CUDA ordinal `0` 映射到 `(槽 3, NVML 6)`，`1` 映射到 `(槽 8, NVML 2)`。未来支持只看见 B′ 的 worker 时，该 worker 的 ordinal `0` 映射到 `(槽 8, NVML 2)`。两者共享目标配额配置和进程归属，普通设备显存按目标 UUID 汇总。
+
+三张表、目标配置和 watcher 的句柄及派生状态按同一绑定代次发布。重绑时停止源 watcher，按目标槽位重新读取 SM 几何并建立采样和限流状态。CUDA 预算、NVML 查询及 watcher 都读取同代次的绑定。旧 NVML handle 需由驱动验证，并与该句柄原有逻辑设备所对应的目标 UUID 核对。失效或无法确认身份时返回 NVML 错误，由调用者重新取句柄。对预期受管设备，查表失败必须阻止业务继续，以免根据物理显存值判断 vGPU 预算。 [watcher 设备初始化](../library/src/cuda_hook.c#L2793) · [NVML 预算路径](../library/src/nvml_hook.c#L80)
+
+变更 1 用驱动桩覆盖三种编号独立重排、不同进程的 CUDA 视图、首次 NVML 查询、UUID 不匹配、旧 handle 及发布失败。双卡验收使用不同数据标记及不对称显存和 SM 限额，分别核对 CUDA/NVML 首次查询、第二进程查到的用量和 watcher 实际采样 GPU。单卡实验验证配置槽 0→1 时需要刷新三张表。双卡实验已观察到目标 GPU 在恢复进程内和宿主上的 NVML index 不同，以及旧 UUID 导致首次 NVML 查询串卡。下一步在正式读取栅栏中验证首调与索引重排。 [单卡索引实验](gpu_live_migration_experiments.md#nvml-先于-cuda-调用的边界) · [双卡索引与配额实验](gpu_live_migration_experiments.md#双卡-vgpu-配额和超额恢复)
+
+## 5. 恢复放行的验收条件
+
+- **按卡确认显存账已可用。** 目标先按源端排空后记录的每卡用量和目标容量做准入。驱动恢复后、组放行前，按目标 UUID 复核实际用量、目标 TGID 归属、目标配额及 vmem 状态。驱动可能直接恢复申请，库的普通分配预算检查覆盖不到该过程。真实用量超过目标预算、预期持有显存的进程尚未被观测到、所需 NVML 查询失败或返回不可用值时，保持业务栅栏关闭并在截止时间内返回明确状态。源端未持有设备状态的空闲进程和空闲卡允许实际用量为零。测试覆盖物理卡有空间但 vGPU 配额不足、名单齐全但 NVML 用量尚不可确认，以及 NVML 有效零用量。 [NVIDIA 设备恢复](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__CHECKPOINT.html) · [当前显存计量路径](../library/src/cuda_hook.c#L3525)
+- **组内确认不依赖业务请求。** 驱动 `Restore` 成功后进程仍处于 `LOCKED`，确认插件 `Unlock` 已完成且 CUDA 进程进入 `RUNNING` 后，才执行依赖 CUDA Driver API 的重绑校验。目标用受控入口触发仍空闲的 CUDA 进程和其他必需成员完成重绑，控制请求能在业务栅栏关闭时进入。首次业务调用遇到旧代次，按协议等待或返回明确错误。任一进程迟到、退出、PID 被重用或重绑失败都要有有限时的组结果。测试覆盖空闲 worker 始终不发业务请求、CPU-only 根进程恢复后派生 CUDA 子进程，以及一个成员确认后另一个成员失败。 [NVIDIA CUDA 恢复与解锁](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__CHECKPOINT.html)
+- **绑定提交时复核目标文件和归属。** 校验当前操作尝试、配置和共享区身份以及 `pids.config` 是否仍对应准备时的目标登记单元。Client 模式在现有 bind-mount inode 上复用 registry 的加锁写入，读者按同一锁协议取快照。目标身份或配置在构建与提交之间变化时，放弃旧快照，依照当前尝试重新验证。测试覆盖登记并发、目标配置更新、延迟到达的上一次确认，以及失败后重试。 [PID 文件持久化](../pkg/device/registry/server.go#L568) · [vGPU 配置并发更新](../pkg/config/vgpu/vgpu_config.go#L607)
+- **应用保存的标识单独验收。** 测试保留迁移前的 CUDA ordinal、context、stream、设备指针和 NVML handle，观察其恢复后行为，并验证应用用旧 UUID 或 PCI Bus ID 查找设备的结果。首版以 CUDA 驱动实际恢复的逻辑设备和对象为合同。目标物理身份从已验证的目标分配和 NVML UUID 查询取得。旧物理标识及失效 NVML handle 的兼容性按 API 实测，依赖这类标识的工作负载单独准入。 [CUDA 设备查询](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__DEVICE.html) · [NVML 设备查询](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlDeviceQueries.html)
+
+## 6. 定稿前的验证缺口
+
+| 优先级 | 需要闭合的验证 | 通过条件 |
+|---|---|---|
+| 1 | 正式绑定栅栏和 SM watcher 生命周期 | 受控恢复能唤醒空闲 worker。首次 CUDA/NVML、旧函数指针和缓存句柄都按目标绑定处理。目标空闲卡可冷启动，持续负载下目标槽采样、补给与限速生效，共享桶只初始化一次。 |
+| 2 | 同节点异 UUID 跨 Pod 的正式闭环 | classic/cgroup 路径用目标设备插件分配、设备 cgroup、挂载和新 host TGID 恢复。检查目标配置、锁、共享 mmap、第二进程配额及多进程记账。Client 增测 `pids.config` 完整发布和并发登记。按计划将 DRA 的挂载与分配契约单独验收。 |
+| 3 | 一次迁移只有一个结果 | 目标配额不足、某个 worker 重绑失败、目标名单或挂载过期时整组保持关闭。验证源端恢复、目标清理、存量检查点重试及源目标不会同时通过业务栅栏。 |
+| 4 | 两台兼容节点之间的恢复 | 复用相同测试在实际目标驱动、设备节点、PID namespace 和时间基准下验证数据、按卡限额和失败清理。记录已测的驱动、库、CRIU、运行时组合以及停顿时间。 |
+
+当前实施方案可用于开始生产改造。正式的恢复协议、错误码和支持范围以端到端结果定稿。异构 CUDA 视图、活跃 UVM、跨进程 CUDA IPC、MIG/MPS 和其他尚无验收证据的能力保持在扩展矩阵中，按首版准入约束验证拒绝路径。
