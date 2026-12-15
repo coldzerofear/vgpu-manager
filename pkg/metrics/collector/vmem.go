@@ -79,7 +79,7 @@ func sessionLedgerPIDs(path string) *ledgerPIDSource {
 		if err != nil {
 			return nil, err
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 		unlock, err := lockPidsConfigShared(f)
 		if err != nil {
 			return nil, err
