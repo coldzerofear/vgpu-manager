@@ -2019,3 +2019,46 @@ Linux 7.0 节点的 pthread 探针确认，主线程退出后可观察到 `State
 ##### Go 测试
 
 在同一 Linux 7.0 节点上，`pkg/util`、`pkg/config/{vgpu,vmem,watcher}`、`pkg/device/{manager,registry}`、`pkg/metrics/collector` 和 `pkg/remoteagent` 的测试以 `-race` 编译后运行，共 277 项通过，0 失败，0 跳过，无数据竞争报告。`TestVMemUsageChecksLivenessAfterTakingSnapshot` 和 `TestLiveLedgerPIDNamespace` 均实际执行。
+
+### 驱动自行占用的显存：context、模块和 context 上限（2026-12-16）
+
+对应 HAMi-core #492，范围扩大到 context 创建和模块加载。这几类调用在驱动内部占用显存，调用前无法知道大小，也不返回可记账的指针。此前库直接透传，一次调用就可能越过限额。HAMi-core #491 在 6 GiB 的 RTX 4050 上测得（不加载库）：栈上限 64 KiB 时驱动约占 1.9 GiB，128 KiB 时约占 3.7 GiB。NVML 会把这部分计入进程用量，所以之后的分配本来就会被正确拒绝，缺的只是对这一次调用的检查。
+
+#### 处理方式
+
+调用返回后重读 NVML。容器用量超过限额，并且比调用前更多时，撤销这次调用并返回 `CUDA_ERROR_OUT_OF_MEMORY`。不新增账本。没有配置显存限额的设备不读 NVML，也不加锁。
+
+| 调用 | 撤销方式 | 设备锁 |
+|---|---|---|
+| `cuCtxSetLimit`（仅调高时检查） | 恢复旧值 | 从读旧值到恢复旧值全程持有 |
+| `cuCtxCreate`、`_v2`、`_v3`、`_v4` | 销毁新 context | 仅检查时持有 |
+| `cuDevicePrimaryCtxRetain`（仅 context 尚未激活时检查） | 释放这次引用 | 仅检查时持有 |
+| `cuModuleLoad`、`LoadData`、`LoadDataEx`、`LoadFatBinary` | 卸载新模块 | 仅检查时持有 |
+
+- `cuCtxSetLimit` 全程持锁，两个线程同时设置时，不会把对方刚设好的值恢复成旧值。
+- 模块加载可能包含较长的 PTX 编译，设备锁的等待上限是 10 s，因此不在驱动调用期间持锁。检查在锁内进行已经足够：并发的分配与这次调用，后做检查的一方能看到双方的用量。
+- 要求"用量比调用前更多"，是因为超限可能由别的原因造成。没有新占显存的调用不应被拒绝，拒绝它也腾不出显存。
+- 检查沿用普通分配的规则：先回收失效 PID 的残账，再尝试归还本进程空闲的 graph 池，仍超限才拒绝。
+
+#### 行为变化
+
+限额余量不足以容纳一个 context 时，创建会返回 OOM。此前创建能成功，但后续分配会失败。限额很小的容器，或显存将满时再启动新进程的容器，会更早看到错误，与一张同样大小的物理卡一致。
+
+#### 测试
+
+`test/nogpu/test_driver_growth_limit` 在桩驱动和桩 NVML 上运行真实的 hook 代码，两者共用一个用量数值。覆盖恰好等于限额、超限撤销、已超限但无新增、驱动自身失败、空闲 graph 池先归还、无限额设备不查询、已激活的 primary context、调低上限、锁的持有范围和线程取消状态。实现前 221 项检查中 35 项失败，实现后 234 项全部通过。
+
+变异验证，每项单独改动后用例都失败：去掉"用量比调用前更多"的条件、每次 retain 都检查、`cuCtxSetLimit` 不持锁、调低上限也检查、持锁时重复加锁。后两项最初没有被用例发现，补充了"调低上限时另一进程正在增长"和"线程仍可取消"两个断言。
+
+**未在真机验证。** `test/test_ctx_module_limit` 已写好，目前只用 CUDA 13.3 头文件做过编译检查。上机时需要确认：
+
+1. 调高栈上限、加载模块、创建 context 返回时，NVML 是否已经计入占用。
+2. 把栈上限恢复为旧值后，显存是否真的归还。若驱动不归还，拒绝仍会生效，但占用会留到 context 销毁。
+3. `cuCtxSetLimit` 是否会等待正在运行的 kernel。若会，等待期间同容器其他进程的分配会受阻。
+
+#### 已知边界
+
+- 驱动推迟到之后才占用的显存不在检查范围内，例如默认的模块延迟加载（`CUDA_MODULE_LOADING=LAZY`）和首次 launch 时的分配。NVML 会计入，由后续分配的检查承担。
+- `cuLibraryLoadData`、`cuLibraryLoadFromFile` 因兼容性没有被劫持，CUDA runtime 自带的模块加载也可能不经过 `cuModuleLoad*`。
+- 两个进程同时越限时，双方的检查可能都看到对方的占用而都被拒绝。
+- 另一线程在检查期间 retain 了同一个 primary context 时，撤销只释放自己的引用，context 会继续存在。
