@@ -1,0 +1,168 @@
+/*
+ * What the driver allocates on its own -- a larger stack, a module's globals, a new
+ * context -- against the memory limit. Each case first measures what the call takes
+ * with room to spare, then repeats it with less room than that: it has to be refused
+ * and undone. A call that takes nothing at once on this driver is reported as such and
+ * not asserted on.
+ */
+#include <cuda.h>
+#include <nvml.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "test_utils.h"
+
+#define MIB(x) ((double)(x) / (1 << 20))
+#define MARGIN ((size_t)16 << 20)   /* NVML granularity and the driver's own small change */
+
+static CUdevice g_dev;
+static int g_failed, g_checked;
+
+static size_t room(void) {
+  size_t free_bytes = 0, total = 0;
+  return cuMemGetInfo(&free_bytes, &total) == CUDA_SUCCESS ? free_bytes : 0;
+}
+
+/* Takes all but leave bytes; 0 when there is less room than that already. */
+static CUdeviceptr fill_leaving(size_t leave) {
+  CUdeviceptr p = 0;
+  size_t now = room();
+  if (now <= leave || cuMemAlloc(&p, now - leave) != CUDA_SUCCESS) return 0;
+  return p;
+}
+
+static size_t apart(size_t a, size_t b) { return a > b ? a - b : b - a; }
+
+static void expect(int ok, const char *what) {
+  g_checked++;
+  if (!ok) {
+    g_failed++;
+    printf("  FAIL: %s\n", what);
+  }
+}
+
+/* Half of what the call took is left: too little. */
+static CUdeviceptr squeeze(const char *name, size_t took) {
+  printf("  %s takes %.1f MiB here\n", name, MIB(took));
+  if (took <= 2 * MARGIN) {
+    printf("  (too little at once to tell a refusal apart: not checked)\n");
+    return 0;
+  }
+  CUdeviceptr filler = fill_leaving(took / 2);
+  if (filler == 0) {
+    g_failed++;
+    printf("  FAIL: could not take the headroom\n");
+  }
+  return filler;
+}
+
+static void stack_limit(void) {
+  printf("[A] raising the stack limit\n");
+  const size_t big = 64 * 1024;
+  size_t old = 0, now = 0;
+  if (cuCtxGetLimit(&old, CU_LIMIT_STACK_SIZE) != CUDA_SUCCESS) return;
+  size_t before = room();
+  CUresult r = cuCtxSetLimit(CU_LIMIT_STACK_SIZE, big);
+  size_t after = room();
+  if (r != CUDA_SUCCESS) {
+    printf("  refused with %.0f MiB of room (%d): not checked\n", MIB(before), r);
+    return;
+  }
+  cuCtxSetLimit(CU_LIMIT_STACK_SIZE, old);
+  printf("  lowering it again gives back all but %.1f MiB\n", MIB(apart(before, room())));
+  CUdeviceptr filler = squeeze("a 64 KiB stack", before > after ? before - after : 0);
+  if (filler == 0) return;
+  before = room();
+  r = cuCtxSetLimit(CU_LIMIT_STACK_SIZE, big);
+  cuCtxGetLimit(&now, CU_LIMIT_STACK_SIZE);
+  printf("  with too little room: ret %d, limit %zu (was %zu), room %.1f -> %.1f MiB\n", r, now, old,
+         MIB(before), MIB(room()));
+  expect(r == CUDA_ERROR_OUT_OF_MEMORY, "the raise was not refused");
+  expect(now == old, "the old limit was not put back");
+  expect(apart(before, room()) <= MARGIN, "the refused raise kept its memory");
+  cuMemFree(filler);
+}
+
+static const char k_ptx[] =
+    ".version 6.0\n.target sm_30\n.address_size 64\n"
+    ".visible .global .align 4 .b8 big[134217728];\n"
+    ".visible .entry touch() { ret; }\n";
+
+static void module_globals(void) {
+  printf("[B] loading a module with 128 MiB of globals\n");
+  CUmodule mod = NULL;
+  size_t before = room();
+  CUresult r = cuModuleLoadData(&mod, k_ptx);
+  size_t after = room();
+  if (r != CUDA_SUCCESS) {
+    printf("  the driver refused the PTX (%d): not checked\n", r);
+    return;
+  }
+  cuModuleUnload(mod);
+  CUdeviceptr filler = squeeze("the module", before > after ? before - after : 0);
+  if (filler == 0) return;
+  before = room();
+  r = cuModuleLoadData(&mod, k_ptx);
+  printf("  with too little room: ret %d, room %.1f -> %.1f MiB\n", r, MIB(before), MIB(room()));
+  expect(r == CUDA_ERROR_OUT_OF_MEMORY, "the module was not refused");
+  expect(apart(before, room()) <= MARGIN, "the refused module kept its memory");
+  cuMemFree(filler);
+}
+
+static void contexts(CUcontext home) {
+  printf("[C] creating a context\n");
+  CUcontext ctx = NULL, current = NULL;
+  size_t before = room();
+  CUresult r = CUCTX_CREATE(&ctx, 0, g_dev);
+  if (r != CUDA_SUCCESS) {
+    printf("  refused with %.0f MiB of room (%d): not checked\n", MIB(before), r);
+    return;
+  }
+  size_t after = room();
+  cuCtxDestroy(ctx);
+  cuCtxSetCurrent(home);
+  CUdeviceptr filler = squeeze("a context", before > after ? before - after : 0);
+  if (filler == 0) return;
+  before = room();
+  r = CUCTX_CREATE(&ctx, 0, g_dev);
+  cuCtxGetCurrent(&current);
+  printf("  with too little room: ret %d, room %.1f -> %.1f MiB\n", r, MIB(before), MIB(room()));
+  expect(r == CUDA_ERROR_OUT_OF_MEMORY, "the context was not refused");
+  expect(current == home, "the caller's context is no longer current");
+  expect(apart(before, room()) <= MARGIN, "the refused context kept its memory");
+  cuCtxSetCurrent(home);
+  /* An active primary context is only counted, however little room there is. */
+  r = cuDevicePrimaryCtxRetain(&ctx, g_dev);
+  expect(r == CUDA_SUCCESS && ctx == home, "retaining the active primary context was refused");
+  if (r == CUDA_SUCCESS) cuDevicePrimaryCtxRelease(g_dev);
+  cuMemFree(filler);
+}
+
+int main(void) {
+  VGPU_REQUIRE_PRELOAD();
+  if (getenv("CUDA_MEM_LIMIT") == NULL) {
+    printf("SKIP (needs CUDA_MEM_LIMIT)\n");
+    return VGPU_TEST_RC_SKIP;
+  }
+  /* Lazily loaded modules take nothing until first used. */
+  setenv("CUDA_MODULE_LOADING", "EAGER", 1);
+  CUcontext home;
+  CHECK_DRV_API(cuInit(0));
+  CHECK_DRV_API(cuDeviceGet(&g_dev, TEST_DEVICE_ID));
+  CHECK_DRV_API(cuDevicePrimaryCtxRetain(&home, g_dev));
+  CHECK_DRV_API(cuCtxSetCurrent(home));
+  stack_limit();
+  module_globals();
+  contexts(home);
+  cuDevicePrimaryCtxRelease(g_dev);
+  if (g_failed) {
+    printf("Result: FAIL\n");
+    return 1;
+  }
+  if (!g_checked) {
+    printf("Result: SKIP (nothing took memory at once on this driver)\n");
+    return VGPU_TEST_RC_SKIP;
+  }
+  printf("Result: PASS (%d checks)\n", g_checked);
+  return 0;
+}
