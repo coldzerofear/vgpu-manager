@@ -1,0 +1,371 @@
+/*
+ * Copyright 2026 coldzerofear
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Driver calls that take device memory on their own -- creating a context,
+ * loading a module, raising a context limit -- against the memory limit. The
+ * hooks run for real over a fake driver and a fake NVML that share one usage
+ * figure: what takes the container past its limit is undone and reported as
+ * out of memory, anything else is left alone. No GPU. */
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+
+#include "include/cuda-helper.h"
+#include "include/hook.h"
+#include "include/nvml-helper.h"
+#include "orphan_test.h"
+
+extern entry_t cuda_library_entry[];
+extern entry_t nvml_library_entry[];
+extern resource_data_t *g_vgpu_config;
+void formatUuid(CUuuid uuid, char *uuid_str, int len);
+void init_devices_mapping(void);
+
+/* The hooks. */
+CUresult cuCtxCreate_v2(CUcontext *pctx, unsigned int flags, CUdevice dev);
+CUresult cuCtxCreate_v3(CUcontext *pctx, CUexecAffinityParam *params, int n, unsigned int flags, CUdevice dev);
+CUresult cuCtxCreate_v4(CUcontext *pctx, CUctxCreateParams *params, unsigned int flags, CUdevice dev);
+CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev);
+CUresult cuModuleLoad(CUmodule *module, const char *fname);
+CUresult cuModuleLoadData(CUmodule *module, const void *image);
+CUresult cuModuleLoadDataEx(CUmodule *module, const void *image, unsigned int n, CUjit_option *options, void **values);
+CUresult cuModuleLoadFatBinary(CUmodule *module, const void *fatCubin);
+CUresult cuCtxSetLimit(CUlimit limit, size_t value);
+
+#define LIMIT (512 * MIB)
+#define CTX ((CUcontext)0x100)
+#define MOD ((CUmodule)0x200)
+#define LOCK_FILE_FORMAT "%s/vgpu_%d.lock" /* src/lock.c */
+
+static unsigned long long g_used;   /* what NVML reports */
+static unsigned long long g_takes;  /* what the next driver call takes */
+static CUresult g_driver_ret;       /* what the next driver call returns */
+static int g_nvml_calls, g_undone, g_primary_refs, g_sets;
+static int g_lock_free_in_call;     /* the device lock, seen from inside the driver call */
+static size_t g_stack = 1024;       /* 1 KiB of device memory per byte of stack */
+static unsigned long long g_pool;   /* idle graph pool, part of g_used */
+
+static nvmlReturn_t fake_compute(nvmlDevice_t d, unsigned int *n, nvmlProcessInfo_t *p) {
+  (void)d;
+  g_nvml_calls++;
+  memset(p, 0, sizeof(*p));
+  p[0].pid = 101;
+  p[0].usedGpuMemory = g_used;
+  *n = 1;
+  return NVML_SUCCESS;
+}
+static nvmlReturn_t fake_graphics(nvmlDevice_t d, unsigned int *n, nvmlProcessInfo_t *p) {
+  (void)d;
+  (void)p;
+  *n = 0;
+  return NVML_SUCCESS;
+}
+static CUuuid g_uuid = {{0x11, 0x22, 0x33, 0x44}};
+static nvmlReturn_t fake_init(unsigned int flags) { (void)flags; return NVML_SUCCESS; }
+static nvmlReturn_t fake_count(unsigned int *n) { *n = 1; return NVML_SUCCESS; }
+static nvmlReturn_t fake_handle(unsigned int i, nvmlDevice_t *d) {
+  *d = (nvmlDevice_t)(uintptr_t)(i + 1);
+  return i == 0 ? NVML_SUCCESS : NVML_ERROR_INVALID_ARGUMENT;
+}
+static nvmlReturn_t fake_index(nvmlDevice_t d, unsigned int *i) { (void)d; *i = 0; return NVML_SUCCESS; }
+static nvmlReturn_t fake_uuid(nvmlDevice_t d, char *u, unsigned int n) {
+  char buf[64];
+  (void)d;
+  formatUuid(g_uuid, buf, sizeof(buf));
+  snprintf(u, n, "%s", buf);
+  return NVML_SUCCESS;
+}
+
+/* Whether another open file description could take the device lock now. */
+static int device_lock_free(void) {
+  char path[PATH_MAX];
+  snprintf(path, sizeof(path), LOCK_FILE_FORMAT, session_path(SESSION_LOCK_DIR), 0);
+  int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+  REQUIRE(fd >= 0, "open %s: %s", path, strerror(errno));
+  struct flock fl = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+  int r = fcntl(fd, 37 /* F_OFD_SETLK */, &fl);
+  int error = errno;
+  close(fd);
+  REQUIRE(r == 0 || error == EAGAIN || error == EACCES || error == EINVAL, "probe: %s", strerror(error));
+  return r == 0 || error == EINVAL;
+}
+
+static CUresult driver_takes(void) {
+  g_lock_free_in_call = device_lock_free();
+  if (g_driver_ret == CUDA_SUCCESS) g_used += g_takes;
+  return g_driver_ret;
+}
+static CUresult undo(void) {
+  g_undone++;
+  g_used -= g_takes;
+  return CUDA_SUCCESS;
+}
+
+static CUresult drv_uuid(CUuuid *uuid, CUdevice dev) {
+  if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
+  *uuid = g_uuid;
+  return CUDA_SUCCESS;
+}
+static CUresult drv_ctx_device(CUdevice *dev) { *dev = 0; return CUDA_SUCCESS; }
+static CUresult drv_ctx_create(CUcontext *pctx, unsigned int flags, CUdevice dev) {
+  (void)flags; (void)dev;
+  *pctx = CTX;
+  return driver_takes();
+}
+static CUresult drv_ctx_create3(CUcontext *pctx, CUexecAffinityParam *p, int n, unsigned int flags, CUdevice dev) {
+  (void)p; (void)n;
+  return drv_ctx_create(pctx, flags, dev);
+}
+static CUresult drv_ctx_create4(CUcontext *pctx, CUctxCreateParams *p, unsigned int flags, CUdevice dev) {
+  (void)p;
+  return drv_ctx_create(pctx, flags, dev);
+}
+static CUresult drv_ctx_destroy(CUcontext ctx) {
+  CHECK(ctx == CTX, "another context destroyed: %p", (void *)ctx);
+  return undo();
+}
+static CUresult drv_primary_state(CUdevice dev, unsigned int *flags, int *active) {
+  (void)dev;
+  *flags = 0;
+  *active = g_primary_refs > 0;
+  return CUDA_SUCCESS;
+}
+static CUresult drv_primary_retain(CUcontext *pctx, CUdevice dev) {
+  (void)dev;
+  *pctx = CTX;
+  if (g_primary_refs > 0) { g_primary_refs++; return CUDA_SUCCESS; }
+  CUresult r = driver_takes();
+  if (r == CUDA_SUCCESS) g_primary_refs = 1;
+  return r;
+}
+static CUresult drv_primary_release(CUdevice dev) {
+  (void)dev;
+  g_primary_refs--;
+  return undo();
+}
+static CUresult drv_load(CUmodule *module, const void *image) {
+  (void)image;
+  *module = MOD;
+  return driver_takes();
+}
+static CUresult drv_load_ex(CUmodule *module, const void *image, unsigned int n, CUjit_option *o, void **v) {
+  (void)n; (void)o; (void)v;
+  return drv_load(module, image);
+}
+static CUresult drv_unload(CUmodule module) {
+  CHECK(module == MOD, "another module unloaded: %p", (void *)module);
+  return undo();
+}
+static CUresult drv_get_limit(size_t *value, CUlimit limit) {
+  if (limit != CU_LIMIT_STACK_SIZE) return CUDA_ERROR_UNSUPPORTED_LIMIT;
+  *value = g_stack;
+  return CUDA_SUCCESS;
+}
+static CUresult drv_set_limit(CUlimit limit, size_t value) {
+  if (limit != CU_LIMIT_STACK_SIZE) return CUDA_ERROR_UNSUPPORTED_LIMIT;
+  g_sets++;
+  g_lock_free_in_call = device_lock_free();
+  g_used = g_used - g_stack * 1024 + value * 1024;
+  g_stack = value;
+  return CUDA_SUCCESS;
+}
+static CUresult drv_graph_attr(CUdevice dev, CUgraphMem_attribute attr, void *value) {
+  (void)dev; (void)attr;
+  *(cuuint64_t *)value = g_pool;
+  return CUDA_SUCCESS;
+}
+static CUresult drv_graph_trim(CUdevice dev) {
+  (void)dev;
+  g_used -= g_pool;
+  g_pool = 0;
+  return CUDA_SUCCESS;
+}
+
+static resource_data_t g_config;
+
+#define CUDA_FAKE(sym, fn) cuda_library_entry[CUDA_ENTRY_ENUM(sym)].fn_ptr = (void *)(fn)
+#define NVML_FAKE(sym, fn) nvml_library_entry[NVML_ENTRY_ENUM(sym)].fn_ptr = (void *)(fn)
+
+static void install(void) {
+  g_config.compatibility_mode = HOST_COMPATIBILITY_MODE;
+  g_config.device_count = 1;
+  g_config.devices[0].activate = 1;
+  g_config.devices[0].memory_limit = 1;
+  g_config.devices[0].total_memory = LIMIT;
+  g_config.devices[0].real_memory = LIMIT;
+  formatUuid(g_uuid, g_config.devices[0].uuid, sizeof(g_config.devices[0].uuid));
+  g_vgpu_config = &g_config;
+
+  NVML_FAKE(nvmlInitWithFlags, fake_init);
+  NVML_FAKE(nvmlDeviceGetCount_v2, fake_count);
+  NVML_FAKE(nvmlDeviceGetCount, fake_count);
+  NVML_FAKE(nvmlDeviceGetHandleByIndex_v2, fake_handle);
+  NVML_FAKE(nvmlDeviceGetHandleByIndex, fake_handle);
+  NVML_FAKE(nvmlDeviceGetIndex, fake_index);
+  NVML_FAKE(nvmlDeviceGetUUID, fake_uuid);
+  NVML_FAKE(nvmlDeviceGetComputeRunningProcesses_v3, fake_compute);
+  NVML_FAKE(nvmlDeviceGetGraphicsRunningProcesses_v3, fake_graphics);
+
+  CUDA_FAKE(cuDeviceGetUuid_v2, drv_uuid);
+  CUDA_FAKE(cuCtxGetDevice, drv_ctx_device);
+  CUDA_FAKE(cuCtxCreate_v2, drv_ctx_create);
+  CUDA_FAKE(cuCtxCreate_v3, drv_ctx_create3);
+  CUDA_FAKE(cuCtxCreate_v4, drv_ctx_create4);
+  CUDA_FAKE(cuCtxDestroy_v2, drv_ctx_destroy);
+  CUDA_FAKE(cuDevicePrimaryCtxGetState, drv_primary_state);
+  CUDA_FAKE(cuDevicePrimaryCtxRetain, drv_primary_retain);
+  CUDA_FAKE(cuDevicePrimaryCtxRelease_v2, drv_primary_release);
+  CUDA_FAKE(cuModuleLoad, drv_load);
+  CUDA_FAKE(cuModuleLoadData, drv_load);
+  CUDA_FAKE(cuModuleLoadDataEx, drv_load_ex);
+  CUDA_FAKE(cuModuleLoadFatBinary, drv_load);
+  CUDA_FAKE(cuModuleUnload, drv_unload);
+  CUDA_FAKE(cuCtxGetLimit, drv_get_limit);
+  CUDA_FAKE(cuCtxSetLimit, drv_set_limit);
+  CUDA_FAKE(cuDeviceGetGraphMemAttribute, drv_graph_attr);
+  CUDA_FAKE(cuDeviceGraphMemTrim, drv_graph_trim);
+}
+
+static void state(unsigned long long used, unsigned long long takes) {
+  g_used = used;
+  g_takes = takes;
+  g_driver_ret = CUDA_SUCCESS;
+  g_undone = g_nvml_calls = g_sets = 0;
+  g_primary_refs = 0;
+  g_pool = 0;
+  g_lock_free_in_call = -1;
+}
+
+typedef CUresult (*call_fn)(void **handle);
+static CUresult create2(void **h) { return cuCtxCreate_v2((CUcontext *)h, 0, 0); }
+static CUresult create3(void **h) { return cuCtxCreate_v3((CUcontext *)h, NULL, 0, 0, 0); }
+static CUresult create4(void **h) { return cuCtxCreate_v4((CUcontext *)h, NULL, 0, 0); }
+static CUresult retain(void **h) { return cuDevicePrimaryCtxRetain((CUcontext *)h, 0); }
+static CUresult load(void **h) { return cuModuleLoad((CUmodule *)h, "f"); }
+static CUresult load_data(void **h) { return cuModuleLoadData((CUmodule *)h, "i"); }
+static CUresult load_ex(void **h) { return cuModuleLoadDataEx((CUmodule *)h, "i", 0, NULL, NULL); }
+static CUresult load_fat(void **h) { return cuModuleLoadFatBinary((CUmodule *)h, "i"); }
+
+static const struct { const char *name; call_fn call; void *handle; } g_calls[] = {
+  {"cuCtxCreate_v2", create2, CTX},          {"cuCtxCreate_v3", create3, CTX},
+  {"cuCtxCreate_v4", create4, CTX},          {"cuDevicePrimaryCtxRetain", retain, CTX},
+  {"cuModuleLoad", load, MOD},               {"cuModuleLoadData", load_data, MOD},
+  {"cuModuleLoadDataEx", load_ex, MOD},      {"cuModuleLoadFatBinary", load_fat, MOD},
+};
+
+static void creations(void) {
+  for (size_t i = 0; i < sizeof(g_calls) / sizeof(g_calls[0]); i++) {
+    const char *name = g_calls[i].name;
+    void *h = NULL;
+
+    /* Up to the limit exactly: kept. */
+    state(LIMIT - 64 * MIB, 64 * MIB);
+    CUresult r = g_calls[i].call(&h);
+    CHECK(r == CUDA_SUCCESS && h == g_calls[i].handle && g_undone == 0 && g_used == LIMIT,
+          "%s that fits: ret %d undone %d used %llu", name, r, g_undone, g_used / MIB);
+    /* It may compile for longer than others wait for the lock. */
+    CHECK(g_lock_free_in_call == 1, "%s ran with the device lock held", name);
+
+    state(LIMIT - 64 * MIB, 65 * MIB);
+    r = g_calls[i].call(&h);
+    CHECK(r == CUDA_ERROR_OUT_OF_MEMORY, "%s past the limit returned %d", name, r);
+    CHECK(g_undone == 1 && g_used == LIMIT - 64 * MIB, "%s not undone: %d, used %llu", name, g_undone, g_used / MIB);
+    CHECK(h == NULL, "%s left a dead handle", name);
+    CHECK(device_lock_free(), "%s left the device lock held", name);
+
+    /* Already past the limit, taking nothing more: not its doing. */
+    state(LIMIT + 8 * MIB, 0);
+    r = g_calls[i].call(&h);
+    CHECK(r == CUDA_SUCCESS && g_undone == 0, "%s taking nothing: ret %d undone %d", name, r, g_undone);
+
+    state(LIMIT, 64 * MIB);
+    g_driver_ret = CUDA_ERROR_INVALID_VALUE;
+    r = g_calls[i].call(&h);
+    CHECK(r == CUDA_ERROR_INVALID_VALUE && g_undone == 0, "%s failed by the driver: ret %d undone %d", name, r, g_undone);
+
+    /* The idle graph pool is given back first, as for an allocation. */
+    state(LIMIT - 32 * MIB, 64 * MIB);
+    g_pool = 128 * MIB;
+    r = g_calls[i].call(&h);
+    CHECK(r == CUDA_SUCCESS && g_undone == 0 && g_pool == 0, "%s beside an idle pool: ret %d pool %llu", name, r, g_pool / MIB);
+
+    g_config.devices[0].memory_limit = 0;
+    state(LIMIT, 64 * MIB);
+    r = g_calls[i].call(&h);
+    CHECK(r == CUDA_SUCCESS && g_undone == 0 && g_nvml_calls == 0,
+          "%s without a limit: ret %d undone %d nvml %d", name, r, g_undone, g_nvml_calls);
+    g_config.devices[0].memory_limit = 1;
+  }
+}
+
+/* The runtime retains the primary context over and over: only the retain that
+ * creates it takes memory. */
+static void active_primary_context(void) {
+  CUcontext ctx = NULL;
+  state(LIMIT + 8 * MIB, 0);
+  g_primary_refs = 1;
+  CUresult r = cuDevicePrimaryCtxRetain(&ctx, 0);
+  CHECK(r == CUDA_SUCCESS && ctx == CTX && g_primary_refs == 2, "ret %d refs %d", r, g_primary_refs);
+  CHECK(g_nvml_calls == 0, "%d NVML queries for an active primary context", g_nvml_calls);
+}
+
+static void limits(void) {
+  g_stack = 1024; /* 1 MiB */
+  state(LIMIT - 64 * MIB, 0);
+  CUresult r = cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 64 * 1024);
+  CHECK(r == CUDA_SUCCESS && g_stack == 64 * 1024, "a raise that fits: ret %d stack %zu", r, g_stack);
+  CHECK(g_lock_free_in_call == 0, "the limit was changed without the device lock");
+  CHECK(device_lock_free(), "the device lock is still held");
+
+  unsigned long long before = g_used;
+  g_sets = 0;
+  r = cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 128 * 1024);
+  CHECK(r == CUDA_ERROR_OUT_OF_MEMORY, "a raise past the limit returned %d", r);
+  CHECK(g_sets == 2 && g_stack == 64 * 1024 && g_used == before, "not restored: sets %d stack %zu used %llu",
+        g_sets, g_stack, g_used / MIB);
+  CHECK(device_lock_free(), "the device lock is still held after a refusal");
+
+  /* Past the limit for another reason: lowering has to stay possible, and so
+   * does a raise that takes nothing. */
+  g_used = LIMIT + 100 * MIB;
+  r = cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 32 * 1024);
+  CHECK(r == CUDA_SUCCESS && g_stack == 32 * 1024, "lowering past the limit: ret %d stack %zu", r, g_stack);
+  r = cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 32 * 1024);
+  CHECK(r == CUDA_SUCCESS, "setting the same value past the limit: ret %d", r);
+
+  r = cuCtxSetLimit(CU_LIMIT_PRINTF_FIFO_SIZE, 1);
+  CHECK(r == CUDA_ERROR_UNSUPPORTED_LIMIT, "a limit the driver refuses returned %d", r);
+
+  g_config.devices[0].memory_limit = 0;
+  g_nvml_calls = 0;
+  r = cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 256 * 1024);
+  CHECK(r == CUDA_SUCCESS && g_nvml_calls == 0, "without a limit: ret %d nvml %d", r, g_nvml_calls);
+  g_config.devices[0].memory_limit = 1;
+}
+
+int main(void) {
+  test_session();
+  install();
+  init_devices_mapping();
+  size_t used = 0;
+  state(123 * MIB, 0);
+  REQUIRE(get_used_gpu_memory_by_host_index(0, &used) == 0 && used == 123 * MIB, "fake NVML not in use: %zu", used);
+
+  creations();
+  active_primary_context();
+  limits();
+  return test_report("test_driver_growth_limit");
+}

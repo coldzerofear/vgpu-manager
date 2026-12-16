@@ -492,6 +492,20 @@ if(BUILD_SM_NODE_TESTS)
         ${VGPU_NODRIVER_SRCS})
     target_include_directories(test_orphan_export_refusal PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    # Contexts, modules and context limits against the memory limit: the hooks
+    # run for real over a fake driver and a fake NVML.
+    add_executable(test_driver_growth_limit
+        test/nogpu/test_driver_growth_limit.c
+        src/cuda_originals.c
+        src/nvml_originals.c
+        src/cuda_hook.c
+        src/nvml_hook.c
+        src/loader.c
+        src/register.c
+        src/checkpoint_provider.c
+        ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_driver_growth_limit PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
     # libcuda that cannot be opened (a graphics,utility container): the real
     # loader, so the whole library the way test_session_pids_concurrency has it.
     add_executable(test_cuda_absent
