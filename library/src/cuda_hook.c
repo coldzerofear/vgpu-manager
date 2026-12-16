@@ -576,7 +576,7 @@ static int load_limited_memory_view(CUdevice device,
     return 0;
   }
 
-  lock_gpu_device(lock, *host_index);
+  if (lock->fd < 0) lock_gpu_device(lock, *host_index);   /* cuCtxSetLimit holds it already */
   get_used_gpu_memory((void *)used, device);
   get_used_gpu_virt_memory((void *)vmem_used, *host_index);
   return 1;
@@ -798,6 +798,19 @@ CUresult cuStreamBeginCaptureToGraph_ptsz(CUstream hStream, CUgraph hGraph,
 CUresult cuCtxDestroy_v2(CUcontext ctx);
 CUresult cuCtxDestroy(CUcontext ctx);
 CUresult cuCtxDetach(CUcontext ctx);
+CUresult cuCtxCreate_v2(CUcontext *pctx, unsigned int flags, CUdevice dev);
+CUresult cuCtxCreate_v3(CUcontext *pctx, CUexecAffinityParam *paramsArray,
+                        int numParams, unsigned int flags, CUdevice dev);
+CUresult cuCtxCreate_v4(CUcontext *pctx, CUctxCreateParams *ctxCreateParams,
+                        unsigned int flags, CUdevice dev);
+CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev);
+CUresult cuModuleLoad(CUmodule *module, const char *fname);
+CUresult cuModuleLoadData(CUmodule *module, const void *image);
+CUresult cuModuleLoadDataEx(CUmodule *module, const void *image,
+                            unsigned int numOptions, CUjit_option *options,
+                            void **optionValues);
+CUresult cuModuleLoadFatBinary(CUmodule *module, const void *fatCubin);
+CUresult cuCtxSetLimit(CUlimit limit, size_t value);
 CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev);
 CUresult cuDevicePrimaryCtxRelease(CUdevice dev);
 CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev);
@@ -887,6 +900,15 @@ entry_t cuda_hooks_entry[] = {
     {.name = "cuDevicePrimaryCtxRelease", .fn_ptr = cuDevicePrimaryCtxRelease},
     {.name = "cuDevicePrimaryCtxReset_v2", .fn_ptr = cuDevicePrimaryCtxReset_v2},
     {.name = "cuDevicePrimaryCtxReset", .fn_ptr = cuDevicePrimaryCtxReset},
+    {.name = "cuCtxCreate_v2", .fn_ptr = cuCtxCreate_v2},
+    {.name = "cuCtxCreate_v3", .fn_ptr = cuCtxCreate_v3},
+    {.name = "cuCtxCreate_v4", .fn_ptr = cuCtxCreate_v4},
+    {.name = "cuDevicePrimaryCtxRetain", .fn_ptr = cuDevicePrimaryCtxRetain},
+    {.name = "cuModuleLoad", .fn_ptr = cuModuleLoad},
+    {.name = "cuModuleLoadData", .fn_ptr = cuModuleLoadData},
+    {.name = "cuModuleLoadDataEx", .fn_ptr = cuModuleLoadDataEx},
+    {.name = "cuModuleLoadFatBinary", .fn_ptr = cuModuleLoadFatBinary},
+    {.name = "cuCtxSetLimit", .fn_ptr = cuCtxSetLimit},
     {.name = "cuMemHostRegister", .fn_ptr = cuMemHostRegister},
     {.name = "cuMemHostRegister_v2", .fn_ptr = cuMemHostRegister_v2},
     {.name = "cuMemHostAlloc", .fn_ptr = cuMemHostAlloc},
@@ -7523,6 +7545,202 @@ CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
 
 CUresult cuDevicePrimaryCtxReset(CUdevice dev) {
   return _cuDevicePrimaryCtxReset(dev);
+}
+
+/* Creating a context, loading a module and raising a context limit take device memory
+ * inside the driver: nothing tells how much beforehand, and no pointer comes back to
+ * charge. NVML counts it once the call returns, so the limit is checked then, and what
+ * went past it is undone. Memory the driver only takes later (a module loaded lazily, a
+ * context's first launch) is not seen here; NVML counts it for the next allocation. */
+typedef struct {
+  CUdevice device;
+  int host_index;
+  int limited;
+  size_t used;   /* the container's, before the call */
+} driver_growth_t;
+
+static void driver_growth_begin(driver_growth_t *g, CUdevice device) {
+  g->device = device;
+  g->used = 0;
+  g->host_index = get_host_device_index_by_cuda_device(device);
+  g->limited = g->host_index >= 0 && get_device_flag(g->host_index, memory_limit);
+  if (g->limited) get_used_gpu_memory((void *)&g->used, device);
+}
+
+/* After the call: whether the container is past its limit and uses more than before.
+ * Without growth the call is not to blame (a module that fits in what its context
+ * already has), and refusing it would not free anything. Returns with the lock held. */
+static int driver_growth_over_limit(const driver_growth_t *g, gpu_device_lock_t *lock) {
+  int host_index = -1;
+  if (!g->limited ||
+      prepare_memory_allocation(g->device, 0, 0, &host_index, lock) != MEMORY_PATH_OOM) {
+    return 0;
+  }
+  size_t used = 0;
+  get_used_gpu_memory((void *)&used, g->device);
+  if (used <= g->used) return 0;
+  metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
+  return 1;
+}
+
+/* The same with a lock of its own, for what may compile or wait for long: the lock is
+ * taken neither across the driver call nor for undoing it. Checking under it is enough:
+ * of this call and a concurrent allocation, the later check sees both. */
+static int driver_growth_refused(const driver_growth_t *g) {
+  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
+  int refused = driver_growth_over_limit(g, &lock);
+  unlock_gpu_device(&lock);
+  return refused;
+}
+
+static CUresult ctx_created(const driver_growth_t *g, CUcontext *pctx, CUresult ret) {
+  if (ret != CUDA_SUCCESS || !driver_growth_refused(g)) return ret;
+  LOGGER(VERBOSE, "context refused: device %d is past its memory limit with it", g->device);
+  CUresult undone = CUDA_FIND_ENTRY(cuda_library_entry, cuCtxDestroy_v2)
+      ? CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxDestroy_v2, *pctx)
+      : CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxDestroy, *pctx);
+  if (unlikely(undone != CUDA_SUCCESS)) {
+    LOGGER(WARNING, "a refused context could not be destroyed, return: %d", undone);
+  }
+  *pctx = NULL;
+  return CUDA_ERROR_OUT_OF_MEMORY;
+}
+
+CUresult _cuCtxCreate(CUcontext *pctx, unsigned int flags, CUdevice dev) {
+  CUresult ret;
+  driver_growth_t g;
+  driver_growth_begin(&g, dev);
+  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuCtxCreate_v2))) {
+    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxCreate_v2, pctx, flags, dev);
+  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuCtxCreate))){
+    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxCreate, pctx, flags, dev);
+  } else {
+    ret = CUDA_ERROR_NOT_FOUND;
+  }
+  return ctx_created(&g, pctx, ret);
+}
+
+CUresult cuCtxCreate_v2(CUcontext *pctx, unsigned int flags, CUdevice dev) {
+  return _cuCtxCreate(pctx, flags, dev);
+}
+
+CUresult cuCtxCreate(CUcontext *pctx, unsigned int flags, CUdevice dev) {
+  return _cuCtxCreate(pctx, flags, dev);
+}
+
+CUresult cuCtxCreate_v3(CUcontext *pctx, CUexecAffinityParam *paramsArray,
+                        int numParams, unsigned int flags, CUdevice dev) {
+  driver_growth_t g;
+  driver_growth_begin(&g, dev);
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxCreate_v3, pctx, paramsArray,
+                                  numParams, flags, dev);
+  return ctx_created(&g, pctx, ret);
+}
+
+CUresult cuCtxCreate_v4(CUcontext *pctx, CUctxCreateParams *ctxCreateParams,
+                        unsigned int flags, CUdevice dev) {
+  driver_growth_t g;
+  driver_growth_begin(&g, dev);
+  /* ABI-conflict new-ABI wrapper: must NOT fall back to cuCtxCreate_v2.
+   * If host libcuda.so is too old for _v4, return CUDA_ERROR_NOT_SUPPORTED
+   * rather than dereferencing NULL or calling a differently-shaped ABI. */
+  CUresult ret = CUDA_ENTRY_CHECK_STRICT(cuda_library_entry, cuCtxCreate_v4, pctx,
+                                         ctxCreateParams, flags, dev);
+  return ctx_created(&g, pctx, ret);
+}
+
+/* Only the retain that creates the primary context takes memory. */
+CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
+  driver_growth_t g = {0};
+  if (primary_ctx_active(dev) != 1) driver_growth_begin(&g, dev);
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuDevicePrimaryCtxRetain, pctx, dev);
+  if (ret != CUDA_SUCCESS || !driver_growth_refused(&g)) return ret;
+  LOGGER(VERBOSE, "primary context refused: device %d is past its memory limit with it", dev);
+  CUresult undone = real_primary_ctx_release(dev);
+  if (unlikely(undone != CUDA_SUCCESS)) {
+    LOGGER(WARNING, "a refused primary context could not be released, return: %d", undone);
+  }
+  *pctx = NULL;
+  return CUDA_ERROR_OUT_OF_MEMORY;
+}
+
+static void module_load_begin(driver_growth_t *g) {
+  CUdevice device;
+  memset(g, 0, sizeof(*g));
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device) == CUDA_SUCCESS) {
+    driver_growth_begin(g, device);
+  }
+}
+
+static CUresult module_loaded(const driver_growth_t *g, CUmodule *module, CUresult ret) {
+  if (ret != CUDA_SUCCESS || !driver_growth_refused(g)) return ret;
+  LOGGER(VERBOSE, "module refused: device %d is past its memory limit with it", g->device);
+  CUresult undone = CUDA_INTERNAL_CHECK(cuda_library_entry, cuModuleUnload, *module);
+  if (unlikely(undone != CUDA_SUCCESS)) {
+    LOGGER(WARNING, "a refused module could not be unloaded, return: %d", undone);
+  }
+  *module = NULL;
+  return CUDA_ERROR_OUT_OF_MEMORY;
+}
+
+CUresult cuModuleLoad(CUmodule *module, const char *fname) {
+  driver_growth_t g;
+  module_load_begin(&g);
+  return module_loaded(&g, module, CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleLoad, module, fname));
+}
+
+CUresult cuModuleLoadData(CUmodule *module, const void *image) {
+  driver_growth_t g;
+  module_load_begin(&g);
+  return module_loaded(&g, module, CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleLoadData, module, image));
+}
+
+CUresult cuModuleLoadDataEx(CUmodule *module, const void *image,
+                            unsigned int numOptions, CUjit_option *options,
+                            void **optionValues) {
+  driver_growth_t g;
+  module_load_begin(&g);
+  return module_loaded(&g, module, CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleLoadDataEx, module,
+                                                    image, numOptions, options, optionValues));
+}
+
+CUresult cuModuleLoadFatBinary(CUmodule *module, const void *fatCubin) {
+  driver_growth_t g;
+  module_load_begin(&g);
+  return module_loaded(&g, module, CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleLoadFatBinary, module,
+                                                    fatCubin));
+}
+
+/* Raising CU_LIMIT_STACK_SIZE makes the driver back the new stack for every thread the
+ * device can hold, gigabytes for a large one. The device lock is held from reading the
+ * old value to restoring it, so that of two threads setting a limit neither puts back a
+ * value the other has replaced. Lowering a limit is never refused. */
+CUresult cuCtxSetLimit(CUlimit limit, size_t value) {
+  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
+  driver_growth_t g = {0};
+  CUdevice device;
+  size_t old = 0;
+  int raised = 0;
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device) == CUDA_SUCCESS) {
+    int host_index = get_host_device_index_by_cuda_device(device);
+    if (host_index >= 0 && get_device_flag(host_index, memory_limit)) {
+      lock_gpu_device(&lock, host_index);
+      CUresult known = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetLimit, &old, limit);
+      raised = known == CUDA_SUCCESS && value > old;
+      if (raised) driver_growth_begin(&g, device);
+    }
+  }
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxSetLimit, limit, value);
+  if (ret == CUDA_SUCCESS && raised && driver_growth_over_limit(&g, &lock)) {
+    LOGGER(VERBOSE, "context limit %d refused: device %d is past its memory limit at %zu", limit, device, value);
+    CUresult undone = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxSetLimit, limit, old);
+    if (unlikely(undone != CUDA_SUCCESS)) {
+      LOGGER(WARNING, "context limit %d could not be put back to %zu, return: %d", limit, old, undone);
+    }
+    ret = CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  unlock_gpu_device(&lock);
+  return ret;
 }
 
 CUresult _cuMemHostRegister(void *p, size_t bytesize, unsigned int Flags) {

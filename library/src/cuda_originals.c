@@ -53,11 +53,6 @@ CUresult cuDeviceGetPCIBusId(char *pciBusId, int len, CUdevice dev) {
                          dev);
 }
 
-CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuDevicePrimaryCtxRetain, pctx,
-                         dev);
-}
-
 CUresult _cuDevicePrimaryCtxSetFlags(CUdevice dev, unsigned int flags) {
   CUresult ret;
   if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuDevicePrimaryCtxSetFlags_v2))) {
@@ -84,41 +79,6 @@ CUresult cuDevicePrimaryCtxGetState(CUdevice dev, unsigned int *flags,
                                     int *active) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuDevicePrimaryCtxGetState, dev,
                          flags, active);
-}
-
-CUresult cuCtxCreate_v3(CUcontext *pctx, CUexecAffinityParam *paramsArray,
-                        int numParams, unsigned int flags, CUdevice dev) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxCreate_v3, pctx, paramsArray,
-                         numParams, flags, dev);
-}
-
-CUresult cuCtxCreate_v4(CUcontext *pctx, CUctxCreateParams *ctxCreateParams,
-                        unsigned int flags, CUdevice dev) {
-  /* ABI-conflict new-ABI wrapper: must NOT fall back to cuCtxCreate_v2.
-   * If host libcuda.so is too old for _v4, return CUDA_ERROR_NOT_SUPPORTED
-   * rather than dereferencing NULL or calling a differently-shaped ABI. */
-  return CUDA_ENTRY_CHECK_STRICT(cuda_library_entry, cuCtxCreate_v4, pctx,
-                                 ctxCreateParams, flags, dev);
-}
-
-CUresult _cuCtxCreate(CUcontext *pctx, unsigned int flags, CUdevice dev) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuCtxCreate_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxCreate_v2, pctx, flags, dev);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuCtxCreate))){
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxCreate, pctx, flags, dev);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
-
-CUresult cuCtxCreate_v2(CUcontext *pctx, unsigned int flags, CUdevice dev) {
-  return _cuCtxCreate(pctx, flags, dev);
-}
-
-CUresult cuCtxCreate(CUcontext *pctx, unsigned int flags, CUdevice dev) {
-  return _cuCtxCreate(pctx, flags, dev);
 }
 
 CUresult cuCtxGetFlags(unsigned int *flags) {
@@ -1733,23 +1693,6 @@ CUresult cuMemRangeGetAttributes(void **data, size_t *dataSizes,
                          dataSizes, attributes, numAttributes, devPtr, count);
 }
 
-CUresult cuCtxSetLimit(CUlimit limit, size_t value) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxSetLimit, limit, value);
-}
-
-CUresult cuModuleLoad(CUmodule *module, const char *fname) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleLoad, module, fname);
-}
-
-CUresult cuModuleLoadData(CUmodule *module, const void *image) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleLoadData, module, image);
-}
-
-CUresult cuModuleLoadFatBinary(CUmodule *module, const void *fatCubin) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleLoadFatBinary, module,
-                         fatCubin);
-}
-
 CUresult cuGetErrorString(CUresult error, const char **pStr) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuGetErrorString, error, pStr);
 }
@@ -2393,13 +2336,6 @@ CUresult cuMemsetD32Async(CUdeviceptr dstDevice, unsigned int ui, size_t N,
                           CUstream hStream) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuMemsetD32Async), dstDevice, ui, N,
                          hStream);
-}
-
-CUresult cuModuleLoadDataEx(CUmodule *module, const void *image,
-                            unsigned int numOptions, CUjit_option *options,
-                            void **optionValues) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleLoadDataEx, module, image,
-                         numOptions, options, optionValues);
 }
 
 CUresult cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(

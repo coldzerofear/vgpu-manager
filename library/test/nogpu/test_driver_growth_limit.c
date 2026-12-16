@@ -22,6 +22,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 
 #include "include/cuda-helper.h"
 #include "include/hook.h"
@@ -178,7 +179,7 @@ static CUresult drv_set_limit(CUlimit limit, size_t value) {
   if (limit != CU_LIMIT_STACK_SIZE) return CUDA_ERROR_UNSUPPORTED_LIMIT;
   g_sets++;
   g_lock_free_in_call = device_lock_free();
-  g_used = g_used - g_stack * 1024 + value * 1024;
+  g_used = g_used - g_stack * 1024 + value * 1024 + g_takes;   /* g_takes: another process */
   g_stack = value;
   return CUDA_SUCCESS;
 }
@@ -338,12 +339,20 @@ static void limits(void) {
         g_sets, g_stack, g_used / MIB);
   CHECK(device_lock_free(), "the device lock is still held after a refusal");
 
+  int cancel = -1;
+  pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, &cancel);
+  CHECK(cancel == PTHREAD_CANCEL_ENABLE, "the thread can no longer be cancelled");
+
   /* Past the limit for another reason: lowering has to stay possible, and so
    * does a raise that takes nothing. */
   g_used = LIMIT + 100 * MIB;
   r = cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 32 * 1024);
   CHECK(r == CUDA_SUCCESS && g_stack == 32 * 1024, "lowering past the limit: ret %d stack %zu", r, g_stack);
-  r = cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 32 * 1024);
+  g_takes = 64 * MIB;
+  r = cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 31 * 1024);
+  CHECK(r == CUDA_SUCCESS && g_stack == 31 * 1024, "lowering while another process grows: ret %d stack %zu", r, g_stack);
+  g_takes = 0;
+  r = cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 31 * 1024);
   CHECK(r == CUDA_SUCCESS, "setting the same value past the limit: ret %d", r);
 
   r = cuCtxSetLimit(CU_LIMIT_PRINTF_FIFO_SIZE, 1);
