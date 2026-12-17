@@ -1538,8 +1538,16 @@ static int sm_try_claim_refill(int host_index) {
  * Doing it this way -- snapshot in, publish out, around the winner's block --
  * rather than rewriting every access site keeps the control algorithm textually
  * identical, which matters: the algorithm is not changing, only where its state
- * lives. It is also safe by construction, because only the winner runs between
- * the load and the publish.
+ * lives. It is safe as long as only the winner runs between the load and the
+ * publish. That holds unless the winner stalls there for longer than the
+ * claim period (SM_REFILL_PERIOD_NS for the sampling owner, more for a
+ * standby): the next winner then loads the same state, and the later publish
+ * overwrites the earlier one. The bucket itself stays right (every change is a
+ * CAS, and the claim still bounds the refill rate); what is lost is one
+ * cycle's controller state, the mark included, so the next consumption
+ * measure is off and the share is skewed for a few cycles. Closing it would
+ * take a lock that a stuck winner could hold, which costs more than the skew.
+ * See docs/sm_delta_validation.md section 8.3.
  *
  * `share` carries the acquire/release pairing for the whole block: it is loaded
  * first with ACQUIRE and stored last with RELEASE, so every plain field written
