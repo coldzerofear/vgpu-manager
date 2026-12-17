@@ -256,7 +256,7 @@ func (c *ContainerLister) dropVanished(seen sets.Set[ContainerKey]) {
 func (c *ContainerLister) syncResourceData(key ContainerKey, configFile string) {
 	resourceData, exist := c.GetResourceData(key)
 	if !exist {
-		data, err := vgpu.NewMmapResourceData(configFile)
+		data, err := vgpu.NewMmapResourceDataReadOnly(configFile)
 		if err != nil {
 			if !os.IsNotExist(err) {
 				klog.V(4).ErrorS(err, "Failed to new device config", "filePath", configFile)

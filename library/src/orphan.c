@@ -46,6 +46,9 @@ extern int pid_exist(int pid);
  * registry file lock, so that at most one lock descriptor exists at a time --
  * which is what lets the fork child get rid of an inherited one. */
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Readers may map concurrently, but none may close an fd while the process
+ * holds a POSIX record lock on the registry. */
+static pthread_rwlock_t g_registry_fds = PTHREAD_RWLOCK_INITIALIZER;
 static pthread_once_t g_atfork_once = PTHREAD_ONCE_INIT;
 static orphan_registry_t *g_map;        /* the registry, mapped writable by an exporter */
 static const orphan_registry_t *g_view; /* the registry, mapped read-only by a checker */
@@ -79,6 +82,7 @@ static size_t g_tracked_live;
  * fork, and the registry path moves with it. */
 static void child_after_fork_reset(void) {
   pthread_mutex_init(&g_lock, NULL);
+  g_registry_fds = (pthread_rwlock_t)PTHREAD_RWLOCK_INITIALIZER;
   if (g_lock_fd >= 0) {
     close(g_lock_fd);
     g_lock_fd = -1;
@@ -101,12 +105,20 @@ static void child_after_fork_reset(void) {
 /* Registered on first use: the library has no constructors. */
 static void register_atfork(void) { (void)pthread_atfork(NULL, NULL, child_after_fork_reset); }
 
-static void lock(void) {
+static int lock(void) {
+  int cancel_state;
+  /* Registry operations may sleep in fcntl retry or read procfs while
+   * holding g_lock. Let them finish the transaction and release both locks. */
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
   pthread_once(&g_atfork_once, register_atfork);
   pthread_mutex_lock(&g_lock);
+  return cancel_state;
 }
 
-static void unlock(void) { pthread_mutex_unlock(&g_lock); }
+static void unlock(int cancel_state) {
+  pthread_mutex_unlock(&g_lock);
+  pthread_setcancelstate(cancel_state, NULL);
+}
 
 /* ---- pure functions ------------------------------------------------------- */
 
@@ -248,8 +260,10 @@ static int read_epoll(int pid, int epfd, uint64_t sentinel, int host_index, live
 #define REGISTRY_UNOPENABLE (-1)
 #define REGISTRY_LOCK_HELD (-2)
 static int registry_file_lock(int type) {
+  pthread_rwlock_wrlock(&g_registry_fds);
   int fd = open(ORPHAN_FILE_PATH, (type == F_RDLCK ? O_RDONLY : O_RDWR) | O_CLOEXEC);
   if (fd < 0) {
+    pthread_rwlock_unlock(&g_registry_fds);
     return REGISTRY_UNOPENABLE;
   }
   for (int i = 0; i < REGISTRY_LOCK_TRIES; i++) {
@@ -265,6 +279,7 @@ static int registry_file_lock(int type) {
     nanosleep(&ts, NULL);
   }
   close(fd);
+  pthread_rwlock_unlock(&g_registry_fds);
   return REGISTRY_LOCK_HELD;
 }
 
@@ -278,6 +293,7 @@ static void registry_file_unlock(void) {
     (void)ofd_fcntl(g_lock_fd, 0, &fl);
     close(g_lock_fd);
     g_lock_fd = -1;
+    pthread_rwlock_unlock(&g_registry_fds);
   }
 }
 
@@ -348,12 +364,19 @@ FAILED:
 }
 
 /* Checking side: maps the registry read-only, or returns NULL when it does not
- * exist yet, is still being set up, or is not one of this layout. Runs without
- * g_lock, so that checkers looking for a registry nobody has created yet do
- * not queue behind each other's open(). */
+ * exist yet, is still being set up, or is not one of this layout. The fd
+ * guard lets cold readers run together and excludes record-lock users. */
 static const orphan_registry_t *registry_map_readonly(void) {
+  pthread_once(&g_atfork_once, register_atfork);
+  int cancel_state;
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+  pthread_rwlock_rdlock(&g_registry_fds);
   int fd = open(ORPHAN_FILE_PATH, O_RDONLY | O_CLOEXEC);
   if (fd < 0) {
+    int error = errno;
+    pthread_rwlock_unlock(&g_registry_fds);
+    pthread_setcancelstate(cancel_state, NULL);
+    errno = error;
     if (errno != ENOENT) {
       map_failed_once();
     }
@@ -370,20 +393,25 @@ static const orphan_registry_t *registry_map_readonly(void) {
     }
   }
   close(fd);
+  pthread_rwlock_unlock(&g_registry_fds);
   if (m == MAP_FAILED) {
+    pthread_setcancelstate(cancel_state, NULL);
     return NULL;
   }
   const orphan_registry_t *candidate = m;
   if (__atomic_load_n(&candidate->magic, __ATOMIC_ACQUIRE) == 0) {
     munmap(m, ORPHAN_REGISTRY_FILE_SIZE); /* an exporter is setting it up */
+    pthread_setcancelstate(cancel_state, NULL);
     return NULL;
   }
   if (!header_ok(candidate)) {
     munmap(m, ORPHAN_REGISTRY_FILE_SIZE);
     errno = EPROTO;
     map_failed_once();
+    pthread_setcancelstate(cancel_state, NULL);
     return NULL;
   }
+  pthread_setcancelstate(cancel_state, NULL);
   return candidate;
 }
 
@@ -392,8 +420,8 @@ static const orphan_registry_t *registry_map_readonly(void) {
  * a registry that does not exist yet -- or is still being set up -- is "no
  * orphans" and is not remembered, so the next call looks again (one open).
  * The mapping, once made, is kept: afterwards the answer costs no system call.
- * Only publishing it takes g_lock; a thread that lost the race to publish
- * drops its own mapping and uses the winner's. */
+ * Only publishing it takes g_lock. The fd guard is released before that
+ * step, since record-lock users take it while holding g_lock. */
 static const orphan_registry_t *registry_view(void) {
   const orphan_registry_t *map = __atomic_load_n(&g_map, __ATOMIC_ACQUIRE);
   if (likely(map != NULL)) {
@@ -407,17 +435,15 @@ static const orphan_registry_t *registry_view(void) {
   if (mine == NULL) {
     return NULL;
   }
-  lock();
+  int cancel_state = lock();
   map = g_map != NULL ? g_map : g_view;
   if (map == NULL) {
     map = mine;
     mine = NULL;
     __atomic_store_n(&g_view, map, __ATOMIC_RELEASE);
   }
-  unlock();
-  if (mine != NULL) {
-    munmap((void *)mine, ORPHAN_REGISTRY_FILE_SIZE);
-  }
+  if (mine != NULL) munmap((void *)mine, ORPHAN_REGISTRY_FILE_SIZE);
+  unlock(cancel_state);
   return map;
 }
 
@@ -563,7 +589,7 @@ int orphan_export_register(int fd, uint32_t host_index, uint64_t bytes, uint32_t
   }
   int result = 0, reason = ORPHAN_UNWATCHED_REGISTRY;
   size_t live = 0;
-  lock();
+  int cancel_state = lock();
   orphan_registry_t *map = registry_map_locked(&reason);
   if (map == NULL) {
     result = ORPHAN_UNWATCHED;
@@ -611,7 +637,7 @@ int orphan_export_register(int fd, uint32_t host_index, uint64_t bytes, uint32_t
       }
     }
   }
-  unlock();
+  unlock(cancel_state);
   if (result == ORPHAN_UNWATCHED) {
     unwatched(reason);
   } else if (result != 0) {
@@ -655,18 +681,18 @@ void orphan_export_released(uint32_t group) {
   if (group == 0) {
     return;
   }
-  lock();
+  int cancel_state = lock();
   orphan_registry_t *map = g_map;
   /* nothing to record when nothing is registered in a live instance of ours */
   if (map == NULL || g_slot < 0 || map->slots[g_slot].pid != (int)getpid() ||
       !instance_alive_locked(NULL)) {
-    unlock();
+    unlock(cancel_state);
     return;
   }
   if (registry_file_lock(F_WRLCK) != 0) {
     LOGGER(WARNING, "can't lock %s, released memory of group %u is not charged", ORPHAN_FILE_PATH,
            group);
-    unlock();
+    unlock(cancel_state);
     return;
   }
   orphan_slot_t *s = &map->slots[g_slot];
@@ -686,7 +712,7 @@ void orphan_export_released(uint32_t group) {
     }
   }
   registry_file_unlock();
-  unlock();
+  unlock(cancel_state);
 }
 
 /* ---- exportable objects of this process --------------------------------- */
@@ -703,7 +729,7 @@ static tracked_t *tracked_find_locked(int kind, uint64_t object) {
 
 int orphan_track(int kind, uint64_t object, uint32_t host_index, uint64_t bytes) {
   int result = 0;
-  lock();
+  int cancel_state = lock();
   /* a handle value the driver reuses after a release it did not tell us of */
   tracked_t *t = tracked_find_locked(kind, object);
   if (t == NULL && g_tracked_count == g_tracked_cap) {
@@ -723,7 +749,7 @@ int orphan_track(int kind, uint64_t object, uint32_t host_index, uint64_t bytes)
     *t = (tracked_t){.kind = kind, .object = object, .host_index = host_index, .bytes = bytes};
     __atomic_store_n(&g_tracked_live, g_tracked_count, __ATOMIC_RELEASE);
   }
-  unlock();
+  unlock(cancel_state);
   if (result != 0) {
     LOGGER(WARNING, "exportable allocation of %llu bytes on device %u is not tracked: %s",
            (unsigned long long)bytes, host_index, strerror(-result));
@@ -732,10 +758,10 @@ int orphan_track(int kind, uint64_t object, uint32_t host_index, uint64_t bytes)
 }
 
 int orphan_track_exported(int kind, uint64_t object, int fd) {
-  lock();
+  int cancel_state = lock();
   tracked_t *t = tracked_find_locked(kind, object);
   if (t == NULL) {
-    unlock();
+    unlock(cancel_state);
     LOGGER(DETAIL, "exported fd %d of an object not tracked (kind %d), not watched", fd, kind);
     return -ENOENT;
   }
@@ -743,7 +769,7 @@ int orphan_track_exported(int kind, uint64_t object, int fd) {
     t->group = orphan_new_group();
   }
   tracked_t copy = *t;
-  unlock();
+  unlock(cancel_state);
   return orphan_export_register(fd, copy.host_index, copy.bytes, copy.group);
 }
 
@@ -763,7 +789,7 @@ void orphan_track_released(int kind, uint64_t object) {
   if (__atomic_load_n(&g_tracked_live, __ATOMIC_ACQUIRE) == 0) {
     return;
   }
-  lock();
+  int cancel_state = lock();
   tracked_t *t = tracked_find_locked(kind, object);
   uint32_t group = 0;
   if (t != NULL) {
@@ -771,7 +797,7 @@ void orphan_track_released(int kind, uint64_t object) {
     *t = g_tracked[--g_tracked_count];
     __atomic_store_n(&g_tracked_live, g_tracked_count, __ATOMIC_RELEASE);
   }
-  unlock();
+  unlock(cancel_state);
   if (group != 0) {
     orphan_export_released(group);
   }
@@ -859,10 +885,10 @@ uint64_t orphan_released_bytes(uint32_t host_index) {
    * claimed, [0, high_water): with 1024 slots the copy is on the hot path.
    * The mark is read once the registry's read lock is held, so a slot
    * claimed while this waited for it is copied too. */
-  lock();
+  int cancel_state = lock();
   const orphan_registry_t *map = g_map != NULL ? g_map : g_view;
   if (map == NULL) {
-    unlock();
+    unlock(cancel_state);
     return 0;
   }
   int locked = registry_file_lock(F_RDLCK) == 0;
@@ -879,7 +905,7 @@ uint64_t orphan_released_bytes(uint32_t host_index) {
   } else {
     LOGGER(WARNING, "reading %s without its lock", ORPHAN_FILE_PATH);
   }
-  unlock();
+  unlock(cancel_state);
   if (slots == NULL) {
     return 0;
   }

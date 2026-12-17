@@ -29,9 +29,9 @@
  *   4. Parent does its own post-fork loop too, so we catch any regression
  *      that breaks the parent's state when registering the fork handler.
  *
- * Exit 0 iff both parent and child completed N iterations with correct
- * results. Any crash, deadlock (caught by the harness TEST_TIMEOUT), or
- * mismatched output fails the test.
+ * Exit 0 when both processes complete with correct results. Report a skip
+ * if the driver refuses to initialize CUDA in the child. A crash, timeout
+ * or incorrect result fails the test.
  *
  * Runs under LD_PRELOAD=libvgpu-control.so on a real GPU.
  */
@@ -131,17 +131,21 @@ int main(void) {
      * handles are stale and cudaMalloc reports cudaErrorInitializationError
      * on most driver versions. cudaDeviceReset() detaches from the
      * inherited primary context so the next CUDA call lazy-inits a fresh
-     * one. If even reset is rejected -- a sign the driver flat-out refuses
-     * fork+CUDA -- exit cleanly so the harness records SKIP-equivalent
-     * behavior rather than blaming vgpu-manager for a driver limitation. */
+     * one. An initialization error means the driver cannot run the child
+     * half of this test. */
     cudaError_t reset_st = cudaDeviceReset();
-    if (reset_st != cudaSuccess) {
+    if (reset_st == cudaErrorInitializationError) {
       fprintf(stderr,
               "[child] cudaDeviceReset failed (%d, %s) -- driver does not "
               "support fork+CUDA on this version; skipping vgpu fork "
               "inherit check.\n",
               (int)reset_st, cudaGetErrorString(reset_st));
-      exit(0);
+      exit(VGPU_TEST_RC_SKIP);
+    }
+    if (reset_st != cudaSuccess) {
+      fprintf(stderr, "[child] cudaDeviceReset failed (%d, %s)\n",
+              (int)reset_st, cudaGetErrorString(reset_st));
+      exit(EXIT_FAILURE);
     }
     int rc = run_loop("child", 3);
     exit(rc);

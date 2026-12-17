@@ -17,10 +17,12 @@ limitations under the License.
 package vmem
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/coldzerofear/vgpu-manager/pkg/util"
@@ -96,6 +98,8 @@ func TestMmapDeviceVMemoryClosedRefusesReaders(t *testing.T) {
 		RegionSize:    uint32(unsafe.Sizeof(DeviceVMemoryT{})),
 		DeviceCount:   uint32(util.MaxDeviceCount),
 	}
+	region.Devices[0].ProcessesSize = 1
+	region.Devices[0].Processes[0] = ProcessUsedT{Pid: 2, Used: 128}
 	buf := make([]byte, VMemNodeFileSize)
 	copy(buf, unsafe.Slice((*byte)(unsafe.Pointer(region)), unsafe.Sizeof(*region)))
 	if err := os.WriteFile(path, buf, 0o644); err != nil {
@@ -116,6 +120,10 @@ func TestMmapDeviceVMemoryClosedRefusesReaders(t *testing.T) {
 	if err = unlock(); err != nil {
 		t.Fatalf("unlock: %v", err)
 	}
+	snapshot, err := vMemory.SnapshotDeviceMemory(context.Background(), 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if err = vMemory.Close(); err != nil {
 		t.Fatalf("close: %v", err)
@@ -126,10 +134,44 @@ func TestMmapDeviceVMemoryClosedRefusesReaders(t *testing.T) {
 	if _, err = vMemory.RLock(0); err == nil {
 		t.Error("RLock on a closed mapping must fail, not hand out unmapped memory")
 	}
+	if snapshot.GetTotalUsed() != 128 {
+		t.Fatal("detached ledger snapshot did not survive close")
+	}
 	if _, err = vMemory.NeedsReload(); !errors.Is(err, os.ErrClosed) {
 		t.Errorf("NeedsReload on a closed mapping: %v", err)
 	}
 	if err = vMemory.Reload(); !errors.Is(err, os.ErrClosed) {
 		t.Errorf("Reload of a closed mapping: %v", err)
 	}
+}
+
+func TestMmapDeviceVMemoryWaitsForHeaderLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), util.VMemNodeFile)
+	ctx := context.Background()
+	region := &DeviceVMemoryT{
+		Magic: VMemNodeMagic, LayoutVersion: VMemNodeLayoutVersion,
+		RegionSize: uint32(unsafe.Sizeof(DeviceVMemoryT{})), DeviceCount: util.MaxDeviceCount,
+	}
+	err := util.WriteLockedRecordFileContext(ctx, path, 0600, util.RecordLockTimeout, util.RecordRange{Length: 1}, func(f *os.File) error {
+		// The C initializer also takes byte zero before the target has a size.
+		if mapping, err := NewMmapDeviceVMemoryContext(ctx, path, 3*time.Millisecond); !errors.Is(err, util.ErrRecordLockTimeout) {
+			if mapping != nil {
+				_ = mapping.Close()
+			}
+			t.Fatalf("header must not be inspected during initialization: %v", err)
+		}
+		if err := f.Truncate(VMemNodeFileSize); err != nil {
+			return err
+		}
+		_, err := f.WriteAt(unsafe.Slice((*byte)(unsafe.Pointer(region)), unsafe.Sizeof(*region)), 0)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapping, err := NewMmapDeviceVMemoryContext(ctx, path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mapping.Close()
 }

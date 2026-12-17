@@ -17,11 +17,52 @@ limitations under the License.
 package watcher
 
 import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"unsafe"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 )
+
+func TestPrepareDeviceUtilPreservesInodeAndSnapshots(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sm_util.config")
+	if err := os.WriteFile(path, []byte{7}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := PrepareDeviceUtilFile(path); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(path)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatalf("repair must preserve the mount's inode: %v", err)
+	}
+	mapping, err := NewMmapDeviceUtilReadOnly(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mapping.Close()
+	if _, err := mapping.WLock(0); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("write lock on a read-only mapping: %v", err)
+	}
+	ctx := context.Background()
+	snapshot, err := mapping.SnapshotDeviceUtil(ctx, 0)
+	if err != nil || snapshot != (DeviceProcessT{}) {
+		t.Fatalf("repaired file must contain an empty slot: %v", err)
+	}
+	if err := mapping.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mapping.SnapshotDeviceUtil(ctx, 0); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("snapshot of a closed mapping: %v", err)
+	}
+}
 
 // These sizes are the shared-memory ABI contract with the C side
 // (library device_process_t / device_util_t, MAX_PIDS=1024). nvml struct sizes

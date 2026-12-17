@@ -1024,21 +1024,66 @@ void check_cleanup_vmem_nodes_by_device(int host_index);
  */
 struct flock;
 int ofd_fcntl(int fd, int wait, struct flock *fl);
+
 typedef struct {
+  unsigned long generation;
+  int fd;
+  int device_index;
+  int cancel_state;
+  int holds_posix_guard;
+  int defer_cancel;
+} gpu_device_lock_t;
+
+/* Initialize the token before use. Waiting supports deferred cancellation.
+ * After acquisition cancellation is disabled until unlock so the allocation can
+ * commit its bookkeeping before the next cancellation point. Release on the same thread
+ * and in reverse order when taking multiple device locks. */
+#define GPU_DEVICE_LOCK_INITIALIZER { .fd = -1 }
+int lock_gpu_device(gpu_device_lock_t *lock, int device_index);
+void unlock_gpu_device(gpu_device_lock_t *lock);
+
+typedef struct {
+  pthread_mutex_t *guard;
+  unsigned long generation;
+  off_t lock_offset;
+  off_t lock_length;
+  int fd;
+  int mapping_fd;
+  int unlock;
+} shared_file_t;
+
+/* Register shared_file_close as the cleanup handler before opening. Include
+ * mapping-only opens in the same scope as record-lock operations:
+ * even a close on an unlocked fd drops this process's POSIX locks. */
+#define SHARED_FILE_INITIALIZER { .fd = -1, .mapping_fd = -1 }
+int config_file_open(shared_file_t *file, int flags);
+int watcher_file_open(shared_file_t *file, int flags);
+int shared_file_set_lock(shared_file_t *file, off_t offset, short type);
+int sm_node_file_write_lock(shared_file_t *file);
+void *sm_node_file_map(shared_file_t *file);
+void shared_file_close(void *arg);
+int config_device_read_lock(shared_file_t *file, int device_index);
+int device_util_read_lock(shared_file_t *file, int device_index);
+int device_util_write_lock(shared_file_t *file, int device_index);
+
+typedef struct {
+  unsigned long generation;
   off_t offset;
   int fd;
+  int mapping_fd;
   int unlock_cmd;
   int guarded;
 } vmem_file_lock_t;
 
 /* Install vmem_file_unlock with pthread_cleanup_push before acquiring a
  * ledger lock. Run it on normal completion and acquisition failure too. */
-#define VMEM_FILE_LOCK_INITIALIZER { .fd = -1 }
+#define VMEM_FILE_LOCK_INITIALIZER { .fd = -1, .mapping_fd = -1 }
 int vmem_header_write_lock(vmem_file_lock_t *file_lock);
+/* Map while the header lock is held. The mapping outlives the lock token. */
+void *vmem_header_map(vmem_file_lock_t *file_lock);
 int device_vmem_read_lock(vmem_file_lock_t *file_lock, int device_index);
 int device_vmem_write_lock(vmem_file_lock_t *file_lock, int device_index);
 void vmem_file_unlock(void *arg);
-void vmem_locks_after_fork(void);
 
 /**
  * Map the container-wide sm_node shared region, creating or rebuilding it as

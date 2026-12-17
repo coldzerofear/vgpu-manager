@@ -17,11 +17,13 @@ limitations under the License.
 package registry
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"time"
 
+	"github.com/coldzerofear/vgpu-manager/pkg/util"
 	"golang.org/x/sys/unix"
 )
 
@@ -33,35 +35,8 @@ import (
 // meant to consume it, not author it.
 const pidsFileMode = 0o644
 
-const (
-	// pidsLockBudget caps how long ResetPidsFile waits for the pids.config
-	// lock. The only writer holds it for one ftruncate plus one pwrite of a few
-	// hundred bytes, so this is orders of magnitude more than a legitimate
-	// waiter ever needs; it exists to turn a wedged holder into an error instead
-	// of a hang.
-	pidsLockBudget = 50 * time.Millisecond
-	// pidsLockRetryInterval is the poll interval within that budget.
-	pidsLockRetryInterval = 2 * time.Millisecond
-)
-
-// flockWithin takes an exclusive flock, giving up after budget rather than
-// waiting indefinitely.
-func flockWithin(fd int, budget time.Duration) error {
-	deadline := time.Now().Add(budget)
-	for {
-		err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)
-		if err == nil {
-			return nil
-		}
-		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EINTR) {
-			return err
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("gave up after %s: %w", budget, err)
-		}
-		time.Sleep(pidsLockRetryInterval)
-	}
-}
+// pidsLockBudget bounds how long ResetPidsFile waits for a wedged writer.
+const pidsLockBudget = 50 * time.Millisecond
 
 // ResetPidsFile creates <configDir>/pids.config when it is missing and empties
 // it when it is not — deliberately without replacing it.
@@ -76,7 +51,7 @@ func flockWithin(fd int, budget time.Duration) error {
 // Called at Prepare (DRA) / CreateContainer (NRI) so that the mount source
 // exists, and so a partition directory reused by a later incarnation does not
 // hand it a previous one's PID list.
-func ResetPidsFile(configDir string) error {
+func ResetPidsFile(configDir string) (err error) {
 	path := filepath.Join(configDir, PidsConfig)
 	// O_NOFOLLOW for the same reason write_to_disk uses it: in the DRA path the
 	// enclosing directory is writable by the workload container, so the final
@@ -97,10 +72,11 @@ func ResetPidsFile(configDir string) error {
 	// should be holding this lock at all, since the container that reads this
 	// file does not exist yet, so failing after the budget is the honest answer:
 	// the caller fails closed and the runtime retries.
-	if err = flockWithin(fd, pidsLockBudget); err != nil {
+	unlock, err := util.LockFlock(context.Background(), fd, unix.LOCK_EX, pidsLockBudget)
+	if err != nil {
 		return fmt.Errorf("failed to lock pids file %s: %w", path, err)
 	}
-	defer func() { _ = unix.Flock(fd, unix.LOCK_UN) }()
+	defer func() { err = errors.Join(err, unlock()) }()
 
 	// Normalise a mode inherited from an older release, which created this file
 	// 0777 in a container-writable directory.

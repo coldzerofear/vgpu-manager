@@ -85,12 +85,13 @@ int get_used_gpu_memory_and_self_by_host_index(int host_index, size_t *used, siz
   return r;
 }
 
-int lock_gpu_device(int host_index) {
+int lock_gpu_device(gpu_device_lock_t *lock, int host_index) {
   if (g_stub.lock_calls < 8) {
     g_stub.lock_order[g_stub.lock_calls] = host_index;
   }
   g_stub.lock_calls++;
-  return 100 + host_index;
+  lock->fd = 100 + host_index;
+  return lock->fd;
 }
 
 int orphan_track(int kind, uint64_t object, uint32_t host_index, uint64_t bytes) {
@@ -143,8 +144,8 @@ void check_cleanup_vmem_nodes_by_device(int host_index) {
   }
 }
 
-void unlock_gpu_device(int fd) {
-  (void)fd;
+void unlock_gpu_device(gpu_device_lock_t *lock) {
+  lock->fd = -1;
   g_stub.unlock_calls++;
 }
 

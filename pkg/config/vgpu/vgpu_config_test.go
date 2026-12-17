@@ -17,7 +17,10 @@ limitations under the License.
 package vgpu
 
 import (
+	"context"
+	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 	"unsafe"
 
@@ -35,6 +38,94 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/uuid"
 )
+
+func TestModifyDevicePublishesCompleteUpdate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "vgpu.config")
+	data := &ResourceDataT{}
+	data.Devices[1].HardCore = 40
+	if err := WriteResourceDataToDisk(path, data); err != nil {
+		t.Fatal(err)
+	}
+	writer, err := NewMmapResourceData(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	reader, err := NewMmapResourceDataReadOnly(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if err := reader.ModifyDevice(1, func(*DeviceT) {}); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("read-only mutation: %v", err)
+	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected callback panic")
+			}
+		}()
+		_ = writer.ModifyDevice(1, func(d *DeviceT) {
+			d.HardCore = 90
+			panic("failed update")
+		})
+	}()
+	if got := reader.GetDeviceSnapshot(1); got == nil || got.HardCore != 40 || got.Seq != 0 {
+		t.Fatalf("failed callback published data: %v", got)
+	}
+	reject := errors.New("reject update")
+	if err := writer.ModifyDeviceContext(context.Background(), 1, util.RecordLockTimeout, func(d *DeviceT) error {
+		d.HardCore = 99
+		return reject
+	}); !errors.Is(err, reject) {
+		t.Fatalf("callback error = %v", err)
+	}
+	if got := reader.GetDeviceSnapshot(1); got == nil || got.HardCore != 40 || got.Seq != 0 {
+		t.Fatalf("rejected update was published: %v", got)
+	}
+	if err := writer.ModifyDevice(1, func(d *DeviceT) {
+		d.Seq = 15
+		d.HardCore = 70
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := reader.GetDeviceSnapshot(1); got == nil || got.HardCore != 70 || got.Seq != 2 {
+		t.Fatalf("completed callback did not publish a stable config: %v", got)
+	}
+	snapshot := reader.GetResource()
+	if snapshot == nil || snapshot.Devices[1].HardCore != 70 {
+		t.Fatal("whole-region snapshot did not see the update")
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.Reload(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("reload reopened a closed mapping: %v", err)
+	}
+	if snapshot.Devices[1].HardCore != 70 {
+		t.Fatal("snapshot did not outlive the mapping")
+	}
+}
+
+func TestConfigSnapshotRejectsUnfinishedUpdate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "vgpu.config")
+	data := &ResourceDataT{}
+	data.Devices[1].Seq = 1
+	if err := WriteResourceDataToDisk(path, data); err != nil {
+		t.Fatal(err)
+	}
+	mapping, err := NewMmapResourceData(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mapping.Close()
+	if got := mapping.GetDeviceSnapshot(1); got != nil {
+		t.Fatalf("unfinished update was exposed: %v", got)
+	}
+	if err := mapping.ModifyDevice(1, func(*DeviceT) { t.Fatal("called mutator for an unfinished update") }); err == nil {
+		t.Fatal("unfinished update was silently overwritten")
+	}
+}
 
 // TestResourceDataStructLayout pins the config-file ABI to the C side
 // (library resource_data_t / device_t). Since WriteVGPUConfigFile now writes

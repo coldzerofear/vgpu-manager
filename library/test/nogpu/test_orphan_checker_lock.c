@@ -23,8 +23,10 @@
  *
  * open() is interposed here: the library's sources are linked into this
  * program, so their open() calls resolve to the definitions below. */
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <stdarg.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -33,12 +35,46 @@
 #include "orphan_test.h"
 
 #define HELPER_WAIT_NS 1000000000L /* a free lock answers in microseconds */
+#ifndef F_OFD_SETLK
+#define F_OFD_SETLK 37
+#endif
 
 static pthread_t g_main;
 static int g_armed;
 static int g_registry_opens; /* by the main thread while armed */
 static int g_helper_blocked;
 static int g_helper_answer = -1;
+static int force_posix;
+static sem_t writer_locked, resume_writer, reader_started, reader_closed;
+static _Thread_local int pause_writer;
+static _Thread_local int observe_reader;
+static _Thread_local int reader_fd = -1;
+
+int __real_fcntl(int fd, int cmd, ...);
+int __wrap_fcntl(int fd, int cmd, ...) {
+  if (cmd == F_GETFD) return __real_fcntl(fd, cmd);
+  va_list ap;
+  va_start(ap, cmd);
+  struct flock *fl = va_arg(ap, struct flock *);
+  va_end(ap);
+  if (force_posix && cmd == F_OFD_SETLK) {
+    errno = EINVAL;
+    return -1;
+  }
+  int rc = __real_fcntl(fd, cmd, fl);
+  if (rc == 0 && pause_writer && cmd == F_SETLK && fl->l_type == F_WRLCK) {
+    pause_writer = 0;
+    if (sem_post(&writer_locked) != 0 || sem_wait(&resume_writer) != 0) _exit(2);
+  }
+  return rc;
+}
+
+int __real_close(int fd);
+int __wrap_close(int fd) {
+  int rc = __real_close(fd);
+  if (observe_reader && fd == reader_fd && rc == 0 && sem_post(&reader_closed) != 0) _exit(2);
+  return rc;
+}
 
 static void *helper(void *arg) {
   (void)arg;
@@ -73,7 +109,9 @@ static int interposed_open(const char *path, int flags, va_list ap) {
     g_registry_opens++;
     ask_from_another_thread();
   }
-  return real_open(path, flags, mode);
+  int fd = real_open(path, flags, mode);
+  if (observe_reader && strcmp(path, session_path(SESSION_ORPHAN_FILE)) == 0) reader_fd = fd;
+  return fd;
 }
 
 int open(const char *path, int flags, ...) {
@@ -129,7 +167,74 @@ static void racing_to_map(void) {
   reap(child, release);
 }
 
+static void *registry_writer(void *unused) {
+  (void)unused;
+  pause_writer = 1;
+  int fd = eventfd(0, EFD_CLOEXEC);
+  if (fd < 0 || orphan_export_register(fd, 1, MIB, orphan_new_group()) != 0) _exit(2);
+  close(fd);
+  return NULL;
+}
+
+static void *registry_reader(void *unused) {
+  (void)unused;
+  observe_reader = 1;
+  if (sem_post(&reader_started) != 0 || orphan_registry_active() != 1) _exit(2);
+  return NULL;
+}
+
+static int external_writer_available(void) {
+  pid_t pid = fork();
+  REQUIRE(pid >= 0, "fork lock probe");
+  if (pid == 0) {
+    int fd = open(ORPHAN_FILE_PATH, O_RDWR | O_CLOEXEC);
+    if (fd < 0) _exit(2);
+    struct flock fl = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    if (__real_fcntl(fd, F_SETLK, &fl) == 0) _exit(0);
+    _exit(errno == EAGAIN || errno == EACCES ? 1 : 2);
+  }
+  int status;
+  REQUIRE(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) <= 1,
+          "external lock probe");
+  return WEXITSTATUS(status) == 0;
+}
+
+static void posix_reader_does_not_drop_lock(void) {
+  int release;
+  pid_t child = exporter_child(1, 0, &release);
+  force_posix = 1;
+  REQUIRE(sem_init(&writer_locked, 0, 0) == 0 && sem_init(&resume_writer, 0, 0) == 0 &&
+          sem_init(&reader_started, 0, 0) == 0 && sem_init(&reader_closed, 0, 0) == 0,
+          "semaphores");
+  pthread_t writer, reader;
+  REQUIRE(pthread_create(&writer, NULL, registry_writer, NULL) == 0 &&
+          sem_wait(&writer_locked) == 0, "writer took its POSIX lock");
+  REQUIRE(pthread_create(&reader, NULL, registry_reader, NULL) == 0 &&
+          sem_wait(&reader_started) == 0, "checker entered the cold path");
+  struct timespec deadline;
+  REQUIRE(clock_gettime(CLOCK_REALTIME, &deadline) == 0, "clock_gettime");
+  deadline.tv_sec++;
+  CHECK(sem_timedwait(&reader_closed, &deadline) == -1 && errno == ETIMEDOUT,
+        "checker closed the registry while another thread held a POSIX lock");
+  CHECK(!external_writer_available(), "another process took the writer's POSIX lock");
+  REQUIRE(sem_post(&resume_writer) == 0 && pthread_join(writer, NULL) == 0 &&
+          pthread_join(reader, NULL) == 0, "finish writer and checker");
+  CHECK(external_writer_available(), "registry stayed locked after the writer completed");
+  reap(child, release);
+}
+
 int main(void) {
+  pid_t posix = fork();
+  REQUIRE(posix >= 0, "fork for forced POSIX case");
+  if (posix == 0) {
+    alarm(10);
+    test_session();
+    posix_reader_does_not_drop_lock();
+    exit(test_report("test_orphan_checker_lock (POSIX)"));
+  }
+  int status;
+  REQUIRE(waitpid(posix, &status, 0) == posix && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "forced POSIX case");
   g_main = pthread_self();
   test_session();
   without_registry();

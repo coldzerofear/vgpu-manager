@@ -32,8 +32,6 @@ limitations under the License.
 #include "include/hook.h"
 #include "include/session.h"
 
-extern int lock_gpu_device(int device_index);
-extern void unlock_gpu_device(int fd);
 
 #define ROOT "/tmp/.vgpu_session_test/sess-1"
 
@@ -268,7 +266,8 @@ static void test_gpu_lock_file_location(void) {
   session_paths_reset();
   snprintf(expected, sizeof(expected), "%s/.vgpu_lock/vgpu_0.lock", ROOT);
   unlink(expected);
-  int fd = lock_gpu_device(0);
+  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
+  int fd = lock_gpu_device(&lock, 0);
   if (fd < 0) {
     printf("  [FAIL] lock_gpu_device returned %d in session mode\n", fd);
     failures++;
@@ -278,19 +277,19 @@ static void test_gpu_lock_file_location(void) {
   } else {
     printf("  [ok] session lock at %s\n", expected);
   }
-  unlock_gpu_device(fd);
+  unlock_gpu_device(&lock);
 
   unsetenv(SESSION_PATH_ENV);
   session_paths_reset();
   snprintf(expected, sizeof(expected), "%s/vgpu_0.lock", VGPU_LOCK_PATH_LOCAL);
-  fd = lock_gpu_device(0);
+  fd = lock_gpu_device(&lock, 0);
   if (fd < 0 || access(expected, F_OK) != 0) {
     printf("  [FAIL] local lock file not at %s\n", expected);
     failures++;
   } else {
     printf("  [ok] local lock at %s\n", expected);
   }
-  unlock_gpu_device(fd);
+  unlock_gpu_device(&lock);
 }
 
 /* When a forked child must re-read the config and when it must not.

@@ -37,30 +37,25 @@ limitations under the License.
 #include "include/session.h"
 
 extern int file_exist(const char *file_path);
-extern int ofd_fcntl(int fd, int wait, struct flock *fl);
 int mmap_file_to_config_path(resource_data_t** data) {
   int ret = 1;
+  shared_file_t file = SHARED_FILE_INITIALIZER;
+  pthread_cleanup_push(shared_file_close, &file);
   /* No file_exist() pre-check: it only duplicated what open already reports,
    * and the gap between the two was a time-of-check/time-of-use window. */
-  int fd = open(CONTROLLER_CONFIG_FILE_PATH, O_RDONLY | O_CLOEXEC);
+  int fd = config_file_open(&file, O_RDONLY);
   if (unlikely(fd == -1)) {
     /* An absent config is the ordinary "not configured" case and was silent
      * while file_exist() screened it out. Only a real error gets logged. */
     if (errno != ENOENT) {
       LOGGER(ERROR, "can't open %s, error %s", CONTROLLER_CONFIG_FILE_PATH, strerror(errno));
     }
-    return ret;
+    goto DONE;
   }
   /* Read-lock byte 0 so we never validate a file a concurrent writer is
    * mid-write on; the header check below is a backstop if locking fails.
    * Released at DONE -- the mapping itself outlives the lock. */
-  struct flock rl;
-  memset(&rl, 0, sizeof(rl));
-  rl.l_type = F_RDLCK;
-  rl.l_whence = SEEK_SET;
-  rl.l_start = 0;
-  rl.l_len = 1;
-  if (unlikely(ofd_fcntl(fd, 1, &rl) == -1)) {
+  if (unlikely(shared_file_set_lock(&file, 0, F_RDLCK) == -1)) {
     LOGGER(WARNING, "can't read-lock %s (%s); validating without it",
            CONTROLLER_CONFIG_FILE_PATH, strerror(errno));
   }
@@ -98,7 +93,7 @@ int mmap_file_to_config_path(resource_data_t** data) {
   *data = m;
   ret = 0;
 DONE:
-  close(fd);
+  pthread_cleanup_pop(1);
   return ret;
 }
 
@@ -118,22 +113,20 @@ int write_file_to_config_path(resource_data_t* data) {
   /* Deliberately not O_TRUNC: truncation must happen after the write lock is
    * held, not at open() time, or a concurrent peer/reader races the empty
    * window. Same discipline as mmap_file_to_vmem_node. */
-  int fd = open(CONTROLLER_CONFIG_FILE_PATH, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+  shared_file_t file = SHARED_FILE_INITIALIZER;
+  int cancel_state = PTHREAD_CANCEL_ENABLE;
+  int updating = 0;
+  pthread_cleanup_push(shared_file_close, &file);
+  int fd = config_file_open(&file, O_CREAT | O_RDWR);
   if (unlikely(fd == -1)) {
     LOGGER(ERROR, "can't open %s, error %s", CONTROLLER_CONFIG_FILE_PATH, strerror(errno));
-    return ret;
+    goto DONE;
   }
   /* Best effort, after the guard: the fd is usable either way. */
   relax_shared_file_mode(fd, CONTROLLER_CONFIG_FILE_PATH);
   /* Serialise concurrent creators on byte 0 of the header (the same byte
    * readers F_RDLCK). A dead writer's lock releases automatically on close. */
-  struct flock fl;
-  memset(&fl, 0, sizeof(fl));
-  fl.l_type = F_WRLCK;
-  fl.l_whence = SEEK_SET;
-  fl.l_start = 0;
-  fl.l_len = 1;
-  if (unlikely(ofd_fcntl(fd, 1, &fl) == -1)) {
+  if (unlikely(shared_file_set_lock(&file, 0, F_WRLCK) == -1)) {
     LOGGER(ERROR, "can't lock %s: %s", CONTROLLER_CONFIG_FILE_PATH, strerror(errno));
     goto DONE;
   }
@@ -160,6 +153,8 @@ int write_file_to_config_path(resource_data_t* data) {
    * zeroes the reserved tail; the lock keeps any reader from seeing the middle;
    * the fixed final size means a later larger struct never resizes the file
    * (which would SIGBUS an old map). */
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+  updating = 1;
   if (unlikely(ftruncate(fd, 0) == -1) ||
       pwrite(fd, (void*)data, sizeof(resource_data_t), 0) != (ssize_t)sizeof(resource_data_t) ||
       ftruncate(fd, CONFIG_FILE_SIZE) == -1) {
@@ -169,13 +164,10 @@ int write_file_to_config_path(resource_data_t* data) {
   }
   ret = 0;
 DONE:
-  close(fd);   /* closing the fd releases its OFD lock */
+  pthread_cleanup_pop(1);
+  if (updating) pthread_setcancelstate(cancel_state, NULL);
   return ret;
 }
-/* Config lock helpers (config_device_read_lock / config_device_unlock) live in
- * lock.c, mirroring the device_util_* pattern. */
-extern int  config_device_read_lock(int device_index);
-extern void config_device_unlock(int fd, int device_index);
 
 #define CONFIG_SEQ_SPIN_LIMIT 1024
 
@@ -224,9 +216,11 @@ device_t get_device_snapshot_of(const resource_data_t *cfg, int host_index) {
     }
     config_cpu_relax();
     if (unlikely(++spins >= CONFIG_SEQ_SPIN_LIMIT)) {
-      int fd = config_device_read_lock(host_index);
+      shared_file_t file = SHARED_FILE_INITIALIZER;
+      pthread_cleanup_push(shared_file_close, &file);
+      config_device_read_lock(&file, host_index);
       snap = *d;
-      if (fd >= 0) config_device_unlock(fd, host_index);
+      pthread_cleanup_pop(1);
       LOGGER(WARNING, "get_device_snapshot(%d): seqlock spin cap hit, RDLCK fallback",
              host_index);
       return snap;
