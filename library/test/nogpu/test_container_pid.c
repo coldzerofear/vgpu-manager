@@ -50,6 +50,23 @@ extern int read_cgroup(FILE *fp, const char *cgroup_key,
 extern int gpu_device_fd_in_process(unsigned int pid);
 
 static int failures = 0;
+static const char *ns_stat_redirect;
+static unsigned int ns_stat_redirects;
+
+int __wrap_stat(const char *path, struct stat *st) {
+  if (ns_stat_redirect != NULL && strcmp(path, ns_stat_redirect) == 0) {
+    /* The broken procfs resolves the namespace link to its parent directory. */
+    ns_stat_redirects++;
+    path = PID_SELF_NS_PATH;
+  }
+  return fstatat(AT_FDCWD, path, st, 0);
+}
+
+/* Older glibc headers inline stat() as a call to __xstat(). */
+int __wrap___xstat(int version, const char *path, struct stat *st) {
+  (void)version;
+  return __wrap_stat(path, st);
+}
 
 #define CHECK(cond, ...)                                                       \
   do {                                                                         \
@@ -388,6 +405,30 @@ static void test_inspect_denial_is_reported(void) {
   unlink(log_path);
 }
 
+static void test_namespace_stat_returning_directory_is_unknown(void) {
+  unsigned int pid = (unsigned int)getpid();
+  const char *const namespaces[] = {"mnt", "cgroup"};
+  for (unsigned int i = 0; i < sizeof(namespaces) / sizeof(namespaces[0]); i++) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%u/ns/%s", pid, namespaces[i]);
+    struct stat st;
+    if (i != 0 && stat(path, &st) != 0 && errno == ENOENT) {
+      printf("SKIP %s: this kernel has no cgroup namespace\n", __func__);
+      continue;
+    }
+
+    ns_stat_redirects = 0;
+    ns_stat_redirect = path;
+    int verdict = device_pid_in_same_container(pid);
+    ns_stat_redirect = NULL;
+
+    CHECK(ns_stat_redirects == 1, "did not exercise the %s namespace lookup", namespaces[i]);
+    CHECK(verdict == PID_IN_CONTAINER_UNKNOWN,
+          "a directory returned for the %s namespace must trigger the cgroup fallback (got %d)",
+          namespaces[i], verdict);
+  }
+}
+
 /* The premises the restricted-permission fallback rests on.
  *
  * When device_pid_in_same_container() comes back UNKNOWN, the caller
@@ -500,6 +541,7 @@ int main(void) {
   test_no_descriptor_leak();
   test_prefix_rule();
   test_inspect_denial_is_reported();
+  test_namespace_stat_returning_directory_is_unknown();
   test_local_cgroup_can_identify_this_container();
 
   if (failures != 0) {

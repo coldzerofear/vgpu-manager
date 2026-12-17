@@ -102,20 +102,36 @@ static void ledger_open(void) {
  * ledger is not available. Read without the record lock: every field consulted
  * is a naturally aligned scalar, and a charge that is momentarily stale only
  * makes the assertions below more conservative, never less. */
-static long long ledger_used_self(void) {
+static inline long long ledger_used_pid_on_device(pid_t pid, int device) {
   if (g_ledger == NULL) return -1;
-  int self = getpid();
-  long long total = 0;
-  for (int d = 0; d < LEDGER_MAX_DEVICES; d++) {
-    unsigned int n = g_ledger->devices[d].processes_size;
-    if (n > LEDGER_MAX_PIDS) continue;   /* torn/garbage read, skip this device */
-    for (unsigned int i = 0; i < n; i++) {
-      if (g_ledger->devices[d].processes[i].pid == self) {
-        total += (long long)g_ledger->devices[d].processes[i].used;
-      }
+  if (device < 0 || device >= LEDGER_MAX_DEVICES) return -1;
+  unsigned int n = g_ledger->devices[device].processes_size;
+  if (n > LEDGER_MAX_PIDS) return -1;
+  for (unsigned int i = 0; i < n; i++) {
+    if (g_ledger->devices[device].processes[i].pid == pid) {
+      return (long long)g_ledger->devices[device].processes[i].used;
     }
   }
+  return 0;
+}
+
+static inline long long ledger_used_self_on_device(int device) {
+  return ledger_used_pid_on_device(getpid(), device);
+}
+
+static inline long long ledger_used_pid(pid_t pid) {
+  if (g_ledger == NULL) return -1;
+  long long total = 0;
+  for (int d = 0; d < LEDGER_MAX_DEVICES; d++) {
+    long long used = ledger_used_pid_on_device(pid, d);
+    if (used < 0) return -1;
+    total += used;
+  }
   return total;
+}
+
+static inline long long ledger_used_self(void) {
+  return ledger_used_pid(getpid());
 }
 
 #endif /* VGPU_TEST_LEDGER_H */

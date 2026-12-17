@@ -1815,3 +1815,93 @@ trim 会不会等正在运行的 graph：[D] 里 graph 被 `cuStreamWaitValue32`
 | `test_graph_mem_admission` 与 `_ptsz` 交替各 3 次 | 6/6，每次 59–61 s；连同全量里的各 1 次共 8 次，[Z] 的前置检查都没有再失败（V100/550 上那一次仍未复现，记为待查） |
 | main 的库跑两个新用例（对照） | `test_graph_pool_trim` 5 处失败、`test_graph_capture_running` [A] 越限放行，与 550 上一致 |
 | `xmode` 探针（不加载库） | 与 550 完全一致：默认模式下查询/同步/`cuMemAlloc` 弄坏别的线程的 GLOBAL 捕获，前后切 RELAXED 则不会，切回后恢复；本线程自己的 GLOBAL 捕获同样；`cuDeviceGetGraphMemAttribute`、`cuDeviceGraphMemTrim` 在默认模式下也不破坏。切换一次 26.7 ns，`cuEventQuery`（已完成）229 ns |
+
+### Managed Memory 随 CUDA context 销毁的退账
+
+本节对应 HAMi-core #475。实际通过 `cuMemAllocManaged` 得到的 `UVA_SYNC` 和 `UVA_ASYNC` 会记入虚拟显存。分配成功后查询 `CU_POINTER_ATTRIBUTE_CONTEXT`，把归属记入进程私有记录。查询失败仍按已通过预算检查的设备入账，由显式 free 或进程退出清理。只有实际以 `GLOBAL` 分配的指针入账，`ATTACH_HOST` 保留原有口径。
+
+`ctx` 决定哪次销毁结束记录的生命周期，`host_index` 决定退回原先扣过的设备槽位。显式 free 记录调用前的分配序号，context 销毁记录调用前的序号上界，避免旧操作消费后来复用地址或 context 句柄的记录。私有表在互斥锁内维护每卡总量，持共享区写锁后发布最新总量。这样还能处理同地址在不同设备槽位重新登记，避免把差值全部记到新槽位。共享区写锁获取失败时保留待发布的总量。共享文件布局保持原样，fork 子进程仅清空继承的私有记录、序号和各卡总量。
+
+#### 双卡实测
+
+两张 RTX 3080 10 GiB，驱动 595.84，CUDA 13.0 工具链。基线为 `094f882`，开启 `VMEMORY_NODE_ENABLED=1`，总配额 4 GiB，用例设置超卖比例 2。测试先检查指针确实来自 Managed 回退，再检查分配 context、各设备槽位和销毁后的指针状态。
+
+| 场景 | 基线 | 修复版 |
+|---|---|---|
+| 设备 0 的 context 为当前 context，设备 1 上的 stream 成功走 async Managed 回退 | 指针归属设备 0，设备 1 入账 2,576,980,374 字节。显式 async free 归零。再次分配，省略 free 并销毁设备 0 的分配 context 后，指针查询返回 `CUDA_ERROR_INVALID_VALUE`，设备 1 仍保留整笔账 | 显式 free 和销毁分配 context 都使设备 1 归零，其他槽位保持原值，设备 1 的 stream 仍可同步 |
+| 显式 `GLOBAL` 分配 32 MiB 后直接 `cuCtxDestroy` | 驱动已释放指针，旧账保留 32 MiB | 恢复分配前账本值 |
+| primary reset 与最后一次 primary release | 驱动已释放指针。在同一进程反复执行时，地址复用与旧记录叠加，新分配的增量也出现错误 | reset 和最后一次 release 各退清 32 MiB，非最后一次 release 保留原账 |
+
+跨设备回退沿用按请求 stream 设备做预算和记账的行为。分配 context 用于生命周期清理，因此修复退账时可以保留这个已能成功执行的调用路径。
+
+#### 回归方法
+
+- `test_alloc_pool_async` 与 `test_alloc_pool_async_ptsz` 使用同一份用例源码。修复前返回 1，修复后两版均返回 0，新增用例均实际执行。`ATTACH_HOST` 申请和释放前后账本一致。
+- legacy `cuCtxDetach` 由原生探针确认：非最后一次 detach 后，context ID 和 Managed 指针都还可查询；最后一次之后，`cuCtxGetId` 返回 `CUDA_ERROR_CONTEXT_IS_DESTROYED`，指针属性返回 `CUDA_ERROR_INVALID_VALUE`。修复版以驱动确认销毁为条件退清 32 MiB。
+- 无 GPU 测试 35 项与 Vulkan mock 10 项通过；vmem 表与共享区并发测试及上述两版 CUDA 定向用例通过 ASan/UBSan。fork 探针 60 轮，0 挂起、0 异常。
+- 该节点的 CUDA 13.0 头文件对基线和修复版均报四个未修改的 CUDA 类型大小不匹配。真机构建因此关闭 CMake 的自动检查，另外核对 hook 注册一致性、session 路径、cppcheck、导出符号与动态依赖。
+- CUDA C/C++ 回归 35/35 通过，无跳过。首轮用 60 秒上限时 Graph admission 普通与 _ptsz 超时；最终使用 150 秒上限完成全套。框架侧 Python smoke 不在本次运行范围。CUDA wrapper ABI 签名也单独检查通过。
+
+合并前复核补了三个边界：UVA async free 在同步 stream 前就确定记录序号，等待后沿用同一个序号；legacy detach 只退实际 Managed 分配，既有 Graph 清理入口继续负责捕获账；双卡和 legacy 子用例缺少运行条件时单独报告，单卡基础回归仍有独立的通过或失败结果。复核用同一节点跑普通和 _ptsz 两版：双卡定向用例通过 ASan/UBSan；只暴露一张卡时，两版均通过，跨卡子用例明确报告未运行。
+复核后的双卡 CUDA 全套 35/35 通过，无跳过，含 Graph capture/admission、fork 继承、VMM 和运行时用例；hook 一致性、session 路径和 cppcheck 也通过。
+
+### 跨 context 的 Graph free 回归
+
+`test_graph_mem_admission` 的 [AA] 在同一 GPU 上创建两个 context。第一个 Graph 留下显存占用，同一笔普通分配经 vGPU 返回 OOM，经原生 libcuda 成功，证明物理显存仍充足。第二个 context 提交 free node，经原生 libcuda 同步后销毁该 context。回到第一个 context 直接重试普通分配，由 vGPU 自动 trim 已可回收的 Graph 池。用例在重试前保留池，以便检测外部 free 后仍将该块视为占用的回归。
+
+2026-12-11 在 GTX 1050 Ti 4 GiB、驱动 580.173.02、CUDA 12.9 工具链上构建 Release 版。测试进程在独立挂载命名空间内使用私有配置和临时目录。以 `CUDA_MEM_LIMIT=1024m` 和 `--context-free` 运行普通版和 `_ptsz` 版，两版均通过。建好两个 context 后剩余预算约 928 MiB，Graph 持有约 618 MiB，普通分配请求约 464 MiB。两版均实际观察到持有期间 vGPU 返回 OOM、原生分配成功，释放方 context 销毁后 vGPU 分配成功。
+
+- 负对照仅在临时构建中屏蔽外部 free 移除持有记录的逻辑。普通版与 `_ptsz` 版的原生分配仍成功，两版均在 context 销毁后的重试处返回 OOM，进程退出码为 1。
+- 2 GiB 配额下，`test_graph_pool_trim`、`test_graph_capture_running`、`test_runtime_graph_launch` 和 `test_runtime_capture_accounting` 通过。两版完整 Graph admission 都通过 [AA]，但在既有的 [I] 处只创建了 252 个活跃 Graph，未达到测试所需的 300 个，随后部分子用例也无法创建 Graph。同节点、同配额下，未包含 [AA] 的 `342ffe1` 测试在 [I] 同样只创建了 252 个并失败。双卡场景在该单卡节点未运行。
+
+#### 信号与进程退出的账本清理
+
+应用收到信号后可以继续处理 CUDA 调用，账本条目需保留到正常退出。库用 `atexit` 删除本 PID 的记录。进入退出清理即标记停止发布，清理和发布按相同顺序获取设备文件锁和进程内表锁，发布持锁后再检查状态。这样，已经通过状态检查的写入先完成，再由清理删除；等待锁的发布者看到退出标记后跳过。未经 `atexit` 终止的进程沿用失效 PID 回收，fork 子进程重置退出标记。
+
+回归使用 GTX 1050 Ti 4 GiB、驱动 580.173.02、CUDA 12.9。`test_vmem_exit` 由子进程安装一个返回的 `SIGTERM` handler，分配两笔 32 MiB Managed Memory，发送信号并释放一笔。父进程等待它正常退出后直接读共享账本，避免 CUDA 初始化顺带回收失效 PID 而掩盖问题。
+
+| 阶段 | 基线 `bccea25` | 修复后 |
+|---|---:|---:|
+| 发送信号前 | 64 MiB | 64 MiB |
+| handler 返回后 | 0 MiB | 64 MiB |
+| 显式释放一笔后 | 32 MiB | 32 MiB |
+| 子进程真正退出后 | 残留 PID 和 32 MiB | PID 条目消失 |
+
+基线回归返回 1，最终修复版连续 10 次返回 0。
+
+- 定向用例使用与插桩库链接一致的 ASan 运行时复测通过。第一次从默认 `gcc` 取到不同版本的 ASan，进程在用例执行前因 shadow memory 映射冲突退出。fork 探针 60 轮，0 挂起、0 异常。
+- 4 GiB 配额下，CUDA C/C++ 回归 33 项通过、3 项失败。失败为 `test_graph_mem_admission` 普通与 `_ptsz` 的建图失败，以及 `test_graph_pool_trim` 的 idle pool 断言。用同一批测试二进制换回基线库，三项均复现。修复版以 2 GiB 配额复测时，pool trim 通过，两项 Graph admission 仍有建图失败。Python 框架 smoke 未运行。
+- 无 GPU 回归 34/35 通过，`test_container_pid` 的权限拒绝断言在基线与修复版均失败。Vulkan mock 10/10 通过。CUDA hook 一致性、构造器和 `dlsym` 检查、session 路由、导出符号与动态依赖检查通过。
+
+#### 默认 SIGTERM 后的退账与 Graph 池回收
+
+CUDA 请求超限且设备有虚拟显存记账时，先回收失效 PID 并重读用量，再按剩余缺口判断能否归还空闲 Graph 池。两步各自只能补足一部分缺口时，同一次分配仍可通过。配额内请求沿用原路径。
+
+在同一台 GTX 1050 Ti 上用 `CUDA_MEM_LIMIT=1536m` 运行 `test_graph_pool_trim`。新增 [H] 和 [I] 分别启动一个记录了 256 MiB Managed Memory 的 worker，确认它由默认 SIGTERM 终止，且第一次分配前账本里仍有其记录。用 NVML 的虚拟余量计算请求。[I] 另有 384 MiB 空闲 Graph 池，初始缺口超过池容量，退账后剩余缺口可由池覆盖。
+
+| 场景 | 修复前 `dcc48dc` | 修复后 |
+| --- | --- | --- |
+| [H] 只需回收失效 PID | 第一次分配成功，残账归零 | 第一次分配成功，残账归零 |
+| [I] 同时需要退账和 trim | 第一次分配返回 OOM，残账 256 MiB，池保持 384 MiB | 第一次分配成功，残账归零，池从 384 MiB 降到 0 |
+
+修复版完整 `test_graph_pool_trim` 连续通过 5 次，每轮 [H]、[I] 都执行。原有 `test_vmem_exit` 同配置复测通过。
+
+同节点的 4 GiB 配额 CUDA 全套为 33/36。[H] 和 [I] 仍通过，三个失败项与此前的基线对照一致。无 GPU 回归 35/35，Vulkan 模拟 10/10，库导出及依赖检查通过。回归构建关闭了该节点已有差异的 CUDA SDK 自动布局检查，hook 一致性、session 路由、构造器和 `dlsym` 检查单独通过。
+
+#### 虚拟显存账本使用 POSIX 记录锁时的进程内互斥
+
+账本首次加锁时选择 OFD 或 POSIX。OFD 保留按设备槽加锁。POSIX 模式额外用一把进程内互斥锁覆盖账本 `open()` 到 `close()`，包括头部初始化、设备槽读写、失效 PID 回收和退出清理。同一进程关闭账本的任意 fd 会释放该进程在账本文件上的全部 POSIX 记录锁，因此互斥范围覆盖整个文件。fork 后子进程重置互斥状态并重新探测锁模式。
+
+`test_vmem_region_concurrency` 的 [6] 将 OFD 加锁模拟为 `EINVAL`，使生产代码实际使用 POSIX 记录锁。负对照只移除进程内互斥，设备 1 的读线程提前完成并关闭 fd，另一进程随即获得仍应由父进程持有的设备 0 写锁。修复版连续 5 次通过，读线程等待父进程释放锁，子进程可在 fork 后使用账本，且在父进程主动解锁前始终无法取得设备 0 写锁。
+
+该用例通过 ASan/UBSan 复测。原生 OFD 探针同时持有两个设备槽的锁。GTX 1050 Ti 节点以 1536 MiB 配额运行 `test_graph_pool_trim` 和 `test_vmem_exit`，两者均通过，包括默认 SIGTERM 后回收、Graph 池 trim 及正常退出退账。
+
+无 GPU 回归 35/35，Vulkan 模拟 10/10，库导出及依赖、hook 一致性和 session 路由检查均通过。回归构建沿用该节点的 `-DVGPU_RUN_HOOK_CHECKS=OFF`，以跳过已有差异的 CUDA SDK 自动布局检查。
+
+#### 账本操作中的线程取消
+
+在 `50ef81e` 上强制走 POSIX 锁。一个线程在 `F_SETLKW` 等待设备 0 的写锁时被取消；外部持锁进程退出后，同一进程仍无法读取设备 1，探针在 7 秒后超时。账本现在在加锁前注册取消清理，覆盖 fd、文件锁及进程内互斥锁的整个生命周期。`open()` 返回 fd 后先登记所有权，清理时先关闭 fd 再释放互斥锁。初始化取消时回收尚未发布的映射。回收失效 PID 时，单次 `/proc/<pid>/stat` 的读取及关闭完成后再处理取消。
+
+`test_vmem_region_concurrency` 的 [7] 分别取消正在等待文件锁和已持锁的线程。两种场景都断言线程已取消、账本 fd 已关闭、外部进程可重新取锁、同进程可继续读取其他设备槽。两种场景均连续通过 5 次，并通过 ASan/UBSan。单卡 CUDA 定向用例 `test_graph_pool_trim` 和 `test_vmem_exit` 通过。`test_fork_inherit` 父进程正常完成，子进程的 CUDA 初始化被驱动拒绝，该部分未执行。
+
+故障探针确认 `open()` 失败和 `F_SETLKW` 返回 `EINTR` 后均可重新取锁，原生 OFD 模式仍可同时持有不同设备槽。无 GPU 回归 35/35，Vulkan 模拟 10/10，导出和动态依赖检查通过。
