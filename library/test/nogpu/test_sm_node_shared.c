@@ -345,7 +345,14 @@ static int test_adaptive_staleness(void) {
  * tokens per run). Consumers mirror rate_limiter (deduct while the bucket is
  * non-negative, else back off); winners mirror the watcher (claim,
  * sm_ctl_load, read + measure, optional drain, refill, sm_ctl_publish).
- * Measured must equal deducted exactly, with and without drains. */
+ * Measured must equal deducted exactly, with and without drains.
+ *
+ * Exact only while one winner at a time runs between claim and publish. A
+ * winner stalled past the 2 ms test period (CPU throttling, preemption) lets
+ * the next one claim, and the two overwrite each other's mark: the measure is
+ * then off by up to a few hundred tokens. The shipped period is 90 ms or more,
+ * so there it takes a far longer stall. A trial in which two winners overlapped
+ * proves nothing about the mark and is run again; the assertion stays exact. */
 #define MARK_DEV 5
 
 /* Mirrors change_token: returns the change actually applied. */
@@ -360,6 +367,7 @@ static int64_t mirror_change_token(volatile int64_t *bucket, int64_t delta, int6
   return after - before;
 }
 
+/* Returns 0 on a clean trial, 1 on a harness error, 2 if two winners overlapped. */
 static int run_mark_trial(sm_node_region_t *r, int with_drain, int64_t *measured_out,
                           int64_t *deducted_out) {
   const int NCONS = 6, NWIN = 3;
@@ -370,11 +378,14 @@ static int run_mark_trial(sm_node_region_t *r, int with_drain, int64_t *measured
 
   /* Per-process tallies outside the region: the region's layout is the thing
    * under test, so the harness must not borrow its fields for bookkeeping. */
-  int64_t *tally = mmap(NULL, sizeof(int64_t) * (NCONS + NWIN + 1), PROT_READ | PROT_WRITE,
+  const size_t TALLY_BYTES = sizeof(int64_t) * (NCONS + NWIN + 3);
+  int64_t *tally = mmap(NULL, TALLY_BYTES, PROT_READ | PROT_WRITE,
                         MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   if (tally == MAP_FAILED) { perror("mmap"); return 1; }
-  memset(tally, 0, sizeof(int64_t) * (NCONS + NWIN + 1));
+  memset(tally, 0, TALLY_BYTES);
   volatile int64_t *go = &tally[NCONS + NWIN];
+  int64_t *inside = &tally[NCONS + NWIN + 1];     /* winners between claim and publish */
+  int64_t *overlaps = &tally[NCONS + NWIN + 2];
 
   /* -1, not 0: rate_limiter deducts from any non-negative bucket, so at 0
    * every consumer would get one launch in before the first winner's read --
@@ -410,6 +421,9 @@ static int run_mark_trial(sm_node_region_t *r, int with_drain, int64_t *measured
         int64_t *stamp = &d->last_refill_ns, last = __atomic_load_n(stamp, __ATOMIC_RELAXED);
         int64_t now = mono_ns();
         if (now - last < 2000000 || !CAS_(stamp, last, now)) { usleep(300); continue; }
+        if (__atomic_fetch_add(inside, 1, __ATOMIC_SEQ_CST) != 0) {
+          __atomic_fetch_add(overlaps, 1, __ATOMIC_SEQ_CST);
+        }
         (void)__atomic_load_n(&d->share, __ATOMIC_ACQUIRE);           /* sm_ctl_load */
         int64_t mark = d->delta_mark;
         int valid = d->delta_mark_valid;
@@ -423,6 +437,7 @@ static int run_mark_trial(sm_node_region_t *r, int with_drain, int64_t *measured
         d->delta_mark = mark;
         d->delta_mark_valid = 1;
         __atomic_store_n(&d->share, SHARE, __ATOMIC_RELEASE);         /* sm_ctl_publish */
+        __atomic_fetch_sub(inside, 1, __ATOMIC_SEQ_CST);
       }
       tally[i] = mine;
     }
@@ -439,13 +454,28 @@ static int run_mark_trial(sm_node_region_t *r, int with_drain, int64_t *measured
   if (d->delta_mark_valid) measured += d->delta_mark - *bucket;
   *measured_out = measured;
   *deducted_out = deducted;
-  munmap(tally, sizeof(int64_t) * (NCONS + NWIN + 1));
-  return 0;
+  int overlapped = __atomic_load_n(overlaps, __ATOMIC_SEQ_CST) != 0;
+  munmap(tally, TALLY_BYTES);
+  return overlapped ? 2 : 0;
+}
+
+/* Reruns a trial in which two winners overlapped, a bounded number of times:
+ * a machine that overlaps every time is too loaded to test this on. */
+#define MARK_TRIAL_ATTEMPTS 5
+static int run_clean_mark_trial(sm_node_region_t *r, int with_drain, int64_t *measured_out,
+                                int64_t *deducted_out) {
+  for (int i = 0; i < MARK_TRIAL_ATTEMPTS; i++) {
+    int rc = run_mark_trial(r, with_drain, measured_out, deducted_out);
+    if (rc != 2) return rc;
+    printf("      [7] two winners overlapped (stalled past the test period); trial rerun\n");
+  }
+  printf("      [7] winners overlapped in all %d trials\n", MARK_TRIAL_ATTEMPTS);
+  return 1;
 }
 
 static int test_consumption_mark(sm_node_region_t *r) {
   int64_t m0, d0, m1, d1;
-  if (run_mark_trial(r, 0, &m0, &d0) || run_mark_trial(r, 1, &m1, &d1)) return 1;
+  if (run_clean_mark_trial(r, 0, &m0, &d0) || run_clean_mark_trial(r, 1, &m1, &d1)) return 1;
   int exact = m0 == d0 && d0 > 0;
   int no_phantom = m1 == d1 && d1 > 0;
   printf("  [7] refill mark across processes: measured %ld = deducted %ld -> %s; "
