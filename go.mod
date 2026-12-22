@@ -7,8 +7,8 @@ toolchain go1.26.12
 require (
 	github.com/Masterminds/semver v1.5.0
 	github.com/NVIDIA/go-nvfm v0.1.0
-	github.com/NVIDIA/go-nvlib v0.13.0
-	github.com/NVIDIA/go-nvml v0.13.4-1
+	github.com/NVIDIA/go-nvlib v0.14.0
+	github.com/NVIDIA/go-nvml v0.13.5-0
 	github.com/NVIDIA/nvidia-container-toolkit v1.20.2
 	github.com/adhocore/jsonc v0.10.0
 	github.com/containerd/nri v0.12.5
@@ -29,7 +29,7 @@ require (
 	github.com/stretchr/testify v1.12.1
 	github.com/urfave/cli/v2 v2.27.7
 	golang.org/x/exp v0.0.0-20260410095643-746e56fc9e2f
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 	golang.org/x/time v0.16.0
 	gomodules.xyz/jsonpatch/v2 v2.5.0
 	google.golang.org/grpc v1.85.0
