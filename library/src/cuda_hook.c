@@ -6643,40 +6643,37 @@ extern CUresult _cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph,
                                     CUgraphNode *phErrorNode, char *logBuffer,
                                     size_t bufferSize);
 
-/* A graph can grow the stack of the context recorded on its kernel nodes,
- * regardless of the current context at instantiate time. Only handle graphs
- * for which the driver exposes one unambiguous kernel context. */
-static CUcontext graph_stack_context(CUgraph graph) {
-  if (graph == NULL || capture_maybe_open() ||
-      !CUDA_FIND_ENTRY(cuda_library_entry, cuGraphKernelNodeGetParams_v2)) return NULL;
+/* Collect a single kernel context across the graph and embedded child graphs.
+ * Unknown ownership or a different context makes stack rollback ambiguous. */
+static int graph_stack_collect_context(CUgraph graph, CUcontext *ctx) {
   size_t count = 0;
   if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphGetNodes, graph, NULL, &count) != CUDA_SUCCESS ||
-      count == 0 || count > SIZE_MAX / sizeof(CUgraphNode)) return NULL;
+      count > SIZE_MAX / sizeof(CUgraphNode)) return 0;
+  if (count == 0) return 1;
   CUgraphNode *nodes = malloc(count * sizeof(*nodes));
-  if (nodes == NULL) return NULL;
+  if (nodes == NULL) return 0;
   size_t capacity = count;
-  CUcontext ctx = NULL;
-  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphGetNodes, graph, nodes, &count) == CUDA_SUCCESS &&
-      count <= capacity) {
-    for (size_t i = 0; i < count; i++) {
-      CUgraphNodeType type;
-      if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphNodeGetType, nodes[i], &type) != CUDA_SUCCESS ||
-          type == CU_GRAPH_NODE_TYPE_GRAPH) {
-        ctx = NULL;
-        break;
-      }
-      if (type != CU_GRAPH_NODE_TYPE_KERNEL) continue;
+  int known = CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphGetNodes, graph, nodes, &count) == CUDA_SUCCESS &&
+              count <= capacity;
+  for (size_t i = 0; known && i < count; i++) {
+    CUgraphNodeType type;
+    if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphNodeGetType, nodes[i], &type) != CUDA_SUCCESS ||
+        type == CU_GRAPH_NODE_TYPE_CONDITIONAL) {
+      known = 0;
+    } else if (type == CU_GRAPH_NODE_TYPE_GRAPH) {
+      CUgraph child = NULL;
+      known = CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphChildGraphNodeGetGraph,
+                                  nodes[i], &child) == CUDA_SUCCESS && child != NULL &&
+              graph_stack_collect_context(child, ctx);
+    } else if (type == CU_GRAPH_NODE_TYPE_KERNEL) {
       CUDA_KERNEL_NODE_PARAMS params = {0};
-      if (_cuGraphKernelNodeGetParams(nodes[i], &params) != CUDA_SUCCESS ||
-          params.ctx == NULL || (ctx != NULL && ctx != params.ctx)) {
-        ctx = NULL;
-        break;
-      }
-      ctx = params.ctx;
+      known = _cuGraphKernelNodeGetParams(nodes[i], &params) == CUDA_SUCCESS &&
+              params.ctx != NULL && (*ctx == NULL || *ctx == params.ctx);
+      if (known) *ctx = params.ctx;
     }
   }
   free(nodes);
-  return ctx;
+  return known;
 }
 
 static CUresult graph_stack_limit(CUcontext ctx, size_t *limit, int restore) {
@@ -6700,8 +6697,11 @@ typedef struct {
 } graph_stack_check_t;
 
 static void graph_stack_begin(graph_stack_check_t *check, CUgraph graph) {
-  CUcontext ctx = graph_stack_context(graph);
-  if (ctx == NULL || _cuCtxPushCurrent(ctx) != CUDA_SUCCESS) return;
+  if (graph == NULL || capture_maybe_open() ||
+      !CUDA_FIND_ENTRY(cuda_library_entry, cuGraphKernelNodeGetParams_v2)) return;
+  CUcontext ctx = NULL;
+  if (!graph_stack_collect_context(graph, &ctx) || ctx == NULL ||
+      _cuCtxPushCurrent(ctx) != CUDA_SUCCESS) return;
   CUresult ret = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &check->device);
   CUcontext popped;
   CUresult pop = _cuCtxPopCurrent(&popped);

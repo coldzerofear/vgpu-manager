@@ -44,3 +44,5 @@ with it to include upload. Add `VGPU_PROBE_CAPTURE_ALLOC=1` in `graph-quota`
 mode to cover upload with an alloc/free node and verify that trimming the pool
 recovers any backing retained after rejection. Compile the probe with
 `CUDA_API_PER_THREAD_DEFAULT_STREAM` to exercise its per-thread entry.
+Set `VGPU_PROBE_CHILD_GRAPH=1` to wrap the captured kernel graph in a child
+node. Use a run without `VGPU_PROBE_CAPTURE_ALLOC` for this case.

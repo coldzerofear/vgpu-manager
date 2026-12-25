@@ -61,6 +61,14 @@ static int run_graph(CUfunction fn, CUdeviceptr dst, int quota, int foreign) {
   if (scratch != 0) CHECK_DRV_API(cuMemFreeAsync(scratch, stream));
   CUgraph graph;
   CHECK_DRV_API(cuStreamEndCapture(stream, &graph));
+  if (getenv("VGPU_PROBE_CHILD_GRAPH") != NULL) {
+    CUgraph parent;
+    CUgraphNode node;
+    CHECK_DRV_API(cuGraphCreate(&parent, 0));
+    CHECK_DRV_API(cuGraphAddChildGraphNode(&node, parent, NULL, 0, graph));
+    CHECK_DRV_API(cuGraphDestroy(graph));
+    graph = parent;
+  }
   CHECK_DRV_API(sample("after capture", &initial_room, &initial_stack));
   CUcontext owner = NULL, other = NULL;
   CUdevice dev;

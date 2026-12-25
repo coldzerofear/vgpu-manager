@@ -2088,6 +2088,8 @@ GTX 1050 Ti 上，Flags 和 WithParams 的紧配额探针验证了 OOM、空 exe
 带 upload 的 WithParams 先执行原有 alloc-node 准入，再检查可识别的唯一 kernel context。若预检已经持有同一卡的设备锁，stack 检查复用同一把锁；若锁属于另一张卡，保留原有 upload 路径，避免同时持有两把设备锁。
 
 GTX 1050 Ti 上，纯 kernel 图的普通/ptsz 和 EAGER/LAZY 四组对照均在旧库成功越限、修复库返回 OOM，空 exec、stack 和余量恢复，释放填充后重试的 128 个结果正确。带 8 MiB alloc/free 节点的四组均拒绝超限实例化并恢复 stack。驱动在销毁 exec 后仍报告 Graph 池保留 32 MiB，显式 trim 后池内用量归零且余量恢复。用例同时验证这一段余量差全部由池解释，避免把 stack 残留误算作池保留。
+
+嵌入式 child graph 会把同一个 kernel context 的增长带进父 Graph 实例化。单卡在旧库复现父图实例化成功并耗尽额度。修复后沿 child 节点收集 kernel context。只有所有 kernel 节点都能归到同一个 context 才执行该检查。父图的 EAGER/LAZY、有无 upload、同一或另一个 current context 共八组均验证拒绝、恢复和 128 个正确的重试输出。仍需单独验证 conditional 节点和多个 kernel context 的归属、并发及撤销。
 - 两个进程同时越限时，双方的检查可能都看到对方的占用而都被拒绝。
 - 另一线程在检查期间 retain 了同一个 primary context 时，撤销只释放自己的引用，context 会继续存在。
 
