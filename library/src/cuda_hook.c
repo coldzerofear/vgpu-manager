@@ -500,7 +500,8 @@ static memory_path_t prepare_allocation(CUdevice device,
                                         CUstream stream,
                                         int ptsz,
                                         int *host_index,
-                                        gpu_device_lock_t *lock) {
+                                        gpu_device_lock_t *lock,
+                                        size_t *plain_headroom) {
   size_t used = 0;
   size_t vmem_used = 0;
 
@@ -513,7 +514,7 @@ static memory_path_t prepare_allocation(CUdevice device,
    * OOM/UVA routing could mix a new total with an old oversold flag. */
   device_t d = get_device_snapshot(*host_index);
   size_t absorbed = 0;
-  size_t wanted = used + vmem_used + request_size;
+  __uint128_t wanted = (__uint128_t)used + vmem_used + request_size;
   int graph_alloc = in_graph == 3;
   if (wanted > d.total_memory && (in_graph == 1 || in_graph == 2) &&
       (in_graph == 1 || stream_is_capturing(stream, ptsz))) {
@@ -527,14 +528,15 @@ static memory_path_t prepare_allocation(CUdevice device,
     if (vmem_used > 0) {
       check_cleanup_vmem_nodes_by_device(*host_index);
       get_used_gpu_virt_memory((void *)&vmem_used, *host_index);
-      wanted = used + vmem_used + request_size;
+      wanted = (__uint128_t)used + vmem_used + request_size;
       wanted = wanted > absorbed ? wanted - absorbed : 0;
     }
     if (wanted > d.total_memory && !graph_alloc) {
-      size_t freed = graph_pool_trim(device, wanted - d.total_memory);
+      __uint128_t shortfall = wanted - d.total_memory;
+      size_t freed = shortfall <= SIZE_MAX ? graph_pool_trim(device, (size_t)shortfall) : 0;
       if (freed > 0) {
         used = used > freed ? used - freed : 0;
-        wanted = used + vmem_used + request_size;   /* absorbed is 0 outside a graph */
+        wanted = (__uint128_t)used + vmem_used + request_size;   /* absorbed is 0 outside a graph */
       }
     }
     if (wanted > d.total_memory) {
@@ -542,7 +544,11 @@ static memory_path_t prepare_allocation(CUdevice device,
     }
   }
 
-  if (allow_uva && d.memory_oversold && (used + request_size) > d.real_memory) {
+  /* Pitched allocations reconcile the driver's actual output against the
+   * same view used for admission. Only the plain path requests this value. */
+  if (plain_headroom != NULL) *plain_headroom = d.total_memory - used - vmem_used;
+
+  if (allow_uva && d.memory_oversold && (__uint128_t)used + request_size > d.real_memory) {
     /* Recorded here rather than at the call sites because this is the only
      * place that holds the numbers describing the decision: what was asked
      * for, what the device already holds, and the physical ceiling being
@@ -560,7 +566,7 @@ static memory_path_t prepare_memory_allocation(CUdevice device,
                                                int allow_uva,
                                                int *host_index,
                                                gpu_device_lock_t *lock) {
-  return prepare_allocation(device, request_size, allow_uva, 0, NULL, 0, host_index, lock);
+  return prepare_allocation(device, request_size, allow_uva, 0, NULL, 0, host_index, lock, NULL);
 }
 
 static int load_limited_memory_view(CUdevice device,
@@ -2581,7 +2587,7 @@ static CUresult async_alloc_device(CUstream stream, int ptsz, CUdevice *device) 
 /* An allocation on a stream in capture comes out of the graph pool: graph_pool_absorbs(). */
 static memory_path_t prepare_async_allocation(CUdevice device, size_t request_size, int allow_uva,
                                               CUstream stream, int ptsz, int *host_index, gpu_device_lock_t *lock) {
-  return prepare_allocation(device, request_size, allow_uva, 2, stream, ptsz, host_index, lock);
+  return prepare_allocation(device, request_size, allow_uva, 2, stream, ptsz, host_index, lock, NULL);
 }
 
 static void capture_reg_reset_after_fork(void) {
@@ -4448,6 +4454,16 @@ CUresult cuMemAlloc(CUdeviceptr *dptr, size_t bytesize) {
   return _cuMemAlloc(dptr, bytesize);
 }
 
+static CUresult real_mem_free(CUdeviceptr dptr) {
+  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemFree_v2))) {
+    return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemFree_v2, dptr);
+  }
+  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemFree))) {
+    return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemFree, dptr);
+  }
+  return CUDA_ERROR_NOT_FOUND;
+}
+
 CUresult _cuMemAllocPitch(CUdeviceptr *dptr, size_t *pPitch, size_t WidthInBytes,
                           size_t Height, unsigned int ElementSizeBytes) {
   size_t hint_bytes = 0;   /* non-zero => advise after unlocking */
@@ -4455,22 +4471,24 @@ CUresult _cuMemAllocPitch(CUdeviceptr *dptr, size_t *pPitch, size_t WidthInBytes
   CUdevice device;
   gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   int host_index = -1;
-  // size_t request_size = ROUND_UP(WidthInBytes * Height, ElementSizeBytes);
-  size_t guess_pitch = (ElementSizeBytes == 0 || WidthInBytes == 0) ? 0 :
-                       (((WidthInBytes - 1) / ElementSizeBytes) + 1) * ElementSizeBytes;
-  size_t request_size = guess_pitch * Height;
+  size_t headroom = SIZE_MAX;
+  size_t guess_pitch = 0, request_size = 0;
   memory_path_t path;
   /* NULL-arg fast path. The UVA fallback below dereferences *pPitch
    * unconditionally; *dptr deref is guarded by ret==SUCCESS but cheap
    * to short-circuit anyway. Forward to driver for INVALID_VALUE. */
-  if (unlikely(dptr == NULL || pPitch == NULL)) {
+  if (unlikely(dptr == NULL || pPitch == NULL || WidthInBytes == 0 || Height == 0 ||
+               (ElementSizeBytes != 4 && ElementSizeBytes != 8 && ElementSizeBytes != 16) ||
+               __builtin_mul_overflow((WidthInBytes - 1) / ElementSizeBytes + 1,
+                                      ElementSizeBytes, &guess_pitch) ||
+               __builtin_mul_overflow(guess_pitch, Height, &request_size))) {
     goto ALLOCATED_TO_GPU;
   }
   ret = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device);
   if (unlikely(ret != CUDA_SUCCESS)) {
     goto DONE;
   }
-  path = prepare_memory_allocation(device, request_size, 1, &host_index, &lock);
+  path = prepare_allocation(device, request_size, 1, 0, NULL, 0, &host_index, &lock, &headroom);
   if (path == MEMORY_PATH_OOM) {
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     ret = CUDA_ERROR_OUT_OF_MEMORY;
@@ -4486,6 +4504,28 @@ ALLOCATED_TO_GPU:
     ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemAllocPitch, dptr, pPitch, WidthInBytes, Height, ElementSizeBytes);
   } else {
     ret = CUDA_ERROR_NOT_FOUND;
+  }
+  if (ret == CUDA_SUCCESS && headroom != SIZE_MAX && *pPitch > headroom / Height) {
+    /* The driver's free can wait on device work. Drop the device lock before
+     * rolling back, keeping cancellation deferred until the rollback ends. */
+    int cancel_state;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+    if (lock.defer_cancel) {
+      cancel_state = lock.cancel_state;
+      lock.cancel_state = PTHREAD_CANCEL_DISABLE;
+    }
+    unlock_gpu_device(&lock);
+    CUresult undone = real_mem_free(*dptr);
+    if (undone == CUDA_SUCCESS) {
+      *dptr = 0;
+      *pPitch = 0;
+      metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
+      ret = CUDA_ERROR_OUT_OF_MEMORY;
+    } else {
+      LOGGER(WARNING, "could not free an over-limit pitched allocation, return: %d", undone);
+    }
+    pthread_setcancelstate(cancel_state, NULL);
+    goto DONE;
   }
   if (unlikely(ret == CUDA_ERROR_OUT_OF_MEMORY)) {
     metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
@@ -6496,7 +6536,7 @@ static CUresult graph_mem_admit_dev(const graph_mem_dev_t *d, const graph_mem_t 
   size_t available = graph_pool_available(d->dev, (size_t)reserved, k, exec, d->own_held, t, mem);
   size_t growth = d->need > available ? d->need - available : 0;
   if (growth == 0) return CUDA_SUCCESS;
-  if (prepare_allocation((CUdevice)d->dev, growth, 0, 3, NULL, 0, &host_index, lock) == MEMORY_PATH_OOM) {
+  if (prepare_allocation((CUdevice)d->dev, growth, 0, 3, NULL, 0, &host_index, lock, NULL) == MEMORY_PATH_OOM) {
     graph_running_cancel(t);
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     LOGGER(VERBOSE, "graph upload/launch refused: device %d pool would grow by %zu bytes",
@@ -7055,7 +7095,7 @@ CUresult cuGraphAddMemAllocNode(CUgraphNode *phGraphNode, CUgraph hGraph,
     goto CALL;
   }
   CUdevice device = (CUdevice)nodeParams->poolProps.location.id;
-  path = prepare_allocation(device, nodeParams->bytesize, 0, 1, NULL, 0, &host_index, &lock);
+  path = prepare_allocation(device, nodeParams->bytesize, 0, 1, NULL, 0, &host_index, &lock, NULL);
   if (path == MEMORY_PATH_OOM) {
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     ret = CUDA_ERROR_OUT_OF_MEMORY;
@@ -7079,13 +7119,7 @@ static CUresult mem_free_with_sequence(CUdeviceptr dptr, uint64_t sequence) {
   if (unlikely(ret != CUDA_SUCCESS)) {
     goto DONE;
   }
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemFree_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemFree_v2, dptr);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemFree))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemFree, dptr);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
+  ret = real_mem_free(dptr);
   if (likely(ret == CUDA_SUCCESS)) {
     free_gpu_virt_memory(dptr, sequence);
     graph_held_release(dptr);

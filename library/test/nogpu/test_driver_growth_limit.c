@@ -45,6 +45,8 @@ CUresult cuModuleLoadData(CUmodule *module, const void *image);
 CUresult cuModuleLoadDataEx(CUmodule *module, const void *image, unsigned int n, CUjit_option *options, void **values);
 CUresult cuModuleLoadFatBinary(CUmodule *module, const void *fatCubin);
 CUresult cuCtxSetLimit(CUlimit limit, size_t value);
+CUresult cuMemAllocPitch_v2(CUdeviceptr *ptr, size_t *pitch, size_t width, size_t height, unsigned int element);
+CUresult cuMemAlloc_v2(CUdeviceptr *ptr, size_t bytes);
 
 #define LIMIT (512 * MIB)
 #define CTX ((CUcontext)0x100)
@@ -58,6 +60,8 @@ static int g_nvml_calls, g_undone, g_primary_refs, g_sets;
 static int g_lock_free_in_call;     /* the device lock, seen from inside the driver call */
 static size_t g_stack = 1024;       /* 1 KiB of device memory per byte of stack */
 static unsigned long long g_pool;   /* idle graph pool, part of g_used */
+static CUresult g_pitch_free_ret;
+static int g_pitch_alloc_calls, g_pitch_free_calls;
 
 static nvmlReturn_t fake_compute(nvmlDevice_t d, unsigned int *n, nvmlProcessInfo_t *p) {
   (void)d;
@@ -121,6 +125,31 @@ static CUresult drv_uuid(CUuuid *uuid, CUdevice dev) {
   return CUDA_SUCCESS;
 }
 static CUresult drv_ctx_device(CUdevice *dev) { *dev = 0; return CUDA_SUCCESS; }
+
+static CUresult drv_alloc_pitch(CUdeviceptr *ptr, size_t *pitch, size_t width,
+                                size_t height, unsigned int element) {
+  g_pitch_alloc_calls++;
+  if (ptr == NULL || pitch == NULL || width != 1 || height != 32768 || element != 4) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  CUresult ret = driver_takes();
+  if (ret == CUDA_SUCCESS) {
+    *ptr = 0x8000;
+    *pitch = 512;
+  }
+  return ret;
+}
+
+static CUresult drv_free_pitch(CUdeviceptr ptr) {
+  CHECK(ptr == 0x8000 && device_lock_free(), "rollback pointer or lock state is wrong");
+  int cancel_state;
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+  CHECK(cancel_state == PTHREAD_CANCEL_DISABLE, "cancellation was enabled during rollback");
+  pthread_setcancelstate(cancel_state, NULL);
+  g_pitch_free_calls++;
+  return g_pitch_free_ret == CUDA_SUCCESS ? undo() : g_pitch_free_ret;
+}
+
 static CUresult drv_ctx_create(CUcontext *pctx, unsigned int flags, CUdevice dev) {
   (void)flags; (void)dev;
   *pctx = CTX;
@@ -222,6 +251,8 @@ static void install(void) {
 
   CUDA_FAKE(cuDeviceGetUuid_v2, drv_uuid);
   CUDA_FAKE(cuCtxGetDevice, drv_ctx_device);
+  CUDA_FAKE(cuMemAllocPitch_v2, drv_alloc_pitch);
+  CUDA_FAKE(cuMemFree_v2, drv_free_pitch);
   CUDA_FAKE(cuCtxCreate_v2, drv_ctx_create);
   CUDA_FAKE(cuCtxCreate_v3, drv_ctx_create3);
   CUDA_FAKE(cuCtxCreate_v4, drv_ctx_create4);
@@ -365,6 +396,45 @@ static void limits(void) {
   g_config.devices[0].memory_limit = 1;
 }
 
+static void pitched_allocation(void) {
+  CUdeviceptr ptr = 0;
+  size_t pitch = 0;
+  g_pitch_alloc_calls = g_pitch_free_calls = 0;
+  g_pitch_free_ret = CUDA_SUCCESS;
+
+  state(LIMIT - 16 * MIB, 16 * MIB);
+  CUresult ret = cuMemAllocPitch_v2(&ptr, &pitch, 1, 32768, 4);
+  CHECK(ret == CUDA_SUCCESS && ptr != 0 && pitch == 512 && g_pitch_free_calls == 0,
+        "pitch exactly at limit: ret %d pitch %zu", ret, pitch);
+
+  state(LIMIT - 8 * MIB, 16 * MIB);
+  ret = cuMemAllocPitch_v2(&ptr, &pitch, 1, 32768, 4);
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && ptr == 0 && pitch == 0 && g_pitch_free_calls == 1 &&
+        g_used == LIMIT - 8 * MIB, "device pitch rollback: ret %d pitch %zu", ret, pitch);
+  int cancel_state;
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+  CHECK(cancel_state == PTHREAD_CANCEL_ENABLE, "rollback did not restore cancellation");
+  pthread_setcancelstate(cancel_state, NULL);
+
+  g_pitch_free_ret = CUDA_ERROR_UNKNOWN;
+  ret = cuMemAllocPitch_v2(&ptr, &pitch, 1, 32768, 4);
+  CHECK(ret == CUDA_SUCCESS && ptr != 0 && pitch == 512 && g_pitch_free_calls == 2 &&
+        g_used == LIMIT + 8 * MIB, "a failed rollback lost the caller's allocation");
+
+  state(LIMIT - 8 * MIB, 0);
+  ret = cuMemAllocPitch_v2(&ptr, &pitch, SIZE_MAX, 2, 4);
+  CHECK(ret == CUDA_ERROR_INVALID_VALUE && g_nvml_calls == 0, "invalid pitch round-up reached budget admission");
+  ret = cuMemAllocPitch_v2(&ptr, &pitch, 1024, SIZE_MAX, 4);
+  CHECK(ret == CUDA_ERROR_INVALID_VALUE && g_nvml_calls == 0, "invalid pitch product reached budget admission");
+  ret = cuMemAllocPitch_v2(NULL, &pitch, 1, 32768, 4);
+  CHECK(ret == CUDA_ERROR_INVALID_VALUE && g_nvml_calls == 0 && g_pitch_alloc_calls == 6,
+        "invalid pitch arguments should reach the driver");
+
+  state(LIMIT - 8 * MIB, 0);
+  ret = cuMemAlloc_v2(&ptr, SIZE_MAX);
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY, "a wrapped budget comparison returned %d", ret);
+}
+
 int main(void) {
   test_session();
   install();
@@ -376,5 +446,6 @@ int main(void) {
   creations();
   active_primary_context();
   limits();
+  pitched_allocation();
   return test_report("test_driver_growth_limit");
 }
