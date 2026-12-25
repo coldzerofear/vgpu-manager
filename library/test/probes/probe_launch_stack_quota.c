@@ -50,6 +50,14 @@ static int run(CUfunction fn, CUdeviceptr dst, int quota, int preflight, int loc
     if (stack != initial_stack || (room < initial_room && initial_room - room > margin)) return 1;
   }
   void *params[] = {&dst};
+  CUresult invalid = cuLaunchKernel(fn, 1, 1, 1, 0, 1, 1, 0, NULL, params, NULL);
+  CHECK_DRV_API(sample("after invalid launch", &room, &stack));
+  printf("invalid launch=%d\n", invalid);
+  if (invalid != CUDA_ERROR_INVALID_VALUE || stack != initial_stack ||
+      (room < initial_room && initial_room - room > margin)) {
+    if (filler) CHECK_DRV_API(cuMemFree(filler));
+    return 1;
+  }
   CUresult launch = cuLaunchKernel(fn, 1, 1, 1, 128, 1, 1, 0, NULL, params, NULL);
   CHECK_DRV_API(sample("after launch", &room, &stack));
   CHECK_DRV_API(cuCtxSynchronize());
