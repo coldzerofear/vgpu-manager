@@ -2070,6 +2070,12 @@ Context 创建、模块加载和调高 context 上限都可能在驱动内部占
 - `cuLibraryLoadData`、`cuLibraryLoadFromFile` 因兼容性没有被劫持，CUDA runtime 自带的模块加载也可能不经过 `cuModuleLoad*`。
 - 在 GTX 1050 Ti、580.196.07 上用两个 context 加载含 128 MiB globals 的 CUDA library。EAGER 模式的 `cuLibraryLoadData` 返回后，占用共增加 256 MiB。LAZY 模式的 load 和 get kernel 没有可见增长，两个 context 各自首次调用 `cuKernelGetFunction` 时增加 128 MiB。卸载后回到原用量。预先将虚拟余量压至约 64 MiB 时，EAGER load 与 LAZY get function 仍各自成功，表明这两条路径都能在普通分配检查前越过配额。当前实测只覆盖单卡、同设备双 context。
 - 同一环境的 `probe_library_residency file` 使用 `cuLibraryLoadFromFile`。原生驱动 EAGER 加载增长 256 MiB，LAZY 在两个 context 获取函数时各增长 128 MiB，两种模式卸载后均恢复原用量。
+
+#### 首次 launch 的局部内存增长
+
+在 GTX 1050 Ti、580.196.07 上，`probe_launch_stack_quota` 使用实际局部帧为 65536 字节的 kernel。原生 EAGER 和 LAZY 均在第一次提交时将 stack limit 从 1024 提升至 65536，余量减少 840,957,952 字节，全部 128 个输出值正确。显式调高 stack 得到相同的用量，显式恢复后用量回到原值。
+
+3072 MiB 限额下仅剩 418,955,264 字节时，当前库的 launch 成功且写入输出，stack 升至 65536、余量归零。探针的 `quota` 模式因此失败。未来修复要在提交之前拒绝，断言输出维持为零、stack 和余量恢复，并在释放填充后验证同一 kernel 写满全部预期输出。还需验证驱动原始参数错误、不同流及 context、capture 和并发修改 stack 的语义，避免把显式调高 stack 的副作用带进这些路径。
 - 两个进程同时越限时，双方的检查可能都看到对方的占用而都被拒绝。
 - 另一线程在检查期间 retain 了同一个 primary context 时，撤销只释放自己的引用，context 会继续存在。
 

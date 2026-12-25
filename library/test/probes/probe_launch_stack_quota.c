@@ -1,0 +1,114 @@
+/*
+ * A large local frame can grow the context stack during the first launch.
+ * Run without preload for residency, or with preload and "quota" for admission.
+ */
+#include <cuda.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "test_utils.h"
+
+static const char ptx[] =
+    ".version 6.0\n.target sm_30\n.address_size 64\n"
+    ".visible .entry stack_probe(.param .u64 output) {\n"
+    ".local .align 16 .b8 frame[65536];\n"
+    ".reg .u32 t, v; .reg .u64 p, q;\n"
+    "mov.u32 t, %tid.x; cvt.u64.u32 q, t; shl.b64 q, q, 2;\n"
+    "mov.u64 p, frame; add.u64 p, p, q;\n"
+    "st.local.u32 [p], t; ld.local.u32 v, [p];\n"
+    "add.u32 v, v, 1; ld.param.u64 p, [output]; add.u64 p, p, q;\n"
+    "st.global.u32 [p], v; ret; }\n";
+
+static CUresult sample(const char *stage, size_t *room, size_t *stack) {
+  size_t total;
+  CHECK_DRV_API(cuMemGetInfo(room, &total));
+  CHECK_DRV_API(cuCtxGetLimit(stack, CU_LIMIT_STACK_SIZE));
+  printf("%s: free=%zu stack=%zu\n", stage, *room, *stack);
+  return CUDA_SUCCESS;
+}
+
+static int run(CUfunction fn, CUdeviceptr dst, int quota, int preflight, int local) {
+  const size_t margin = (size_t)16 << 20;
+  size_t initial_room, initial_stack, room, stack;
+  CHECK_DRV_API(cuMemsetD32(dst, 0, 128));
+  CHECK_DRV_API(cuCtxSynchronize());
+  CHECK_DRV_API(sample("before launch", &initial_room, &initial_stack));
+  CUdeviceptr filler = 0;
+  if (quota) {
+    const size_t leave = (size_t)400 << 20;
+    if (initial_room <= leave || cuMemAlloc(&filler, initial_room - leave) != CUDA_SUCCESS) {
+      printf("SKIP (could not fill the context quota)\n");
+      return VGPU_TEST_RC_SKIP;
+    }
+    CHECK_DRV_API(sample("after filling", &initial_room, &initial_stack));
+  }
+  if (preflight) {
+    CHECK_DRV_API(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, (size_t)local));
+    CHECK_DRV_API(sample("after explicit raise", &room, &stack));
+    CHECK_DRV_API(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, initial_stack));
+    CHECK_DRV_API(sample("after explicit restore", &room, &stack));
+    if (stack != initial_stack || (room < initial_room && initial_room - room > margin)) return 1;
+  }
+  void *params[] = {&dst};
+  CUresult launch = cuLaunchKernel(fn, 1, 1, 1, 128, 1, 1, 0, NULL, params, NULL);
+  CHECK_DRV_API(sample("after launch", &room, &stack));
+  CHECK_DRV_API(cuCtxSynchronize());
+  CHECK_DRV_API(sample("after synchronize", &room, &stack));
+  unsigned int result[128];
+  CHECK_DRV_API(cuMemcpyDtoH(result, dst, sizeof(result)));
+  printf("launch=%d output[0]=%u output[127]=%u\n", launch, result[0], result[127]);
+  int wrote = 1, untouched = 1;
+  for (unsigned int i = 0; i < 128; i++) {
+    wrote &= result[i] == i + 1;
+    untouched &= result[i] == 0;
+  }
+
+  if (!quota) {
+    return launch != CUDA_SUCCESS || !wrote || stack <= initial_stack || room >= initial_room;
+  }
+
+  int failed = launch != CUDA_ERROR_OUT_OF_MEMORY || !untouched ||
+               stack != initial_stack || (room < initial_room && initial_room - room > margin);
+  CHECK_DRV_API(cuMemFree(filler));
+  CHECK_DRV_API(cuLaunchKernel(fn, 1, 1, 1, 128, 1, 1, 0, NULL, params, NULL));
+  CHECK_DRV_API(cuCtxSynchronize());
+  CHECK_DRV_API(cuMemcpyDtoH(result, dst, sizeof(result)));
+  printf("retry output[0]=%u output[127]=%u\n", result[0], result[127]);
+  for (unsigned int i = 0; i < 128; i++) {
+    if (result[i] != i + 1) return 1;
+  }
+  return failed;
+}
+
+int main(int argc, char **argv) {
+  int quota = argc == 2 && strcmp(argv[1], "quota") == 0;
+  int preflight = argc == 2 && strcmp(argv[1], "preflight") == 0;
+  if (argc > 2 || (argc == 2 && !quota && !preflight)) {
+    fprintf(stderr, "usage: %s [quota|preflight]\n", argv[0]);
+    return 1;
+  }
+  if (quota) {
+    VGPU_REQUIRE_PRELOAD();
+  }
+  CHECK_DRV_API(cuInit(0));
+  CUdevice dev;
+  CUcontext ctx;
+  CHECK_DRV_API(cuDeviceGet(&dev, TEST_DEVICE_ID));
+  CHECK_DRV_API(CUCTX_CREATE(&ctx, 0, dev));
+  CUdeviceptr dst;
+  CHECK_DRV_API(cuMemAlloc(&dst, 128 * sizeof(unsigned int)));
+  CUmodule mod;
+  CUjit_option jit = CU_JIT_OPTIMIZATION_LEVEL;
+  void *level = NULL;   /* Keep the local frame even if the JIT can fold the load. */
+  CHECK_DRV_API(cuModuleLoadDataEx(&mod, ptx, 1, &jit, &level));
+  CUfunction fn;
+  CHECK_DRV_API(cuModuleGetFunction(&fn, mod, "stack_probe"));
+  int local;
+  CHECK_DRV_API(cuFuncGetAttribute(&local, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, fn));
+  printf("local bytes=%d\n", local);
+  int verdict = run(fn, dst, quota, preflight, local);
+  CHECK_DRV_API(cuModuleUnload(mod));
+  CHECK_DRV_API(cuMemFree(dst));
+  CHECK_DRV_API(cuCtxDestroy(ctx));
+  return verdict;
+}
