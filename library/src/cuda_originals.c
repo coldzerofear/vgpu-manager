@@ -3730,27 +3730,9 @@ CUresult cuKernelSetCacheConfig(CUkernel kernel, CUfunc_cache config, CUdevice d
 //    return CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetUnifiedFunction, fptr, library, symbol);
 //}
 //
-//CUresult cuLibraryLoadData(CUlibrary *library, const void *code, CUjit_option *jitOptions,
-//                            void **jitOptionsValues, unsigned int numJitOptions,
-//                            CUlibraryOption *libraryOptions, void **libraryOptionValues,
-//                            unsigned int numLibraryOptions) {
-//    return CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryLoadData, library, code,
-//                            jitOptions, jitOptionsValues, numJitOptions, libraryOptions,
-//                            libraryOptionValues, numLibraryOptions);
-//}
-//
-//CUresult cuLibraryLoadFromFile(CUlibrary *library, const char *fileName, CUjit_option *jitOptions,
-//                               void **jitOptionsValues, unsigned int numJitOptions,
-//                               CUlibraryOption *libraryOptions, void **libraryOptionValues,
-//                               unsigned int numLibraryOptions) {
-//    return CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryLoadFromFile, library, fileName,
-//                            jitOptions, jitOptionsValues, numJitOptions, libraryOptions,
-//                            libraryOptionValues, numLibraryOptions);
-//}
-//
-//CUresult cuLibraryUnload(CUlibrary library) {
-//    return CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryUnload, library);
-//}
+CUresult cuLibraryUnload(CUlibrary library) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryUnload, library);
+}
 
 CUresult cuMulticastAddDevice(CUmemGenericAllocationHandle mcHandle, CUdevice dev) {
     return CUDA_ENTRY_CHECK(cuda_library_entry, cuMulticastAddDevice, mcHandle, dev);

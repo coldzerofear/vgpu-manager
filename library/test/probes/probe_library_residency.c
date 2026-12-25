@@ -13,7 +13,9 @@
 static const char ptx[] =
     ".version 6.0\n.target sm_30\n.address_size 64\n"
     ".visible .global .align 4 .b8 big[134217728];\n"
-    ".visible .entry touch() { ret; }\n";
+    ".visible .entry touch(.param .u64 output) {\n"
+    "  .reg .u64 addr; .reg .u32 value;\n"
+    "  ld.param.u64 addr, [output]; mov.u32 value, 73; st.global.u32 [addr], value; ret; }\n";
 
 static int sample(const char *stage, const CUcontext ctx[2], const CUdevice dev[2]) {
   CUcontext previous = NULL;
@@ -30,7 +32,18 @@ static int sample(const char *stage, const CUcontext ctx[2], const CUdevice dev[
 }
 
 static CUresult load_library(CUlibrary *library, int file) {
-  if (!file) return cuLibraryLoadData(library, ptx, NULL, NULL, 0, NULL, NULL, 0);
+  __typeof__(&cuLibraryLoadData) load_data = cuLibraryLoadData;
+  __typeof__(&cuLibraryLoadFromFile) load_file = cuLibraryLoadFromFile;
+  if (getenv("VGPU_PROBE_LIBRARY_GETPROC") != NULL) {
+    void *address = NULL;
+    CUresult query = cuGetProcAddress(file ? "cuLibraryLoadFromFile" : "cuLibraryLoadData",
+                                      &address, 12000, 0, NULL);
+    if (query != CUDA_SUCCESS) return query;
+    if (address == NULL) return CUDA_ERROR_NOT_FOUND;
+    if (file) load_file = (__typeof__(load_file))address;
+    else load_data = (__typeof__(load_data))address;
+  }
+  if (!file) return load_data(library, ptx, NULL, NULL, 0, NULL, NULL, 0);
   char path[] = "/tmp/vgpu-library-residency-XXXXXX";
   int fd = mkstemp(path);
   if (fd < 0) {
@@ -41,12 +54,35 @@ static CUresult load_library(CUlibrary *library, int file) {
   int closed = close(fd);
   CUresult ret = CUDA_ERROR_OPERATING_SYSTEM;
   if (written == (ssize_t)(sizeof(ptx) - 1) && closed == 0) {
-    ret = cuLibraryLoadFromFile(library, path, NULL, NULL, 0, NULL, NULL, 0);
+    ret = load_file(library, path, NULL, NULL, 0, NULL, NULL, 0);
   } else {
     fprintf(stderr, "could not save the probe's PTX\n");
   }
   unlink(path);
   return ret;
+}
+
+static int check_load_quota(int file) {
+  size_t room, total, after;
+  const size_t leave = (size_t)64 << 20;
+  CHECK_DRV_API(cuMemGetInfo(&room, &total));
+  if (room <= leave) return 1;
+  CUdeviceptr filler;
+  CHECK_DRV_API(cuMemAlloc(&filler, room - leave));
+  CHECK_DRV_API(cuMemGetInfo(&room, &total));
+  CUcontext caller;
+  CHECK_DRV_API(cuCtxGetCurrent(&caller));
+  CUlibrary library = NULL;
+  CUresult ret = load_library(&library, file);
+  CUcontext current;
+  CHECK_DRV_API(cuCtxGetCurrent(&current));
+  CHECK_DRV_API(cuMemGetInfo(&after, &total));
+  printf("limited load: ret=%d library=%p room=%zu after=%zu\n",
+         ret, (void *)library, room, after);
+  int failed = ret != CUDA_ERROR_OUT_OF_MEMORY || library != NULL || after < room || current != caller;
+  if (ret == CUDA_SUCCESS) CHECK_DRV_API(cuLibraryUnload(library));
+  CHECK_DRV_API(cuMemFree(filler));
+  return failed;
 }
 #endif
 
@@ -57,20 +93,30 @@ int main(int argc, char **argv) {
   printf("SKIP (requires CUDA 12 headers)\n");
   return VGPU_TEST_RC_SKIP;
 #else
-  int split = 0, file = 0;
+  int split = 0, file = 0, quota = 0;
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "split") == 0 && !split) {
       split = 1;
     } else if (strcmp(argv[i], "file") == 0 && !file) {
       file = 1;
+    } else if (strcmp(argv[i], "quota") == 0 && !quota) {
+      quota = 1;
     } else {
-      fprintf(stderr, "usage: %s [split] [file]\n", argv[0]);
+      fprintf(stderr, "usage: %s [split] [file] [quota]\n", argv[0]);
       return 1;
     }
   }
   CHECK_DRV_API(cuInit(0));
   int count;
   CHECK_DRV_API(cuDeviceGetCount(&count));
+  if (quota) {
+    VGPU_REQUIRE_PRELOAD();
+    const char *loading = getenv("CUDA_MODULE_LOADING");
+    if (count != 1 || loading == NULL || strcmp(loading, "EAGER") != 0) {
+      printf("SKIP (quota check needs one visible GPU and EAGER mode)\n");
+      return VGPU_TEST_RC_SKIP;
+    }
+  }
   if (split && count < 2) {
     printf("SKIP (split mode requires two visible GPUs)\n");
     return VGPU_TEST_RC_SKIP;
@@ -81,6 +127,7 @@ int main(int argc, char **argv) {
     CHECK_DRV_API(cuDeviceGet(&dev[i], split ? i : 0));
     CHECK_DRV_API(CUCTX_CREATE(&ctx[i], 0, dev[i]));
   }
+  int failed = quota ? check_load_quota(file) : 0;
   if (sample("before load", ctx, dev)) return 1;
   CUlibrary library;
   CHECK_DRV_API(load_library(&library, file));
@@ -90,17 +137,26 @@ int main(int argc, char **argv) {
   if (sample("after get kernel", ctx, dev)) return 1;
   for (int i = 0; i < 2; i++) {
     CHECK_DRV_API(cuCtxSetCurrent(ctx[i]));
+    CUdeviceptr output;
+    CHECK_DRV_API(cuMemAlloc(&output, sizeof(unsigned int)));
+    CHECK_DRV_API(cuMemsetD32(output, 0, 1));
     CUfunction fn;
     CHECK_DRV_API(cuKernelGetFunction(&fn, kernel));
     if (sample(i == 0 ? "after get function 0" : "after get function 1", ctx, dev)) return 1;
-    CHECK_DRV_API(cuLaunchKernel(fn, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL));
+    void *args[] = {&output};
+    CHECK_DRV_API(cuLaunchKernel(fn, 1, 1, 1, 1, 1, 1, 0, NULL, args, NULL));
     CHECK_DRV_API(cuCtxSynchronize());
+    unsigned int value;
+    CHECK_DRV_API(cuMemcpyDtoH(&value, output, sizeof(value)));
+    CHECK_DRV_API(cuMemFree(output));
+    printf("context %d kernel output=%u\n", i, value);
+    failed |= value != 73;
     if (sample(i == 0 ? "after launch and sync 0" : "after launch and sync 1", ctx, dev)) return 1;
   }
   CHECK_DRV_API(cuLibraryUnload(library));
   if (sample("after unload", ctx, dev)) return 1;
   CHECK_DRV_API(cuCtxDestroy(ctx[1]));
   CHECK_DRV_API(cuCtxDestroy(ctx[0]));
-  return 0;
+  return failed;
 #endif
 }

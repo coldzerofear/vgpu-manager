@@ -51,6 +51,9 @@ CUresult cuMemHostAlloc(void **ptr, size_t bytes, unsigned int flags);
 CUresult cuMemHostRegister_v2(void *ptr, size_t bytes, unsigned int flags);
 CUresult cuArrayCreate_v2(CUarray *array, const CUDA_ARRAY_DESCRIPTOR *desc);
 CUresult cuArray3DCreate_v2(CUarray *array, const CUDA_ARRAY3D_DESCRIPTOR *desc);
+CUresult cuLibraryLoadData(CUlibrary *library, const void *code,
+                           CUjit_option *jit, void **jit_values, unsigned int jit_count,
+                           CUlibraryOption *opts, void **values, unsigned int count);
 CUresult cuMipmappedArrayCreate(CUmipmappedArray *array, const CUDA_ARRAY3D_DESCRIPTOR *desc,
                                unsigned int levels);
 
@@ -71,6 +74,8 @@ static int g_pitch_alloc_calls, g_pitch_free_calls;
 static char g_host_buffer;
 static CUresult g_host_undo_ret;
 static CUresult g_array_undo_ret;
+static CUresult g_library_undo_ret;
+static int g_visible_devices = 1;
 
 static nvmlReturn_t fake_compute(nvmlDevice_t d, unsigned int *n, nvmlProcessInfo_t *p) {
   (void)d;
@@ -134,6 +139,37 @@ static CUresult drv_uuid(CUuuid *uuid, CUdevice dev) {
   return CUDA_SUCCESS;
 }
 static CUresult drv_ctx_device(CUdevice *dev) { *dev = 0; return CUDA_SUCCESS; }
+
+static CUresult drv_device_count(int *count) {
+  *count = g_visible_devices;
+  return CUDA_SUCCESS;
+}
+
+static CUresult drv_device_get(CUdevice *device, int ordinal) {
+  if (ordinal != 0) return CUDA_ERROR_INVALID_DEVICE;
+  *device = 0;
+  return CUDA_SUCCESS;
+}
+
+static CUresult drv_library_load(CUlibrary *out, const void *code,
+                                 CUjit_option *jit, void **jit_values, unsigned int jit_count,
+                                 CUlibraryOption *opts, void **values, unsigned int count) {
+  (void)jit;
+  (void)jit_values;
+  (void)jit_count;
+  (void)opts;
+  (void)values;
+  (void)count;
+  if (out == NULL || code == NULL) return CUDA_ERROR_INVALID_VALUE;
+  CUresult ret = driver_takes();
+  if (ret == CUDA_SUCCESS) *out = (CUlibrary)0x700;
+  return ret;
+}
+
+static CUresult drv_library_unload(CUlibrary library) {
+  CHECK(library == (CUlibrary)0x700 && device_lock_free(), "wrong library or lock during rollback");
+  return g_library_undo_ret == CUDA_SUCCESS ? undo() : g_library_undo_ret;
+}
 
 static CUresult drv_alloc_pitch(CUdeviceptr *ptr, size_t *pitch, size_t width,
                                 size_t height, unsigned int element) {
@@ -309,6 +345,10 @@ static void install(void) {
   NVML_FAKE(nvmlDeviceGetGraphicsRunningProcesses_v3, fake_graphics);
 
   CUDA_FAKE(cuDeviceGetUuid_v2, drv_uuid);
+  CUDA_FAKE(cuDeviceGetCount, drv_device_count);
+  CUDA_FAKE(cuDeviceGet, drv_device_get);
+  CUDA_FAKE(cuLibraryLoadData, drv_library_load);
+  CUDA_FAKE(cuLibraryUnload, drv_library_unload);
   CUDA_FAKE(cuCtxGetDevice, drv_ctx_device);
   CUDA_FAKE(cuMemAllocPitch_v2, drv_alloc_pitch);
   CUDA_FAKE(cuMemFree_v2, drv_free_pitch);
@@ -576,6 +616,33 @@ static void array_residency(void) {
         "failed rollback hid a live mip chain");
 }
 
+static void library_residency(void) {
+  const char code[] = "driver fixture";
+  CUlibrary library = NULL;
+  g_library_undo_ret = CUDA_SUCCESS;
+  state(LIMIT + 8 * MIB, 0);
+  CHECK(cuLibraryLoadData(&library, code, NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS &&
+        library != NULL && g_undone == 0, "no-growth library load was refused");
+
+  state(LIMIT - 8 * MIB, 16 * MIB);
+  CHECK(cuLibraryLoadData(&library, code, NULL, NULL, 0, NULL, NULL, 0) == CUDA_ERROR_OUT_OF_MEMORY &&
+        library == NULL && g_used == LIMIT - 8 * MIB && g_undone == 1, "library quota rollback did not restore usage");
+
+  g_library_undo_ret = CUDA_ERROR_UNKNOWN;
+  CHECK(cuLibraryLoadData(&library, code, NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS &&
+        library != NULL && g_undone == 1, "failed rollback hid a live library");
+
+  g_visible_devices = 2;
+  state(LIMIT - 8 * MIB, 16 * MIB);
+  CHECK(cuLibraryLoadData(&library, code, NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS &&
+        library != NULL && g_undone == 0 && g_nvml_calls == 0, "single-GPU check ran with two visible devices");
+  g_visible_devices = 1;
+
+  state(LIMIT - 8 * MIB, 16 * MIB);
+  CHECK(cuLibraryLoadData(NULL, code, NULL, NULL, 0, NULL, NULL, 0) == CUDA_ERROR_INVALID_VALUE &&
+        g_undone == 0 && g_nvml_calls == 0, "NULL output changed the driver error or sampled quota");
+}
+
 int main(void) {
   test_session();
   install();
@@ -590,5 +657,6 @@ int main(void) {
   pitched_allocation();
   pinned_host_memory();
   array_residency();
+  library_residency();
   return test_report("test_driver_growth_limit");
 }

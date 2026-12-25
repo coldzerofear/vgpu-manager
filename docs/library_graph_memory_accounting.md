@@ -2067,9 +2067,13 @@ Context 创建、模块加载和调高 context 上限都可能在驱动内部占
 2026-12-25 补测首次 primary retain。GTX 1050 Ti 上首次 retain 增加约 46 MiB。用普通 context 将 3072 MiB 配额余量压至其下后，retain 返回 OOM，primary 保持未激活，调用者的 current context 保持原样。释放填充后重新 retain 成功。
 
 - 驱动推迟到之后才占用的显存不在检查范围内，例如默认的模块延迟加载（`CUDA_MODULE_LOADING=LAZY`）和首次 launch 时的分配。NVML 会计入，由后续分配的检查承担。
-- `cuLibraryLoadData`、`cuLibraryLoadFromFile` 因兼容性没有被劫持，CUDA runtime 自带的模块加载也可能不经过 `cuModuleLoad*`。
+- CUDA runtime 自带的模块加载可能不经过 `cuModuleLoad*`。CUDA library 的加载和首次取函数是独立入口。
 - 在 GTX 1050 Ti、580.196.07 上用两个 context 加载含 128 MiB globals 的 CUDA library。EAGER 模式的 `cuLibraryLoadData` 返回后，占用共增加 256 MiB。LAZY 模式的 load 和 get kernel 没有可见增长，两个 context 各自首次调用 `cuKernelGetFunction` 时增加 128 MiB。卸载后回到原用量。预先将虚拟余量压至约 64 MiB 时，EAGER load 与 LAZY get function 仍各自成功，表明这两条路径都能在普通分配检查前越过配额。当前实测只覆盖单卡、同设备双 context。
 - 同一环境的 `probe_library_residency file` 使用 `cuLibraryLoadFromFile`。原生驱动 EAGER 加载增长 256 MiB，LAZY 在两个 context 获取函数时各增长 128 MiB，两种模式卸载后均恢复原用量。
+
+单可见 GPU 下，`cuLibraryLoadData` 和 `cuLibraryLoadFromFile` 现在使用该卡的容器用量检查调用返回时的增长，包括同卡多个 context。超限时卸载尚未返回的 library，卸载成功后清空输出并返回 OOM。卸载失败会保留可供调用方清理的句柄并记录告警。检查不根据加载模式环境变量猜测实际增长。多可见 GPU、活动 capture、缺少卸载入口及 LAZY 首次取函数的增长需要各自验证。
+
+GTX 1050 Ti、580.196.07、CUDA 12.9，两个 context，3072 MiB 配额。内存及文件两路各测试直接调用和过程查询。EAGER 且余量为 66,633,728 字节时，旧库四组均加载成功并耗尽额度。修复版四组均返回 OOM、句柄为空、current context 保留且余量恢复。释放填充后重试，两个 context 均成功取函数并执行。LAZY 充足配额下的内存和文件控制组通过。
 
 #### 首次 launch 的局部内存增长
 

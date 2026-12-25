@@ -817,6 +817,12 @@ CUresult cuModuleLoadDataEx(CUmodule *module, const void *image,
                             void **optionValues);
 CUresult cuModuleLoadFatBinary(CUmodule *module, const void *fatCubin);
 CUresult cuCtxSetLimit(CUlimit limit, size_t value);
+CUresult cuLibraryLoadData(CUlibrary *library, const void *code,
+                           CUjit_option *jitOptions, void **jitOptionsValues, unsigned int numJitOptions,
+                           CUlibraryOption *libraryOptions, void **libraryOptionValues, unsigned int numLibraryOptions);
+CUresult cuLibraryLoadFromFile(CUlibrary *library, const char *fileName,
+                               CUjit_option *jitOptions, void **jitOptionsValues, unsigned int numJitOptions,
+                               CUlibraryOption *libraryOptions, void **libraryOptionValues, unsigned int numLibraryOptions);
 CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev);
 CUresult cuDevicePrimaryCtxRelease(CUdevice dev);
 CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev);
@@ -914,6 +920,8 @@ entry_t cuda_hooks_entry[] = {
     {.name = "cuModuleLoadData", .fn_ptr = cuModuleLoadData},
     {.name = "cuModuleLoadDataEx", .fn_ptr = cuModuleLoadDataEx},
     {.name = "cuModuleLoadFatBinary", .fn_ptr = cuModuleLoadFatBinary},
+    {.name = "cuLibraryLoadData", .fn_ptr = cuLibraryLoadData},
+    {.name = "cuLibraryLoadFromFile", .fn_ptr = cuLibraryLoadFromFile},
     {.name = "cuCtxSetLimit", .fn_ptr = cuCtxSetLimit},
     {.name = "cuMemHostRegister", .fn_ptr = cuMemHostRegister},
     {.name = "cuMemHostRegister_v2", .fn_ptr = cuMemHostRegister_v2},
@@ -7955,6 +7963,54 @@ CUresult cuModuleLoadFatBinary(CUmodule *module, const void *fatCubin) {
   driver_growth_begin_current(&g);
   return module_loaded(&g, module, CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleLoadFatBinary, module,
                                                     fatCubin));
+}
+
+/* Library loads may affect several contexts, including ones other than the
+ * current context. Aggregate their residency on the sole visible device. */
+static void library_load_begin(driver_growth_t *growth, CUlibrary *library) {
+  *growth = (driver_growth_t){0};
+  if (library == NULL || capture_maybe_open() ||
+      !CUDA_FIND_ENTRY(cuda_library_entry, cuLibraryUnload)) return;
+  int count = 0;
+  CUdevice device;
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuDeviceGetCount, &count) == CUDA_SUCCESS &&
+      count == 1 && CUDA_INTERNAL_CHECK(cuda_library_entry, cuDeviceGet, &device, 0) == CUDA_SUCCESS) {
+    driver_growth_begin(growth, device);
+  }
+}
+
+static CUresult library_load_finish(const driver_growth_t *growth, CUlibrary *library, CUresult ret) {
+  if (ret != CUDA_SUCCESS || library == NULL || *library == NULL ||
+      !driver_growth_refused(growth)) return ret;
+  CUresult undo = CUDA_INTERNAL_CHECK(cuda_library_entry, cuLibraryUnload, *library);
+  if (undo != CUDA_SUCCESS) {
+    LOGGER(WARNING, "could not unload an over-limit CUDA library: %d", undo);
+    return ret;
+  }
+  *library = NULL;
+  return CUDA_ERROR_OUT_OF_MEMORY;
+}
+
+CUresult cuLibraryLoadData(CUlibrary *library, const void *code,
+                           CUjit_option *jitOptions, void **jitOptionsValues, unsigned int numJitOptions,
+                           CUlibraryOption *libraryOptions, void **libraryOptionValues, unsigned int numLibraryOptions) {
+  driver_growth_t growth;
+  library_load_begin(&growth, library);
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryLoadData, library, code,
+                                 jitOptions, jitOptionsValues, numJitOptions, libraryOptions,
+                                 libraryOptionValues, numLibraryOptions);
+  return library_load_finish(&growth, library, ret);
+}
+
+CUresult cuLibraryLoadFromFile(CUlibrary *library, const char *fileName,
+                               CUjit_option *jitOptions, void **jitOptionsValues, unsigned int numJitOptions,
+                               CUlibraryOption *libraryOptions, void **libraryOptionValues, unsigned int numLibraryOptions) {
+  driver_growth_t growth;
+  library_load_begin(&growth, library);
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryLoadFromFile, library, fileName,
+                                 jitOptions, jitOptionsValues, numJitOptions, libraryOptions,
+                                 libraryOptionValues, numLibraryOptions);
+  return library_load_finish(&growth, library, ret);
 }
 
 /* Raising CU_LIMIT_STACK_SIZE makes the driver back the new stack for every thread the
