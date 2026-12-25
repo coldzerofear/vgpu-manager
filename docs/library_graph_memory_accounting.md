@@ -2066,3 +2066,9 @@ Context 创建、模块加载和调高 context 上限都可能在驱动内部占
 - `cuLibraryLoadData`、`cuLibraryLoadFromFile` 因兼容性没有被劫持，CUDA runtime 自带的模块加载也可能不经过 `cuModuleLoad*`。
 - 两个进程同时越限时，双方的检查可能都看到对方的占用而都被拒绝。
 - 另一线程在检查期间 retain 了同一个 primary context 时，撤销只释放自己的引用，context 会继续存在。
+
+### 显式 host NUMA pool 的预算归属（2026-12-25）
+
+显式异步分配的位置由 pool 决定。成功创建或取得 host NUMA pool 后，库在原有进程内 pool 表中登记其位置。该 pool 的显式分配交由驱动执行，设备显存预算和 capture 显存账本不计入其宿主内存。CUDA 12.9 的驱动契约规定导入 pool 不支持新分配，该入口的未知 pool 回退策略保持原样。
+
+GTX 1050 Ti、驱动 580.196.07、CUDA 12.9 工具链，GPU 限额 3072 MiB。原生 CUDA 支持创建及分配此类 pool。用常规设备分配把剩余额度压到约 15.5 MiB 后，再从 host NUMA pool 申请 32 MiB。原库普通及 `_ptsz` 入口均误报 OOM，修复后两路都分配成功并释放。现有普通和 `_ptsz` 的设备 pool 测试均通过单卡用例，异卡用例待双 GPU 验证。

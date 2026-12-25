@@ -94,13 +94,13 @@ endforeach()
 # the _ptsz half. Defining CUDA_API_PER_THREAD_DEFAULT_STREAM makes cuda.h
 # redirect the unversioned names to the _ptsz entry points, giving that copy the
 # same coverage from one source file.
-set(_POOL_ASYNC_SRC ${TEST_SRC_DIR}/test_alloc_pool_async.c)
-if(EXISTS ${_POOL_ASYNC_SRC})
-    add_executable(test_alloc_pool_async_ptsz ${_POOL_ASYNC_SRC})
-    target_compile_definitions(test_alloc_pool_async_ptsz
-                               PRIVATE CUDA_API_PER_THREAD_DEFAULT_STREAM)
-    vgpu_configure_c_test(test_alloc_pool_async_ptsz)
-endif()
+foreach(name test_alloc_pool_async test_host_pool_limit)
+    if(TARGET ${name})
+        add_executable(${name}_ptsz ${TEST_SRC_DIR}/${name}.c)
+        target_compile_definitions(${name}_ptsz PRIVATE CUDA_API_PER_THREAD_DEFAULT_STREAM)
+        vgpu_configure_c_test(${name}_ptsz)
+    endif()
+endforeach()
 
 # Same reason: without this variant the _ptsz copies of the async allocation
 # hooks are never executed, so a defect introduced in one of them passes every

@@ -6845,9 +6845,10 @@ DONE:
  * hStream" (cuda.h), and measured so (V100, driver 580): neither the stream nor
  * the current context decides. No API reports it: cuMemPoolGetAccess answers
  * READWRITE for the owner and for a peer granted access alike. So it is noted
- * where a handle comes from, in a growable table (include/slot_table.h). A pool
- * missing here -- imported, host-located, or out of memory -- falls back to the
- * current context. */
+ * where a handle comes from, in a growable table (include/slot_table.h).
+ * Host NUMA pools also need an entry: their bytes are backed by host memory.
+ * A pool missing from the table falls back to the current context. */
+enum { POOL_UNKNOWN_DEVICE = -1, POOL_HOST_NUMA = -2 };
 typedef struct {
   slot_header_t h;     /* the pool */
   int dev;
@@ -6881,31 +6882,31 @@ static void pool_dev_forget(CUmemoryPool pool) {
 
 /* The device cuMemAllocFromPoolAsync allocates on. */
 static CUresult pool_alloc_device(CUmemoryPool pool, CUdevice *device) {
-  int dev = -1;
+  int dev = POOL_UNKNOWN_DEVICE;
   pthread_mutex_lock(&g_pool_dev_lock);
   const pool_dev_t *e = (const pool_dev_t *)slot_table_find(&g_pool_dev, (uintptr_t)pool, 0);
   if (e != NULL) dev = e->dev;
   pthread_mutex_unlock(&g_pool_dev_lock);
-  if (dev >= 0) {
+  if (dev != POOL_UNKNOWN_DEVICE) {
     *device = (CUdevice)dev;
     return CUDA_SUCCESS;
   }
   return CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, device);
 }
 
-CUresult cuMemPoolCreate(CUmemoryPool *pool, const CUmemPoolProps *poolProps) {
-  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemPoolCreate, pool, poolProps);
-  if (ret == CUDA_SUCCESS && pool != NULL && poolProps != NULL &&
-      poolProps->location.type == CU_MEM_LOCATION_TYPE_DEVICE) {
-    pool_dev_remember(*pool, poolProps->location.id);
+static void pool_dev_remember_location(CUmemoryPool *pool, const CUmemLocation *location) {
+  if (pool == NULL || location == NULL) return;
+  if (location->type == CU_MEM_LOCATION_TYPE_DEVICE) {
+    pool_dev_remember(*pool, location->id);
+  } else if (location->type == CU_MEM_LOCATION_TYPE_HOST_NUMA) {
+    pool_dev_remember(*pool, POOL_HOST_NUMA);
   }
-  return ret;
 }
 
-static void pool_dev_remember_location(CUmemoryPool *pool, const CUmemLocation *location) {
-  if (pool != NULL && location != NULL && location->type == CU_MEM_LOCATION_TYPE_DEVICE) {
-    pool_dev_remember(*pool, location->id);
-  }
+CUresult cuMemPoolCreate(CUmemoryPool *pool, const CUmemPoolProps *poolProps) {
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemPoolCreate, pool, poolProps);
+  if (ret == CUDA_SUCCESS && poolProps != NULL) pool_dev_remember_location(pool, &poolProps->location);
+  return ret;
 }
 
 CUresult cuMemGetDefaultMemPool(CUmemoryPool *pool_out, CUmemLocation *location, CUmemAllocationType type) {
@@ -6954,6 +6955,7 @@ CUresult cuMemAllocFromPoolAsync(CUdeviceptr *dptr, size_t bytesize,
   if (unlikely(ret != CUDA_SUCCESS)) {
     goto DONE;
   }
+  if (device == POOL_HOST_NUMA) goto CALL;
   size_t request_size = bytesize;
   path = prepare_async_allocation(device, request_size, 0, hStream, __CUDA_API_IS_PTSZ, &host_index, &lock);
   if (path == MEMORY_PATH_OOM) {
@@ -6999,6 +7001,7 @@ CUresult cuMemAllocFromPoolAsync_ptsz(CUdeviceptr *dptr, size_t bytesize,
   if (unlikely(ret != CUDA_SUCCESS)) {
     goto DONE;
   }
+  if (device == POOL_HOST_NUMA) goto CALL;
   size_t request_size = bytesize;
   path = prepare_async_allocation(device, request_size, 0, hStream, 1, &host_index, &lock);
   if (path == MEMORY_PATH_OOM) {
