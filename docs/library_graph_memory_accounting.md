@@ -2077,6 +2077,8 @@ GTX 1050 Ti、580.196.07、CUDA 12.9，两个 context，3072 MiB 配额。内存
 
 #### 首次 launch 的局部内存增长
 
+**已知限制。** 直接 launch 触发的隐式 stack 扩张仍可能越过显存配额。该项暂缓，探针保留用于复现。恢复实施时需验证拒绝发生在 kernel 提交前，且原生参数错误、capture、跨 context 以及其他 context 的并发分配行为得到保持。
+
 入口范围实测（GTX 1050 Ti、驱动 580.196.07、CUDA 12.9）：`cuLaunchCooperativeKernel` 的普通及 `_ptsz` 入口，以及 `cuLaunch`、`cuLaunchGrid` 和 `cuLaunchGridAsync`，在 EAGER 与 LAZY 下均实际执行并验证 128 项输出，stack 从 1024 增至 65536 字节，原生余量减少 840,957,952 字节。预加载后，在 3072 MiB 配额下将余量压到 418,955,264 字节，以上入口仍成功执行、扩栈并耗尽额度。普通和 `_ptsz` 构建共运行 16 组紧配额测试，其中 legacy API 由两种构建重复调用同一符号。填充发生在获取函数和设置 launch 参数之后，因此只检查函数取出时的当前余量无法覆盖该场景。
 
 `cuLaunchKernel` 和 `cuLaunchKernelEx` 的普通及 `_ptsz` 入口另在 GLOBAL capture 中各跑 EAGER 与 LAZY。原生和预加载组均在 capture 结束时保持原 stack 和余量，在实例化时扩栈，Graph 执行后的 128 项输出正确。该对照使用充足配额。多设备 cooperative launch 在此单卡实验之外。
