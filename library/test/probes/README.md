@@ -46,3 +46,6 @@ recovers any backing retained after rejection. Compile the probe with
 `CUDA_API_PER_THREAD_DEFAULT_STREAM` to exercise its per-thread entry.
 Set `VGPU_PROBE_CHILD_GRAPH=1` to wrap the captured kernel graph in a child
 node. Use a run without `VGPU_PROBE_CAPTURE_ALLOC` for this case.
+Use `graph-mixed-quota` under preload with a 3072 MiB quota to exercise two
+kernel contexts on one device. It verifies both stack limits and available
+quota after rejection, then checks both kernels' output after retry.

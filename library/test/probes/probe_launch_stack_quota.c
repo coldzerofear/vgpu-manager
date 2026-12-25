@@ -168,6 +168,90 @@ static int run_graph(CUfunction fn, CUdeviceptr dst, int quota, int foreign) {
   return failed;
 }
 
+static int run_mixed_graph(CUfunction fn, CUdeviceptr dst) {
+  CUcontext first, second;
+  CUdevice dev;
+  CHECK_DRV_API(cuCtxGetCurrent(&first));
+  CHECK_DRV_API(cuCtxGetDevice(&dev));
+  CHECK_DRV_API(CUCTX_CREATE(&second, 0, dev));
+  CUmodule mod;
+  CUfunction second_fn;
+  CUjit_option jit = CU_JIT_OPTIMIZATION_LEVEL;
+  void *level = NULL;
+  CHECK_DRV_API(cuModuleLoadDataEx(&mod, ptx, 1, &jit, &level));
+  CHECK_DRV_API(cuModuleGetFunction(&second_fn, mod, "stack_probe"));
+  CUdeviceptr second_dst;
+  CHECK_DRV_API(cuMemAlloc(&second_dst, 128 * sizeof(unsigned int)));
+  CUgraph graph;
+  CHECK_DRV_API(cuGraphCreate(&graph, 0));
+  CUgraphNode nodes[2];
+  const CUcontext contexts[] = {first, second};
+  const CUfunction functions[] = {fn, second_fn};
+  CUdeviceptr outputs[] = {dst, second_dst};
+  for (int i = 0; i < 2; i++) {
+    CHECK_DRV_API(cuCtxSetCurrent(contexts[i]));
+    void *args[] = {&outputs[i]};
+    CUDA_KERNEL_NODE_PARAMS params = {
+      .func = functions[i], .gridDimX = 1, .gridDimY = 1, .gridDimZ = 1,
+      .blockDimX = 128, .blockDimY = 1, .blockDimZ = 1, .kernelParams = args
+    };
+    CHECK_DRV_API(cuGraphAddKernelNode(&nodes[i], graph, i ? nodes : NULL, i != 0, &params));
+  }
+  size_t room, stack, old_stack[2];
+  for (int i = 0; i < 2; i++) {
+    CHECK_DRV_API(cuCtxSetCurrent(contexts[i]));
+    CHECK_DRV_API(cuMemsetD32(outputs[i], 0, 128));
+    CHECK_DRV_API(cuCtxSynchronize());
+    CHECK_DRV_API(cuCtxGetLimit(&old_stack[i], CU_LIMIT_STACK_SIZE));
+  }
+  CHECK_DRV_API(sample("before filling", &room, &stack));
+  const size_t leave = (size_t)1200 << 20;
+  CUdeviceptr filler;
+  if (room <= leave || cuMemAlloc(&filler, room - leave) != CUDA_SUCCESS) {
+    printf("SKIP (could not fill the mixed-context quota)\n");
+    return VGPU_TEST_RC_SKIP;
+  }
+  size_t before;
+  CHECK_DRV_API(sample("before limited mixed instantiate", &before, &stack));
+  CUgraphExec exec = NULL;
+  CUresult ret = instantiate(&exec, graph, NULL);
+  printf("mixed instantiate=%d, exec=%p\n", ret, (void *)exec);
+  CHECK_DRV_API(sample("after limited mixed instantiate", &room, &stack));
+  int failed = ret != CUDA_ERROR_OUT_OF_MEMORY || exec != NULL || room < before;
+  if (ret == CUDA_SUCCESS) CHECK_DRV_API(cuGraphExecDestroy(exec));
+  for (int i = 0; i < 2; i++) {
+    CHECK_DRV_API(cuCtxSetCurrent(contexts[i]));
+    CHECK_DRV_API(cuCtxGetLimit(&stack, CU_LIMIT_STACK_SIZE));
+    printf("context %d stack before=%zu after=%zu\n", i, old_stack[i], stack);
+    failed |= stack != old_stack[i];
+    if (ret == CUDA_SUCCESS) CHECK_DRV_API(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, old_stack[i]));
+  }
+  CHECK_DRV_API(cuMemFree(filler));
+  CHECK_DRV_API(instantiate(&exec, graph, NULL));
+  CHECK_DRV_API(cuGraphLaunch(exec, NULL));
+  CHECK_DRV_API(cuCtxSynchronize());
+  for (int i = 0; i < 2; i++) {
+    CHECK_DRV_API(cuCtxSetCurrent(contexts[i]));
+    unsigned int output[128];
+    CHECK_DRV_API(cuMemcpyDtoH(output, outputs[i], sizeof(output)));
+    for (unsigned int j = 0; j < 128; j++) {
+      if (output[j] != j + 1) {
+        fprintf(stderr, "wrong retry output in context %d at %u\n", i, j);
+        failed = 1;
+        break;
+      }
+    }
+  }
+  printf("mixed graph retry output checked for both contexts\n");
+  CHECK_DRV_API(cuGraphExecDestroy(exec));
+  CHECK_DRV_API(cuGraphDestroy(graph));
+  CHECK_DRV_API(cuMemFree(second_dst));
+  CHECK_DRV_API(cuModuleUnload(mod));
+  CHECK_DRV_API(cuCtxDestroy(second));
+  CHECK_DRV_API(cuCtxSetCurrent(first));
+  return failed;
+}
+
 static int run(CUfunction fn, CUdeviceptr dst, int quota, int preflight, int local) {
   const size_t margin = (size_t)16 << 20;
   size_t initial_room, initial_stack, room, stack;
@@ -233,14 +317,15 @@ int main(int argc, char **argv) {
   int quota = argc == 2 && strcmp(argv[1], "quota") == 0;
   int preflight = argc == 2 && strcmp(argv[1], "preflight") == 0;
   int graph = argc == 2 && strcmp(argv[1], "graph") == 0;
+  int mixed_quota = argc == 2 && strcmp(argv[1], "graph-mixed-quota") == 0;
   int foreign_quota = argc == 2 && strcmp(argv[1], "graph-foreign-quota") == 0;
   int graph_quota = foreign_quota || (argc == 2 && strcmp(argv[1], "graph-quota") == 0);
   int foreign = foreign_quota || (argc == 2 && strcmp(argv[1], "graph-foreign") == 0);
-  if (argc > 2 || (argc == 2 && !quota && !preflight && !graph && !graph_quota && !foreign)) {
-    fprintf(stderr, "usage: %s [quota|preflight|graph|graph-quota|graph-foreign|graph-foreign-quota]\n", argv[0]);
+  if (argc > 2 || (argc == 2 && !quota && !preflight && !graph && !graph_quota && !foreign && !mixed_quota)) {
+    fprintf(stderr, "usage: %s [quota|preflight|graph|graph-quota|graph-foreign|graph-foreign-quota|graph-mixed-quota]\n", argv[0]);
     return 1;
   }
-  if (quota || graph_quota) {
+  if (quota || graph_quota || mixed_quota) {
     VGPU_REQUIRE_PRELOAD();
   }
   CHECK_DRV_API(cuInit(0));
@@ -259,7 +344,8 @@ int main(int argc, char **argv) {
   int local;
   CHECK_DRV_API(cuFuncGetAttribute(&local, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, fn));
   printf("local bytes=%d\n", local);
-  int verdict = (graph || graph_quota || foreign) ? run_graph(fn, dst, graph_quota, foreign)
+  int verdict = mixed_quota ? run_mixed_graph(fn, dst) :
+                (graph || graph_quota || foreign) ? run_graph(fn, dst, graph_quota, foreign)
                                                  : run(fn, dst, quota, preflight, local);
   CHECK_DRV_API(cuModuleUnload(mod));
   CHECK_DRV_API(cuMemFree(dst));

@@ -2089,7 +2089,11 @@ GTX 1050 Ti 上，Flags 和 WithParams 的紧配额探针验证了 OOM、空 exe
 
 GTX 1050 Ti 上，纯 kernel 图的普通/ptsz 和 EAGER/LAZY 四组对照均在旧库成功越限、修复库返回 OOM，空 exec、stack 和余量恢复，释放填充后重试的 128 个结果正确。带 8 MiB alloc/free 节点的四组均拒绝超限实例化并恢复 stack。驱动在销毁 exec 后仍报告 Graph 池保留 32 MiB，显式 trim 后池内用量归零且余量恢复。用例同时验证这一段余量差全部由池解释，避免把 stack 残留误算作池保留。
 
-嵌入式 child graph 会把同一个 kernel context 的增长带进父 Graph 实例化。单卡在旧库复现父图实例化成功并耗尽额度。修复后沿 child 节点收集 kernel context。只有所有 kernel 节点都能归到同一个 context 才执行该检查。父图的 EAGER/LAZY、有无 upload、同一或另一个 current context 共八组均验证拒绝、恢复和 128 个正确的重试输出。仍需单独验证 conditional 节点和多个 kernel context 的归属、并发及撤销。
+嵌入式 child graph 会把同一个 kernel context 的增长带进父 Graph 实例化。单卡在旧库复现父图实例化成功并耗尽额度。修复后沿 child 节点收集 kernel context。只有所有 kernel 节点的 context 均可识别才执行该检查。父图的 EAGER/LAZY、有无 upload、同一或另一个 current context 共八组均验证拒绝、恢复和 128 个正确的重试输出。conditional 节点和跨设备的归属、并发及撤销仍待验证。
+
+同卡多个 kernel context 的实例化现在对各 context 去重，在同一设备锁下记录每个 stack 的旧值。观察到扩栈且实际用量超限时，销毁待返回的 exec，并逐个恢复发生增长的 stack。每次调用的临时快照在退出前释放。跨设备和 conditional 节点仍需独立处理。
+
+`probe_launch_stack_quota graph-mixed-quota` 在两个 context 各建一个 kernel 节点。GTX 1050 Ti 上，两者若都扩张需要约 1.57 GiB。配额只剩约 1.17 GiB 时，原库在 EAGER 和 LAZY 均实例化成功，两条 stack 都从 1 KiB 升到 64 KiB。修复库在两种模式均返回 OOM、清空 exec、恢复两个 stack 和全部可观测余量。释放填充后同一图重试通过两个 kernel 共 256 个输出检查。 WithParams 普通及 `_ptsz` 各运行 EAGER 和 LAZY，四组均通过。
 - 两个进程同时越限时，双方的检查可能都看到对方的占用而都被拒绝。
 - 另一线程在检查期间 retain 了同一个 primary context 时，撤销只释放自己的引用，context 会继续存在。
 

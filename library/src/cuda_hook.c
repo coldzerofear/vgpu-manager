@@ -6643,9 +6643,39 @@ extern CUresult _cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph,
                                     CUgraphNode *phErrorNode, char *logBuffer,
                                     size_t bufferSize);
 
-/* Collect a single kernel context across the graph and embedded child graphs.
- * Unknown ownership or a different context makes stack rollback ambiguous. */
-static int graph_stack_collect_context(CUgraph graph, CUcontext *ctx) {
+typedef struct {
+  CUcontext ctx;
+  size_t old_limit;
+  int raised;
+} graph_stack_entry_t;
+
+typedef struct {
+  gpu_device_lock_t lock;
+  graph_stack_entry_t *entries;
+  size_t count;
+  size_t capacity;
+  CUdevice device;
+  int ready;
+} graph_stack_check_t;
+
+static int graph_stack_add_context(graph_stack_check_t *check, CUcontext ctx) {
+  for (size_t i = 0; i < check->count; i++) {
+    if (check->entries[i].ctx == ctx) return 1;
+  }
+  if (check->count == check->capacity) {
+    if (check->capacity > SIZE_MAX / (2 * sizeof(*check->entries))) return 0;
+    size_t capacity = check->capacity ? 2 * check->capacity : 4;
+    graph_stack_entry_t *entries = realloc(check->entries, capacity * sizeof(*entries));
+    if (entries == NULL) return 0;
+    check->entries = entries;
+    check->capacity = capacity;
+  }
+  check->entries[check->count++] = (graph_stack_entry_t){.ctx = ctx};
+  return 1;
+}
+
+/* Unknown kernel ownership makes stack rollback ambiguous. */
+static int graph_stack_collect_contexts(CUgraph graph, graph_stack_check_t *check) {
   size_t count = 0;
   if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphGetNodes, graph, NULL, &count) != CUDA_SUCCESS ||
       count > SIZE_MAX / sizeof(CUgraphNode)) return 0;
@@ -6664,12 +6694,11 @@ static int graph_stack_collect_context(CUgraph graph, CUcontext *ctx) {
       CUgraph child = NULL;
       known = CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphChildGraphNodeGetGraph,
                                   nodes[i], &child) == CUDA_SUCCESS && child != NULL &&
-              graph_stack_collect_context(child, ctx);
+              graph_stack_collect_contexts(child, check);
     } else if (type == CU_GRAPH_NODE_TYPE_KERNEL) {
       CUDA_KERNEL_NODE_PARAMS params = {0};
       known = _cuGraphKernelNodeGetParams(nodes[i], &params) == CUDA_SUCCESS &&
-              params.ctx != NULL && (*ctx == NULL || *ctx == params.ctx);
-      if (known) *ctx = params.ctx;
+              params.ctx != NULL && graph_stack_add_context(check, params.ctx);
     }
   }
   free(nodes);
@@ -6689,48 +6718,71 @@ static CUresult graph_stack_limit(CUcontext ctx, size_t *limit, int restore) {
   return ret == CUDA_SUCCESS ? pop : ret;
 }
 
-typedef struct {
-  gpu_device_lock_t lock;
-  CUcontext ctx;
-  CUdevice device;
-  size_t old_limit;
-} graph_stack_check_t;
+static void graph_stack_free_entries(void *arg) {
+  graph_stack_check_t *check = arg;
+  free(check->entries);
+  check->entries = NULL;
+}
 
 static void graph_stack_begin(graph_stack_check_t *check, CUgraph graph) {
   if (graph == NULL || capture_maybe_open() ||
       !CUDA_FIND_ENTRY(cuda_library_entry, cuGraphKernelNodeGetParams_v2)) return;
-  CUcontext ctx = NULL;
-  if (!graph_stack_collect_context(graph, &ctx) || ctx == NULL ||
-      _cuCtxPushCurrent(ctx) != CUDA_SUCCESS) return;
-  CUresult ret = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &check->device);
-  CUcontext popped;
-  CUresult pop = _cuCtxPopCurrent(&popped);
-  if (ret != CUDA_SUCCESS || pop != CUDA_SUCCESS) return;
+  pthread_cleanup_push(graph_stack_free_entries, check);
+  if (!graph_stack_collect_contexts(graph, check) || check->count == 0) goto DONE;
+  for (size_t i = 0; i < check->count; i++) {
+    if (_cuCtxPushCurrent(check->entries[i].ctx) != CUDA_SUCCESS) goto DONE;
+    CUdevice device;
+    CUresult ret = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device);
+    CUcontext popped;
+    CUresult pop = _cuCtxPopCurrent(&popped);
+    if (ret != CUDA_SUCCESS || pop != CUDA_SUCCESS) goto DONE;
+    if (i == 0) check->device = device;
+    if (device != check->device) goto DONE;
+  }
   int host = get_host_device_index_by_cuda_device(check->device);
-  if (host < 0 || !get_device_flag(host, memory_limit)) return;
+  if (host < 0 || !get_device_flag(host, memory_limit)) goto DONE;
   /* With upload, alloc-node admission may already own the device lock. */
   if (check->lock.fd >= 0 ? check->lock.device_index != host
-                          : lock_gpu_device(&check->lock, host) < 0) return;
-  if (graph_stack_limit(ctx, &check->old_limit, 0) == CUDA_SUCCESS) check->ctx = ctx;
+                          : lock_gpu_device(&check->lock, host) < 0) goto DONE;
+  for (size_t i = 0; i < check->count; i++) {
+    graph_stack_entry_t *entry = &check->entries[i];
+    if (graph_stack_limit(entry->ctx, &entry->old_limit, 0) != CUDA_SUCCESS) goto DONE;
+  }
+  check->ready = 1;
+DONE:
+  pthread_cleanup_pop(!check->ready);
 }
 
 static CUresult graph_stack_finish(graph_stack_check_t *check, CUgraphExec *exec, CUresult ret) {
-  size_t limit = 0;
+  int raised = 0;
+  if (ret == CUDA_SUCCESS && exec != NULL && check->ready) {
+    for (size_t i = 0; i < check->count; i++) {
+      graph_stack_entry_t *entry = &check->entries[i];
+      size_t limit;
+      entry->raised = graph_stack_limit(entry->ctx, &limit, 0) == CUDA_SUCCESS &&
+                      limit > entry->old_limit;
+      raised |= entry->raised;
+    }
+  }
   int host = -1;
-  if (ret == CUDA_SUCCESS && exec != NULL && check->ctx != NULL &&
-      graph_stack_limit(check->ctx, &limit, 0) == CUDA_SUCCESS && limit > check->old_limit &&
+  if (raised &&
       prepare_memory_allocation(check->device, 0, 0, &host, &check->lock) == MEMORY_PATH_OOM) {
     CUresult destroy = CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphExecDestroy, *exec);
     if (destroy == CUDA_SUCCESS) {
       *exec = NULL;
-      CUresult restore = graph_stack_limit(check->ctx, &check->old_limit, 1);
-      if (restore != CUDA_SUCCESS) LOGGER(WARNING, "could not restore graph context stack: %d", restore);
+      for (size_t i = 0; i < check->count; i++) {
+        graph_stack_entry_t *entry = &check->entries[i];
+        if (!entry->raised) continue;
+        CUresult restore = graph_stack_limit(entry->ctx, &entry->old_limit, 1);
+        if (restore != CUDA_SUCCESS) LOGGER(WARNING, "could not restore graph context stack: %d", restore);
+      }
       metrics_record_oom(host, METRICS_OOM_TOTAL_LIMIT);
       ret = CUDA_ERROR_OUT_OF_MEMORY;
     } else {
       LOGGER(WARNING, "could not destroy an over-limit CUDA graph exec: %d", destroy);
     }
   }
+  graph_stack_free_entries(check);
   unlock_gpu_device(&check->lock);
   return ret;
 }
