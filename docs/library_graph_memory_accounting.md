@@ -2077,6 +2077,10 @@ GTX 1050 Ti、580.196.07、CUDA 12.9，两个 context，3072 MiB 配额。内存
 
 #### 首次 launch 的局部内存增长
 
+入口范围实测（GTX 1050 Ti、驱动 580.196.07、CUDA 12.9）：`cuLaunchCooperativeKernel` 的普通及 `_ptsz` 入口，以及 `cuLaunch`、`cuLaunchGrid` 和 `cuLaunchGridAsync`，在 EAGER 与 LAZY 下均实际执行并验证 128 项输出，stack 从 1024 增至 65536 字节，原生余量减少 840,957,952 字节。预加载后，在 3072 MiB 配额下将余量压到 418,955,264 字节，以上入口仍成功执行、扩栈并耗尽额度。普通和 `_ptsz` 构建共运行 16 组紧配额测试，其中 legacy API 由两种构建重复调用同一符号。填充发生在获取函数和设置 launch 参数之后，因此只检查函数取出时的当前余量无法覆盖该场景。
+
+`cuLaunchKernel` 和 `cuLaunchKernelEx` 的普通及 `_ptsz` 入口另在 GLOBAL capture 中各跑 EAGER 与 LAZY。原生和预加载组均在 capture 结束时保持原 stack 和余量，在实例化时扩栈，Graph 执行后的 128 项输出正确。该对照使用充足配额。多设备 cooperative launch 在此单卡实验之外。
+
 在 GTX 1050 Ti、580.196.07 上，`probe_launch_stack_quota` 使用实际局部帧为 65536 字节的 kernel。原生 EAGER 和 LAZY 均在第一次提交时将 stack limit 从 1024 提升至 65536，余量减少 840,957,952 字节，全部 128 个输出值正确。显式调高 stack 得到相同的用量，显式恢复后用量回到原值。
 
 3072 MiB 限额下仅剩 418,955,264 字节时，当前库的 launch 成功且写入输出，stack 升至 65536、余量归零。探针的 `quota` 模式因此失败。未来修复要在提交之前拒绝，断言输出维持为零、stack 和余量恢复，并在释放填充后验证同一 kernel 写满全部预期输出。还需验证驱动原始参数错误、不同流及 context、capture 和并发修改 stack 的语义，避免把显式调高 stack 的副作用带进这些路径。
