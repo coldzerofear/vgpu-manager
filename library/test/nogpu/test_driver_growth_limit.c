@@ -51,6 +51,8 @@ CUresult cuMemHostAlloc(void **ptr, size_t bytes, unsigned int flags);
 CUresult cuMemHostRegister_v2(void *ptr, size_t bytes, unsigned int flags);
 CUresult cuArrayCreate_v2(CUarray *array, const CUDA_ARRAY_DESCRIPTOR *desc);
 CUresult cuArray3DCreate_v2(CUarray *array, const CUDA_ARRAY3D_DESCRIPTOR *desc);
+CUresult cuMipmappedArrayCreate(CUmipmappedArray *array, const CUDA_ARRAY3D_DESCRIPTOR *desc,
+                               unsigned int levels);
 
 #define LIMIT (512 * MIB)
 #define CTX ((CUcontext)0x100)
@@ -194,6 +196,19 @@ static CUresult drv_array_destroy(CUarray array) {
   return g_array_undo_ret == CUDA_SUCCESS ? undo() : g_array_undo_ret;
 }
 
+static CUresult drv_mipmap_create(CUmipmappedArray *out, const CUDA_ARRAY3D_DESCRIPTOR *desc,
+                                  unsigned int levels) {
+  if (out == NULL || desc == NULL || levels == 0) return CUDA_ERROR_INVALID_VALUE;
+  CUresult ret = driver_takes();
+  if (ret == CUDA_SUCCESS) *out = (CUmipmappedArray)0x600;
+  return ret;
+}
+
+static CUresult drv_mipmap_destroy(CUmipmappedArray array) {
+  CHECK(array == (CUmipmappedArray)0x600 && device_lock_free(), "wrong mipmap or lock during rollback");
+  return g_array_undo_ret == CUDA_SUCCESS ? undo() : g_array_undo_ret;
+}
+
 static CUresult drv_ctx_create(CUcontext *pctx, unsigned int flags, CUdevice dev) {
   (void)flags; (void)dev;
   *pctx = CTX;
@@ -304,6 +319,8 @@ static void install(void) {
   CUDA_FAKE(cuArrayCreate_v2, drv_array_create);
   CUDA_FAKE(cuArray3DCreate_v2, drv_array3d_create);
   CUDA_FAKE(cuArrayDestroy, drv_array_destroy);
+  CUDA_FAKE(cuMipmappedArrayCreate, drv_mipmap_create);
+  CUDA_FAKE(cuMipmappedArrayDestroy, drv_mipmap_destroy);
   CUDA_FAKE(cuCtxCreate_v2, drv_ctx_create);
   CUDA_FAKE(cuCtxCreate_v3, drv_ctx_create3);
   CUDA_FAKE(cuCtxCreate_v4, drv_ctx_create4);
@@ -545,6 +562,18 @@ static void array_residency(void) {
     CHECK(cuArray3DCreate_v2(&array, &desc3) == CUDA_SUCCESS && array != NULL && g_undone == 0,
           "unmapped 3D array flag %#x changed admission", flags[i]);
   }
+
+  desc3.Flags = 0;
+  CUmipmappedArray chain = NULL;
+  state(LIMIT - 12 * MIB, 12 * MIB);
+  CHECK(cuMipmappedArrayCreate(&chain, &desc3, 8) == CUDA_SUCCESS && chain != NULL && g_undone == 0,
+        "a mipmapped array that fits was refused");
+  state(LIMIT - 10 * MIB, 12 * MIB);
+  CHECK(cuMipmappedArrayCreate(&chain, &desc3, 8) == CUDA_ERROR_OUT_OF_MEMORY && chain == NULL &&
+        g_used == LIMIT - 10 * MIB && g_undone == 1, "mip chain rollback did not restore usage");
+  g_array_undo_ret = CUDA_ERROR_UNKNOWN;
+  CHECK(cuMipmappedArrayCreate(&chain, &desc3, 8) == CUDA_SUCCESS && chain != NULL && g_undone == 1,
+        "failed rollback hid a live mip chain");
 }
 
 int main(void) {

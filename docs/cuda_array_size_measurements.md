@@ -330,3 +330,5 @@ GTX 1050 Ti、驱动 580.196.07、CUDA 12.9。用 `probe_array_residency` 在原
 `cuArrayCreate`、`cuArrayCreate_v2` 和 dense `cuArray3DCreate` 系列保留布局估算预检，在设备锁内取得创建后的 NVML 用量并复核预算。复核失败时，释放设备锁后销毁本次创建的数组。销毁失败时记录告警并保留应用可清理的句柄。该方案每次受限且成功的创建会多取一次用量，使用现有设备锁、NVML 归属和空闲 Graph 池回收规则。延迟采样可能使增长到后续调用才可见。sparse 和 deferred mapping 保留原有路径，mipmap 的后置准入待实测。
 
 同一节点用 `probe_array_residency quota 3d-api` 测试 `cuArray3DCreate` 创建二维 dense 描述符。上一版在剩余 10,010,624 字节时返回成功并耗尽余量，修复版返回 OOM、清空句柄并恢复余量。真三维描述符和 sparse/deferred 分流另由驱动桩验证。
+
+同一节点用 `probe_array_residency quota mipmap` 测八级 dense mip 链。129×16384 的基准 level payload 为 8,454,144 字节，整条链实际驻留为 12 MiB。只剩 10,010,624 字节时，原实现仍然创建成功。dense mipmap 沿用 base level 预检，在驱动返回后复核实际用量。超限且销毁成功时清空输出并返回 OOM，销毁失败时保留可清理的 handle。sparse 和 deferred 保留原有路径。

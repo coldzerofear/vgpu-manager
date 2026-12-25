@@ -14,7 +14,15 @@ static CUresult create_array(CUarray *array, const CUDA_ARRAY_DESCRIPTOR *desc, 
   return cuArray3DCreate(array, &desc3);
 }
 
-static int check_quota(size_t committed, int use_3d) {
+static CUresult create_mipmap(CUmipmappedArray *array, const CUDA_ARRAY_DESCRIPTOR *desc) {
+  const CUDA_ARRAY3D_DESCRIPTOR desc3 = {
+    .Width = desc->Width, .Height = desc->Height, .Format = desc->Format,
+    .NumChannels = desc->NumChannels,
+  };
+  return cuMipmappedArrayCreate(array, &desc3, 8);
+}
+
+static int check_quota(size_t committed, int use_3d, int mipmap) {
   CUDA_ARRAY_DESCRIPTOR desc = {
     .Width = 129, .Height = 16384, .Format = CU_AD_FORMAT_FLOAT, .NumChannels = 1,
   };
@@ -31,26 +39,38 @@ static int check_quota(size_t committed, int use_3d) {
     return VGPU_TEST_RC_SKIP;
   }
   CUarray array = NULL;
-  CUresult ret = create_array(&array, &desc, use_3d);
+  CUmipmappedArray chain = NULL;
+  CUresult ret = mipmap ? create_mipmap(&chain, &desc) : create_array(&array, &desc, use_3d);
   size_t after = 0;
   CHECK_DRV_API(cuMemGetInfo(&after, &total));
   printf("quota test: room=%zu ret=%d room_after=%zu\n", available, ret, after);
-  if (ret == CUDA_SUCCESS) CHECK_DRV_API(cuArrayDestroy(array));
+  if (ret == CUDA_SUCCESS) {
+    CHECK_DRV_API(mipmap ? cuMipmappedArrayDestroy(chain) : cuArrayDestroy(array));
+  }
   CHECK_DRV_API(cuMemFree(filler));
-  return ret != CUDA_ERROR_OUT_OF_MEMORY || array != NULL || after < available;
+  if (ret != CUDA_ERROR_OUT_OF_MEMORY || array != NULL || chain != NULL || after < available) return 1;
+  CHECK_DRV_API(mipmap ? create_mipmap(&chain, &desc) : create_array(&array, &desc, use_3d));
+  CHECK_DRV_API(mipmap ? cuMipmappedArrayDestroy(chain) : cuArrayDestroy(array));
+  return 0;
 }
 
 int main(int argc, char **argv) {
-  int quota = 0, use_3d = 0;
+  int quota = 0, use_3d = 0, mipmap = 0;
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "quota") == 0 && !quota) {
       quota = 1;
     } else if (strcmp(argv[i], "3d-api") == 0 && !use_3d) {
       use_3d = 1;
+    } else if (strcmp(argv[i], "mipmap") == 0 && !mipmap) {
+      mipmap = 1;
     } else {
-      fprintf(stderr, "usage: %s [quota] [3d-api]\n", argv[0]);
+      fprintf(stderr, "usage: %s [quota] [3d-api|mipmap]\n", argv[0]);
       return 1;
     }
+  }
+  if (use_3d && mipmap) {
+    fprintf(stderr, "choose one array API\n");
+    return 1;
   }
   if (quota) {
     VGPU_REQUIRE_PRELOAD();
@@ -77,10 +97,11 @@ int main(int argc, char **argv) {
       };
       size_t before = 0, after = 0, released = 0, total = 0;
       CUarray array;
+      CUmipmappedArray chain;
       CHECK_DRV_API(cuMemGetInfo(&before, &total));
-      CHECK_DRV_API(create_array(&array, &desc, use_3d));
+      CHECK_DRV_API(mipmap ? create_mipmap(&chain, &desc) : create_array(&array, &desc, use_3d));
       CHECK_DRV_API(cuMemGetInfo(&after, &total));
-      CHECK_DRV_API(cuArrayDestroy(array));
+      CHECK_DRV_API(mipmap ? cuMipmappedArrayDestroy(chain) : cuArrayDestroy(array));
       CHECK_DRV_API(cuMemGetInfo(&released, &total));
       size_t committed = before >= after ? before - after : 0;
       if (desc.Width == 129 && desc.Height == 16384) boundary_committed = committed;
@@ -89,7 +110,7 @@ int main(int argc, char **argv) {
              committed, before, released);
     }
   }
-  int result = quota ? check_quota(boundary_committed, use_3d) : 0;
+  int result = quota ? check_quota(boundary_committed, use_3d, mipmap) : 0;
   CHECK_DRV_API(cuCtxDestroy(ctx));
   return result;
 }

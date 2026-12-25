@@ -4870,7 +4870,7 @@ CUresult cuMipmappedArrayCreate(CUmipmappedArray *pHandle,
                                 const CUDA_ARRAY3D_DESCRIPTOR *pMipmappedArrayDesc,
                                 unsigned int numMipmapLevels) {
   CUresult ret;
-  CUdevice device;
+  CUdevice device = -1;
   gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   memory_path_t path;
   /* Declared before `goto CALL`; see _cuArrayCreate. */
@@ -4902,7 +4902,24 @@ CUresult cuMipmappedArrayCreate(CUmipmappedArray *pHandle,
 CALL:
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMipmappedArrayCreate, pHandle,
                          pMipmappedArrayDesc, numMipmapLevels);
-  if (ret == CUDA_ERROR_OUT_OF_MEMORY) {
+  if (ret == CUDA_SUCCESS && pHandle != NULL && lock.fd >= 0 &&
+      !(pMipmappedArrayDesc->Flags & (CUDA_ARRAY3D_SPARSE | CUDA_ARRAY3D_DEFERRED_MAPPING)) &&
+      prepare_memory_allocation(device, 0, 0, &host_index, &lock) == MEMORY_PATH_OOM) {
+    /* The precheck only sized the base level. Compare the committed chain
+     * before returning it, with the same rollback rules as a dense array. */
+    int cancel_state = lock.cancel_state;
+    lock.cancel_state = PTHREAD_CANCEL_DISABLE;
+    unlock_gpu_device(&lock);
+    CUresult undo = CUDA_INTERNAL_CHECK(cuda_library_entry, cuMipmappedArrayDestroy, *pHandle);
+    if (undo == CUDA_SUCCESS) {
+      *pHandle = NULL;
+      metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
+      ret = CUDA_ERROR_OUT_OF_MEMORY;
+    } else {
+      LOGGER(WARNING, "could not destroy an over-limit CUDA mipmapped array, return: %d", undo);
+    }
+    pthread_setcancelstate(cancel_state, NULL);
+  } else if (ret == CUDA_ERROR_OUT_OF_MEMORY) {
     metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
   }
 DONE:
