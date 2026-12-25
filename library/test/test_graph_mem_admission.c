@@ -1161,21 +1161,33 @@ static int running_graph_counts(void) {
   describe("cuGraphLaunch (same stream, the first not run)", rb);
   if (r != CUDA_SUCCESS || rb != CUDA_SUCCESS) failed++;
 
-  /* Admitted (the exec's own memory), but with no free block in the pool the driver
-   * holds this call until the exec's launch on g_stream is done -- natively too
-   * (probe: the same launches without the library, 8.5 s for an 8 s hold). Released
-   * soon, rather than at hold_stream's 30 s. */
+  /* The driver can back two copies when the same exec is submitted on different
+   * streams. Use a smaller graph and leave quota for one copy, with enough physical
+   * memory for the driver to back both. Release the parked stream while the second
+   * call is in progress. */
+  trim_pool();
+  size_t small[1] = {x / 2};
+  CUgraphExec serial = sized_graph(small, 1, 1);
+  CUdeviceptr filler = serial != NULL ? fill_leaving(small[0] * 3 / 2) : 0;
+  if (filler == 0) {
+    printf("  FAIL: could not set up the same-exec submission\n");
+    failed++;
+    goto cleanup;
+  }
   keep_busy_on(g_stream);
   hold(g_stream);
-  r = cuGraphLaunch(a, g_stream);
+  r = cuGraphLaunch(serial, g_stream);
   pthread_t releaser;
   pthread_create(&releaser, NULL, release_soon, NULL);
-  rb = cuGraphLaunch(a, other);
+  rb = cuGraphLaunch(serial, other);
   pthread_join(releaser, NULL);
   release();
   describe("cuGraphLaunch (same exec on another stream, not run)", rb);
   if (r != CUDA_SUCCESS || rb != CUDA_SUCCESS) failed++;
 
+cleanup:
+  if (filler != 0) cuMemFree(filler);
+  if (serial != NULL) cuGraphExecDestroy(serial);
   cuGraphExecDestroy(a);
   cuGraphExecDestroy(b);
   cuStreamDestroy(other);
