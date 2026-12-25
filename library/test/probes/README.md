@@ -38,12 +38,21 @@ with each GPU's quota below its physical free memory. Set different quotas
 with `CUDA_MEM_LIMIT_0` and `CUDA_MEM_LIMIT_1` when creating the configuration
 from the environment. Repeat after reversing CUDA's visible device order.
 
+For ordinary launches, run both `probe_launch_stack_quota` and
+`probe_launch_stack_quota_ptsz` in EAGER and LAZY modes. Set
+`VGPU_PROBE_LAUNCH_EX=1` to use `cuLaunchKernelEx` and
+`VGPU_PROBE_LAUNCH_STREAM=1` to use an explicit nonblocking stream. Run without
+arguments on the native driver and with `quota` under preload. The quota check
+asserts rejection before any output is written and clears the output again
+before verifying the retry. Until ordinary launch admission is implemented,
+the quota check is expected to fail after observing a successful submission.
+
 Set `VGPU_PROBE_INSTANTIATE_PARAMS=1` with `probe_launch_stack_quota` to
 exercise `cuGraphInstantiateWithParams`. Set `VGPU_PROBE_INSTANTIATE_UPLOAD=1`
 with it to include upload. Add `VGPU_PROBE_CAPTURE_ALLOC=1` in `graph-quota`
 mode to cover upload with an alloc/free node and verify that trimming the pool
-recovers any backing retained after rejection. Compile the probe with
-`CUDA_API_PER_THREAD_DEFAULT_STREAM` to exercise its per-thread entry.
+recovers any backing retained after rejection. Use the `_ptsz` executable to
+exercise the per-thread entry.
 Set `VGPU_PROBE_CHILD_GRAPH=1` to wrap the captured kernel graph in a child
 node. Use a run without `VGPU_PROBE_CAPTURE_ALLOC` for this case.
 Use `graph-mixed-quota` under preload with a 3072 MiB quota to exercise two

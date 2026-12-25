@@ -252,7 +252,21 @@ static int run_mixed_graph(CUfunction fn, CUdeviceptr dst) {
   return failed;
 }
 
-static int run(CUfunction fn, CUdeviceptr dst, int quota, int preflight, int local) {
+static CUresult submit(CUfunction fn, unsigned int threads, CUstream stream,
+                       void **params, int extended) {
+  if (extended) {
+    CUlaunchConfig config = {
+        .gridDimX = 1, .gridDimY = 1, .gridDimZ = 1,
+        .blockDimX = threads, .blockDimY = 1, .blockDimZ = 1,
+        .hStream = stream,
+    };
+    return cuLaunchKernelEx(&config, fn, params, NULL);
+  }
+  return cuLaunchKernel(fn, 1, 1, 1, threads, 1, 1, 0, stream, params, NULL);
+}
+
+static int run(CUfunction fn, CUdeviceptr dst, int quota, int preflight, int local,
+               CUstream stream, int extended) {
   const size_t margin = (size_t)16 << 20;
   size_t initial_room, initial_stack, room, stack;
   CHECK_DRV_API(cuMemsetD32(dst, 0, 128));
@@ -275,15 +289,20 @@ static int run(CUfunction fn, CUdeviceptr dst, int quota, int preflight, int loc
     if (stack != initial_stack || (room < initial_room && initial_room - room > margin)) return 1;
   }
   void *params[] = {&dst};
-  CUresult invalid = cuLaunchKernel(fn, 1, 1, 1, 0, 1, 1, 0, NULL, params, NULL);
-  CHECK_DRV_API(sample("after invalid launch", &room, &stack));
-  printf("invalid launch=%d\n", invalid);
-  if (invalid != CUDA_ERROR_INVALID_VALUE || stack != initial_stack ||
-      (room < initial_room && initial_room - room > margin)) {
-    if (filler) CHECK_DRV_API(cuMemFree(filler));
-    return 1;
+  int max_threads;
+  CHECK_DRV_API(cuFuncGetAttribute(&max_threads, CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, fn));
+  const unsigned int invalid_blocks[] = {0, (unsigned int)max_threads + 1};
+  for (size_t i = 0; i < sizeof(invalid_blocks) / sizeof(invalid_blocks[0]); i++) {
+    CUresult invalid = submit(fn, invalid_blocks[i], stream, params, extended);
+    CHECK_DRV_API(sample("after invalid launch", &room, &stack));
+    printf("invalid launch (%u threads)=%d\n", invalid_blocks[i], invalid);
+    if (invalid != CUDA_ERROR_INVALID_VALUE || stack != initial_stack ||
+        (room < initial_room && initial_room - room > margin)) {
+      if (filler) CHECK_DRV_API(cuMemFree(filler));
+      return 1;
+    }
   }
-  CUresult launch = cuLaunchKernel(fn, 1, 1, 1, 128, 1, 1, 0, NULL, params, NULL);
+  CUresult launch = submit(fn, 128, stream, params, extended);
   CHECK_DRV_API(sample("after launch", &room, &stack));
   CHECK_DRV_API(cuCtxSynchronize());
   CHECK_DRV_API(sample("after synchronize", &room, &stack));
@@ -303,7 +322,9 @@ static int run(CUfunction fn, CUdeviceptr dst, int quota, int preflight, int loc
   int failed = launch != CUDA_ERROR_OUT_OF_MEMORY || !untouched ||
                stack != initial_stack || (room < initial_room && initial_room - room > margin);
   CHECK_DRV_API(cuMemFree(filler));
-  CHECK_DRV_API(cuLaunchKernel(fn, 1, 1, 1, 128, 1, 1, 0, NULL, params, NULL));
+  CHECK_DRV_API(cuMemsetD32(dst, 0, 128));
+  CHECK_DRV_API(cuCtxSynchronize());
+  CHECK_DRV_API(submit(fn, 128, stream, params, extended));
   CHECK_DRV_API(cuCtxSynchronize());
   CHECK_DRV_API(cuMemcpyDtoH(result, dst, sizeof(result)));
   printf("retry output[0]=%u output[127]=%u\n", result[0], result[127]);
@@ -344,9 +365,16 @@ int main(int argc, char **argv) {
   int local;
   CHECK_DRV_API(cuFuncGetAttribute(&local, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, fn));
   printf("local bytes=%d\n", local);
+  CUstream stream = NULL;
+  if (!graph && !graph_quota && !foreign && !mixed_quota &&
+      getenv("VGPU_PROBE_LAUNCH_STREAM") != NULL) {
+    CHECK_DRV_API(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING));
+  }
+  int extended = getenv("VGPU_PROBE_LAUNCH_EX") != NULL;
   int verdict = mixed_quota ? run_mixed_graph(fn, dst) :
                 (graph || graph_quota || foreign) ? run_graph(fn, dst, graph_quota, foreign)
-                                                 : run(fn, dst, quota, preflight, local);
+                                                 : run(fn, dst, quota, preflight, local, stream, extended);
+  if (stream != NULL) CHECK_DRV_API(cuStreamDestroy(stream));
   CHECK_DRV_API(cuModuleUnload(mod));
   CHECK_DRV_API(cuMemFree(dst));
   CHECK_DRV_API(cuCtxDestroy(ctx));
