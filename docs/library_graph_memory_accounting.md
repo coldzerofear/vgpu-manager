@@ -2083,6 +2083,8 @@ GTX 1050 Ti、580.196.07、CUDA 12.9，两个 context，3072 MiB 配额。内存
 
 同一节点上，`cuLaunchKernel` 和 `cuLaunchKernelEx` 各覆盖普通与 `_ptsz` 入口、默认与显式 nonblocking stream、EAGER 与 LAZY，共 16 组。对应原生驱动对照全部通过。预加载库在紧配额下 16 组全部提交成功并写出 128 个结果，探针均以失败退出。零线程及超过函数上限的 block 在两侧均返回 `CUDA_ERROR_INVALID_VALUE`，stack 和余量保持原状。配额探针在释放填充后重新清零输出，再提交并检查 128 个结果，避免首次提交的输出掩盖重试失败。
 
+显式 stream 的归属用同卡两个 context 验证。在 context A 建立 kernel、输出及 nonblocking stream，切到 context B 后提交。`cuLaunchKernel` 和 `cuLaunchKernelEx` 的普通及 `_ptsz` 入口在 EAGER 与 LAZY 下共 8 组都成功。调用返回后 B 仍为 current，stack 为 1024 字节。切回 A 并同步，其 stack 为 65536 字节，128 项输出全部正确。预检需要以实际执行的 context 为准，并保留调用线程的 current context。
+
 同一节点的 Graph 探针在原生与预加载、EAGER 与 LAZY 四组对照中均观察到 capture 不增长，`cuGraphInstantiateWithFlags` 返回时已增加 840,957,952 字节，upload 和首次 launch 无额外增长，执行结果通过全部 128 个输出检查。`graph-quota` 在两种加载模式下均复现余量约 400 MiB 时实例化成功并耗尽配额。显式销毁 exec 后显存未归还，恢复原 stack limit 后余量恢复，释放填充后同一 Graph 可以重新实例化并执行。
 
 `graph-foreign` 使用同设备的两个 context。在第二个 context 为 current 时实例化成功，其 stack 仍是 1024 字节，捕获 kernel 的第一个 context 则升至 65536 字节。这一结果约束了准入和回滚的归属。后续实现需要识别实际受影响的 context，覆盖 child graph 和多 context 节点，并评估带 upload 的实例化入口。
