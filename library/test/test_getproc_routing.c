@@ -141,6 +141,24 @@ int main(void) {
            is_ours(p_ctx) ? "our versioned wrapper" : "driver pointer kept");
   }
 
+#if CUDA_VERSION >= 12000
+  printf("\n[D] An unavailable ABI remains unavailable with or without a status output\n");
+  CUdriverProcAddressQueryResult status = CU_GET_PROC_ADDRESS_SUCCESS;
+  void *p_old = NULL;
+  CUresult old = cuGetProcAddress("cuGraphExecUpdate", &p_old, 10000, 0, &status);
+  if (old != CUDA_SUCCESS || p_old != NULL ||
+      status != CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT) {
+    printf("  FAIL: unavailable ABI: ret=%d status=%d pointer=%p\n", old, status, p_old);
+    failures++;
+  }
+  p_old = NULL;
+  old = cuGetProcAddress("cuGraphExecUpdate", &p_old, 10000, 0, NULL);
+  if (old != CUDA_SUCCESS || p_old != NULL) {
+    printf("  FAIL: unavailable ABI without status: ret=%d pointer=%p\n", old, p_old);
+    failures++;
+  }
+#endif
+
   printf("\nResult: %s\n", failures ? "FAIL" : "PASS");
   return failures ? 1 : 0;
 }

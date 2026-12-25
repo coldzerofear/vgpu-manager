@@ -4011,7 +4011,7 @@ CUresult cuGetProcAddress(const char *symbol, void **pfn, int cudaVersion,
   LOGGER(DETAIL, "cuGetProcAddress symbol: %s, version: %d", symbol, cudaVersion);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGetProcAddress, symbol, pfn,
                          cudaVersion, flags);
-  if (likely(ret == CUDA_SUCCESS)) {
+  if (likely(ret == CUDA_SUCCESS && pfn != NULL && *pfn != NULL)) {
     init_devices_mapping();
     pthread_once(&g_init_set, initialization);
 
@@ -4117,7 +4117,9 @@ CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion,
   LOGGER(DETAIL, "cuGetProcAddress_v2 symbol: %s, version: %d", symbol, cudaVersion);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGetProcAddress_v2, symbol, pfn,
                          cudaVersion, flags, symbolStatus);
-  if (likely(ret == CUDA_SUCCESS)) {
+  /* A successful lookup can report an unavailable ABI via a NULL pointer.
+   * That pointer remains authoritative even when symbolStatus was omitted. */
+  if (likely(ret == CUDA_SUCCESS && pfn != NULL && *pfn != NULL)) {
     init_devices_mapping();
     pthread_once(&g_init_set, initialization);
 
