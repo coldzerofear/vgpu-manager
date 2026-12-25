@@ -2020,13 +2020,15 @@ Linux 7.0 节点的 pthread 探针确认，主线程退出后可观察到 `State
 
 在同一 Linux 7.0 节点上，`pkg/util`、`pkg/config/{vgpu,vmem,watcher}`、`pkg/device/{manager,registry}`、`pkg/metrics/collector` 和 `pkg/remoteagent` 的测试以 `-race` 编译后运行，共 277 项通过，0 失败，0 跳过，无数据竞争报告。`TestVMemUsageChecksLivenessAfterTakingSnapshot` 和 `TestLiveLedgerPIDNamespace` 均实际执行。
 
-### 驱动自行占用的显存：context、模块和 context 上限（2026-12-16）
+### CUDA 过程查询保留不可用的结果（2026-12-25）
 
 CUDA 过程查询只在驱动成功返回可调用的入口时替换函数指针。CUDA 12.9 头文件规定，`cuGetProcAddress_v2` 可以返回 `CUDA_SUCCESS`，同时用空指针表示请求的 ABI 不可用。`symbolStatus` 可以省略。此前库的名称回退可能覆盖这个空结果。
 
 2026-12-25 在 GTX 1050 Ti、驱动 580.196.07、CUDA 12.9 工具链上对照原生驱动、基线和修复库。以 CUDA 10.0 查询 `cuGraphExecUpdate` 时，原生驱动返回成功、空指针和版本不足；基线在传入及省略 status 的两种情况下均错误返回非空指针。修复后这两项及现有分配、per-thread launch 和 context 创建的过程查询回归均通过。扩展查询矩阵的返回码、status 和指针是否为空均与原生驱动一致。
 
-对应 HAMi-core #492，范围扩大到 context 创建和模块加载。这几类调用在驱动内部占用显存，调用前无法知道大小，也不返回可记账的指针。此前库直接透传，一次调用就可能越过限额。HAMi-core #491 在 6 GiB 的 RTX 4050 上测得（不加载库）：栈上限 64 KiB 时驱动约占 1.9 GiB，128 KiB 时约占 3.7 GiB。NVML 会把这部分计入进程用量，所以之后的分配本来就会被正确拒绝，缺的只是对这一次调用的检查。
+### 驱动自行占用的显存：context、模块和 context 上限（2026-12-16）
+
+Context 创建、模块加载和调高 context 上限都可能在驱动内部占用显存，调用前无法知道大小，也不返回可记账的指针。NVML 会把这部分计入进程用量。为在调用点执行限额，库在调用成功后检查实际增长。
 
 #### 处理方式
 
@@ -2054,11 +2056,9 @@ CUDA 过程查询只在驱动成功返回可调用的入口时替换函数指针
 
 变异验证，每项单独改动后用例都失败：去掉"用量比调用前更多"的条件、每次 retain 都检查、`cuCtxSetLimit` 不持锁、调低上限也检查、持锁时重复加锁。后两项最初没有被用例发现，补充了"调低上限时另一进程正在增长"和"线程仍可取消"两个断言。
 
-**未在真机验证。** `test/test_ctx_module_limit` 已写好，目前只用 CUDA 13.3 头文件做过编译检查。上机时需要确认：
+2026-12-25 在 GTX 1050 Ti、驱动 580.196.07、CUDA 12.9 工具链运行 `test_ctx_module_limit`。模块采用 EAGER 加载。限额 3072 MiB 时，64 KiB stack、128 MiB globals 的 module 和 context 返回后分别观察到约 802、128 和 46 MiB 增长。压低余量后均返回 OOM，旧 stack 限制、调用者的 current context 和可用显存均恢复，活跃 primary retain 通过。
 
-1. 调高栈上限、加载模块、创建 context 返回时，NVML 是否已经计入占用。
-2. 把栈上限恢复为旧值后，显存是否真的归还。若驱动不归还，拒绝仍会生效，但占用会留到 context 销毁。
-3. `cuCtxSetLimit` 是否会等待正在运行的 kernel。若会，等待期间同容器其他进程的分配会受阻。
+限额 4096 MiB 时，原用例三轮都因拒绝 stack 扩张后可用显存增加 22 MiB 而报失败。保留实际 stack limit 检查，显存断言只拒绝超过 16 MiB 的残留占用。用例同时检查失败的 module 与 context 调用没有产生输出句柄。更新后在两个额度分别运行三轮，每轮 11 项检查均通过。4096 MiB 贴近物理容量，驱动自身 OOM 可能先发生；3072 MiB 用于验证库的限额拒绝与撤销。其他 context ABI、首次 primary retain、其余 module 入口、长 kernel 并发时的锁等待与双卡仍待单独验证。
 
 #### 已知边界
 

@@ -74,12 +74,14 @@ static void stack_limit(void) {
   if (filler == 0) return;
   before = room();
   r = cuCtxSetLimit(CU_LIMIT_STACK_SIZE, big);
-  cuCtxGetLimit(&now, CU_LIMIT_STACK_SIZE);
+  CUresult read_limit = cuCtxGetLimit(&now, CU_LIMIT_STACK_SIZE);
+  after = room();
   printf("  with too little room: ret %d, limit %zu (was %zu), room %.1f -> %.1f MiB\n", r, now, old,
-         MIB(before), MIB(room()));
+         MIB(before), MIB(after));
   expect(r == CUDA_ERROR_OUT_OF_MEMORY, "the raise was not refused");
-  expect(now == old, "the old limit was not put back");
-  expect(apart(before, room()) <= MARGIN, "the refused raise kept its memory");
+  expect(read_limit == CUDA_SUCCESS && now == old, "the old limit was not put back");
+  /* The driver can also release unrelated backing during the raise/restore. */
+  expect(after >= before || before - after <= MARGIN, "the refused raise kept its memory");
   cuMemFree(filler);
 }
 
@@ -102,10 +104,13 @@ static void module_globals(void) {
   CUdeviceptr filler = squeeze("the module", before > after ? before - after : 0);
   if (filler == 0) return;
   before = room();
+  mod = NULL;
   r = cuModuleLoadData(&mod, k_ptx);
   printf("  with too little room: ret %d, room %.1f -> %.1f MiB\n", r, MIB(before), MIB(room()));
   expect(r == CUDA_ERROR_OUT_OF_MEMORY, "the module was not refused");
+  expect(mod == NULL, "a refused module returned a handle");
   expect(apart(before, room()) <= MARGIN, "the refused module kept its memory");
+  if (r == CUDA_SUCCESS) cuModuleUnload(mod);
   cuMemFree(filler);
 }
 
@@ -124,12 +129,15 @@ static void contexts(CUcontext home) {
   CUdeviceptr filler = squeeze("a context", before > after ? before - after : 0);
   if (filler == 0) return;
   before = room();
+  ctx = NULL;
   r = CUCTX_CREATE(&ctx, 0, g_dev);
   cuCtxGetCurrent(&current);
   printf("  with too little room: ret %d, room %.1f -> %.1f MiB\n", r, MIB(before), MIB(room()));
   expect(r == CUDA_ERROR_OUT_OF_MEMORY, "the context was not refused");
+  expect(ctx == NULL, "a refused context returned a handle");
   expect(current == home, "the caller's context is no longer current");
   expect(apart(before, room()) <= MARGIN, "the refused context kept its memory");
+  if (r == CUDA_SUCCESS) cuCtxDestroy(ctx);
   cuCtxSetCurrent(home);
   /* An active primary context is only counted, however little room there is. */
   r = cuDevicePrimaryCtxRetain(&ctx, g_dev);
