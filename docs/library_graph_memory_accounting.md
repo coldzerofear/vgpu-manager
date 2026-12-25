@@ -2099,3 +2099,5 @@ GTX 1050 Ti、驱动 580.196.07、CUDA 12.9 工具链，GPU 限额 3072 MiB。�
 GTX 1050 Ti、580.196.07 上的原生 CUDA 对照在同时保留 252 个含 1 MiB alloc node 的 exec 后，下一次添加 alloc node 返回 OOM。循环销毁 context 而保留 exec 也在 252 次后到达该边界。每次显式销毁 exec 的对照完成 300 次。用例 [I] 报告硬件容量限制导致的分项跳过，用例 [J] 显式销毁 exec 后再进入下一轮。
 
 普通和 `_ptsz` 的 [J] 均完成 300 次并验证了后续 launch 的准入。其余若干 Graph 断言仍失败，保留为单卡待查项。
+
+用例 [P] 原先假设它首次在设备上提交到第二条 stream，但前序用例已使用多条 stream。现在主动向第二条 stream 提交并同步，随后检查两条 stream 的复用和准入。GTX 1050 Ti 上，独立运行 [AA] 和修订后的 [P] 时，跨 stream 的不同 exec 在前一次未完成时被拒绝，前一次完成后通过，同一 stream 的复用也通过。同一 exec 跨 stream 仍返回 OOM，该断言保留。

@@ -1124,8 +1124,8 @@ static void *release_soon(void *arg) {
 
 /* A graph on another stream that has not run yet keeps its pool memory: the next one
  * there needs its own. On the same stream, once the first is done, or for the same exec,
- * it is reused. Run before any case launches on a second stream: the first part is the
- * moment a second stream appears, when what ran before counts as finished. */
+ * it is reused. Register both streams explicitly so the assertions also hold
+ * when earlier cases have already used multiple streams on this device. */
 static int running_graph_counts(void) {
   trim_pool();
   size_t x = headroom() * 2 / 3;
@@ -1136,25 +1136,15 @@ static int running_graph_counts(void) {
   CHECK_DRV_API(cuStreamCreate(&other, CU_STREAM_NON_BLOCKING));
   CUgraphExec a = sized_graph(one, 1, 1), b = sized_graph(one, 1, 1);
   if (a == NULL || b == NULL) { printf("  FAIL: could not build the graphs\n"); return 1; }
-  failed += expect_launch("cuGraphLaunch (first, to have the pool)", a, CUDA_SUCCESS);
-
-  keep_busy_on(g_stream);
-  hold(g_stream);
-  CUresult r = cuGraphLaunch(a, g_stream);
-  CUresult rb = cuGraphLaunch(b, other);
-  release();
-  describe("cuGraphLaunch (a second stream, first seen now)", rb);
-  if (r != CUDA_SUCCESS || rb != CUDA_SUCCESS) {
-    printf("  FAIL: expected both through: until a second stream, no event is kept\n");
-    failed++;
-  }
+  CHECK_DRV_API(cuGraphLaunch(b, other));
+  CHECK_DRV_API(cuStreamSynchronize(other));
   trim_pool();
   failed += expect_launch("cuGraphLaunch (first again, the pool back)", a, CUDA_SUCCESS);
 
   keep_busy_on(g_stream);
   hold(g_stream);
-  r = cuGraphLaunch(a, g_stream);
-  rb = cuGraphLaunch(b, other);
+  CUresult r = cuGraphLaunch(a, g_stream);
+  CUresult rb = cuGraphLaunch(b, other);
   release();
   describe("cuGraphLaunch (another stream, the first not run)", rb);
   if (r != CUDA_SUCCESS || rb != CUDA_ERROR_OUT_OF_MEMORY) { printf("  FAIL: expected it refused\n"); failed++; }
@@ -2031,7 +2021,6 @@ int main(int argc, char **argv) {
   }
   g_mode = CU_STREAM_CAPTURE_MODE_RELAXED;
   RUN_CASE("[M] temporaries reused inside a graph are not checked as their sum", temporaries_are_reused());
-  /* [P] first of the cases using a second stream: it starts with the device's first. */
   RUN_CASE("[P] the pool memory of a graph running on another stream is not lent out", running_graph_counts());
   RUN_CASE("[O] blocks a graph leaves allocated are not lent out again", held_blocks_count());
   RUN_CASE("[Q] parallel branches do not reuse each other's blocks", parallel_branches_count());
