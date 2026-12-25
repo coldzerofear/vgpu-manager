@@ -15,6 +15,7 @@ The results these were written for are in `docs/library_graph_memory_accounting.
 | `probe_capture_apis` | Which stream queries does a capture survive on this driver? Run it on a new driver: the library's rule of never asking during a capture rests on this. Runs on one device too, with a second context | Prints the table; fails if a query that must be safe breaks a capture, or if the library changes any line of it |
 | `probe_graph_throttle` | Is every graph charged to the core limit, however many live, while the table grows under load? | Read the rates: all about equal and far below the rate without the library |
 | `probe_launch_device` | Is a graph launch charged to the exec's device with another device current, also after an update there? Do the gap events stay in their context, and does such a launch count as activity on its device? | Checked: no rate above 3x the first, a launch after an idle gap waits out its duty cycle, one right after a launch from the other device does not. Run with both limits at 100 for the rate to compare with |
+| `probe_explicit_pool_device` | Does a pool on CUDA device 1 use its own quota when both the stream and current context are on device 0? | The allocation reports device 1, succeeds with only device 0 squeezed, and gets an OOM with only device 1 squeezed |
 | `probe_pool_reuse` | How the graph pool reuses memory inside a graph and across graphs, and whether the library's checks agree. Run by hand, with and without the library: see 6.14 and 6.15 for the commands and the known refusals | Prints; `recapture` returns 1 when the second capture is refused. `model N` and `dagmodel N` compare `include/graph_pool_sim.h` with the driver, on one dependency line and on random graphs |
 | `torch_pool_reuse.py` | The same two questions with real torch graphs, on the `cudaMallocAsync` backend | Prints |
 | `torch_many_graphs.py` | Real `CUDAGraph` objects at the number vLLM's piecewise mode keeps | Completes, and `table stats` shows the cost table empty |
@@ -27,3 +28,9 @@ a graph made under another, which belong to the first and survive the second.
 
 To run the driver-API GPU tests against an instrumented library, see
 `make test-gpu-sanitize`.
+
+Run `probe_explicit_pool_device` directly from the build's `test/probes`
+directory under `LD_PRELOAD=libvgpu-control.so` in an isolated configuration
+with each GPU's quota below its physical free memory. Set different quotas
+with `CUDA_MEM_LIMIT_0` and `CUDA_MEM_LIMIT_1` when creating the configuration
+from the environment. Repeat after reversing CUDA's visible device order.
