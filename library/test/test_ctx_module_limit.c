@@ -146,6 +146,47 @@ static void contexts(CUcontext home) {
   cuMemFree(filler);
 }
 
+static void cold_primary_context(void) {
+  printf("[D] first retain of the primary context\n");
+  CUcontext caller = NULL;
+  if (CUCTX_CREATE(&caller, 0, g_dev) != CUDA_SUCCESS) {
+    expect(0, "could not create the context used to fill the quota");
+    return;
+  }
+  size_t before = room();
+  CUcontext primary = NULL;
+  CUresult ret = cuDevicePrimaryCtxRetain(&primary, g_dev);
+  if (ret != CUDA_SUCCESS) {
+    expect(0, "the initial retain with room to spare failed");
+    cuCtxDestroy(caller);
+    return;
+  }
+  size_t after = room();
+  expect(cuDevicePrimaryCtxRelease(g_dev) == CUDA_SUCCESS, "could not release the measurement retain");
+  CUdeviceptr filler = squeeze("the first primary retain", before > after ? before - after : 0);
+  if (filler != 0) {
+    before = room();
+    primary = NULL;
+    ret = cuDevicePrimaryCtxRetain(&primary, g_dev);
+    unsigned int flags = 0;
+    int active = -1;
+    CUresult state = cuDevicePrimaryCtxGetState(g_dev, &flags, &active);
+    CUcontext current = NULL;
+    CUresult get_current = cuCtxGetCurrent(&current);
+    expect(ret == CUDA_ERROR_OUT_OF_MEMORY && primary == NULL, "the first retain was not refused");
+    expect(state == CUDA_SUCCESS && active == 0, "the refused retain left an active primary context");
+    expect(get_current == CUDA_SUCCESS && current == caller, "the refused retain changed the current context");
+    after = room();
+    expect(after >= before || before - after <= MARGIN, "the refused retain kept its memory");
+    if (ret == CUDA_SUCCESS) cuDevicePrimaryCtxRelease(g_dev);
+    expect(cuMemFree(filler) == CUDA_SUCCESS, "could not free the primary-context filler");
+    ret = cuDevicePrimaryCtxRetain(&primary, g_dev);
+    expect(ret == CUDA_SUCCESS && primary != NULL, "the primary context could not be retained after freeing room");
+    if (ret == CUDA_SUCCESS) cuDevicePrimaryCtxRelease(g_dev);
+  }
+  expect(cuCtxDestroy(caller) == CUDA_SUCCESS, "could not destroy the quota-filling context");
+}
+
 int main(void) {
   VGPU_REQUIRE_PRELOAD();
   if (getenv("CUDA_MEM_LIMIT") == NULL) {
@@ -162,7 +203,9 @@ int main(void) {
   stack_limit();
   module_globals();
   contexts(home);
-  cuDevicePrimaryCtxRelease(g_dev);
+  CHECK_DRV_API(cuCtxSetCurrent(NULL));
+  CHECK_DRV_API(cuDevicePrimaryCtxRelease(g_dev));
+  cold_primary_context();
   if (g_failed) {
     printf("Result: FAIL\n");
     return 1;

@@ -2062,6 +2062,8 @@ Context 创建、模块加载和调高 context 上限都可能在驱动内部占
 
 #### 已知边界
 
+2026-12-25 补测首次 primary retain。GTX 1050 Ti 上首次 retain 增加约 46 MiB。用普通 context 将 3072 MiB 配额余量压至其下后，retain 返回 OOM，primary 保持未激活，调用者的 current context 保持原样。释放填充后重新 retain 成功。
+
 - 驱动推迟到之后才占用的显存不在检查范围内，例如默认的模块延迟加载（`CUDA_MODULE_LOADING=LAZY`）和首次 launch 时的分配。NVML 会计入，由后续分配的检查承担。
 - `cuLibraryLoadData`、`cuLibraryLoadFromFile` 因兼容性没有被劫持，CUDA runtime 自带的模块加载也可能不经过 `cuModuleLoad*`。
 - 在 GTX 1050 Ti、580.196.07 上用两个 context 加载含 128 MiB globals 的 CUDA library。EAGER 模式的 `cuLibraryLoadData` 返回后，占用共增加 256 MiB。LAZY 模式的 load 和 get kernel 没有可见增长，两个 context 各自首次调用 `cuKernelGetFunction` 时增加 128 MiB。卸载后回到原用量。预先将虚拟余量压至约 64 MiB 时，EAGER load 与 LAZY get function 仍各自成功，表明这两条路径都能在普通分配检查前越过配额。当前实测只覆盖单卡、同设备双 context。
