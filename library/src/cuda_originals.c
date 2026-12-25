@@ -3698,9 +3698,8 @@ CUresult cuKernelGetAttribute(int *pi, CUfunction_attribute attrib, CUkernel ker
     return CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelGetAttribute, pi, attrib, kernel, dev);
 }
 
-CUresult cuKernelGetFunction(CUfunction *pFunc, CUkernel kernel) {
-    return CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelGetFunction, pFunc, kernel);
-}
+/* cuKernelGetFunction: public symbol now provided by the hook in cuda_hook.c,
+ * which admits fresh-context library residency from a learned cost. */
 
 CUresult cuKernelSetAttribute(CUfunction_attribute attrib, int val, CUkernel kernel, CUdevice dev) {
     return CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelSetAttribute, attrib, val, kernel, dev);
@@ -3730,9 +3729,8 @@ CUresult cuKernelSetCacheConfig(CUkernel kernel, CUfunc_cache config, CUdevice d
 //    return CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetUnifiedFunction, fptr, library, symbol);
 //}
 //
-CUresult cuLibraryUnload(CUlibrary library) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryUnload, library);
-}
+/* cuLibraryUnload: public symbol now provided by the hook in cuda_hook.c,
+ * which drops cached library residency on success. */
 
 CUresult cuMulticastAddDevice(CUmemGenericAllocationHandle mcHandle, CUdevice dev) {
     return CUDA_ENTRY_CHECK(cuda_library_entry, cuMulticastAddDevice, mcHandle, dev);

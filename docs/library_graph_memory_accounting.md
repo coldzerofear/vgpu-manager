@@ -2071,11 +2071,27 @@ Context 创建、模块加载和调高 context 上限都可能在驱动内部占
 - 在 GTX 1050 Ti、580.196.07 上用两个 context 加载含 128 MiB globals 的 CUDA library。EAGER 模式的 `cuLibraryLoadData` 返回后，占用共增加 256 MiB。LAZY 模式的 load 和 get kernel 没有可见增长，两个 context 各自首次调用 `cuKernelGetFunction` 时增加 128 MiB。卸载后回到原用量。预先将虚拟余量压至约 64 MiB 时，EAGER load 与 LAZY get function 仍各自成功，表明这两条路径都能在普通分配检查前越过配额。当前实测只覆盖单卡、同设备双 context。
 - 同一环境的 `probe_library_residency file` 使用 `cuLibraryLoadFromFile`。原生驱动 EAGER 加载增长 256 MiB，LAZY 在两个 context 获取函数时各增长 128 MiB，两种模式卸载后均恢复原用量。
 
-单可见 GPU 下，`cuLibraryLoadData` 和 `cuLibraryLoadFromFile` 现在使用该卡的容器用量检查调用返回时的增长，包括同卡多个 context。超限时卸载尚未返回的 library，卸载成功后清空输出并返回 OOM。卸载失败会保留可供调用方清理的句柄并记录告警。检查不根据加载模式环境变量猜测实际增长。多可见 GPU、活动 capture、缺少卸载入口及 LAZY 首次取函数的增长需要各自验证。
+单可见 GPU 下，`cuLibraryLoadData` 和 `cuLibraryLoadFromFile` 现在使用该卡的容器用量检查调用返回时的增长，包括同卡多个 context。超限时卸载尚未返回的 library，卸载成功后清空输出并返回 OOM。卸载失败会保留可供调用方清理的句柄并记录告警。检查不根据加载模式环境变量猜测实际增长。多可见 GPU 的加载时回滚、活动 capture 和缺少卸载入口仍需各自验证；LAZY 首次取函数的策略和范围见下。
 
 GTX 1050 Ti、580.196.07、CUDA 12.9，两个 context，3072 MiB 配额。内存及文件两路各测试直接调用和过程查询。EAGER 且余量为 66,633,728 字节时，旧库四组均加载成功并耗尽额度。修复版四组均返回 OOM、句柄为空、current context 保留且余量恢复。释放填充后重试，两个 context 均成功取函数并执行。LAZY 充足配额下的内存和文件控制组通过。
 
-在相同单卡环境用 `probe_library_residency lazy-quota` 验证首次取函数。第一个 context 已执行并读回 73 后，将第二个 context 取函数前的配额余量压到 66,633,728 字节。内存和文件两路的 `cuKernelGetFunction` 均成功并将余量耗尽，两次探针均因这个越限退出 1。第一个 context 在紧配额下仍能用原函数重新执行，释放填充后第二个 context 重新取函数并执行，两路均读回 73。首次取函数的准入仍待修复。
+在相同单卡环境用 `probe_library_residency lazy-quota` 验证首次取函数。第一个 context 已执行并读回 73 后，将第二个 context 取函数前的配额余量压到 66,633,728 字节。内存和文件两路的 `cuKernelGetFunction` 均成功并将余量耗尽，两次探针均因这个越限退出 1。第一个 context 在紧配额下仍能用原函数重新执行，释放填充后第二个 context 重新取函数并执行，两路均读回 73。该结果记录修复前的缺口；修复后结果与覆盖边界见下。
+
+#### CUDA library LAZY 首次取函数的准入（2026-12-26）
+
+驱动契约先在 GTX 1050 Ti、驱动 580.196.07、CUDA 12.9 上用内存和文件两种加载路径核实：
+
+- `CUDA_MODULE_LOADING=LAZY` 下 `cuLibraryLoadData`/`cuLibraryLoadFromFile` 和 `cuLibraryGetKernel` 不增加可见占用；每个新 context 首次调用 `cuKernelGetFunction` 时增加 134,217,728 字节（128 MiB），卸载 library 后归还。`CUDA_MODULE_DATA_LOADING` 为 `LAZY` 或 `EAGER` 不影响这一时机。
+- 在没有驻留的新 context 中，`cuKernelGetAttribute`、`cuKernelGetLibrary`、`cuKernelGetName` 各增加 2,097,152 字节；`cuKernelGetParamInfo`、`cuLibraryGetGlobal` 直接触发整份驻留。这些查询不能当作无分配的体积预检。
+- 通过 `cuLibraryGetModule`/`cuFuncGetModule` 取得 library 所属 module 后调用 `cuModuleUnload` 返回 `CUDA_ERROR_NOT_PERMITTED`（800），占用不减少。只有整库 `cuLibraryUnload` 能归还各 context 的占用，但会同时让其他 context 已取得的函数失效。拒绝一个 context 的首次取函数时不能使用整库卸载回滚，也没有按 context 卸载的公开入口。
+
+因此实现采用只依赖已观测增长的正向准入：某个 `(library, device)` 第一次在任一 context 成功调用 `cuKernelGetFunction` 时保持直通，在设备锁内读取调用前后 NVML 容器用量并记录最大增长，作为该 library 在该设备的后续成本。之后的新 context 在调用驱动前用该成本走普通 `prepare_memory_allocation` 检查；余量不足时返回 `CUDA_ERROR_OUT_OF_MEMORY`、清空 `*pFunc`、记录限额 OOM 指标，不调用驱动也不改变占用。成功或已在库中驻留的 context 标记为 `(library, context)` 驻留，后续调用与本 context 内其他已驻留 kernel 不再重复检查或查询 NVML；已学习成本为 0 的 fresh context 也跳过检查。首个 context 的首次 materialization 不拒绝，这是无法预检或按 context 回滚造成的已知覆盖边界；验收用例先在 context 0 装载并执行，再检查 context 1。
+
+缓存使用与普通 hook 相同的 `slot_table_t` 和有界容量（初始 256、最多 65536 项）。kernel 到 library 的映射只在 hook 的 `cuLibraryGetKernel` 成功返回时建立；无 current context、null 参数、无显存限额、未知 kernel 或无法取得当前设备时直通。成功 `cuLibraryUnload` 清除该 library 的 kernel 映射、成本和驻留；context 销毁、detach、primary release/reset 清除对应驻留；`child_after_fork` 丢弃并重建缓存和互斥锁。新 context 的准入和驱动调用在设备锁内完成，缓存互斥锁不会在持有期间获取设备锁；驻留 context 与已知零成本路径不获取设备锁。多可见设备时使用当前 context 的设备，单元测试覆盖两可见设备；真实多卡和 capture 内的取函数仍未实测。通过 `cuLibraryEnumerateKernels` 或 CUDA runtime 等其他入口取得的 kernel 不建立映射，仍直通；同一 context 若已经由这类入口装载，随后通过映射 kernel 的检查无法识别其驻留，可能把该 context 当作新 context 拒绝。
+
+`test/nogpu/test_driver_growth_limit` 的桩驱动和桩 NVML 增加按 context 的 LAZY 装载/释放、当前 context 和 kernel 映射，覆盖首 context 学习、驻留快速路径、余量不足拒绝且不调用驱动、已有 context 保持可用、释放填充后重试、恰好等于限额、驱动失败不标记、无限额/空参数/未知 kernel/无 current context 直通、两可见设备、context 销毁后句柄复用、卸载后清除旧成本并重新学习、零成本路径以及 fork 重置。普通和 ASan/UBSan 运行均为 436 项检查、0 失败；无 GPU 全套和 Vulkan mock 全套通过，hook 一致性（612 library/612 enum/97 hook/612 wrapper）、ABI 签名、会话路径、导出符号和 DT_NEEDED 检查通过。远端 cppcheck 2.13 在未改动的 `cuda_hook.c:6706` 报既有 `internalAstError`（将 HEAD 版本单独送检同样失败）；CUDA 12.9 头文件上 struct-layout 仍有既有 4 项尺寸差异。
+
+真机验收（GTX 1050 Ti、驱动 580.196.07、CUDA 12.9、3072 MiB 配额、私有 `/etc/vgpu-manager` 挂载与 32 MiB `/tmp` tmpfs）在同一双 context 探针上运行。修复前两路均成功、非空句柄且余量归零，见上。修复后的 LAZY 内存和文件两路在 context 0 执行后把 context 1 取函数前余量压到 66,633,728 字节：`cuKernelGetFunction` 返回 `CUDA_ERROR_OUT_OF_MEMORY`（2）、函数为空、余量仍为 66,633,728 字节，切回 context 0 用原函数执行仍读回 73，释放填充后 context 1 重试取得函数并执行也读回 73，卸载 library 后占用恢复到 101,138,432 字节、空闲 3,120,087,040 字节。EAGER 的 `quota` 内存和文件控制组、LAZY/EAGER 正常加载控制组均通过；完整 GPU C/C++ 全套、Python 和多卡节点本轮未重跑。
 
 #### 首次 launch 的局部内存增长
 

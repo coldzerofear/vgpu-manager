@@ -54,12 +54,24 @@ CUresult cuArray3DCreate_v2(CUarray *array, const CUDA_ARRAY3D_DESCRIPTOR *desc)
 CUresult cuLibraryLoadData(CUlibrary *library, const void *code,
                            CUjit_option *jit, void **jit_values, unsigned int jit_count,
                            CUlibraryOption *opts, void **values, unsigned int count);
+CUresult cuLibraryGetKernel(CUkernel *kernel, CUlibrary library, const char *name);
+CUresult cuKernelGetFunction(CUfunction *fn, CUkernel kernel);
+CUresult cuLibraryUnload(CUlibrary library);
+CUresult cuCtxDestroy_v2(CUcontext ctx);
 CUresult cuMipmappedArrayCreate(CUmipmappedArray *array, const CUDA_ARRAY3D_DESCRIPTOR *desc,
                                unsigned int levels);
+void child_after_fork(void);
 
 #define LIMIT (512 * MIB)
 #define CTX ((CUcontext)0x100)
+#define CTX_B ((CUcontext)0x101)
+#define CTX_C ((CUcontext)0x102)
+#define CTX_D ((CUcontext)0x103)
+#define CTX_E ((CUcontext)0x104)
 #define MOD ((CUmodule)0x200)
+#define LIBRARY ((CUlibrary)0x700)
+#define KERNEL ((CUkernel)0x710)
+#define FUNCTION ((CUfunction)0x900)
 #define LOCK_FILE_FORMAT "%s/vgpu_%d.lock" /* src/lock.c */
 
 static unsigned long long g_used;   /* what NVML reports */
@@ -76,6 +88,27 @@ static CUresult g_host_undo_ret;
 static CUresult g_array_undo_ret;
 static CUresult g_library_undo_ret;
 static int g_visible_devices = 1;
+static unsigned long long g_lazy_takes;     /* memory a library takes in each fresh context */
+static unsigned int g_lazy_loaded_mask;     /* fake contexts holding the library */
+static int g_lazy_contexts;
+static int g_kernel_get_calls;
+static CUcontext g_current_ctx = CTX;
+
+static int fake_ctx_bit(CUcontext ctx) {
+  switch ((uintptr_t)ctx) {
+    case (uintptr_t)CTX: return 1 << 0;
+    case (uintptr_t)CTX_B: return 1 << 1;
+    case (uintptr_t)CTX_C: return 1 << 2;
+    case (uintptr_t)CTX_D: return 1 << 3;
+    case (uintptr_t)CTX_E: return 1 << 4;
+    default: return 0;
+  }
+}
+
+static CUresult drv_ctx_get_current(CUcontext *ctx) {
+  *ctx = g_current_ctx;
+  return CUDA_SUCCESS;
+}
 
 static nvmlReturn_t fake_compute(nvmlDevice_t d, unsigned int *n, nvmlProcessInfo_t *p) {
   (void)d;
@@ -162,13 +195,44 @@ static CUresult drv_library_load(CUlibrary *out, const void *code,
   (void)count;
   if (out == NULL || code == NULL) return CUDA_ERROR_INVALID_VALUE;
   CUresult ret = driver_takes();
-  if (ret == CUDA_SUCCESS) *out = (CUlibrary)0x700;
+  if (ret == CUDA_SUCCESS) *out = LIBRARY;
   return ret;
 }
 
 static CUresult drv_library_unload(CUlibrary library) {
-  CHECK(library == (CUlibrary)0x700 && device_lock_free(), "wrong library or lock during rollback");
-  return g_library_undo_ret == CUDA_SUCCESS ? undo() : g_library_undo_ret;
+  CHECK(library == LIBRARY && device_lock_free(), "wrong library or lock during rollback");
+  if (g_library_undo_ret != CUDA_SUCCESS) return g_library_undo_ret;
+  if (g_takes > 0) return undo();
+  g_undone++;
+  g_used -= g_lazy_takes * (unsigned long long)g_lazy_contexts;
+  g_lazy_loaded_mask = 0;
+  g_lazy_contexts = 0;
+  return CUDA_SUCCESS;
+}
+
+static CUresult drv_library_get_kernel(CUkernel *out, CUlibrary library, const char *name) {
+  if (out == NULL || library != LIBRARY || name == NULL) return CUDA_ERROR_INVALID_VALUE;
+  *out = KERNEL;
+  return CUDA_SUCCESS;
+}
+
+/* A library materializes in a context on the first cuKernelGetFunction there,
+ * taking g_lazy_takes bytes. Later calls in that context take nothing. */
+static CUresult drv_kernel_get_function(CUfunction *out, CUkernel kernel) {
+  g_kernel_get_calls++;
+  if (g_current_ctx == NULL) return CUDA_ERROR_INVALID_CONTEXT;
+  if (out == NULL || kernel == NULL || kernel != KERNEL) return CUDA_ERROR_INVALID_VALUE;
+  g_lock_free_in_call = device_lock_free();
+  if (g_driver_ret != CUDA_SUCCESS) return g_driver_ret;
+  int bit = fake_ctx_bit(g_current_ctx);
+  if (bit == 0) return CUDA_ERROR_INVALID_CONTEXT;
+  *out = FUNCTION;
+  if (!(g_lazy_loaded_mask & (unsigned int)bit)) {
+    g_lazy_loaded_mask |= (unsigned int)bit;
+    g_lazy_contexts++;
+    g_used += g_lazy_takes;
+  }
+  return CUDA_SUCCESS;
 }
 
 static CUresult drv_alloc_pitch(CUdeviceptr *ptr, size_t *pitch, size_t width,
@@ -248,6 +312,7 @@ static CUresult drv_mipmap_destroy(CUmipmappedArray array) {
 static CUresult drv_ctx_create(CUcontext *pctx, unsigned int flags, CUdevice dev) {
   (void)flags; (void)dev;
   *pctx = CTX;
+  g_current_ctx = CTX;
   return driver_takes();
 }
 static CUresult drv_ctx_create3(CUcontext *pctx, CUexecAffinityParam *p, int n, unsigned int flags, CUdevice dev) {
@@ -259,7 +324,14 @@ static CUresult drv_ctx_create4(CUcontext *pctx, CUctxCreateParams *p, unsigned 
   return drv_ctx_create(pctx, flags, dev);
 }
 static CUresult drv_ctx_destroy(CUcontext ctx) {
-  CHECK(ctx == CTX, "another context destroyed: %p", (void *)ctx);
+  int bit = fake_ctx_bit(ctx);
+  CHECK(bit != 0, "another context destroyed: %p", (void *)ctx);
+  if (g_lazy_loaded_mask & (unsigned int)bit) {
+    g_lazy_loaded_mask &= ~(unsigned int)bit;
+    g_lazy_contexts--;
+    g_used -= g_lazy_takes;
+  }
+  if (g_current_ctx == ctx) g_current_ctx = NULL;
   return undo();
 }
 static CUresult drv_primary_state(CUdevice dev, unsigned int *flags, int *active) {
@@ -349,6 +421,9 @@ static void install(void) {
   CUDA_FAKE(cuDeviceGet, drv_device_get);
   CUDA_FAKE(cuLibraryLoadData, drv_library_load);
   CUDA_FAKE(cuLibraryUnload, drv_library_unload);
+  CUDA_FAKE(cuLibraryGetKernel, drv_library_get_kernel);
+  CUDA_FAKE(cuKernelGetFunction, drv_kernel_get_function);
+  CUDA_FAKE(cuCtxGetCurrent, drv_ctx_get_current);
   CUDA_FAKE(cuCtxGetDevice, drv_ctx_device);
   CUDA_FAKE(cuMemAllocPitch_v2, drv_alloc_pitch);
   CUDA_FAKE(cuMemFree_v2, drv_free_pitch);
@@ -387,6 +462,11 @@ static void state(unsigned long long used, unsigned long long takes) {
   g_primary_refs = 0;
   g_pool = 0;
   g_lock_free_in_call = -1;
+  g_lazy_takes = 0;
+  g_lazy_loaded_mask = 0;
+  g_lazy_contexts = 0;
+  g_kernel_get_calls = 0;
+  g_current_ctx = CTX;
 }
 
 typedef CUresult (*call_fn)(void **handle);
@@ -643,6 +723,236 @@ static void library_residency(void) {
         g_undone == 0 && g_nvml_calls == 0, "NULL output changed the driver error or sampled quota");
 }
 
+static void library_lazy_admission(void) {
+  const char code[] = "driver fixture";
+  CUlibrary library = NULL;
+  CUkernel kernel = NULL;
+  CUfunction fn = NULL;
+  g_library_undo_ret = CUDA_SUCCESS;
+
+  state(64 * MIB, 0);
+  g_lazy_takes = 128 * MIB;
+  CHECK(cuLibraryLoadData(&library, code, NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS &&
+        library == LIBRARY, "lazy library load failed");
+  CHECK(cuLibraryGetKernel(&kernel, library, "touch") == CUDA_SUCCESS && kernel == KERNEL,
+        "library kernel lookup failed");
+
+  /* The first context is the unguarded teacher: its growth is recorded. */
+  g_current_ctx = CTX;
+  g_nvml_calls = g_kernel_get_calls = 0;
+  CHECK(cuKernelGetFunction(&fn, kernel) == CUDA_SUCCESS && fn == FUNCTION &&
+        g_used == 192 * MIB && g_kernel_get_calls == 1 && g_nvml_calls == 2 &&
+        g_lock_free_in_call == 0 && device_lock_free(),
+        "first lazy materialization was not learned under the device lock: used %llu nvml %d",
+        g_used / MIB, g_nvml_calls);
+
+  /* Once resident in a context, later calls there do no quota work. */
+  g_nvml_calls = g_kernel_get_calls = 0;
+  fn = NULL;
+  CHECK(cuKernelGetFunction(&fn, kernel) == CUDA_SUCCESS && fn == FUNCTION &&
+        g_used == 192 * MIB && g_kernel_get_calls == 1 && g_nvml_calls == 0 &&
+        g_lock_free_in_call == 1, "resident context was checked again: nvml %d", g_nvml_calls);
+
+  /* A fresh context short of the learned cost is refused before the driver. */
+  g_current_ctx = CTX_B;
+  g_used = LIMIT - 64 * MIB;
+  g_nvml_calls = g_kernel_get_calls = 0;
+  fn = (CUfunction)0xdead;
+  CUresult ret = cuKernelGetFunction(&fn, kernel);
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && fn == NULL && g_used == LIMIT - 64 * MIB &&
+        g_kernel_get_calls == 0 && g_nvml_calls > 0 && g_current_ctx == CTX_B && device_lock_free(),
+        "fresh context past the limit: ret %d fn %p used %llu calls %d nvml %d",
+        ret, (void *)fn, g_used / MIB, g_kernel_get_calls, g_nvml_calls);
+
+  /* Refusing the fresh context leaves the already loaded context usable. */
+  g_current_ctx = CTX;
+  g_nvml_calls = g_kernel_get_calls = 0;
+  fn = NULL;
+  CHECK(cuKernelGetFunction(&fn, kernel) == CUDA_SUCCESS && fn == FUNCTION &&
+        g_used == LIMIT - 64 * MIB && g_kernel_get_calls == 1 && g_nvml_calls == 0,
+        "existing context was disturbed by the refusal");
+
+  /* Releasing headroom makes the retry succeed and materializes that context. */
+  g_current_ctx = CTX_B;
+  g_used = LIMIT - 200 * MIB;
+  g_nvml_calls = g_kernel_get_calls = 0;
+  fn = NULL;
+  ret = cuKernelGetFunction(&fn, kernel);
+  CHECK(ret == CUDA_SUCCESS && fn == FUNCTION && g_used == LIMIT - 72 * MIB &&
+        g_kernel_get_calls == 1 && g_lock_free_in_call == 0,
+        "retry after releasing headroom: ret %d fn %p used %llu", ret, (void *)fn, g_used / MIB);
+  g_nvml_calls = g_kernel_get_calls = 0;
+  fn = NULL;
+  CHECK(cuKernelGetFunction(&fn, kernel) == CUDA_SUCCESS && fn == FUNCTION &&
+        g_used == LIMIT - 72 * MIB && g_kernel_get_calls == 1 && g_nvml_calls == 0 &&
+        g_lock_free_in_call == 1, "retry context did not become resident");
+
+  /* Exactly fitting is admitted. */
+  g_current_ctx = CTX_C;
+  g_used = LIMIT - 128 * MIB;
+  g_nvml_calls = g_kernel_get_calls = 0;
+  fn = NULL;
+  ret = cuKernelGetFunction(&fn, kernel);
+  CHECK(ret == CUDA_SUCCESS && fn == FUNCTION && g_used == LIMIT && g_kernel_get_calls == 1,
+        "exact-fit fresh context: ret %d fn %p used %llu", ret, (void *)fn, g_used / MIB);
+
+  /* A driver failure is passed through and leaves the context unmarked. */
+  g_current_ctx = CTX_D;
+  g_used = LIMIT / 2;
+  g_nvml_calls = g_kernel_get_calls = 0;
+  fn = (CUfunction)0xdead;
+  g_driver_ret = CUDA_ERROR_INVALID_VALUE;
+  ret = cuKernelGetFunction(&fn, kernel);
+  CHECK(ret == CUDA_ERROR_INVALID_VALUE && fn == (CUfunction)0xdead && g_used == LIMIT / 2 &&
+        g_kernel_get_calls == 1 && device_lock_free(),
+        "driver failure changed: ret %d fn %p used %llu", ret, (void *)fn, g_used / MIB);
+  g_driver_ret = CUDA_SUCCESS;
+  g_nvml_calls = g_kernel_get_calls = 0;
+  fn = NULL;
+  ret = cuKernelGetFunction(&fn, kernel);
+  CHECK(ret == CUDA_SUCCESS && fn == FUNCTION && g_used == LIMIT / 2 + 128 * MIB &&
+        g_kernel_get_calls == 1 && g_lock_free_in_call == 0,
+        "retry after driver failure: ret %d fn %p used %llu", ret, (void *)fn, g_used / MIB);
+
+  /* No memory limit and malformed calls stay passthroughs without NVML. */
+  g_config.devices[0].memory_limit = 0;
+  g_current_ctx = CTX_E;
+  g_used = LIMIT - 8 * MIB;
+  g_nvml_calls = g_kernel_get_calls = 0;
+  fn = NULL;
+  ret = cuKernelGetFunction(&fn, kernel);
+  CHECK(ret == CUDA_SUCCESS && fn == FUNCTION && g_used == LIMIT + 120 * MIB &&
+        g_kernel_get_calls == 1 && g_nvml_calls == 0 && g_lock_free_in_call == 1,
+        "without a limit: ret %d nvml %d lock_free %d", ret, g_nvml_calls, g_lock_free_in_call);
+  g_config.devices[0].memory_limit = 1;
+  g_current_ctx = CTX_E;
+
+  g_nvml_calls = g_kernel_get_calls = 0;
+  CHECK(cuKernelGetFunction(NULL, kernel) == CUDA_ERROR_INVALID_VALUE &&
+        cuKernelGetFunction(&fn, NULL) == CUDA_ERROR_INVALID_VALUE &&
+        g_nvml_calls == 0 && g_kernel_get_calls == 2, "NULL arguments reached quota admission");
+  g_nvml_calls = g_kernel_get_calls = 0;
+  fn = (CUfunction)0xdead;
+  CHECK(cuKernelGetFunction(&fn, (CUkernel)0x999) == CUDA_ERROR_INVALID_VALUE &&
+        g_nvml_calls == 0 && g_kernel_get_calls == 1, "unknown kernel reached quota admission");
+  g_current_ctx = NULL;
+  g_nvml_calls = g_kernel_get_calls = 0;
+  ret = cuKernelGetFunction(&fn, kernel);
+  CHECK(ret == CUDA_ERROR_INVALID_CONTEXT && g_nvml_calls == 0 && g_kernel_get_calls == 1 &&
+        device_lock_free(), "no current context: ret %d nvml %d", ret, g_nvml_calls);
+  g_current_ctx = CTX_E;
+
+  /* Destroying a context forgets its residency; a reused handle is admitted
+   * again. The check is active with two visible devices as well. */
+  g_current_ctx = CTX;
+  CHECK(cuCtxDestroy_v2(CTX) == CUDA_SUCCESS && g_current_ctx == NULL &&
+        (g_lazy_loaded_mask & 1u) == 0 && g_lazy_contexts == 4, "context teardown fixture failed");
+  g_visible_devices = 2;
+  g_current_ctx = CTX;
+  g_used = LIMIT - 200 * MIB;
+  g_nvml_calls = g_kernel_get_calls = 0;
+  fn = NULL;
+  ret = cuKernelGetFunction(&fn, kernel);
+  CHECK(ret == CUDA_SUCCESS && fn == FUNCTION && g_used == LIMIT - 72 * MIB &&
+        g_kernel_get_calls == 1 && g_nvml_calls > 0 && g_lock_free_in_call == 0,
+        "destroyed context stayed resident or two-device check was skipped: ret %d nvml %d lock_free %d",
+        ret, g_nvml_calls, g_lock_free_in_call);
+  g_visible_devices = 1;
+  g_current_ctx = CTX;
+
+  /* A forked child has no valid handles: cost and kernel mapping are dropped,
+   * so the first child context is unguarded rather than refusing stale cost. */
+  pid_t child = fork();
+  REQUIRE(child >= 0, "fork");
+  if (child == 0) {
+    child_after_fork();
+    g_library_undo_ret = CUDA_SUCCESS;
+    g_visible_devices = 1;
+    g_config.devices[0].memory_limit = 1;
+    g_lazy_takes = 128 * MIB;
+    g_lazy_loaded_mask = 0;
+    g_lazy_contexts = 0;
+    g_kernel_get_calls = g_nvml_calls = 0;
+    g_driver_ret = CUDA_SUCCESS;
+    g_current_ctx = CTX_E;
+    CUkernel rebound = NULL;
+    g_used = LIMIT - 64 * MIB;
+    fn = NULL;
+    CUresult r = cuLibraryGetKernel(&rebound, LIBRARY, "touch");
+    if (r == CUDA_SUCCESS && rebound == KERNEL) r = cuKernelGetFunction(&fn, rebound);
+    _exit(r == CUDA_SUCCESS && fn == FUNCTION && g_kernel_get_calls == 1 &&
+                  g_used == LIMIT + 64 * MIB ? 0 : 2);
+  }
+  int status = 0;
+  REQUIRE(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "fork child failed to reset library admission state: %d", status);
+
+  /* Unloading clears learned cost and residency. Reusing the same handle with
+   * a larger old cost must learn the new, smaller cost from the first context. */
+  g_current_ctx = CTX;
+  g_used = g_lazy_takes * (unsigned long long)g_lazy_contexts;
+  g_library_undo_ret = CUDA_SUCCESS;
+  CHECK(cuLibraryUnload(library) == CUDA_SUCCESS && g_lazy_contexts == 0 &&
+        g_lazy_loaded_mask == 0 && g_used == 0, "library unload fixture failed");
+
+  g_lazy_takes = 64 * MIB;
+  g_used = LIMIT - 100 * MIB;
+  library = NULL;
+  CHECK(cuLibraryLoadData(&library, code, NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS &&
+        library == LIBRARY && g_used == LIMIT - 100 * MIB, "reload failed");
+  kernel = NULL;
+  CHECK(cuLibraryGetKernel(&kernel, library, "touch") == CUDA_SUCCESS && kernel == KERNEL,
+        "reloaded kernel lookup failed");
+  g_current_ctx = CTX;
+  g_nvml_calls = g_kernel_get_calls = 0;
+  fn = NULL;
+  ret = cuKernelGetFunction(&fn, kernel);
+  CHECK(ret == CUDA_SUCCESS && fn == FUNCTION && g_used == LIMIT - 36 * MIB &&
+        g_kernel_get_calls == 1, "unload left the old 128 MiB cost behind: ret %d used %llu",
+        ret, g_used / MIB);
+  g_current_ctx = CTX_B;
+  g_used = LIMIT - 32 * MIB;
+  g_nvml_calls = g_kernel_get_calls = 0;
+  fn = (CUfunction)0xdead;
+  ret = cuKernelGetFunction(&fn, kernel);
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && fn == NULL && g_kernel_get_calls == 0,
+        "new 64 MiB cost was not learned: ret %d calls %d", ret, g_kernel_get_calls);
+
+  g_used = g_lazy_takes * (unsigned long long)g_lazy_contexts;
+  g_library_undo_ret = CUDA_SUCCESS;
+  CHECK(cuLibraryUnload(library) == CUDA_SUCCESS && g_lazy_contexts == 0 &&
+        g_lazy_loaded_mask == 0 && g_used == 0, "second unload fixture failed");
+
+  /* A library that takes nothing in its first context records zero and stays
+   * unchecked in later fresh contexts, without NVML calls or the device lock. */
+  g_lazy_takes = 0;
+  g_used = LIMIT + 8 * MIB;
+  library = NULL;
+  CHECK(cuLibraryLoadData(&library, code, NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS &&
+        library == LIBRARY && g_used == LIMIT + 8 * MIB, "zero-cost reload failed");
+  kernel = NULL;
+  CHECK(cuLibraryGetKernel(&kernel, library, "touch") == CUDA_SUCCESS && kernel == KERNEL,
+        "zero-cost kernel lookup failed");
+  g_current_ctx = CTX_B;
+  g_nvml_calls = g_kernel_get_calls = 0;
+  fn = NULL;
+  ret = cuKernelGetFunction(&fn, kernel);
+  CHECK(ret == CUDA_SUCCESS && fn == FUNCTION && g_used == LIMIT + 8 * MIB &&
+        g_kernel_get_calls == 1 && g_nvml_calls == 2 && g_lock_free_in_call == 0,
+        "zero-cost first context: ret %d nvml %d lock_free %d", ret, g_nvml_calls, g_lock_free_in_call);
+  g_current_ctx = CTX_C;
+  g_nvml_calls = g_kernel_get_calls = 0;
+  fn = NULL;
+  ret = cuKernelGetFunction(&fn, kernel);
+  CHECK(ret == CUDA_SUCCESS && fn == FUNCTION && g_used == LIMIT + 8 * MIB &&
+        g_kernel_get_calls == 1 && g_nvml_calls == 0 && g_lock_free_in_call == 1,
+        "known zero cost was checked: ret %d nvml %d lock_free %d", ret, g_nvml_calls, g_lock_free_in_call);
+
+  g_library_undo_ret = CUDA_SUCCESS;
+  CHECK(cuLibraryUnload(library) == CUDA_SUCCESS && g_lazy_contexts == 0,
+        "final library unload failed");
+}
+
 int main(void) {
   test_session();
   install();
@@ -658,5 +968,6 @@ int main(void) {
   pinned_host_memory();
   array_residency();
   library_residency();
+  library_lazy_admission();
   return test_report("test_driver_growth_limit");
 }

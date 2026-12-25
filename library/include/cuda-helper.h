@@ -1276,7 +1276,7 @@ typedef enum {
   CUDA_ENTRY_ENUM(cuKernelSetAttribute),
   CUDA_ENTRY_ENUM(cuKernelSetCacheConfig),
 //  CUDA_ENTRY_ENUM(cuLibraryGetGlobal),
-//  CUDA_ENTRY_ENUM(cuLibraryGetKernel),
+  CUDA_ENTRY_ENUM(cuLibraryGetKernel),
 //  CUDA_ENTRY_ENUM(cuLibraryGetManaged),
 //  CUDA_ENTRY_ENUM(cuLibraryGetModule),
 //  CUDA_ENTRY_ENUM(cuLibraryGetUnifiedFunction),
