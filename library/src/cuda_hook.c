@@ -832,6 +832,10 @@ CUresult cuLibraryLoadFromFile(CUlibrary *library, const char *fileName,
 CUresult cuLibraryGetKernel(CUkernel *pKernel, CUlibrary library, const char *name);
 CUresult cuLibraryUnload(CUlibrary library);
 CUresult cuKernelGetFunction(CUfunction *pFunc, CUkernel kernel);
+CUresult cuLibraryGetGlobal(CUdeviceptr *dptr, size_t *bytes, CUlibrary library, const char *name);
+CUresult cuKernelGetParamInfo(CUkernel kernel, size_t paramIndex,
+                              size_t *paramOffset, size_t *paramSize);
+CUresult cuLibraryGetModule(CUmodule *pMod, CUlibrary library);
 CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev);
 CUresult cuDevicePrimaryCtxRelease(CUdevice dev);
 CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev);
@@ -934,6 +938,9 @@ entry_t cuda_hooks_entry[] = {
     {.name = "cuLibraryLoadFromFile", .fn_ptr = cuLibraryLoadFromFile},
     {.name = "cuLibraryUnload", .fn_ptr = cuLibraryUnload},
     {.name = "cuKernelGetFunction", .fn_ptr = cuKernelGetFunction},
+    {.name = "cuLibraryGetGlobal", .fn_ptr = cuLibraryGetGlobal},
+    {.name = "cuKernelGetParamInfo", .fn_ptr = cuKernelGetParamInfo},
+    {.name = "cuLibraryGetModule", .fn_ptr = cuLibraryGetModule},
     {.name = "cuCtxSetLimit", .fn_ptr = cuCtxSetLimit},
     {.name = "cuMemHostRegister", .fn_ptr = cuMemHostRegister},
     {.name = "cuMemHostRegister_v2", .fn_ptr = cuMemHostRegister_v2},
@@ -7817,17 +7824,24 @@ CUresult cuDevicePrimaryCtxReset(CUdevice dev) {
   return _cuDevicePrimaryCtxReset(dev);
 }
 
-/* Lazy CUDA libraries load their module data into a context on the first
- * cuKernelGetFunction() there. The driver has no non-allocating way to ask how
- * much that will take, and a module owned by a library cannot be unloaded on
- * its own (cuFuncGetModule/cuLibraryGetModule return a module whose unload is
- * CUDA_ERROR_NOT_PERMITTED), while unloading the whole library would take the
- * data other contexts are using. So the first context to materialize a
- * library is deliberately left to driver growth, its observed NVML growth is
- * recorded per (library, device), and later fresh contexts are admitted
- * against that cost before the driver is called. Kernels are mapped to their
- * library by cuLibraryGetKernel; all state is dropped with the library, the
- * context, or the fork. */
+/* Lazy CUDA libraries load their module data into a context on the first call
+ * that needs device code. cuKernelGetFunction(), cuLibraryGetGlobal(),
+ * cuKernelGetParamInfo() and cuLibraryGetModule() were all observed to take
+ * the full residency in a fresh context. The driver has no non-allocating way
+ * to ask how much that will take, and a module owned by a library cannot be
+ * unloaded on its own (cuFuncGetModule/cuLibraryGetModule return a module whose
+ * unload is CUDA_ERROR_NOT_PERMITTED), while unloading the whole library would
+ * take the data other contexts are using. So the first context to materialize
+ * a library is deliberately left to driver growth, its observed positive NVML
+ * growth is recorded per (library, device), and later fresh contexts are
+ * admitted against that cost before the driver is called. A zero or missing
+ * NVML delta is not learned: delayed reporting and a context already
+ * materialized through an untracked entry look the same, and caching zero
+ * there would let a later cold context grow without a check. All materializing
+ * entry points share the (library, context) residency and (library, device)
+ * cost caches; kernels are mapped to their library by cuLibraryGetKernel or
+ * resolved once with cuKernelGetLibrary; state is dropped with the library,
+ * the context, or the fork. */
 typedef struct {
   slot_header_t h;
   CUlibrary library;
@@ -7835,7 +7849,7 @@ typedef struct {
 
 typedef struct {
   slot_header_t h;
-  size_t growth;
+  size_t growth;   /* positive observed growth; zero is never cached */
 } library_cost_entry_t;
 
 typedef struct {
@@ -7908,8 +7922,25 @@ static CUlibrary library_kernel_library(CUkernel kernel) {
   return library;
 }
 
-/* Residency is enough to skip admission; a known cost of zero skips the lock too,
- * because there is no growth to admit. A missing cost is the first materialization. */
+/* Kernels obtained through cuLibraryEnumerateKernels() or a runtime path were
+ * never seen by the cuLibraryGetKernel hook. Ask the driver for their library
+ * once and remember the mapping; if the driver cannot tell, stay a passthrough. */
+static CUlibrary library_kernel_resolve(CUkernel kernel) {
+  CUlibrary library = library_kernel_library(kernel);
+  if (library != NULL || kernel == NULL ||
+      !CUDA_FIND_ENTRY(cuda_library_entry, cuKernelGetLibrary)) {
+    return library;
+  }
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuKernelGetLibrary, &library, kernel) != CUDA_SUCCESS ||
+      library == NULL) {
+    return NULL;
+  }
+  library_kernel_bind(kernel, library);
+  return library;
+}
+
+/* Residency is enough to skip admission; a missing cost is the first
+ * materialization and is left unguarded under the device lock. */
 static void library_cache_state(CUlibrary library, CUdevice device, CUcontext ctx,
                                 int *resident, int *known, size_t *cost) {
   pthread_mutex_lock(&g_library_cache_lock);
@@ -7931,6 +7962,7 @@ static void library_resident_add(CUlibrary library, CUcontext ctx) {
 }
 
 static void library_cost_record(CUlibrary library, CUdevice device, size_t growth) {
+  if (growth == 0) return;
   pthread_mutex_lock(&g_library_cache_lock);
   int created = 0;
   library_cost_entry_t *e =
@@ -7954,6 +7986,108 @@ static void library_unload_forget(CUlibrary library) {
 
 static int library_used_bytes(int host_index, size_t *used) {
   return get_used_gpu_memory_by_host_index(host_index, used) == 0;
+}
+
+typedef enum {
+  LIBRARY_CALL_DIRECT,    /* call the driver without holding the device lock */
+  LIBRARY_CALL_LOCKED,    /* call the driver with the device lock held */
+  LIBRARY_CALL_REFUSED,   /* clear the caller's outputs and return OOM */
+} library_call_action_t;
+
+typedef struct {
+  gpu_device_lock_t lock;
+  CUlibrary library;
+  CUcontext ctx;
+  CUdevice device;
+  int host_index;
+  int lock_held;
+  int mark_resident;
+  int before_ok;
+  size_t before;
+} library_call_t;
+
+static int library_call_context(CUlibrary library, CUcontext *ctx, CUdevice *device,
+                                int *host_index) {
+  if (library == NULL) return 0;
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetCurrent, ctx) != CUDA_SUCCESS ||
+      *ctx == NULL ||
+      CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, device) != CUDA_SUCCESS) {
+    return 0;
+  }
+  *host_index = get_host_device_index_by_cuda_device(*device);
+  return *host_index >= 0;
+}
+
+static library_call_action_t library_call_begin(library_call_t *c, CUlibrary library,
+                                                CUcontext ctx, CUdevice device, int host_index,
+                                                const char *what) {
+  int resident = 0, known = 0;
+  size_t cost = 0;
+  c->lock = (gpu_device_lock_t)GPU_DEVICE_LOCK_INITIALIZER;
+  c->library = library;
+  c->ctx = ctx;
+  c->device = device;
+  c->host_index = host_index;
+  c->lock_held = 0;
+  c->mark_resident = 0;
+  c->before_ok = 0;
+  c->before = 0;
+
+  if (!get_device_flag(host_index, memory_limit)) {
+    c->mark_resident = 1;
+    return LIBRARY_CALL_DIRECT;
+  }
+
+  library_cache_state(library, device, ctx, &resident, &known, &cost);
+  if (resident) return LIBRARY_CALL_DIRECT;
+
+  /* The lock serializes the admission decision with every allocation hook. It
+   * is held across this call only for a fresh context, so the learned cost
+   * still matches what the driver takes; the much longer module load already
+   * runs outside the lock. Re-read the cache after taking it: another thread
+   * may have loaded this context or learned the cost while we waited. */
+  lock_gpu_device(&c->lock, host_index);
+  c->lock_held = 1;
+  library_cache_state(library, device, ctx, &resident, &known, &cost);
+  if (resident) {
+    unlock_gpu_device(&c->lock);
+    c->lock_held = 0;
+    return LIBRARY_CALL_DIRECT;
+  }
+
+  if (known &&
+      prepare_memory_allocation(device, cost, 0, &host_index, &c->lock) == MEMORY_PATH_OOM) {
+    metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
+    LOGGER(VERBOSE, "%s refused: device %d lacks %zu bytes for a fresh context", what, device, cost);
+    unlock_gpu_device(&c->lock);
+    c->lock_held = 0;
+    return LIBRARY_CALL_REFUSED;
+  }
+  c->host_index = host_index;
+  c->mark_resident = 1;
+  c->before_ok = library_used_bytes(host_index, &c->before);
+  return LIBRARY_CALL_LOCKED;
+}
+
+static void library_call_finish(library_call_t *c, CUresult ret) {
+  if (ret == CUDA_SUCCESS) {
+    if (c->lock_held) {
+      size_t after = 0;
+      int after_ok = library_used_bytes(c->host_index, &after);
+      /* Zero growth is also what delayed NVML reporting looks like; do not
+       * turn missing evidence into a cached zero cost. */
+      if (c->before_ok && after_ok && after > c->before) {
+        library_cost_record(c->library, c->device, after - c->before);
+      }
+    }
+    if (c->mark_resident) library_resident_add(c->library, c->ctx);
+  } else if (ret == CUDA_ERROR_OUT_OF_MEMORY && c->lock_held) {
+    metrics_record_oom(c->host_index, METRICS_OOM_DRIVER_RETURN);
+  }
+  if (c->lock_held) {
+    unlock_gpu_device(&c->lock);
+    c->lock_held = 0;
+  }
 }
 
 /* Creating a context, loading a module and raising a context limit take device memory
@@ -8186,72 +8320,98 @@ CUresult cuKernelGetFunction(CUfunction *pFunc, CUkernel kernel) {
   if (unlikely(pFunc == NULL || kernel == NULL)) {
     return CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelGetFunction, pFunc, kernel);
   }
-  CUlibrary library = library_kernel_library(kernel);
+  CUlibrary library = library_kernel_resolve(kernel);
   if (library == NULL) {
     return CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelGetFunction, pFunc, kernel);
   }
   CUcontext ctx = NULL;
   CUdevice device;
-  if (unlikely(CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetCurrent, &ctx) != CUDA_SUCCESS ||
-               ctx == NULL ||
-               CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device) != CUDA_SUCCESS)) {
+  int host_index = -1;
+  if (!library_call_context(library, &ctx, &device, &host_index)) {
     return CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelGetFunction, pFunc, kernel);
   }
-  int host_index = get_host_device_index_by_cuda_device(device);
-  if (host_index < 0 || !get_device_flag(host_index, memory_limit)) {
-    return CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelGetFunction, pFunc, kernel);
-  }
-
-  int resident = 0, known = 0;
-  size_t cost = 0;
-  library_cache_state(library, device, ctx, &resident, &known, &cost);
-  if (resident) {
-    return CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelGetFunction, pFunc, kernel);
-  }
-  if (known && cost == 0) {
-    CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelGetFunction, pFunc, kernel);
-    if (ret == CUDA_SUCCESS) library_resident_add(library, ctx);
-    return ret;
-  }
-
-  /* The lock serializes the admission decision with every allocation hook. It
-   * is held across this call only for a fresh context, so the learned cost
-   * still matches what the driver takes; the much longer module load already
-   * runs outside the lock. Re-read the cache after taking it: another thread
-   * may have loaded this context or learned the cost while we waited. */
-  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
-  lock_gpu_device(&lock, host_index);
-  library_cache_state(library, device, ctx, &resident, &known, &cost);
-  if (resident || (known && cost == 0)) {
-    unlock_gpu_device(&lock);
-    CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelGetFunction, pFunc, kernel);
-    if (ret == CUDA_SUCCESS && !resident) library_resident_add(library, ctx);
-    return ret;
-  }
-
-  if (known &&
-      prepare_memory_allocation(device, cost, 0, &host_index, &lock) == MEMORY_PATH_OOM) {
-    metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
-    LOGGER(VERBOSE, "kernel function refused: device %d lacks %zu bytes for a fresh context", device, cost);
+  library_call_t c;
+  if (library_call_begin(&c, library, ctx, device, host_index, "kernel function") ==
+      LIBRARY_CALL_REFUSED) {
     *pFunc = NULL;
-    unlock_gpu_device(&lock);
     return CUDA_ERROR_OUT_OF_MEMORY;
   }
-  size_t before = 0;
-  int before_ok = library_used_bytes(host_index, &before);
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelGetFunction, pFunc, kernel);
-  if (ret == CUDA_SUCCESS) {
-    size_t after = 0;
-    int after_ok = library_used_bytes(host_index, &after);
-    if (before_ok && after_ok) {
-      size_t growth = after > before ? after - before : 0;
-      library_cost_record(library, device, growth);
-    }
-    library_resident_add(library, ctx);
-  } else if (ret == CUDA_ERROR_OUT_OF_MEMORY) {
-    metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
+  library_call_finish(&c, ret);
+  return ret;
+}
+
+CUresult cuLibraryGetGlobal(CUdeviceptr *dptr, size_t *bytes, CUlibrary library, const char *name) {
+  if (unlikely(library == NULL || name == NULL || (dptr == NULL && bytes == NULL))) {
+    return CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetGlobal, dptr, bytes, library, name);
   }
-  unlock_gpu_device(&lock);
+  CUcontext ctx = NULL;
+  CUdevice device;
+  int host_index = -1;
+  if (!library_call_context(library, &ctx, &device, &host_index)) {
+    return CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetGlobal, dptr, bytes, library, name);
+  }
+  library_call_t c;
+  if (library_call_begin(&c, library, ctx, device, host_index, "library global") ==
+      LIBRARY_CALL_REFUSED) {
+    if (dptr != NULL) *dptr = 0;
+    if (bytes != NULL) *bytes = 0;
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetGlobal, dptr, bytes, library, name);
+  library_call_finish(&c, ret);
+  return ret;
+}
+
+CUresult cuKernelGetParamInfo(CUkernel kernel, size_t paramIndex,
+                              size_t *paramOffset, size_t *paramSize) {
+  if (unlikely(kernel == NULL || paramOffset == NULL)) {
+    return CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelGetParamInfo,
+                            kernel, paramIndex, paramOffset, paramSize);
+  }
+  CUlibrary library = library_kernel_resolve(kernel);
+  if (library == NULL) {
+    return CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelGetParamInfo,
+                            kernel, paramIndex, paramOffset, paramSize);
+  }
+  CUcontext ctx = NULL;
+  CUdevice device;
+  int host_index = -1;
+  if (!library_call_context(library, &ctx, &device, &host_index)) {
+    return CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelGetParamInfo,
+                            kernel, paramIndex, paramOffset, paramSize);
+  }
+  library_call_t c;
+  if (library_call_begin(&c, library, ctx, device, host_index, "kernel parameter info") ==
+      LIBRARY_CALL_REFUSED) {
+    *paramOffset = 0;
+    if (paramSize != NULL) *paramSize = 0;
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelGetParamInfo,
+                                  kernel, paramIndex, paramOffset, paramSize);
+  library_call_finish(&c, ret);
+  return ret;
+}
+
+CUresult cuLibraryGetModule(CUmodule *pMod, CUlibrary library) {
+  if (unlikely(pMod == NULL || library == NULL)) {
+    return CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetModule, pMod, library);
+  }
+  CUcontext ctx = NULL;
+  CUdevice device;
+  int host_index = -1;
+  if (!library_call_context(library, &ctx, &device, &host_index)) {
+    return CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetModule, pMod, library);
+  }
+  library_call_t c;
+  if (library_call_begin(&c, library, ctx, device, host_index, "library module") ==
+      LIBRARY_CALL_REFUSED) {
+    *pMod = NULL;
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetModule, pMod, library);
+  library_call_finish(&c, ret);
   return ret;
 }
 

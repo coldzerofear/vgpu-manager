@@ -3698,8 +3698,13 @@ CUresult cuKernelGetAttribute(int *pi, CUfunction_attribute attrib, CUkernel ker
     return CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelGetAttribute, pi, attrib, kernel, dev);
 }
 
-/* cuKernelGetFunction: public symbol now provided by the hook in cuda_hook.c,
- * which admits fresh-context library residency from a learned cost. */
+CUresult cuKernelGetLibrary(CUlibrary *pLib, CUkernel kernel) {
+    return CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelGetLibrary, pLib, kernel);
+}
+
+/* cuKernelGetFunction, cuLibraryGetGlobal, cuKernelGetParamInfo and
+ * cuLibraryGetModule: public symbols now provided by the hooks in cuda_hook.c,
+ * which admit fresh-context library residency from a learned cost. */
 
 CUresult cuKernelSetAttribute(CUfunction_attribute attrib, int val, CUkernel kernel, CUdevice dev) {
     return CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelSetAttribute, attrib, val, kernel, dev);
@@ -3708,27 +3713,13 @@ CUresult cuKernelSetAttribute(CUfunction_attribute attrib, int val, CUkernel ker
 CUresult cuKernelSetCacheConfig(CUkernel kernel, CUfunc_cache config, CUdevice dev) {
     return CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelSetCacheConfig, kernel, config, dev);
 }
-//
-//CUresult cuLibraryGetGlobal(CUdeviceptr *dptr, size_t *bytes, CUlibrary library, const char *name) {
-//    return CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetGlobal, dptr, bytes, library, name);
-//}
-//
-//CUresult cuLibraryGetKernel(CUkernel *pKernel, CUlibrary library, const char *name) {
-//    return CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetKernel, pKernel, library, name);
-//}
-//
 //CUresult cuLibraryGetManaged(CUdeviceptr *dptr, size_t *bytes, CUlibrary library, const char *name) {
 //    return CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetManaged, dptr, bytes, library, name);
-//}
-//
-//CUresult cuLibraryGetModule(CUmodule *pMod, CUlibrary library) {
-//    return CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetModule, pMod, library);
 //}
 //
 //CUresult cuLibraryGetUnifiedFunction(void **fptr, CUlibrary library, const char *symbol) {
 //    return CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetUnifiedFunction, fptr, library, symbol);
 //}
-//
 /* cuLibraryUnload: public symbol now provided by the hook in cuda_hook.c,
  * which drops cached library residency on success. */
 
