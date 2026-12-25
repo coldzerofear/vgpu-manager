@@ -7711,7 +7711,7 @@ CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
   return CUDA_ERROR_OUT_OF_MEMORY;
 }
 
-static void module_load_begin(driver_growth_t *g) {
+static void driver_growth_begin_current(driver_growth_t *g) {
   CUdevice device;
   memset(g, 0, sizeof(*g));
   if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device) == CUDA_SUCCESS) {
@@ -7732,13 +7732,13 @@ static CUresult module_loaded(const driver_growth_t *g, CUmodule *module, CUresu
 
 CUresult cuModuleLoad(CUmodule *module, const char *fname) {
   driver_growth_t g;
-  module_load_begin(&g);
+  driver_growth_begin_current(&g);
   return module_loaded(&g, module, CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleLoad, module, fname));
 }
 
 CUresult cuModuleLoadData(CUmodule *module, const void *image) {
   driver_growth_t g;
-  module_load_begin(&g);
+  driver_growth_begin_current(&g);
   return module_loaded(&g, module, CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleLoadData, module, image));
 }
 
@@ -7746,14 +7746,14 @@ CUresult cuModuleLoadDataEx(CUmodule *module, const void *image,
                             unsigned int numOptions, CUjit_option *options,
                             void **optionValues) {
   driver_growth_t g;
-  module_load_begin(&g);
+  driver_growth_begin_current(&g);
   return module_loaded(&g, module, CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleLoadDataEx, module,
                                                     image, numOptions, options, optionValues));
 }
 
 CUresult cuModuleLoadFatBinary(CUmodule *module, const void *fatCubin) {
   driver_growth_t g;
-  module_load_begin(&g);
+  driver_growth_begin_current(&g);
   return module_loaded(&g, module, CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleLoadFatBinary, module,
                                                     fatCubin));
 }
@@ -7791,28 +7791,19 @@ CUresult cuCtxSetLimit(CUlimit limit, size_t value) {
 }
 
 CUresult _cuMemHostRegister(void *p, size_t bytesize, unsigned int Flags) {
-  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
+  driver_growth_t g;
+  driver_growth_begin_current(&g);
   CUresult ret = CUDA_ERROR_NOT_FOUND;
   if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemHostRegister_v2))) {
     ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemHostRegister_v2, p, bytesize, Flags);
   } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemHostRegister))) {
     ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemHostRegister, p, bytesize, Flags);
   }
-  if (likely(ret == CUDA_SUCCESS)) {
-    CUdevice device;
-    if (unlikely(CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device) != CUDA_SUCCESS)) {
-      goto DONE;
-    }
-    // Post check for exceeding memory limit.
-    int host_index = -1;
-    if (prepare_memory_allocation(device, 0, 0, &host_index, &lock) == MEMORY_PATH_OOM) {
-      metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
-      CUDA_INTERNAL_CHECK(cuda_library_entry, cuMemHostUnregister, p);
-      ret = CUDA_ERROR_OUT_OF_MEMORY;
-    }
+  if (ret == CUDA_SUCCESS && driver_growth_refused(&g)) {
+    CUresult undo = CUDA_INTERNAL_CHECK(cuda_library_entry, cuMemHostUnregister, p);
+    if (undo == CUDA_SUCCESS) return CUDA_ERROR_OUT_OF_MEMORY;
+    LOGGER(WARNING, "could not undo over-limit host registration, return: %d", undo);
   }
-DONE:
-  unlock_gpu_device(&lock);
   return ret;
 }
 
@@ -7825,25 +7816,17 @@ CUresult cuMemHostRegister(void *p, size_t bytesize, unsigned int Flags) {
 }
 
 CUresult cuMemHostAlloc(void **pp, size_t bytesize, unsigned int Flags) {
-  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
+  driver_growth_t g;
+  driver_growth_begin_current(&g);
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemHostAlloc, pp, bytesize, Flags);
-  if (likely(ret == CUDA_SUCCESS)) {
-    CUdevice device;
-    if (unlikely(CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device) != CUDA_SUCCESS)) {
-      goto DONE;
+  if (ret == CUDA_SUCCESS && driver_growth_refused(&g)) {
+    CUresult undo = CUDA_INTERNAL_CHECK(cuda_library_entry, cuMemFreeHost, *pp);
+    if (undo == CUDA_SUCCESS) {
+      *pp = NULL;
+      return CUDA_ERROR_OUT_OF_MEMORY;
     }
-    // Post check for exceeding memory limit.
-    int host_index = -1;
-    if (prepare_memory_allocation(device, 0, 0, &host_index, &lock) == MEMORY_PATH_OOM) {
-      metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
-      if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuMemFreeHost, *pp) == CUDA_SUCCESS) {
-        *pp = NULL;
-      }
-      ret = CUDA_ERROR_OUT_OF_MEMORY;
-    }
+    LOGGER(WARNING, "could not free an over-limit host allocation, return: %d", undo);
   }
-DONE:
-  unlock_gpu_device(&lock);
   return ret;
 }
 

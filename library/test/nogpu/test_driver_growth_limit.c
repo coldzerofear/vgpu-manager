@@ -47,6 +47,8 @@ CUresult cuModuleLoadFatBinary(CUmodule *module, const void *fatCubin);
 CUresult cuCtxSetLimit(CUlimit limit, size_t value);
 CUresult cuMemAllocPitch_v2(CUdeviceptr *ptr, size_t *pitch, size_t width, size_t height, unsigned int element);
 CUresult cuMemAlloc_v2(CUdeviceptr *ptr, size_t bytes);
+CUresult cuMemHostAlloc(void **ptr, size_t bytes, unsigned int flags);
+CUresult cuMemHostRegister_v2(void *ptr, size_t bytes, unsigned int flags);
 
 #define LIMIT (512 * MIB)
 #define CTX ((CUcontext)0x100)
@@ -62,6 +64,8 @@ static size_t g_stack = 1024;       /* 1 KiB of device memory per byte of stack 
 static unsigned long long g_pool;   /* idle graph pool, part of g_used */
 static CUresult g_pitch_free_ret;
 static int g_pitch_alloc_calls, g_pitch_free_calls;
+static char g_host_buffer;
+static CUresult g_host_undo_ret;
 
 static nvmlReturn_t fake_compute(nvmlDevice_t d, unsigned int *n, nvmlProcessInfo_t *p) {
   (void)d;
@@ -148,6 +152,24 @@ static CUresult drv_free_pitch(CUdeviceptr ptr) {
   pthread_setcancelstate(cancel_state, NULL);
   g_pitch_free_calls++;
   return g_pitch_free_ret == CUDA_SUCCESS ? undo() : g_pitch_free_ret;
+}
+
+static CUresult drv_host_register(void *ptr, size_t bytes, unsigned int flags) {
+  (void)bytes;
+  (void)flags;
+  CHECK(ptr == &g_host_buffer, "unexpected host buffer");
+  return driver_takes();
+}
+
+static CUresult drv_host_alloc(void **ptr, size_t bytes, unsigned int flags) {
+  CUresult ret = drv_host_register(&g_host_buffer, bytes, flags);
+  if (ret == CUDA_SUCCESS) *ptr = &g_host_buffer;
+  return ret;
+}
+
+static CUresult drv_host_undo(void *ptr) {
+  CHECK(ptr == &g_host_buffer && device_lock_free(), "wrong host rollback pointer or lock state");
+  return g_host_undo_ret == CUDA_SUCCESS ? undo() : g_host_undo_ret;
 }
 
 static CUresult drv_ctx_create(CUcontext *pctx, unsigned int flags, CUdevice dev) {
@@ -253,6 +275,10 @@ static void install(void) {
   CUDA_FAKE(cuCtxGetDevice, drv_ctx_device);
   CUDA_FAKE(cuMemAllocPitch_v2, drv_alloc_pitch);
   CUDA_FAKE(cuMemFree_v2, drv_free_pitch);
+  CUDA_FAKE(cuMemHostRegister_v2, drv_host_register);
+  CUDA_FAKE(cuMemHostAlloc, drv_host_alloc);
+  CUDA_FAKE(cuMemHostUnregister, drv_host_undo);
+  CUDA_FAKE(cuMemFreeHost, drv_host_undo);
   CUDA_FAKE(cuCtxCreate_v2, drv_ctx_create);
   CUDA_FAKE(cuCtxCreate_v3, drv_ctx_create3);
   CUDA_FAKE(cuCtxCreate_v4, drv_ctx_create4);
@@ -435,6 +461,28 @@ static void pitched_allocation(void) {
   CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY, "a wrapped budget comparison returned %d", ret);
 }
 
+static void pinned_host_memory(void) {
+  void *ptr = NULL;
+  state(LIMIT + 8 * MIB, 0);
+  g_host_undo_ret = CUDA_SUCCESS;
+  CHECK(cuMemHostRegister_v2(&g_host_buffer, 1, 0) == CUDA_SUCCESS && g_undone == 0,
+        "preexisting device overage refused registration without growth");
+  CHECK(cuMemHostAlloc(&ptr, 1, 0) == CUDA_SUCCESS && ptr == &g_host_buffer && g_undone == 0,
+        "preexisting device overage refused a host allocation without growth");
+
+  state(LIMIT - 8 * MIB, 16 * MIB);
+  CHECK(cuMemHostRegister_v2(&g_host_buffer, 1, 0) == CUDA_ERROR_OUT_OF_MEMORY && g_undone == 1,
+        "device growth from registration was not undone");
+  CHECK(cuMemHostAlloc(&ptr, 1, 0) == CUDA_ERROR_OUT_OF_MEMORY && ptr == NULL && g_undone == 2,
+        "device growth from host allocation was not undone");
+
+  g_host_undo_ret = CUDA_ERROR_UNKNOWN;
+  CHECK(cuMemHostAlloc(&ptr, 1, 0) == CUDA_SUCCESS && ptr == &g_host_buffer && g_undone == 2,
+        "failed host free lost the caller's allocation");
+  CHECK(cuMemHostRegister_v2(&g_host_buffer, 1, 0) == CUDA_SUCCESS && g_undone == 2,
+        "failed unregister hid a live registration");
+}
+
 int main(void) {
   test_session();
   install();
@@ -447,5 +495,6 @@ int main(void) {
   active_primary_context();
   limits();
   pitched_allocation();
+  pinned_host_memory();
   return test_report("test_driver_growth_limit");
 }
