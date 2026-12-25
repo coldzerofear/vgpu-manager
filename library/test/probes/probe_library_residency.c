@@ -5,6 +5,7 @@
 #include <cuda.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "test_utils.h"
 
@@ -27,6 +28,26 @@ static int sample(const char *stage, const CUcontext ctx[2], const CUdevice dev[
   CHECK_DRV_API(cuCtxSetCurrent(previous));
   return 0;
 }
+
+static CUresult load_library(CUlibrary *library, int file) {
+  if (!file) return cuLibraryLoadData(library, ptx, NULL, NULL, 0, NULL, NULL, 0);
+  char path[] = "/tmp/vgpu-library-residency-XXXXXX";
+  int fd = mkstemp(path);
+  if (fd < 0) {
+    perror("mkstemp");
+    return CUDA_ERROR_OPERATING_SYSTEM;
+  }
+  ssize_t written = write(fd, ptx, sizeof(ptx) - 1);
+  int closed = close(fd);
+  CUresult ret = CUDA_ERROR_OPERATING_SYSTEM;
+  if (written == (ssize_t)(sizeof(ptx) - 1) && closed == 0) {
+    ret = cuLibraryLoadFromFile(library, path, NULL, NULL, 0, NULL, NULL, 0);
+  } else {
+    fprintf(stderr, "could not save the probe's PTX\n");
+  }
+  unlink(path);
+  return ret;
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -36,10 +57,16 @@ int main(int argc, char **argv) {
   printf("SKIP (requires CUDA 12 headers)\n");
   return VGPU_TEST_RC_SKIP;
 #else
-  int split = argc == 2 && strcmp(argv[1], "split") == 0;
-  if (argc > 2 || (argc == 2 && !split)) {
-    fprintf(stderr, "usage: %s [split]\n", argv[0]);
-    return 1;
+  int split = 0, file = 0;
+  for (int i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "split") == 0 && !split) {
+      split = 1;
+    } else if (strcmp(argv[i], "file") == 0 && !file) {
+      file = 1;
+    } else {
+      fprintf(stderr, "usage: %s [split] [file]\n", argv[0]);
+      return 1;
+    }
   }
   CHECK_DRV_API(cuInit(0));
   int count;
@@ -56,7 +83,7 @@ int main(int argc, char **argv) {
   }
   if (sample("before load", ctx, dev)) return 1;
   CUlibrary library;
-  CHECK_DRV_API(cuLibraryLoadData(&library, ptx, NULL, NULL, 0, NULL, NULL, 0));
+  CHECK_DRV_API(load_library(&library, file));
   if (sample("after load", ctx, dev)) return 1;
   CUkernel kernel;
   CHECK_DRV_API(cuLibraryGetKernel(&kernel, library, "touch"));
