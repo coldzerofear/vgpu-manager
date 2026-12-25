@@ -2076,6 +2076,10 @@ Context 创建、模块加载和调高 context 上限都可能在驱动内部占
 在 GTX 1050 Ti、580.196.07 上，`probe_launch_stack_quota` 使用实际局部帧为 65536 字节的 kernel。原生 EAGER 和 LAZY 均在第一次提交时将 stack limit 从 1024 提升至 65536，余量减少 840,957,952 字节，全部 128 个输出值正确。显式调高 stack 得到相同的用量，显式恢复后用量回到原值。
 
 3072 MiB 限额下仅剩 418,955,264 字节时，当前库的 launch 成功且写入输出，stack 升至 65536、余量归零。探针的 `quota` 模式因此失败。未来修复要在提交之前拒绝，断言输出维持为零、stack 和余量恢复，并在释放填充后验证同一 kernel 写满全部预期输出。还需验证驱动原始参数错误、不同流及 context、capture 和并发修改 stack 的语义，避免把显式调高 stack 的副作用带进这些路径。
+
+同一节点的 Graph 探针在原生与预加载、EAGER 与 LAZY 四组对照中均观察到 capture 不增长，`cuGraphInstantiateWithFlags` 返回时已增加 840,957,952 字节，upload 和首次 launch 无额外增长，执行结果通过全部 128 个输出检查。`graph-quota` 在两种加载模式下均复现余量约 400 MiB 时实例化成功并耗尽配额。显式销毁 exec 后显存未归还，恢复原 stack limit 后余量恢复，释放填充后同一 Graph 可以重新实例化并执行。
+
+`graph-foreign` 使用同设备的两个 context。在第二个 context 为 current 时实例化成功，其 stack 仍是 1024 字节，捕获 kernel 的第一个 context 则升至 65536 字节。这一结果约束了准入和回滚的归属。后续实现需要识别实际受影响的 context，覆盖 child graph 和多 context 节点，并评估带 upload 的实例化入口。
 - 两个进程同时越限时，双方的检查可能都看到对方的占用而都被拒绝。
 - 另一线程在检查期间 retain 了同一个 primary context 时，撤销只释放自己的引用，context 会继续存在。
 
