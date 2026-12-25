@@ -266,7 +266,7 @@ static CUresult submit(CUfunction fn, unsigned int threads, CUstream stream,
 }
 
 static int run(CUfunction fn, CUdeviceptr dst, int quota, int preflight, int local,
-               CUstream stream, int extended) {
+               CUstream stream, int extended, CUcontext caller) {
   const size_t margin = (size_t)16 << 20;
   size_t initial_room, initial_stack, room, stack;
   CHECK_DRV_API(cuMemsetD32(dst, 0, 128));
@@ -302,7 +302,21 @@ static int run(CUfunction fn, CUdeviceptr dst, int quota, int preflight, int loc
       return 1;
     }
   }
+  size_t caller_stack = 0;
+  if (caller != NULL) {
+    CHECK_DRV_API(cuCtxPushCurrent(caller));
+    CHECK_DRV_API(cuCtxGetLimit(&caller_stack, CU_LIMIT_STACK_SIZE));
+  }
   CUresult launch = submit(fn, 128, stream, params, extended);
+  int caller_preserved = 1;
+  if (caller != NULL) {
+    CUcontext popped;
+    size_t after;
+    CHECK_DRV_API(cuCtxGetLimit(&after, CU_LIMIT_STACK_SIZE));
+    CHECK_DRV_API(cuCtxPopCurrent(&popped));
+    caller_preserved = popped == caller && after == caller_stack;
+    printf("caller stack before=%zu after=%zu preserved=%d\n", caller_stack, after, caller_preserved);
+  }
   CHECK_DRV_API(sample("after launch", &room, &stack));
   CHECK_DRV_API(cuCtxSynchronize());
   CHECK_DRV_API(sample("after synchronize", &room, &stack));
@@ -316,15 +330,25 @@ static int run(CUfunction fn, CUdeviceptr dst, int quota, int preflight, int loc
   }
 
   if (!quota) {
-    return launch != CUDA_SUCCESS || !wrote || stack <= initial_stack || room >= initial_room;
+    return launch != CUDA_SUCCESS || !wrote || !caller_preserved ||
+           stack <= initial_stack || room >= initial_room;
   }
 
-  int failed = launch != CUDA_ERROR_OUT_OF_MEMORY || !untouched ||
+  int failed = launch != CUDA_ERROR_OUT_OF_MEMORY || !untouched || !caller_preserved ||
                stack != initial_stack || (room < initial_room && initial_room - room > margin);
   CHECK_DRV_API(cuMemFree(filler));
   CHECK_DRV_API(cuMemsetD32(dst, 0, 128));
   CHECK_DRV_API(cuCtxSynchronize());
-  CHECK_DRV_API(submit(fn, 128, stream, params, extended));
+  if (caller != NULL) CHECK_DRV_API(cuCtxPushCurrent(caller));
+  CUresult retry = submit(fn, 128, stream, params, extended);
+  if (caller != NULL) {
+    CUcontext popped;
+    size_t after;
+    CHECK_DRV_API(cuCtxGetLimit(&after, CU_LIMIT_STACK_SIZE));
+    CHECK_DRV_API(cuCtxPopCurrent(&popped));
+    failed |= popped != caller || after != caller_stack;
+  }
+  CHECK_DRV_API(retry);
   CHECK_DRV_API(cuCtxSynchronize());
   CHECK_DRV_API(cuMemcpyDtoH(result, dst, sizeof(result)));
   printf("retry output[0]=%u output[127]=%u\n", result[0], result[127]);
@@ -366,14 +390,23 @@ int main(int argc, char **argv) {
   CHECK_DRV_API(cuFuncGetAttribute(&local, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, fn));
   printf("local bytes=%d\n", local);
   CUstream stream = NULL;
+  CUcontext caller = NULL;
+  int foreign_launch = getenv("VGPU_PROBE_LAUNCH_FOREIGN") != NULL;
   if (!graph && !graph_quota && !foreign && !mixed_quota &&
-      getenv("VGPU_PROBE_LAUNCH_STREAM") != NULL) {
+      (foreign_launch || getenv("VGPU_PROBE_LAUNCH_STREAM") != NULL)) {
     CHECK_DRV_API(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING));
+    if (foreign_launch) {
+      CUcontext popped;
+      CHECK_DRV_API(CUCTX_CREATE(&caller, 0, dev));
+      CHECK_DRV_API(cuCtxPopCurrent(&popped));
+      if (popped != caller) return 1;
+    }
   }
   int extended = getenv("VGPU_PROBE_LAUNCH_EX") != NULL;
   int verdict = mixed_quota ? run_mixed_graph(fn, dst) :
                 (graph || graph_quota || foreign) ? run_graph(fn, dst, graph_quota, foreign)
-                                                 : run(fn, dst, quota, preflight, local, stream, extended);
+                                                 : run(fn, dst, quota, preflight, local, stream, extended, caller);
+  if (caller != NULL) CHECK_DRV_API(cuCtxDestroy(caller));
   if (stream != NULL) CHECK_DRV_API(cuStreamDestroy(stream));
   CHECK_DRV_API(cuModuleUnload(mod));
   CHECK_DRV_API(cuMemFree(dst));

@@ -46,6 +46,9 @@ arguments on the native driver and with `quota` under preload. The quota check
 asserts rejection before any output is written and clears the output again
 before verifying the retry. Until ordinary launch admission is implemented,
 the quota check is expected to fail after observing a successful submission.
+Set `VGPU_PROBE_LAUNCH_FOREIGN=1` to submit to a nonblocking stream while a
+second context on the same GPU is current. The probe checks that the caller's
+context and stack survive both the first submission and the retry.
 
 Set `VGPU_PROBE_INSTANTIATE_PARAMS=1` with `probe_launch_stack_quota` to
 exercise `cuGraphInstantiateWithParams`. Set `VGPU_PROBE_INSTANTIATE_UPLOAD=1`

@@ -2085,6 +2085,8 @@ GTX 1050 Ti、580.196.07、CUDA 12.9，两个 context，3072 MiB 配额。内存
 
 显式 stream 的归属用同卡两个 context 验证。在 context A 建立 kernel、输出及 nonblocking stream，切到 context B 后提交。`cuLaunchKernel` 和 `cuLaunchKernelEx` 的普通及 `_ptsz` 入口在 EAGER 与 LAZY 下共 8 组都成功。调用返回后 B 仍为 current，stack 为 1024 字节。切回 A 并同步，其 stack 为 65536 字节，128 项输出全部正确。预检需要以实际执行的 context 为准，并保留调用线程的 current context。
 
+设置 `VGPU_PROBE_LAUNCH_FOREIGN=1` 可复跑上述矩阵。在 3072 MiB 限额与 418,955,264 字节余量下，当前预加载库的 8 组紧配额用例均成功提交，A 的 stack 扩至 65536 字节，余量归零，探针退出 1。B 在首次提交和重试后均保持 current 且 stack 不变。移除填充并清零后，重试的 128 项输出全部正确。
+
 同一节点的 Graph 探针在原生与预加载、EAGER 与 LAZY 四组对照中均观察到 capture 不增长，`cuGraphInstantiateWithFlags` 返回时已增加 840,957,952 字节，upload 和首次 launch 无额外增长，执行结果通过全部 128 个输出检查。`graph-quota` 在两种加载模式下均复现余量约 400 MiB 时实例化成功并耗尽配额。显式销毁 exec 后显存未归还，恢复原 stack limit 后余量恢复，释放填充后同一 Graph 可以重新实例化并执行。
 
 `graph-foreign` 使用同设备的两个 context。在第二个 context 为 current 时实例化成功，其 stack 仍是 1024 字节，捕获 kernel 的第一个 context 则升至 65536 字节。这一结果约束了准入和回滚的归属。后续实现需要识别实际受影响的 context，覆盖 child graph 和多 context 节点，并评估带 upload 的实例化入口。
