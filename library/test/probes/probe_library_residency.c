@@ -84,6 +84,14 @@ static int check_load_quota(int file) {
   CHECK_DRV_API(cuMemFree(filler));
   return failed;
 }
+
+static CUresult execute(CUfunction fn, CUdeviceptr output, unsigned int *value) {
+  CHECK_DRV_API(cuMemsetD32(output, 0, 1));
+  void *args[] = {&output};
+  CHECK_DRV_API(cuLaunchKernel(fn, 1, 1, 1, 1, 1, 1, 0, NULL, args, NULL));
+  CHECK_DRV_API(cuCtxSynchronize());
+  return cuMemcpyDtoH(value, output, sizeof(*value));
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -93,7 +101,7 @@ int main(int argc, char **argv) {
   printf("SKIP (requires CUDA 12 headers)\n");
   return VGPU_TEST_RC_SKIP;
 #else
-  int split = 0, file = 0, quota = 0;
+  int split = 0, file = 0, quota = 0, lazy_quota = 0;
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "split") == 0 && !split) {
       split = 1;
@@ -101,19 +109,23 @@ int main(int argc, char **argv) {
       file = 1;
     } else if (strcmp(argv[i], "quota") == 0 && !quota) {
       quota = 1;
+    } else if (strcmp(argv[i], "lazy-quota") == 0 && !lazy_quota) {
+      lazy_quota = 1;
     } else {
-      fprintf(stderr, "usage: %s [split] [file] [quota]\n", argv[0]);
+      fprintf(stderr, "usage: %s [split] [file] [quota|lazy-quota]\n", argv[0]);
       return 1;
     }
   }
   CHECK_DRV_API(cuInit(0));
   int count;
   CHECK_DRV_API(cuDeviceGetCount(&count));
-  if (quota) {
+  if (lazy_quota && (split || quota)) return 1;
+  if (quota || lazy_quota) {
     VGPU_REQUIRE_PRELOAD();
     const char *loading = getenv("CUDA_MODULE_LOADING");
-    if (count != 1 || loading == NULL || strcmp(loading, "EAGER") != 0) {
-      printf("SKIP (quota check needs one visible GPU and EAGER mode)\n");
+    const char *required = lazy_quota ? "LAZY" : "EAGER";
+    if (count != 1 || loading == NULL || strcmp(loading, required) != 0) {
+      printf("SKIP (quota check needs one visible GPU and %s mode)\n", required);
       return VGPU_TEST_RC_SKIP;
     }
   }
@@ -135,20 +147,47 @@ int main(int argc, char **argv) {
   CUkernel kernel;
   CHECK_DRV_API(cuLibraryGetKernel(&kernel, library, "touch"));
   if (sample("after get kernel", ctx, dev)) return 1;
+  CUfunction first = NULL;
+  CUdeviceptr first_output = 0;
   for (int i = 0; i < 2; i++) {
     CHECK_DRV_API(cuCtxSetCurrent(ctx[i]));
     CUdeviceptr output;
     CHECK_DRV_API(cuMemAlloc(&output, sizeof(unsigned int)));
-    CHECK_DRV_API(cuMemsetD32(output, 0, 1));
-    CUfunction fn;
+    CUfunction fn = NULL;
+    if (lazy_quota && i == 1) {
+      const size_t leave = (size_t)64 << 20;
+      size_t room, after, total;
+      CUdeviceptr filler;
+      CHECK_DRV_API(cuMemGetInfo(&room, &total));
+      if (room <= leave) return 1;
+      CHECK_DRV_API(cuMemAlloc(&filler, room - leave));
+      CHECK_DRV_API(cuMemGetInfo(&room, &total));
+      CUresult ret = cuKernelGetFunction(&fn, kernel);
+      CUcontext current;
+      CHECK_DRV_API(cuCtxGetCurrent(&current));
+      CHECK_DRV_API(cuMemGetInfo(&after, &total));
+      printf("limited get function: ret=%d function=%p room=%zu after=%zu\n",
+             ret, (void *)fn, room, after);
+      failed |= ret != CUDA_ERROR_OUT_OF_MEMORY || fn != NULL || after < room || current != ctx[i];
+      CHECK_DRV_API(cuCtxSetCurrent(ctx[0]));
+      unsigned int value;
+      CHECK_DRV_API(execute(first, first_output, &value));
+      printf("existing function after limited request output=%u\n", value);
+      failed |= value != 73;
+      CHECK_DRV_API(cuMemFree(first_output));
+      CHECK_DRV_API(cuCtxSetCurrent(ctx[i]));
+      CHECK_DRV_API(cuMemFree(filler));
+    }
     CHECK_DRV_API(cuKernelGetFunction(&fn, kernel));
     if (sample(i == 0 ? "after get function 0" : "after get function 1", ctx, dev)) return 1;
-    void *args[] = {&output};
-    CHECK_DRV_API(cuLaunchKernel(fn, 1, 1, 1, 1, 1, 1, 0, NULL, args, NULL));
-    CHECK_DRV_API(cuCtxSynchronize());
     unsigned int value;
-    CHECK_DRV_API(cuMemcpyDtoH(&value, output, sizeof(value)));
-    CHECK_DRV_API(cuMemFree(output));
+    CHECK_DRV_API(execute(fn, output, &value));
+    if (lazy_quota && i == 0) {
+      first = fn;
+      first_output = output;
+    } else {
+      CHECK_DRV_API(cuMemFree(output));
+    }
     printf("context %d kernel output=%u\n", i, value);
     failed |= value != 73;
     if (sample(i == 0 ? "after launch and sync 0" : "after launch and sync 1", ctx, dev)) return 1;

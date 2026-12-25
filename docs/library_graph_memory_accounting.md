@@ -2075,6 +2075,8 @@ Context 创建、模块加载和调高 context 上限都可能在驱动内部占
 
 GTX 1050 Ti、580.196.07、CUDA 12.9，两个 context，3072 MiB 配额。内存及文件两路各测试直接调用和过程查询。EAGER 且余量为 66,633,728 字节时，旧库四组均加载成功并耗尽额度。修复版四组均返回 OOM、句柄为空、current context 保留且余量恢复。释放填充后重试，两个 context 均成功取函数并执行。LAZY 充足配额下的内存和文件控制组通过。
 
+在相同单卡环境用 `probe_library_residency lazy-quota` 验证首次取函数。第一个 context 已执行并读回 73 后，将第二个 context 取函数前的配额余量压到 66,633,728 字节。内存和文件两路的 `cuKernelGetFunction` 均成功并将余量耗尽，两次探针均因这个越限退出 1。第一个 context 在紧配额下仍能用原函数重新执行，释放填充后第二个 context 重新取函数并执行，两路均读回 73。首次取函数的准入仍待修复。
+
 #### 首次 launch 的局部内存增长
 
 **已知限制。** 直接 launch 触发的隐式 stack 扩张仍可能越过显存配额。该项暂缓，探针保留用于复现。恢复实施时需验证拒绝发生在 kernel 提交前，且原生参数错误、capture、跨 context 以及其他 context 的并发分配行为得到保持。

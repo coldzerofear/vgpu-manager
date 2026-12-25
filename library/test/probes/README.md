@@ -29,6 +29,12 @@ and are not, because the application really does hold them: pools created and no
 destroyed, which survive a device reset; and execs instantiated under one context from
 a graph made under another, which belong to the first and survive the second.
 
+Run `probe_library_residency lazy-quota` under preload with one visible GPU
+and `CUDA_MODULE_LOADING=LAZY`. Add `file` to exercise file loading. The
+probe checks that a second context cannot exceed quota on its first function
+lookup, that the first context's function still runs, and that retry works
+after releasing the filler. The current library reproduces the quota failure.
+
 To run the driver-API GPU tests against an instrumented library, see
 `make test-gpu-sanitize`.
 
