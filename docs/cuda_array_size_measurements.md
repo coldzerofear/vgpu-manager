@@ -323,3 +323,6 @@ cat sweep.csv geom_*.csv extra.csv | ./array_size_verify
 **必须在裸 GPU 上跑，不要在 vGPU 容器里** —— 带着 `libvgpu-control.so` 时
 `cuMemGetInfo` 报的是容器配额、测的是我们自己的记账。工具会检查 `/proc/self/maps`
 并在发现时告警。
+## 单卡预算边界补测（2026-12-25）
+
+GTX 1050 Ti、驱动 580.196.07、CUDA 12.9。用 `probe_array_residency` 在原生和 3072 MiB 配额下测普通 float array。宽 1、高 16384 的数组观测到 2 MiB；宽 128、高 16384 为 8 MiB，宽 129 同高为 10 MiB。销毁后两路均恢复调用前余量。宽 129 同高的 payload 为 8,454,144 字节。用 `quota` 子用例把剩余配额压至 10,010,624 字节后，申请仍成功且查询余量归零，说明当前准入估算在该配置下低于实际驻留。后续需区分 array 的布局和驱动页粒度，再决定如何复核实际占用。

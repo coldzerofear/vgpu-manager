@@ -1,0 +1,72 @@
+/* Observe committed bytes for narrow CUDA arrays on the current driver. */
+#include <cuda.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "test_utils.h"
+
+static int check_quota(void) {
+  CUDA_ARRAY_DESCRIPTOR desc = {
+    .Width = 129, .Height = 16384, .Format = CU_AD_FORMAT_FLOAT, .NumChannels = 1,
+  };
+  size_t available = 0, total = 0;
+  CHECK_DRV_API(cuMemGetInfo(&available, &total));
+  const size_t leave = (size_t)11 << 20;
+  if (available <= leave) return 1;
+  CUdeviceptr filler;
+  CHECK_DRV_API(cuMemAlloc(&filler, available - leave));
+  CHECK_DRV_API(cuMemGetInfo(&available, &total));
+  CUarray array = NULL;
+  CUresult ret = cuArrayCreate(&array, &desc);
+  size_t after = 0;
+  CHECK_DRV_API(cuMemGetInfo(&after, &total));
+  printf("quota test: room=%zu ret=%d room_after=%zu\n", available, ret, after);
+  if (ret == CUDA_SUCCESS) CHECK_DRV_API(cuArrayDestroy(array));
+  CHECK_DRV_API(cuMemFree(filler));
+  return 0;
+}
+
+int main(int argc, char **argv) {
+  int quota = argc == 2 && strcmp(argv[1], "quota") == 0;
+  if (argc > 2 || (argc == 2 && !quota)) {
+    fprintf(stderr, "usage: %s [quota]\n", argv[0]);
+    return 1;
+  }
+  if (quota) {
+    VGPU_REQUIRE_PRELOAD();
+  }
+  CHECK_DRV_API(cuInit(0));
+  CUdevice dev;
+  CUcontext ctx;
+  CHECK_DRV_API(cuDeviceGet(&dev, TEST_DEVICE_ID));
+  CHECK_DRV_API(CUCTX_CREATE(&ctx, 0, dev));
+
+  int max_height = 0;
+  CHECK_DRV_API(cuDeviceGetAttribute(&max_height, CU_DEVICE_ATTRIBUTE_MAXIMUM_TEXTURE2D_HEIGHT, dev));
+  const size_t widths[] = {1, 3, 16, 127, 128, 129};
+  const size_t heights[] = {1024, 4096, 16384};
+  for (size_t i = 0; i < sizeof(heights) / sizeof(*heights); i++) {
+    if (heights[i] > (size_t)max_height) continue;
+    for (size_t j = 0; j < sizeof(widths) / sizeof(*widths); j++) {
+      CUDA_ARRAY_DESCRIPTOR desc = {
+        .Width = widths[j],
+        .Height = heights[i],
+        .Format = CU_AD_FORMAT_FLOAT,
+        .NumChannels = 1,
+      };
+      size_t before = 0, after = 0, released = 0, total = 0;
+      CUarray array;
+      CHECK_DRV_API(cuMemGetInfo(&before, &total));
+      CHECK_DRV_API(cuArrayCreate(&array, &desc));
+      CHECK_DRV_API(cuMemGetInfo(&after, &total));
+      CHECK_DRV_API(cuArrayDestroy(array));
+      CHECK_DRV_API(cuMemGetInfo(&released, &total));
+      printf("%zux%zu payload=%zu observed=%zu free_before=%zu free_after_destroy=%zu\n",
+             desc.Width, desc.Height, desc.Width * desc.Height * sizeof(float),
+             before >= after ? before - after : 0, before, released);
+    }
+  }
+  int result = quota ? check_quota() : 0;
+  CHECK_DRV_API(cuCtxDestroy(ctx));
+  return result;
+}
