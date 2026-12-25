@@ -2080,6 +2080,10 @@ Context 创建、模块加载和调高 context 上限都可能在驱动内部占
 同一节点的 Graph 探针在原生与预加载、EAGER 与 LAZY 四组对照中均观察到 capture 不增长，`cuGraphInstantiateWithFlags` 返回时已增加 840,957,952 字节，upload 和首次 launch 无额外增长，执行结果通过全部 128 个输出检查。`graph-quota` 在两种加载模式下均复现余量约 400 MiB 时实例化成功并耗尽配额。显式销毁 exec 后显存未归还，恢复原 stack limit 后余量恢复，释放填充后同一 Graph 可以重新实例化并执行。
 
 `graph-foreign` 使用同设备的两个 context。在第二个 context 为 current 时实例化成功，其 stack 仍是 1024 字节，捕获 kernel 的第一个 context 则升至 65536 字节。这一结果约束了准入和回滚的归属。后续实现需要识别实际受影响的 context，覆盖 child graph 和多 context 节点，并评估带 upload 的实例化入口。
+
+对驱动能从顶层 kernel 节点明确报告唯一 context 的 Graph，普通实例化和不带 upload 的 WithParams 现在检查该 context。设备锁覆盖读取旧 stack、实例化和必要的撤销。超限时先销毁尚未返回的 exec，再恢复原 stack、清空输出并返回 OOM。销毁失败保留可供应用清理的 exec，恢复失败记录告警。锁内的实例化耗时会影响同设备分配，后续需测并发和长时间实例化。
+
+GTX 1050 Ti 上，Flags 和 WithParams 的紧配额探针验证了 OOM、空 exec、stack 和余量恢复以及释放填充后能够执行。WithParams 普通与 `_ptsz` 入口各跑 EAGER/LAZY 及相同/异 current context，共八组通过。子图、多 kernel context、旧驱动无法报告 context、存在活动 capture 和带 upload 的实例化需要独立验证。
 - 两个进程同时越限时，双方的检查可能都看到对方的占用而都被拒绝。
 - 另一线程在检查期间 retain 了同一个 primary context 时，撤销只释放自己的引用，context 会继续存在。
 

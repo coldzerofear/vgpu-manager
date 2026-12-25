@@ -27,6 +27,19 @@ static CUresult sample(const char *stage, size_t *room, size_t *stack) {
   return CUDA_SUCCESS;
 }
 
+static CUresult instantiate(CUgraphExec *exec, CUgraph graph) {
+  if (getenv("VGPU_PROBE_INSTANTIATE_PARAMS") == NULL) {
+    return cuGraphInstantiateWithFlags(exec, graph, 0);
+  }
+  CUDA_GRAPH_INSTANTIATE_PARAMS params = {0};
+  CUresult ret = cuGraphInstantiateWithParams(exec, graph, &params);
+  if (ret == CUDA_ERROR_OUT_OF_MEMORY && params.result_out == CUDA_GRAPH_INSTANTIATE_SUCCESS) {
+    fprintf(stderr, "instantiate returned OOM with a success status\n");
+    return CUDA_ERROR_UNKNOWN;
+  }
+  return ret;
+}
+
 static int run_graph(CUfunction fn, CUdeviceptr dst, int quota, int foreign) {
   size_t room, stack, initial_room, initial_stack;
   CHECK_DRV_API(cuMemsetD32(dst, 0, 128));
@@ -51,6 +64,10 @@ static int run_graph(CUfunction fn, CUdeviceptr dst, int quota, int foreign) {
   int failed = 0;
   CUgraphExec exec = NULL;
   if (quota) {
+    if (foreign) {
+      CHECK_DRV_API(cuCtxSetCurrent(owner));
+      CHECK_DRV_API(sample("owner after creating the second context", &initial_room, &initial_stack));
+    }
     const size_t leave = (size_t)400 << 20;
     CUdeviceptr filler;
     if (initial_room <= leave || cuMemAlloc(&filler, initial_room - leave) != CUDA_SUCCESS) {
@@ -60,10 +77,22 @@ static int run_graph(CUfunction fn, CUdeviceptr dst, int quota, int foreign) {
       return VGPU_TEST_RC_SKIP;
     }
     CHECK_DRV_API(sample("before limited instantiate", &initial_room, &initial_stack));
-    CUresult ret = cuGraphInstantiateWithFlags(&exec, graph, 0);
+    if (foreign) CHECK_DRV_API(cuCtxSetCurrent(other));
+    CUresult ret = instantiate(&exec, graph);
+    if (foreign) {
+      CUcontext current;
+      CHECK_DRV_API(cuCtxGetCurrent(&current));
+      failed |= current != other;
+      CHECK_DRV_API(cuCtxGetLimit(&stack, CU_LIMIT_STACK_SIZE));
+      size_t other_stack = stack;
+      CHECK_DRV_API(cuCtxSetCurrent(owner));
+      CHECK_DRV_API(cuCtxGetLimit(&stack, CU_LIMIT_STACK_SIZE));
+      printf("foreign stack=%zu owner stack=%zu\n", other_stack, stack);
+      failed |= other_stack != initial_stack;
+    }
     CHECK_DRV_API(sample("after limited instantiate", &room, &stack));
     printf("limited instantiate=%d, exec=%p\n", ret, (void *)exec);
-    failed = ret != CUDA_ERROR_OUT_OF_MEMORY || exec != NULL || stack != initial_stack ||
+    failed |= ret != CUDA_ERROR_OUT_OF_MEMORY || exec != NULL || stack != initial_stack ||
              (room < initial_room && initial_room - room > ((size_t)16 << 20));
     if (ret == CUDA_SUCCESS) {
       CHECK_DRV_API(cuGraphExecDestroy(exec));
@@ -73,8 +102,9 @@ static int run_graph(CUfunction fn, CUdeviceptr dst, int quota, int foreign) {
       exec = NULL;
     }
     CHECK_DRV_API(cuMemFree(filler));
+    if (foreign) CHECK_DRV_API(cuCtxSetCurrent(other));
   }
-  CHECK_DRV_API(cuGraphInstantiateWithFlags(&exec, graph, 0));
+  CHECK_DRV_API(instantiate(&exec, graph));
   if (foreign) {
     CHECK_DRV_API(sample("other context after instantiate", &room, &stack));
     CHECK_DRV_API(cuCtxSetCurrent(owner));
@@ -168,10 +198,11 @@ int main(int argc, char **argv) {
   int quota = argc == 2 && strcmp(argv[1], "quota") == 0;
   int preflight = argc == 2 && strcmp(argv[1], "preflight") == 0;
   int graph = argc == 2 && strcmp(argv[1], "graph") == 0;
-  int graph_quota = argc == 2 && strcmp(argv[1], "graph-quota") == 0;
-  int foreign = argc == 2 && strcmp(argv[1], "graph-foreign") == 0;
+  int foreign_quota = argc == 2 && strcmp(argv[1], "graph-foreign-quota") == 0;
+  int graph_quota = foreign_quota || (argc == 2 && strcmp(argv[1], "graph-quota") == 0);
+  int foreign = foreign_quota || (argc == 2 && strcmp(argv[1], "graph-foreign") == 0);
   if (argc > 2 || (argc == 2 && !quota && !preflight && !graph && !graph_quota && !foreign)) {
-    fprintf(stderr, "usage: %s [quota|preflight|graph|graph-quota|graph-foreign]\n", argv[0]);
+    fprintf(stderr, "usage: %s [quota|preflight|graph|graph-quota|graph-foreign|graph-foreign-quota]\n", argv[0]);
     return 1;
   }
   if (quota || graph_quota) {

@@ -18,7 +18,7 @@ The results these were written for are in `docs/library_graph_memory_accounting.
 | `probe_explicit_pool_device` | Do an explicit pool and a VMM allocation on CUDA device 1 use its quota when the stream and current context are on device 0? | Each allocation reports device 1, succeeds with only device 0 squeezed, and gets an OOM with only device 1 squeezed |
 | `probe_library_residency` | At which API boundaries does a CUDA library allocate and release memory? | Prints per-context and per-device samples. Run separately with EAGER and LAZY loading, use `file` to exercise `cuLibraryLoadFromFile`, and repeat with `split` on two GPUs |
 | `probe_array_residency` | How much device memory do narrow and tall CUDA arrays commit? | Prints residency before and after destruction. With `quota`, requires OOM and restored headroom, then checks that retry succeeds after releasing the filler. Select `3d-api` for `cuArray3DCreate` or `mipmap` for an eight-level mip chain |
-| `probe_launch_stack_quota` | When does a large local frame increase the context stack? | Run with EAGER and LAZY. `preflight` measures an explicit raise and restore. `graph` samples capture, instantiate, upload and launch, and `graph-foreign` instantiates with another context current. The preload modes `quota` and `graph-quota` reproduce the current gaps and check the rejection and retry contract |
+| `probe_launch_stack_quota` | When does a large local frame increase the context stack? | Run with EAGER and LAZY. `preflight` measures an explicit raise and restore. `graph` samples capture, instantiate, upload and launch, and `graph-foreign` instantiates with another context current. With preload, `graph-quota` and `graph-foreign-quota` check OOM, cleared exec, restored stack and headroom, and correct output after retry. `quota` reproduces the remaining ordinary launch gap |
 | `probe_pool_reuse` | How the graph pool reuses memory inside a graph and across graphs, and whether the library's checks agree. Run by hand, with and without the library: see 6.14 and 6.15 for the commands and the known refusals | Prints; `recapture` returns 1 when the second capture is refused. `model N` and `dagmodel N` compare `include/graph_pool_sim.h` with the driver, on one dependency line and on random graphs |
 | `torch_pool_reuse.py` | The same two questions with real torch graphs, on the `cudaMallocAsync` backend | Prints |
 | `torch_many_graphs.py` | Real `CUDAGraph` objects at the number vLLM's piecewise mode keeps | Completes, and `table stats` shows the cost table empty |
@@ -37,3 +37,7 @@ directory under `LD_PRELOAD=libvgpu-control.so` in an isolated configuration
 with each GPU's quota below its physical free memory. Set different quotas
 with `CUDA_MEM_LIMIT_0` and `CUDA_MEM_LIMIT_1` when creating the configuration
 from the environment. Repeat after reversing CUDA's visible device order.
+
+Set `VGPU_PROBE_INSTANTIATE_PARAMS=1` with `probe_launch_stack_quota` to
+exercise `cuGraphInstantiateWithParams` without upload. Compile the probe with
+`CUDA_API_PER_THREAD_DEFAULT_STREAM` to exercise its per-thread entry.

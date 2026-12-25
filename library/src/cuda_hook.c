@@ -6643,11 +6643,104 @@ extern CUresult _cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph,
                                     CUgraphNode *phErrorNode, char *logBuffer,
                                     size_t bufferSize);
 
+/* A graph can grow the stack of the context recorded on its kernel nodes,
+ * regardless of the current context at instantiate time. Only handle graphs
+ * for which the driver exposes one unambiguous kernel context. */
+static CUcontext graph_stack_context(CUgraph graph) {
+  if (graph == NULL || capture_maybe_open() ||
+      !CUDA_FIND_ENTRY(cuda_library_entry, cuGraphKernelNodeGetParams_v2)) return NULL;
+  size_t count = 0;
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphGetNodes, graph, NULL, &count) != CUDA_SUCCESS ||
+      count == 0 || count > SIZE_MAX / sizeof(CUgraphNode)) return NULL;
+  CUgraphNode *nodes = malloc(count * sizeof(*nodes));
+  if (nodes == NULL) return NULL;
+  size_t capacity = count;
+  CUcontext ctx = NULL;
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphGetNodes, graph, nodes, &count) == CUDA_SUCCESS &&
+      count <= capacity) {
+    for (size_t i = 0; i < count; i++) {
+      CUgraphNodeType type;
+      if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphNodeGetType, nodes[i], &type) != CUDA_SUCCESS ||
+          type == CU_GRAPH_NODE_TYPE_GRAPH) {
+        ctx = NULL;
+        break;
+      }
+      if (type != CU_GRAPH_NODE_TYPE_KERNEL) continue;
+      CUDA_KERNEL_NODE_PARAMS params = {0};
+      if (_cuGraphKernelNodeGetParams(nodes[i], &params) != CUDA_SUCCESS ||
+          params.ctx == NULL || (ctx != NULL && ctx != params.ctx)) {
+        ctx = NULL;
+        break;
+      }
+      ctx = params.ctx;
+    }
+  }
+  free(nodes);
+  return ctx;
+}
+
+static CUresult graph_stack_limit(CUcontext ctx, size_t *limit, int restore) {
+  CUresult ret = _cuCtxPushCurrent(ctx);
+  if (ret != CUDA_SUCCESS) return ret;
+  if (restore) {
+    ret = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxSetLimit, CU_LIMIT_STACK_SIZE, *limit);
+  } else {
+    ret = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetLimit, limit, CU_LIMIT_STACK_SIZE);
+  }
+  CUcontext popped;
+  CUresult pop = _cuCtxPopCurrent(&popped);
+  return ret == CUDA_SUCCESS ? pop : ret;
+}
+
+typedef struct {
+  gpu_device_lock_t lock;
+  CUcontext ctx;
+  CUdevice device;
+  size_t old_limit;
+} graph_stack_check_t;
+
+static void graph_stack_begin(graph_stack_check_t *check, CUgraph graph) {
+  CUcontext ctx = graph_stack_context(graph);
+  if (ctx == NULL || _cuCtxPushCurrent(ctx) != CUDA_SUCCESS) return;
+  CUresult ret = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &check->device);
+  CUcontext popped;
+  CUresult pop = _cuCtxPopCurrent(&popped);
+  if (ret != CUDA_SUCCESS || pop != CUDA_SUCCESS) return;
+  int host = get_host_device_index_by_cuda_device(check->device);
+  if (host < 0 || !get_device_flag(host, memory_limit) ||
+      lock_gpu_device(&check->lock, host) < 0) return;
+  if (graph_stack_limit(ctx, &check->old_limit, 0) == CUDA_SUCCESS) check->ctx = ctx;
+}
+
+static CUresult graph_stack_finish(graph_stack_check_t *check, CUgraphExec *exec, CUresult ret) {
+  size_t limit = 0;
+  int host = -1;
+  if (ret == CUDA_SUCCESS && exec != NULL && check->ctx != NULL &&
+      graph_stack_limit(check->ctx, &limit, 0) == CUDA_SUCCESS && limit > check->old_limit &&
+      prepare_memory_allocation(check->device, 0, 0, &host, &check->lock) == MEMORY_PATH_OOM) {
+    CUresult destroy = CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphExecDestroy, *exec);
+    if (destroy == CUDA_SUCCESS) {
+      *exec = NULL;
+      CUresult restore = graph_stack_limit(check->ctx, &check->old_limit, 1);
+      if (restore != CUDA_SUCCESS) LOGGER(WARNING, "could not restore graph context stack: %d", restore);
+      metrics_record_oom(host, METRICS_OOM_TOTAL_LIMIT);
+      ret = CUDA_ERROR_OUT_OF_MEMORY;
+    } else {
+      LOGGER(WARNING, "could not destroy an over-limit CUDA graph exec: %d", destroy);
+    }
+  }
+  unlock_gpu_device(&check->lock);
+  return ret;
+}
+
 static CUresult instantiate_and_capture(CUgraphExec *phGraphExec, CUgraph hGraph,
                                         CUgraphNode *phErrorNode, char *logBuffer,
                                         size_t bufferSize) {
+  graph_stack_check_t check = {.lock = GPU_DEVICE_LOCK_INITIALIZER};
+  if (phGraphExec != NULL) graph_stack_begin(&check, hGraph);
   CUresult ret = _cuGraphInstantiate(phGraphExec, hGraph, phErrorNode,
                                      logBuffer, bufferSize);
+  ret = graph_stack_finish(&check, phGraphExec, ret);
   if (ret == CUDA_SUCCESS && phGraphExec) {
     capture_graph_cost(*phGraphExec, hGraph, 0);
   }
@@ -6670,8 +6763,11 @@ CUresult cuGraphInstantiate_v2(CUgraphExec *phGraphExec, CUgraph hGraph,
 
 CUresult cuGraphInstantiateWithFlags(CUgraphExec *phGraphExec, CUgraph hGraph,
                                      unsigned long long flags) {
+  graph_stack_check_t check = {.lock = GPU_DEVICE_LOCK_INITIALIZER};
+  if (phGraphExec != NULL) graph_stack_begin(&check, hGraph);
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphInstantiateWithFlags,
                                   phGraphExec, hGraph, flags);
+  ret = graph_stack_finish(&check, phGraphExec, ret);
   if (ret == CUDA_SUCCESS && phGraphExec) {
     capture_graph_cost(*phGraphExec, hGraph, 0);
   }
@@ -6684,7 +6780,7 @@ CUresult cuGraphInstantiateWithFlags(CUgraphExec *phGraphExec, CUgraph hGraph,
 static CUresult instantiate_with_params(CUgraphExec *phGraphExec, CUgraph hGraph,
                                         CUDA_GRAPH_INSTANTIATE_PARAMS *instantiateParams,
                                         int ptsz) {
-  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
+  graph_stack_check_t check = {.lock = GPU_DEVICE_LOCK_INITIALIZER};
   if (instantiateParams != NULL && (instantiateParams->flags & CUDA_GRAPH_INSTANTIATE_FLAG_UPLOAD)) {
     int64_t tokens = 0;
     graph_mem_t mem;
@@ -6693,18 +6789,24 @@ static CUresult instantiate_with_params(CUgraphExec *phGraphExec, CUgraph hGraph
     walk_graph_cost(hGraph, &tokens, &mem, NULL);
     graph_skey_t k;
     graph_skey_of(instantiateParams->hUploadStream, ptsz, &k);
-    CUresult admit = graph_mem_admit(&mem, &k, NULL, &lock, NULL);
+    CUresult admit = graph_mem_admit(&mem, &k, NULL, &check.lock, NULL);
     if (unlikely(admit != CUDA_SUCCESS)) {
       instantiateParams->result_out = CUDA_GRAPH_INSTANTIATE_ERROR;
       return admit;
     }
+  } else if (phGraphExec != NULL && instantiateParams != NULL) {
+    graph_stack_begin(&check, hGraph);
   }
   CUresult ret = ptsz
       ? CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphInstantiateWithParams_ptsz,
                          phGraphExec, hGraph, instantiateParams)
       : CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphInstantiateWithParams,
                          phGraphExec, hGraph, instantiateParams);
-  unlock_gpu_device(&lock);
+  CUresult driver_ret = ret;
+  ret = graph_stack_finish(&check, phGraphExec, ret);
+  if (driver_ret == CUDA_SUCCESS && ret == CUDA_ERROR_OUT_OF_MEMORY) {
+    instantiateParams->result_out = CUDA_GRAPH_INSTANTIATE_ERROR;
+  }
   if (ret == CUDA_SUCCESS && phGraphExec) {
     capture_graph_cost(*phGraphExec, hGraph, 0);
   }
