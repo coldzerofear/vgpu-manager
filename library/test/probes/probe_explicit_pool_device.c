@@ -27,6 +27,30 @@ static int pool_alloc(CUmemoryPool pool, CUstream stream, CUdevice target, CUres
   return failed;
 }
 
+static int vmm_alloc(CUdevice target, CUresult expected) {
+  CUmemAllocationProp props = {
+    .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+    .location = {.type = CU_MEM_LOCATION_TYPE_DEVICE, .id = target},
+  };
+  size_t granularity = 0;
+  CHECK_DRV_API(cuMemGetAllocationGranularity(&granularity, &props, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
+  if (granularity == 0 || bytes % granularity != 0) {
+    fprintf(stderr, "VMM granularity %zu does not divide %zu bytes\n", granularity, bytes);
+    return 1;
+  }
+  CUmemGenericAllocationHandle handle;
+  CUresult ret = cuMemCreate(&handle, bytes, &props, 0);
+  printf("VMM device allocation: expected %d, got %d\n", expected, ret);
+  int failed = ret != expected;
+  if (ret == CUDA_SUCCESS) {
+    CUmemAllocationProp actual;
+    CHECK_DRV_API(cuMemGetAllocationPropertiesFromHandle(&actual, handle));
+    failed |= actual.location.type != CU_MEM_LOCATION_TYPE_DEVICE || actual.location.id != target;
+    CHECK_DRV_API(cuMemRelease(handle));
+  }
+  return failed;
+}
+
 static CUresult fill_quota(CUcontext ctx, CUdeviceptr *filler) {
   CHECK_DRV_API(cuCtxSetCurrent(ctx));
   size_t free_bytes = 0, total = 0;
@@ -74,6 +98,7 @@ int main(void) {
   CHECK_DRV_API(cuCtxSetCurrent(source_ctx));
 
   int verdict = pool_alloc(pool, stream, target, CUDA_SUCCESS);
+  verdict |= vmm_alloc(target, CUDA_SUCCESS);
   if (verdict != 0) goto done;
   CUdeviceptr filler;
   CHECK_DRV_API(fill_quota(source_ctx, &filler));
@@ -83,6 +108,7 @@ int main(void) {
     goto done;
   }
   verdict = pool_alloc(pool, stream, target, CUDA_SUCCESS);
+  verdict |= vmm_alloc(target, CUDA_SUCCESS);
   CHECK_DRV_API(cuMemFree(filler));
   if (verdict != 0) goto done;
 
@@ -94,6 +120,7 @@ int main(void) {
   }
   CHECK_DRV_API(cuCtxSetCurrent(source_ctx));
   verdict = pool_alloc(pool, stream, target, CUDA_ERROR_OUT_OF_MEMORY);
+  verdict |= vmm_alloc(target, CUDA_ERROR_OUT_OF_MEMORY);
   CHECK_DRV_API(cuCtxSetCurrent(target_ctx));
   CHECK_DRV_API(cuMemFree(filler));
 done:
