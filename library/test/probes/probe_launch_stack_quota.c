@@ -27,11 +27,15 @@ static CUresult sample(const char *stage, size_t *room, size_t *stack) {
   return CUDA_SUCCESS;
 }
 
-static CUresult instantiate(CUgraphExec *exec, CUgraph graph) {
+static CUresult instantiate(CUgraphExec *exec, CUgraph graph, CUstream stream) {
   if (getenv("VGPU_PROBE_INSTANTIATE_PARAMS") == NULL) {
     return cuGraphInstantiateWithFlags(exec, graph, 0);
   }
   CUDA_GRAPH_INSTANTIATE_PARAMS params = {0};
+  if (getenv("VGPU_PROBE_INSTANTIATE_UPLOAD") != NULL) {
+    params.flags = CUDA_GRAPH_INSTANTIATE_FLAG_UPLOAD;
+    params.hUploadStream = stream;
+  }
   CUresult ret = cuGraphInstantiateWithParams(exec, graph, &params);
   if (ret == CUDA_ERROR_OUT_OF_MEMORY && params.result_out == CUDA_GRAPH_INSTANTIATE_SUCCESS) {
     fprintf(stderr, "instantiate returned OOM with a success status\n");
@@ -48,16 +52,21 @@ static int run_graph(CUfunction fn, CUdeviceptr dst, int quota, int foreign) {
   CHECK_DRV_API(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING));
   CHECK_DRV_API(sample("before capture", &room, &stack));
   CHECK_DRV_API(cuStreamBeginCapture(stream, CU_STREAM_CAPTURE_MODE_GLOBAL));
+  CUdeviceptr scratch = 0;
+  if (getenv("VGPU_PROBE_CAPTURE_ALLOC") != NULL) {
+    CHECK_DRV_API(cuMemAllocAsync(&scratch, (size_t)8 << 20, stream));
+  }
   void *params[] = {&dst};
   CHECK_DRV_API(cuLaunchKernel(fn, 1, 1, 1, 128, 1, 1, 0, stream, params, NULL));
+  if (scratch != 0) CHECK_DRV_API(cuMemFreeAsync(scratch, stream));
   CUgraph graph;
   CHECK_DRV_API(cuStreamEndCapture(stream, &graph));
   CHECK_DRV_API(sample("after capture", &initial_room, &initial_stack));
   CUcontext owner = NULL, other = NULL;
+  CUdevice dev;
+  CHECK_DRV_API(cuCtxGetDevice(&dev));
   if (foreign) {
-    CUdevice dev;
     CHECK_DRV_API(cuCtxGetCurrent(&owner));
-    CHECK_DRV_API(cuCtxGetDevice(&dev));
     CHECK_DRV_API(CUCTX_CREATE(&other, 0, dev));
     CHECK_DRV_API(sample("other context before instantiate", &room, &stack));
   }
@@ -77,8 +86,12 @@ static int run_graph(CUfunction fn, CUdeviceptr dst, int quota, int foreign) {
       return VGPU_TEST_RC_SKIP;
     }
     CHECK_DRV_API(sample("before limited instantiate", &initial_room, &initial_stack));
+    cuuint64_t pool_before = 0;
+    if (scratch != 0) {
+      CHECK_DRV_API(cuDeviceGetGraphMemAttribute(dev, CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT, &pool_before));
+    }
     if (foreign) CHECK_DRV_API(cuCtxSetCurrent(other));
-    CUresult ret = instantiate(&exec, graph);
+    CUresult ret = instantiate(&exec, graph, stream);
     if (foreign) {
       CUcontext current;
       CHECK_DRV_API(cuCtxGetCurrent(&current));
@@ -92,6 +105,20 @@ static int run_graph(CUfunction fn, CUdeviceptr dst, int quota, int foreign) {
     }
     CHECK_DRV_API(sample("after limited instantiate", &room, &stack));
     printf("limited instantiate=%d, exec=%p\n", ret, (void *)exec);
+    if (scratch != 0 && ret == CUDA_ERROR_OUT_OF_MEMORY && exec == NULL) {
+      cuuint64_t pool_after = 0, pool_used = 0;
+      CHECK_DRV_API(cuStreamSynchronize(stream));
+      CHECK_DRV_API(cuDeviceGetGraphMemAttribute(dev, CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT, &pool_after));
+      CHECK_DRV_API(cuDeviceGetGraphMemAttribute(dev, CU_GRAPH_MEM_ATTR_USED_MEM_CURRENT, &pool_used));
+      printf("graph pool reserved before=%llu after=%llu used=%llu\n",
+             (unsigned long long)pool_before, (unsigned long long)pool_after, (unsigned long long)pool_used);
+      failed |= room < initial_room &&
+                 (pool_after < pool_before || initial_room - room > pool_after - pool_before);
+      CHECK_DRV_API(cuDeviceGraphMemTrim(dev));
+      CHECK_DRV_API(sample("after trimming the idle graph pool", &room, &stack));
+      CHECK_DRV_API(cuDeviceGetGraphMemAttribute(dev, CU_GRAPH_MEM_ATTR_USED_MEM_CURRENT, &pool_used));
+      failed |= pool_used != 0;
+    }
     failed |= ret != CUDA_ERROR_OUT_OF_MEMORY || exec != NULL || stack != initial_stack ||
              (room < initial_room && initial_room - room > ((size_t)16 << 20));
     if (ret == CUDA_SUCCESS) {
@@ -104,7 +131,7 @@ static int run_graph(CUfunction fn, CUdeviceptr dst, int quota, int foreign) {
     CHECK_DRV_API(cuMemFree(filler));
     if (foreign) CHECK_DRV_API(cuCtxSetCurrent(other));
   }
-  CHECK_DRV_API(instantiate(&exec, graph));
+  CHECK_DRV_API(instantiate(&exec, graph, stream));
   if (foreign) {
     CHECK_DRV_API(sample("other context after instantiate", &room, &stack));
     CHECK_DRV_API(cuCtxSetCurrent(owner));

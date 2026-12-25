@@ -6707,8 +6707,10 @@ static void graph_stack_begin(graph_stack_check_t *check, CUgraph graph) {
   CUresult pop = _cuCtxPopCurrent(&popped);
   if (ret != CUDA_SUCCESS || pop != CUDA_SUCCESS) return;
   int host = get_host_device_index_by_cuda_device(check->device);
-  if (host < 0 || !get_device_flag(host, memory_limit) ||
-      lock_gpu_device(&check->lock, host) < 0) return;
+  if (host < 0 || !get_device_flag(host, memory_limit)) return;
+  /* With upload, alloc-node admission may already own the device lock. */
+  if (check->lock.fd >= 0 ? check->lock.device_index != host
+                          : lock_gpu_device(&check->lock, host) < 0) return;
   if (graph_stack_limit(ctx, &check->old_limit, 0) == CUDA_SUCCESS) check->ctx = ctx;
 }
 
@@ -6794,7 +6796,8 @@ static CUresult instantiate_with_params(CUgraphExec *phGraphExec, CUgraph hGraph
       instantiateParams->result_out = CUDA_GRAPH_INSTANTIATE_ERROR;
       return admit;
     }
-  } else if (phGraphExec != NULL && instantiateParams != NULL) {
+  }
+  if (phGraphExec != NULL && instantiateParams != NULL) {
     graph_stack_begin(&check, hGraph);
   }
   CUresult ret = ptsz

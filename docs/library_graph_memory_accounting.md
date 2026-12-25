@@ -2084,6 +2084,10 @@ Context 创建、模块加载和调高 context 上限都可能在驱动内部占
 对驱动能从顶层 kernel 节点明确报告唯一 context 的 Graph，普通实例化和不带 upload 的 WithParams 现在检查该 context。设备锁覆盖读取旧 stack、实例化和必要的撤销。超限时先销毁尚未返回的 exec，再恢复原 stack、清空输出并返回 OOM。销毁失败保留可供应用清理的 exec，恢复失败记录告警。锁内的实例化耗时会影响同设备分配，后续需测并发和长时间实例化。
 
 GTX 1050 Ti 上，Flags 和 WithParams 的紧配额探针验证了 OOM、空 exec、stack 和余量恢复以及释放填充后能够执行。WithParams 普通与 `_ptsz` 入口各跑 EAGER/LAZY 及相同/异 current context，共八组通过。子图、多 kernel context、旧驱动无法报告 context、存在活动 capture 和带 upload 的实例化需要独立验证。
+
+带 upload 的 WithParams 先执行原有 alloc-node 准入，再检查可识别的唯一 kernel context。若预检已经持有同一卡的设备锁，stack 检查复用同一把锁；若锁属于另一张卡，保留原有 upload 路径，避免同时持有两把设备锁。
+
+GTX 1050 Ti 上，纯 kernel 图的普通/ptsz 和 EAGER/LAZY 四组对照均在旧库成功越限、修复库返回 OOM，空 exec、stack 和余量恢复，释放填充后重试的 128 个结果正确。带 8 MiB alloc/free 节点的四组均拒绝超限实例化并恢复 stack。驱动在销毁 exec 后仍报告 Graph 池保留 32 MiB，显式 trim 后池内用量归零且余量恢复。用例同时验证这一段余量差全部由池解释，避免把 stack 残留误算作池保留。
 - 两个进程同时越限时，双方的检查可能都看到对方的占用而都被拒绝。
 - 另一线程在检查期间 retain 了同一个 primary context 时，撤销只释放自己的引用，context 会继续存在。
 

@@ -39,5 +39,8 @@ with `CUDA_MEM_LIMIT_0` and `CUDA_MEM_LIMIT_1` when creating the configuration
 from the environment. Repeat after reversing CUDA's visible device order.
 
 Set `VGPU_PROBE_INSTANTIATE_PARAMS=1` with `probe_launch_stack_quota` to
-exercise `cuGraphInstantiateWithParams` without upload. Compile the probe with
+exercise `cuGraphInstantiateWithParams`. Set `VGPU_PROBE_INSTANTIATE_UPLOAD=1`
+with it to include upload. Add `VGPU_PROBE_CAPTURE_ALLOC=1` in `graph-quota`
+mode to cover upload with an alloc/free node and verify that trimming the pool
+recovers any backing retained after rejection. Compile the probe with
 `CUDA_API_PER_THREAD_DEFAULT_STREAM` to exercise its per-thread entry.
