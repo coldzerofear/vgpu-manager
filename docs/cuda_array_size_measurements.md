@@ -327,4 +327,6 @@ cat sweep.csv geom_*.csv extra.csv | ./array_size_verify
 
 GTX 1050 Ti、驱动 580.196.07、CUDA 12.9。用 `probe_array_residency` 在原生和 3072 MiB 配额下测普通 float array。宽 1、高 16384 的数组观测到 2 MiB，宽 128、高 16384 为 8 MiB，宽 129 同高为 10 MiB。销毁后两路均恢复调用前余量。宽 129 同高的 payload 为 8,454,144 字节。用 `quota` 子用例把剩余配额压至 10,010,624 字节后，原库申请成功且余量归零。修复库返回 OOM、清空输出并恢复余量。
 
-`cuArrayCreate` 和 `cuArrayCreate_v2` 保留布局估算预检，在设备锁内取得创建后的 NVML 用量并复核预算。复核失败时，释放设备锁后销毁本次创建的数组。销毁失败时记录告警并保留应用可清理的句柄。该方案每次受限且成功的创建会多取一次用量，使用现有设备锁、NVML 归属和空闲 Graph 池回收规则。延迟采样可能使增长到后续调用才可见。3D、mipmap 和 sparse 的后置准入继续按实测分别评估。
+`cuArrayCreate`、`cuArrayCreate_v2` 和 dense `cuArray3DCreate` 系列保留布局估算预检，在设备锁内取得创建后的 NVML 用量并复核预算。复核失败时，释放设备锁后销毁本次创建的数组。销毁失败时记录告警并保留应用可清理的句柄。该方案每次受限且成功的创建会多取一次用量，使用现有设备锁、NVML 归属和空闲 Graph 池回收规则。延迟采样可能使增长到后续调用才可见。sparse 和 deferred mapping 保留原有路径，mipmap 的后置准入待实测。
+
+同一节点用 `probe_array_residency quota 3d-api` 测试 `cuArray3DCreate` 创建二维 dense 描述符。上一版在剩余 10,010,624 字节时返回成功并耗尽余量，修复版返回 OOM、清空句柄并恢复余量。真三维描述符和 sparse/deferred 分流另由驱动桩验证。

@@ -50,6 +50,7 @@ CUresult cuMemAlloc_v2(CUdeviceptr *ptr, size_t bytes);
 CUresult cuMemHostAlloc(void **ptr, size_t bytes, unsigned int flags);
 CUresult cuMemHostRegister_v2(void *ptr, size_t bytes, unsigned int flags);
 CUresult cuArrayCreate_v2(CUarray *array, const CUDA_ARRAY_DESCRIPTOR *desc);
+CUresult cuArray3DCreate_v2(CUarray *array, const CUDA_ARRAY3D_DESCRIPTOR *desc);
 
 #define LIMIT (512 * MIB)
 #define CTX ((CUcontext)0x100)
@@ -181,6 +182,13 @@ static CUresult drv_array_create(CUarray *out, const CUDA_ARRAY_DESCRIPTOR *desc
   return ret;
 }
 
+static CUresult drv_array3d_create(CUarray *out, const CUDA_ARRAY3D_DESCRIPTOR *desc) {
+  if (out == NULL || desc == NULL) return CUDA_ERROR_INVALID_VALUE;
+  CUresult ret = driver_takes();
+  if (ret == CUDA_SUCCESS) *out = (CUarray)0x500;
+  return ret;
+}
+
 static CUresult drv_array_destroy(CUarray array) {
   CHECK(array == (CUarray)0x500 && device_lock_free(), "wrong array or lock during rollback");
   return g_array_undo_ret == CUDA_SUCCESS ? undo() : g_array_undo_ret;
@@ -294,6 +302,7 @@ static void install(void) {
   CUDA_FAKE(cuMemHostUnregister, drv_host_undo);
   CUDA_FAKE(cuMemFreeHost, drv_host_undo);
   CUDA_FAKE(cuArrayCreate_v2, drv_array_create);
+  CUDA_FAKE(cuArray3DCreate_v2, drv_array3d_create);
   CUDA_FAKE(cuArrayDestroy, drv_array_destroy);
   CUDA_FAKE(cuCtxCreate_v2, drv_ctx_create);
   CUDA_FAKE(cuCtxCreate_v3, drv_ctx_create3);
@@ -518,6 +527,24 @@ static void array_residency(void) {
   g_driver_ret = CUDA_ERROR_INVALID_VALUE;
   CHECK(cuArrayCreate_v2(&array, &desc) == CUDA_ERROR_INVALID_VALUE && g_undone == 0,
         "the hook replaced a driver error");
+
+  CUDA_ARRAY3D_DESCRIPTOR desc3 = {
+    .Width = 129, .Height = 8192, .Depth = 2,
+    .Format = CU_AD_FORMAT_FLOAT, .NumChannels = 1,
+  };
+  state(LIMIT - 9 * MIB, 10 * MIB);
+  g_array_undo_ret = CUDA_SUCCESS;
+  CHECK(cuArray3DCreate_v2(&array, &desc3) == CUDA_ERROR_OUT_OF_MEMORY && array == NULL &&
+        g_used == LIMIT - 9 * MIB && g_undone == 1, "dense 3D allocation escaped the quota");
+
+  /* An unmapped object is not a reason to refuse unrelated concurrent growth. */
+  const unsigned int flags[] = {CUDA_ARRAY3D_SPARSE, CUDA_ARRAY3D_DEFERRED_MAPPING};
+  for (size_t i = 0; i < sizeof(flags) / sizeof(*flags); ++i) {
+    state(LIMIT - 9 * MIB, 10 * MIB);
+    desc3.Flags = flags[i];
+    CHECK(cuArray3DCreate_v2(&array, &desc3) == CUDA_SUCCESS && array != NULL && g_undone == 0,
+          "unmapped 3D array flag %#x changed admission", flags[i]);
+  }
 }
 
 int main(void) {

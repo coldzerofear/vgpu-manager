@@ -5,7 +5,16 @@
 
 #include "test_utils.h"
 
-static int check_quota(size_t committed) {
+static CUresult create_array(CUarray *array, const CUDA_ARRAY_DESCRIPTOR *desc, int use_3d) {
+  if (!use_3d) return cuArrayCreate(array, desc);
+  const CUDA_ARRAY3D_DESCRIPTOR desc3 = {
+    .Width = desc->Width, .Height = desc->Height, .Format = desc->Format,
+    .NumChannels = desc->NumChannels,
+  };
+  return cuArray3DCreate(array, &desc3);
+}
+
+static int check_quota(size_t committed, int use_3d) {
   CUDA_ARRAY_DESCRIPTOR desc = {
     .Width = 129, .Height = 16384, .Format = CU_AD_FORMAT_FLOAT, .NumChannels = 1,
   };
@@ -22,7 +31,7 @@ static int check_quota(size_t committed) {
     return VGPU_TEST_RC_SKIP;
   }
   CUarray array = NULL;
-  CUresult ret = cuArrayCreate(&array, &desc);
+  CUresult ret = create_array(&array, &desc, use_3d);
   size_t after = 0;
   CHECK_DRV_API(cuMemGetInfo(&after, &total));
   printf("quota test: room=%zu ret=%d room_after=%zu\n", available, ret, after);
@@ -32,10 +41,16 @@ static int check_quota(size_t committed) {
 }
 
 int main(int argc, char **argv) {
-  int quota = argc == 2 && strcmp(argv[1], "quota") == 0;
-  if (argc > 2 || (argc == 2 && !quota)) {
-    fprintf(stderr, "usage: %s [quota]\n", argv[0]);
-    return 1;
+  int quota = 0, use_3d = 0;
+  for (int i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "quota") == 0 && !quota) {
+      quota = 1;
+    } else if (strcmp(argv[i], "3d-api") == 0 && !use_3d) {
+      use_3d = 1;
+    } else {
+      fprintf(stderr, "usage: %s [quota] [3d-api]\n", argv[0]);
+      return 1;
+    }
   }
   if (quota) {
     VGPU_REQUIRE_PRELOAD();
@@ -63,7 +78,7 @@ int main(int argc, char **argv) {
       size_t before = 0, after = 0, released = 0, total = 0;
       CUarray array;
       CHECK_DRV_API(cuMemGetInfo(&before, &total));
-      CHECK_DRV_API(cuArrayCreate(&array, &desc));
+      CHECK_DRV_API(create_array(&array, &desc, use_3d));
       CHECK_DRV_API(cuMemGetInfo(&after, &total));
       CHECK_DRV_API(cuArrayDestroy(array));
       CHECK_DRV_API(cuMemGetInfo(&released, &total));
@@ -74,7 +89,7 @@ int main(int argc, char **argv) {
              committed, before, released);
     }
   }
-  int result = quota ? check_quota(boundary_committed) : 0;
+  int result = quota ? check_quota(boundary_committed, use_3d) : 0;
   CHECK_DRV_API(cuCtxDestroy(ctx));
   return result;
 }

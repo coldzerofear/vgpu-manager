@@ -4722,9 +4722,33 @@ DONE:
 }
 
 
+/* Reconcile the driver backing for dense arrays after the layout precheck. */
+static CUresult array_create_finish(CUresult ret, CUarray *handle, CUdevice device,
+                                   int host_index, gpu_device_lock_t *lock) {
+  if (ret == CUDA_ERROR_OUT_OF_MEMORY) {
+    metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
+  } else if (ret == CUDA_SUCCESS && handle != NULL && lock->fd >= 0 &&
+             prepare_memory_allocation(device, 0, 0, &host_index, lock) == MEMORY_PATH_OOM) {
+    /* Keep cancellation deferred until the new array is destroyed or returned. */
+    int cancel_state = lock->cancel_state;
+    lock->cancel_state = PTHREAD_CANCEL_DISABLE;
+    unlock_gpu_device(lock);
+    CUresult undo = CUDA_INTERNAL_CHECK(cuda_library_entry, cuArrayDestroy, *handle);
+    if (undo == CUDA_SUCCESS) {
+      *handle = NULL;
+      metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
+      ret = CUDA_ERROR_OUT_OF_MEMORY;
+    } else {
+      LOGGER(WARNING, "could not destroy an over-limit CUDA array, return: %d", undo);
+    }
+    pthread_setcancelstate(cancel_state, NULL);
+  }
+  return ret;
+}
+
 CUresult _cuArrayCreate(CUarray *pHandle, const CUDA_ARRAY_DESCRIPTOR *pAllocateArray) {
   CUresult ret;
-  CUdevice device;
+  CUdevice device = -1;
   gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   memory_path_t path;
   /* Declared before the NULL-arg `goto CALL` below: that jump skips any
@@ -4771,25 +4795,7 @@ CALL:
   } else {
     ret = CUDA_ERROR_NOT_FOUND;
   }
-  if (ret == CUDA_SUCCESS && pHandle != NULL && lock.fd >= 0 &&
-      prepare_memory_allocation(device, 0, 0, &host_index, &lock) == MEMORY_PATH_OOM) {
-    /* The layout estimate excludes driver page rounding. Keep cancellation
-     * deferred until the new array is either destroyed or returned. */
-    int cancel_state = lock.cancel_state;
-    lock.cancel_state = PTHREAD_CANCEL_DISABLE;
-    unlock_gpu_device(&lock);
-    CUresult undo = CUDA_INTERNAL_CHECK(cuda_library_entry, cuArrayDestroy, *pHandle);
-    if (undo == CUDA_SUCCESS) {
-      *pHandle = NULL;
-      metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
-      ret = CUDA_ERROR_OUT_OF_MEMORY;
-    } else {
-      LOGGER(WARNING, "could not destroy an over-limit CUDA array, return: %d", undo);
-    }
-    pthread_setcancelstate(cancel_state, NULL);
-  } else if (ret == CUDA_ERROR_OUT_OF_MEMORY) {
-    metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
-  }
+  ret = array_create_finish(ret, pHandle, device, host_index, &lock);
 DONE:
   unlock_gpu_device(&lock);
   return ret;
@@ -4805,7 +4811,7 @@ CUresult cuArrayCreate(CUarray *pHandle, const CUDA_ARRAY_DESCRIPTOR *pAllocateA
 
 CUresult _cuArray3DCreate(CUarray *pHandle, const CUDA_ARRAY3D_DESCRIPTOR *pAllocateArray) {
   CUresult ret;
-  CUdevice device;
+  CUdevice device = -1;
   gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   memory_path_t path;
   /* Declared before `goto CALL`; see _cuArrayCreate. */
@@ -4841,7 +4847,10 @@ CALL:
   } else {
     ret = CUDA_ERROR_NOT_FOUND;
   }
-  if (ret == CUDA_ERROR_OUT_OF_MEMORY) {
+  if (pAllocateArray != NULL &&
+      !(pAllocateArray->Flags & (CUDA_ARRAY3D_SPARSE | CUDA_ARRAY3D_DEFERRED_MAPPING))) {
+    ret = array_create_finish(ret, pHandle, device, host_index, &lock);
+  } else if (ret == CUDA_ERROR_OUT_OF_MEMORY) {
     metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
   }
 DONE:
