@@ -9,6 +9,7 @@
 #include <nvml.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 #include "test_utils.h"
 
@@ -90,28 +91,61 @@ static const char k_ptx[] =
     ".visible .global .align 4 .b8 big[134217728];\n"
     ".visible .entry touch() { ret; }\n";
 
-static void module_globals(void) {
-  printf("[B] loading a module with 128 MiB of globals\n");
+static CUresult load_module_data_ex(CUmodule *mod, const void *image) {
+  return cuModuleLoadDataEx(mod, image, 0, NULL, NULL);
+}
+
+static CUresult load_module_file(CUmodule *mod, const void *path) {
+  return cuModuleLoad(mod, path);
+}
+
+static void module_globals(const char *name, CUresult (*load)(CUmodule *, const void *),
+                           const void *input) {
+  printf("[B] %s with 128 MiB of globals\n", name);
   CUmodule mod = NULL;
   size_t before = room();
-  CUresult r = cuModuleLoadData(&mod, k_ptx);
+  CUresult r = load(&mod, input);
   size_t after = room();
   if (r != CUDA_SUCCESS) {
-    printf("  the driver refused the PTX (%d): not checked\n", r);
+    printf("  could not load the PTX with room to spare: %d\n", r);
+    expect(0, "the module control load failed");
     return;
   }
-  cuModuleUnload(mod);
+  if (cuModuleUnload(mod) != CUDA_SUCCESS) {
+    expect(0, "could not unload the measurement module");
+    return;
+  }
   CUdeviceptr filler = squeeze("the module", before > after ? before - after : 0);
   if (filler == 0) return;
   before = room();
   mod = NULL;
-  r = cuModuleLoadData(&mod, k_ptx);
+  r = load(&mod, input);
   printf("  with too little room: ret %d, room %.1f -> %.1f MiB\n", r, MIB(before), MIB(room()));
   expect(r == CUDA_ERROR_OUT_OF_MEMORY, "the module was not refused");
   expect(mod == NULL, "a refused module returned a handle");
   expect(apart(before, room()) <= MARGIN, "the refused module kept its memory");
   if (r == CUDA_SUCCESS) cuModuleUnload(mod);
   cuMemFree(filler);
+}
+
+static void module_entry_points(void) {
+  module_globals("cuModuleLoadData", cuModuleLoadData, k_ptx);
+  module_globals("cuModuleLoadDataEx", load_module_data_ex, k_ptx);
+
+  char path[] = "/tmp/vgpu-module-limit-XXXXXX";
+  int fd = mkstemp(path);
+  if (fd < 0) {
+    expect(0, "could not create the module file");
+    return;
+  }
+  ssize_t written = write(fd, k_ptx, sizeof(k_ptx) - 1);
+  int closed = close(fd);
+  if (written == (ssize_t)(sizeof(k_ptx) - 1) && closed == 0) {
+    module_globals("cuModuleLoad", load_module_file, path);
+  } else {
+    expect(0, "could not write the module file");
+  }
+  unlink(path);
 }
 
 static void contexts(CUcontext home) {
@@ -201,7 +235,7 @@ int main(void) {
   CHECK_DRV_API(cuDevicePrimaryCtxRetain(&home, g_dev));
   CHECK_DRV_API(cuCtxSetCurrent(home));
   stack_limit();
-  module_globals();
+  module_entry_points();
   contexts(home);
   CHECK_DRV_API(cuCtxSetCurrent(NULL));
   CHECK_DRV_API(cuDevicePrimaryCtxRelease(g_dev));

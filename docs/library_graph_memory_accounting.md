@@ -2058,6 +2058,8 @@ Context 创建、模块加载和调高 context 上限都可能在驱动内部占
 
 2026-12-25 在 GTX 1050 Ti、驱动 580.196.07、CUDA 12.9 工具链运行 `test_ctx_module_limit`。模块采用 EAGER 加载。限额 3072 MiB 时，64 KiB stack、128 MiB globals 的 module 和 context 返回后分别观察到约 802、128 和 46 MiB 增长。压低余量后均返回 OOM，旧 stack 限制、调用者的 current context 和可用显存均恢复，活跃 primary retain 通过。
 
+同一环境补测 `cuModuleLoadDataEx` 和从 PTX 文件加载的 `cuModuleLoad`。两者分别测得 128 MiB 增长，余量约 63.5 MiB 时返回 OOM、清空 module 输出且恢复余量。扩展后的单卡用例通过 25 项检查。
+
 限额 4096 MiB 时，原用例三轮都因拒绝 stack 扩张后可用显存增加 22 MiB 而报失败。保留实际 stack limit 检查，显存断言只拒绝超过 16 MiB 的残留占用。用例同时检查失败的 module 与 context 调用没有产生输出句柄。更新后在两个额度分别运行三轮，每轮 11 项检查均通过。4096 MiB 贴近物理容量，驱动自身 OOM 可能先发生；3072 MiB 用于验证库的限额拒绝与撤销。其他 context ABI、首次 primary retain、其余 module 入口、长 kernel 并发时的锁等待与双卡仍待单独验证。
 
 #### 已知边界
@@ -2101,3 +2103,5 @@ GTX 1050 Ti、580.196.07 上的原生 CUDA 对照在同时保留 252 个含 1 Mi
 普通和 `_ptsz` 的 [J] 均完成 300 次并验证了后续 launch 的准入。其余若干 Graph 断言仍失败，保留为单卡待查项。
 
 用例 [P] 原先假设它首次在设备上提交到第二条 stream，但前序用例已使用多条 stream。现在主动向第二条 stream 提交并同步，随后检查两条 stream 的复用和准入。GTX 1050 Ti 上，独立运行 [AA] 和修订后的 [P] 时，跨 stream 的不同 exec 在前一次未完成时被拒绝，前一次完成后通过，同一 stream 的复用也通过。同一 exec 跨 stream 仍返回 OOM，该断言保留。
+
+保持 [P] 的前序调用，只把最后一次同 exec 跨 stream 提交替换成原生驱动调用，580.196.07 同样返回 OOM。相同测试二进制在 3072 MiB 配额下对照，原始库 32 通过、7 失败、1 跳过，实施库 37 通过、2 失败、1 跳过。两个剩余失败均为原始库亦失败的 Graph admission 用例，fork 跳过由子进程 CUDA 初始化失败触发。
