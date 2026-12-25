@@ -49,6 +49,7 @@ CUresult cuMemAllocPitch_v2(CUdeviceptr *ptr, size_t *pitch, size_t width, size_
 CUresult cuMemAlloc_v2(CUdeviceptr *ptr, size_t bytes);
 CUresult cuMemHostAlloc(void **ptr, size_t bytes, unsigned int flags);
 CUresult cuMemHostRegister_v2(void *ptr, size_t bytes, unsigned int flags);
+CUresult cuArrayCreate_v2(CUarray *array, const CUDA_ARRAY_DESCRIPTOR *desc);
 
 #define LIMIT (512 * MIB)
 #define CTX ((CUcontext)0x100)
@@ -66,6 +67,7 @@ static CUresult g_pitch_free_ret;
 static int g_pitch_alloc_calls, g_pitch_free_calls;
 static char g_host_buffer;
 static CUresult g_host_undo_ret;
+static CUresult g_array_undo_ret;
 
 static nvmlReturn_t fake_compute(nvmlDevice_t d, unsigned int *n, nvmlProcessInfo_t *p) {
   (void)d;
@@ -170,6 +172,18 @@ static CUresult drv_host_alloc(void **ptr, size_t bytes, unsigned int flags) {
 static CUresult drv_host_undo(void *ptr) {
   CHECK(ptr == &g_host_buffer && device_lock_free(), "wrong host rollback pointer or lock state");
   return g_host_undo_ret == CUDA_SUCCESS ? undo() : g_host_undo_ret;
+}
+
+static CUresult drv_array_create(CUarray *out, const CUDA_ARRAY_DESCRIPTOR *desc) {
+  if (out == NULL || desc == NULL) return CUDA_ERROR_INVALID_VALUE;
+  CUresult ret = driver_takes();
+  if (ret == CUDA_SUCCESS) *out = (CUarray)0x500;
+  return ret;
+}
+
+static CUresult drv_array_destroy(CUarray array) {
+  CHECK(array == (CUarray)0x500 && device_lock_free(), "wrong array or lock during rollback");
+  return g_array_undo_ret == CUDA_SUCCESS ? undo() : g_array_undo_ret;
 }
 
 static CUresult drv_ctx_create(CUcontext *pctx, unsigned int flags, CUdevice dev) {
@@ -279,6 +293,8 @@ static void install(void) {
   CUDA_FAKE(cuMemHostAlloc, drv_host_alloc);
   CUDA_FAKE(cuMemHostUnregister, drv_host_undo);
   CUDA_FAKE(cuMemFreeHost, drv_host_undo);
+  CUDA_FAKE(cuArrayCreate_v2, drv_array_create);
+  CUDA_FAKE(cuArrayDestroy, drv_array_destroy);
   CUDA_FAKE(cuCtxCreate_v2, drv_ctx_create);
   CUDA_FAKE(cuCtxCreate_v3, drv_ctx_create3);
   CUDA_FAKE(cuCtxCreate_v4, drv_ctx_create4);
@@ -483,6 +499,27 @@ static void pinned_host_memory(void) {
         "failed unregister hid a live registration");
 }
 
+static void array_residency(void) {
+  const CUDA_ARRAY_DESCRIPTOR desc = {
+    .Width = 129, .Height = 16384, .Format = CU_AD_FORMAT_FLOAT, .NumChannels = 1,
+  };
+  CUarray array = NULL;
+  state(LIMIT - 10 * MIB, 10 * MIB);
+  g_array_undo_ret = CUDA_SUCCESS;
+  CHECK(cuArrayCreate_v2(&array, &desc) == CUDA_SUCCESS && array != NULL && g_undone == 0,
+        "an array that fits was refused");
+  state(LIMIT - 9 * MIB, 10 * MIB);
+  CHECK(cuArrayCreate_v2(&array, &desc) == CUDA_ERROR_OUT_OF_MEMORY && array == NULL &&
+        g_used == LIMIT - 9 * MIB && g_undone == 1, "array quota rollback did not restore usage");
+  g_array_undo_ret = CUDA_ERROR_UNKNOWN;
+  CHECK(cuArrayCreate_v2(&array, &desc) == CUDA_SUCCESS && array != NULL && g_undone == 1,
+        "failed rollback hid a live array");
+  state(LIMIT - 9 * MIB, 10 * MIB);
+  g_driver_ret = CUDA_ERROR_INVALID_VALUE;
+  CHECK(cuArrayCreate_v2(&array, &desc) == CUDA_ERROR_INVALID_VALUE && g_undone == 0,
+        "the hook replaced a driver error");
+}
+
 int main(void) {
   test_session();
   install();
@@ -496,5 +533,6 @@ int main(void) {
   limits();
   pitched_allocation();
   pinned_host_memory();
+  array_residency();
   return test_report("test_driver_growth_limit");
 }

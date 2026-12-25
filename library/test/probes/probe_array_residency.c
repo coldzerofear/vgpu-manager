@@ -5,7 +5,7 @@
 
 #include "test_utils.h"
 
-static int check_quota(void) {
+static int check_quota(size_t committed) {
   CUDA_ARRAY_DESCRIPTOR desc = {
     .Width = 129, .Height = 16384, .Format = CU_AD_FORMAT_FLOAT, .NumChannels = 1,
   };
@@ -16,6 +16,11 @@ static int check_quota(void) {
   CUdeviceptr filler;
   CHECK_DRV_API(cuMemAlloc(&filler, available - leave));
   CHECK_DRV_API(cuMemGetInfo(&available, &total));
+  if (available < desc.Width * desc.Height * sizeof(float) || available >= committed) {
+    printf("SKIP (quota %zu is outside the layout-to-residency boundary)\n", available);
+    CHECK_DRV_API(cuMemFree(filler));
+    return VGPU_TEST_RC_SKIP;
+  }
   CUarray array = NULL;
   CUresult ret = cuArrayCreate(&array, &desc);
   size_t after = 0;
@@ -23,7 +28,7 @@ static int check_quota(void) {
   printf("quota test: room=%zu ret=%d room_after=%zu\n", available, ret, after);
   if (ret == CUDA_SUCCESS) CHECK_DRV_API(cuArrayDestroy(array));
   CHECK_DRV_API(cuMemFree(filler));
-  return 0;
+  return ret != CUDA_ERROR_OUT_OF_MEMORY || array != NULL || after < available;
 }
 
 int main(int argc, char **argv) {
@@ -45,6 +50,7 @@ int main(int argc, char **argv) {
   CHECK_DRV_API(cuDeviceGetAttribute(&max_height, CU_DEVICE_ATTRIBUTE_MAXIMUM_TEXTURE2D_HEIGHT, dev));
   const size_t widths[] = {1, 3, 16, 127, 128, 129};
   const size_t heights[] = {1024, 4096, 16384};
+  size_t boundary_committed = 0;
   for (size_t i = 0; i < sizeof(heights) / sizeof(*heights); i++) {
     if (heights[i] > (size_t)max_height) continue;
     for (size_t j = 0; j < sizeof(widths) / sizeof(*widths); j++) {
@@ -61,12 +67,14 @@ int main(int argc, char **argv) {
       CHECK_DRV_API(cuMemGetInfo(&after, &total));
       CHECK_DRV_API(cuArrayDestroy(array));
       CHECK_DRV_API(cuMemGetInfo(&released, &total));
+      size_t committed = before >= after ? before - after : 0;
+      if (desc.Width == 129 && desc.Height == 16384) boundary_committed = committed;
       printf("%zux%zu payload=%zu observed=%zu free_before=%zu free_after_destroy=%zu\n",
              desc.Width, desc.Height, desc.Width * desc.Height * sizeof(float),
-             before >= after ? before - after : 0, before, released);
+             committed, before, released);
     }
   }
-  int result = quota ? check_quota() : 0;
+  int result = quota ? check_quota(boundary_committed) : 0;
   CHECK_DRV_API(cuCtxDestroy(ctx));
   return result;
 }

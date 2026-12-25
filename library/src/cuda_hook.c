@@ -4771,7 +4771,23 @@ CALL:
   } else {
     ret = CUDA_ERROR_NOT_FOUND;
   }
-  if (ret == CUDA_ERROR_OUT_OF_MEMORY) {
+  if (ret == CUDA_SUCCESS && pHandle != NULL && lock.fd >= 0 &&
+      prepare_memory_allocation(device, 0, 0, &host_index, &lock) == MEMORY_PATH_OOM) {
+    /* The layout estimate excludes driver page rounding. Keep cancellation
+     * deferred until the new array is either destroyed or returned. */
+    int cancel_state = lock.cancel_state;
+    lock.cancel_state = PTHREAD_CANCEL_DISABLE;
+    unlock_gpu_device(&lock);
+    CUresult undo = CUDA_INTERNAL_CHECK(cuda_library_entry, cuArrayDestroy, *pHandle);
+    if (undo == CUDA_SUCCESS) {
+      *pHandle = NULL;
+      metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
+      ret = CUDA_ERROR_OUT_OF_MEMORY;
+    } else {
+      LOGGER(WARNING, "could not destroy an over-limit CUDA array, return: %d", undo);
+    }
+    pthread_setcancelstate(cancel_state, NULL);
+  } else if (ret == CUDA_ERROR_OUT_OF_MEMORY) {
     metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
   }
 DONE:
