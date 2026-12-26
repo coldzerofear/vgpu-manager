@@ -120,6 +120,30 @@ check_vulkan() {
     fi
 }
 
+check_vulkan_throttle() {
+  local disabled=$1 limited=$2 slot=$3
+  awk -v slot="$slot" '
+    /^SUMMARY / {
+      for (i = 2; i <= NF; ++i)
+        if ($i ~ /^submits_per_s=[0-9]+([.][0-9]+)?$/) {
+          samples[FILENAME]++
+          rate[FILENAME] = substr($i, 15) + 0
+        }
+    }
+    /metric=(kernel_rate_limit_hit|gap_throttle) / {
+      if (FILENAME == ARGV[2] && $0 ~ ("metric=kernel_rate_limit_hit host_device=" slot " total=[1-9][0-9]*$"))
+        hits++
+      else bad++
+    }
+    END {
+      printf "Vulkan submits/s: disabled=%.1f limited=%.1f, throttle samples=%d unexpected=%d\n",
+             rate[ARGV[1]], rate[ARGV[2]], hits, bad
+      exit !(samples[ARGV[1]] == 1 && samples[ARGV[2]] == 1 &&
+             rate[ARGV[2]] > 0 && rate[ARGV[2]] < rate[ARGV[1]] && hits && !bad)
+    }
+  ' "$disabled" "$limited"
+}
+
 for order in forward reverse; do
   first=$gpu_a second=$gpu_b first_quota=3072 second_quota=2560 slot=0
   if [[ $order == reverse ]]; then
@@ -262,7 +286,7 @@ for order in forward reverse; do
     vk_uuid=$first cuda_uuid=$second vk_slot=$slot
     if (( target == 1 )); then vk_uuid=$second cuda_uuid=$first vk_slot=$((1-slot)); fi
     for workload in vulkan mixed; do
-      args=(RUN_SECONDS=6 DEPTH=1 VK_PROBE_UUID="$vk_uuid")
+      args=(RUN_SECONDS=10 DEPTH=1 VK_PROBE_UUID="$vk_uuid")
       checks=("$vk_uuid")
       if [[ $workload == mixed ]]; then
         args+=(MIXED_CUDA_MS=5 MIXED_CUDA_DEV="$((1-target))")
@@ -280,16 +304,20 @@ for order in forward reverse; do
       fi
       # Limit Vulkan's physical GPU only. CUDA runs on the other UUID in mixed mode.
       core_a=100 core_b=100
-      if (( vk_slot == 0 )); then core_a=50; else core_b=50; fi
-      if run "$label-layer" '^SUMMARY submits=[1-9]' "${args[@]}" LD_PRELOAD="$lib" LOGGER_LEVEL=4 \
-        VGPU_VULKAN_DISABLE=0 VGPU_VULKAN_MEMORY_LIMIT=1 VGPU_VULKAN_CORE_LIMIT=1 \
-        VK_ADD_LAYER_PATH="$out/vulkan" VK_INSTANCE_LAYERS=VK_LAYER_VGPU_MANAGER_vgpu \
-        CUDA_CORE_LIMIT_0="$core_a" CUDA_CORE_LIMIT_1="$core_b" "$probes/vk_mixed_probe" &&
-        check_vulkan "$out/$label-layer.log" "${checks[@]}" &&
-        grep -Fq "vulkan physical device $vk_uuid => host device $vk_slot" "$out/$label-layer.log"; then
-        echo "PASS $label (Vulkan UUID $vk_uuid, host slot $vk_slot)"
+      if (( vk_slot == 0 )); then core_a=30; else core_b=30; fi
+      args+=(LD_PRELOAD="$lib" LOGGER_LEVEL=4 VGPU_VULKAN_DISABLE=0 VGPU_VULKAN_MEMORY_LIMIT=1
+        VK_ADD_LAYER_PATH="$out/vulkan" VK_INSTANCE_LAYERS=VK_LAYER_VGPU_MANAGER_vgpu
+        CUDA_CORE_LIMIT_0="$core_a" CUDA_CORE_LIMIT_1="$core_b")
+      if run "$label-core-off" '^SUMMARY submits=[1-9]' "${args[@]}" VGPU_VULKAN_CORE_LIMIT=0 "$probes/vk_mixed_probe" &&
+        check_vulkan "$out/$label-core-off.log" "${checks[@]}" &&
+        grep -Fq "vulkan physical device $vk_uuid => host device $vk_slot" "$out/$label-core-off.log" &&
+        run "$label-core-on" '^SUMMARY submits=[1-9]' "${args[@]}" VGPU_VULKAN_CORE_LIMIT=1 "$probes/vk_mixed_probe" &&
+        check_vulkan "$out/$label-core-on.log" "${checks[@]}" &&
+        grep -Fq "vulkan physical device $vk_uuid => host device $vk_slot" "$out/$label-core-on.log" &&
+        check_vulkan_throttle "$out/$label-core-off.log" "$out/$label-core-on.log" "$vk_slot" >"$out/$label-throttle.log"; then
+        echo "PASS $label (throttle only on Vulkan UUID $vk_uuid, host slot $vk_slot)"
       else
-        echo "FAIL $label (completion and Vulkan host-slot mapping required)"
+        echo "FAIL $label (completion, host-slot mapping, throttle metric and reduced rate required)"
         failed=1
       fi
     done
