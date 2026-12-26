@@ -116,8 +116,9 @@ host PID namespace visible. Start an isolated mount namespace with a fresh
 ```bash
 sudo unshare --mount --propagation private bash
 work=$(mktemp -d /var/tmp/vgpu-dual-config.XXXXXX)
-mkdir -p "$work/manager/config"
+mkdir -p "$work/manager/config" "$work/manager/.host_proc"
 mount --bind "$work/manager" /etc/vgpu-manager
+mount --bind /proc /etc/vgpu-manager/.host_proc  # run from the host PID namespace
 mount -t tmpfs -o size=64m tmpfs /tmp
 b=$(realpath library/build)
 bash "$b/test/probes/run_dual_gpu_matrix.sh" "$b" "$gpu_uuid_a" "$gpu_uuid_b"
@@ -125,19 +126,31 @@ bash "$b/test/probes/run_dual_gpu_matrix.sh" "$b" "$gpu_uuid_a" "$gpu_uuid_b"
 
 Use the same physical pair in both directions; the script reverses CUDA ordinals
 while keeping the 3072/2560 MiB quotas attached to their host slots. It requires
-two devices and checks UUID/total pairs before running other rows. An exit 77,
-timeout, failed assertion, or missing case marker leaves the matrix incomplete.
+two devices and records driver and physical free memory before checking CUDA/NVML
+UUID/total pairs. Each case starts with a fresh cached config to let per-case
+environment settings take effect. Per-case logs and `summary.log` show both
+orders. An exit 77, timeout, failed assertion, missing marker or blocked
+prerequisite leaves the matrix incomplete.
+Graph and async-ledger binaries run with `--dual` so unrelated single-device
+regression cases cannot determine the dual-device verdict.
 
 | Case | Required evidence |
 | --- | --- |
 | Mapping and lock | Both ordinal UUIDs and CUDA/NVML quota totals match; the host slot for ordinal 0 is contended in another process while ordinal 1 still allocates. |
-| Explicit pool and VMM | Allocation targets ordinal 1 while current and stream are on ordinal 0; success when only ordinal 0 is squeezed, OOM when ordinal 1 is squeezed. |
-| Graph launch/upload | Alloc/free nodes on both devices; launch and upload each refuse on either tight device and succeed after both fillers are gone. Run both ABIs. |
-| Ledger | Both ABIs report the cross-device async allocation and free, verify the delta lands in the target slot only, and restore all slots. |
-| CUDA library | EAGER/LAZY, memory/file, native/preload: independently observe both devices, verify output 73 on each, and inspect per-device before/load/get/launch/unload samples. This is the split residency control; single-GPU `quota` is a separate test. |
+| Two-process contention | In cgroup v2 mode, one process leaves 64 MiB on ordinal 0 and a fresh exec in the same cgroup gets OOM for 96 MiB, with no pointer or room change. While the filler is still live, the parent allocates 96 MiB on ordinal 1 and reads back 42. Check both rooms recover and the worker retries successfully. |
+| Explicit pool and VMM | Allocation targets ordinal 1 while current and stream are on ordinal 0; success when only ordinal 0 is squeezed, OOM when ordinal 1 is squeezed, success after release. |
+| Graph launch/upload | Alloc/free nodes on both devices; launch and upload each refuse on either tight device and synchronize successfully after both fillers are gone. Peer reservation also requires a synchronized first launch and a second-launch OOM on the contended peer. Run both ABIs. |
+| Ledger | Both ABIs verify the cross-device async delta lands in the target slot only and restore all slots after both async free and allocation-context destroy. |
+| CUDA library | EAGER/LAZY, memory/file, native/preload: normal execution on both devices must read back 73 on each and restore both headrooms on unload. A passing native control must show growth above 64 MiB on ordinal 1 before running `split-tight`: EAGER loads from ordinal 0 while only ordinal 1 is squeezed; LAZY learns ordinal 1's growth and tries a fresh context on it. Expect OOM, null handle, unchanged caller and both rooms, then release, retry, execute and unload. Record a confirmed cross-device admission miss separately. |
 | Conditional | `cond-dual` uses a root kernel on ordinal 0 and conditional body on ordinal 1. Native must accept and execute both kernels before interpreting the tight preload result. The preload probe fills only the body device, expects OOM/null exec/unchanged headroom and stack on both devices, zero output, then successful retry on both. Driver rejection and quota failures remain visible. |
 | Green context | Direct and both lookup ABIs, native and preload: ordinal 0 stays current while ordinal 1 owns the resource descriptor, filler, creation and growth. Check both headrooms, handle, retry and destroy. |
 | SM | Compare 100/100 and 10/100 (10 on the exec's physical GPU), including foreign-current launch, GAP timing, and exec update. |
+
+On a failing row, keep its log and rerun the same visibility order and API
+sequence in fresh processes, first on the native driver and then under preload.
+Record native capability errors separately from quota refusals. When a native
+case cannot use a vGPU-derived filler, use its unconstrained growth/control
+and retain the tight preload result in a separate log.
 
 CUDA 13.4 locality-domain is a separate capability gate: require a driver and
 GPU that return success for attribute 149 and allow `cuMemCreate` with location
