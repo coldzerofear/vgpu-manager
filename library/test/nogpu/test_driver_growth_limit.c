@@ -1435,9 +1435,11 @@ static void library_residency(void) {
         library != NULL && g_undone == 1, "failed rollback hid a live library");
 
   g_visible_devices = 2;
+  g_library_undo_ret = CUDA_SUCCESS;
   state(LIMIT - 8 * MIB, 16 * MIB);
-  CHECK(cuLibraryLoadData(&library, code, NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS &&
-        library != NULL && g_undone == 0 && g_nvml_calls == 0, "single-GPU check ran with two visible devices");
+  CHECK(cuLibraryLoadData(&library, code, NULL, NULL, 0, NULL, NULL, 0) == CUDA_ERROR_OUT_OF_MEMORY &&
+        library == NULL && g_used == LIMIT - 8 * MIB && g_undone == 1,
+        "an unmapped visible device disabled the mapped device's library quota");
   g_visible_devices = 1;
 
   state(LIMIT - 8 * MIB, 16 * MIB);
