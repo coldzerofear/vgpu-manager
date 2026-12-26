@@ -2594,26 +2594,24 @@ void init_g_vgpu_config_by_env(resource_data_t** data) {
     strncpy(vgpu_config_init.reg_uuid, reg_uuid, sizeof(vgpu_config_init.reg_uuid)-1);
     vgpu_config_init.reg_uuid[sizeof(vgpu_config_init.reg_uuid) - 1] = '\0';
   }
-  int i;
   char uuids[UUID_BUFFER_SIZE * MAX_DEVICE_COUNT];
+  char *gpu_uuids[MAX_DEVICE_COUNT] = {0};
+  int device_count = 0;
   ret = get_manager_device_uuids(uuids, sizeof(uuids));
-  if (unlikely(ret)) {
-    ret = 0;
-    for (i = 0; i < MAX_DEVICE_COUNT; i++) {
+  if (ret == 0 && uuids[0] != '\0') {
+    device_count = strsplit(uuids, gpu_uuids, ",");
+  } else {
+    // CDI indexes the UUID and all quota variables by the same device slot.
+    // Keep gaps so an ordinal in the container cannot shift a device's quota.
+    for (int i = 0; i < MAX_DEVICE_COUNT; i++) {
       char *uuid = &uuids[i * UUID_BUFFER_SIZE];
-      memset(uuid, 0, UUID_BUFFER_SIZE);
-      if (get_manager_device_uuid(i, uuid, UUID_BUFFER_SIZE)) {
-        strncpy(uuid, FAKE_GPU_UUID, UUID_BUFFER_SIZE - 1);
-        uuid[UUID_BUFFER_SIZE - 1] = '\0';
-      } else {
-        ret++;  // success
+      if (get_manager_device_uuid(i, uuid, UUID_BUFFER_SIZE) == 0) {
+        gpu_uuids[i] = uuid;
+        device_count = i + 1;
       }
     }
-    // When the manager's environment variables are not successful (undefined),
-    // fallback to using Nvidia's environment variables to identify the GPU UUID list
-    if (!ret) {
-      memset(uuids, 0, sizeof(uuids));
-      ret = get_nvidia_device_uuids(uuids, sizeof(uuids));
+    if (device_count == 0 && get_nvidia_device_uuids(uuids, sizeof(uuids)) == 0) {
+      device_count = strsplit(uuids, gpu_uuids, ",");
     }
   }
 
@@ -2622,15 +2620,12 @@ void init_g_vgpu_config_by_env(resource_data_t** data) {
   double ratio = 1; // default ratio = 1
   int oversold = 0; // default disable oversold
   size_t real_memory = 0;
-  char *gpu_uuids[MAX_DEVICE_COUNT];
-  int device_count = strsplit(uuids, gpu_uuids, ",");
   get_vmem_node_enabled(&vgpu_config_init.vmem_node);
   get_sm_watcher_enabled(&vgpu_config_init.sm_watcher);
   get_vulkan_memory_limit_enabled(&vgpu_config_init.vulkan_memory_limit);
   get_vulkan_core_limit_enabled(&vgpu_config_init.vulkan_core_limit);
-  for (i = 0; i < device_count; i++) {
-    // skip fake uuid
-    if (strcmp(gpu_uuids[i], FAKE_GPU_UUID) == 0) {
+  for (int i = 0; i < device_count; i++) {
+    if (gpu_uuids[i] == NULL || strcmp(gpu_uuids[i], FAKE_GPU_UUID) == 0) {
       continue;
     }
     if (snprintf(vgpu_config_init.devices[i].uuid, UUID_BUFFER_SIZE, "%s", gpu_uuids[i]) >= UUID_BUFFER_SIZE) {
