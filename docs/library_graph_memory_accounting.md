@@ -4,6 +4,33 @@
 
 ## 2026-12-27 Graph admission 修复复验
 
+### R620 Kubernetes 验收边界
+
+classic 路径已完成实际注入和单容器 Graph 验证：精确 `f7997f44` Release 库实际从
+`/etc/vgpu-manager/driver/libvgpu-control.so` 加载，SHA256 为
+`e5f29d0fba652d532978e3ed00ade8aa0bac5510e50d12fc06ea23af150ec428`。同 Pod 两容器
+分配到相同 GPU UUID，但有各自的配置、显存和 SM 账本。1 GiB holder 使其所在容器的
+余量从 `2994733056` 降至 `1694498816`，同 Pod 的另一容器仍为 `2994733056`；释放后
+三容器余量恢复至基线。跨 Pod 对照也保持不变，但分配到另一 GPU，不能证明同卡跨 Pod
+隔离。同 Pod 跨容器预算共享未通过。三个容器中的混合 Graph 夹具均退出 0，验证了各自的
+紧额拒绝及释放重试。测试 Pod 已删除；设备插件停用后仍观测到容器账本目录残留。
+证据目录为
+`/var/tmp/vgpu-r620-k8s.DxMrSm/f799/classic-evidence/`。
+
+DRA webhook 拒绝两个并发 app 容器引用同一 vGPU request。首轮 DaemonSet 因节点标签
+不匹配没有实例；后续通过测试 overlay 匹配节点标签、只读挂载宿主
+`/usr/bin/nvidia-cdi-hook`，并让插件注册端点和 monitor 对齐 K3s 的 kubelet root。
+两个 claim 成功分配，两个 Pod Ready。PID 1 映射证明 claim 容器自然加载上述精确
+`f7997f44` 库；CDI 注入 mode `102`、索引 1 的 UUID、3072 MiB/50% 限额及独立目录。
+两个 claim 都分配到同一张 GPU。GPU 在容器内可见，库能生成 `vgpu.config`，但两个
+claim 容器的 CUDA 初始化均报 `cuda device 0 cannot find the corresponding host device`。
+DRA 配额共享、跨 Pod 隔离及释放重试未通过验收。删除 Pod 后两次
+`NodeUnprepareResources` 均成功；对应 claim 的宿主目录和 CDI 文件均已消失。
+驱动卸载后残留的实验 ResourceSlice 另行删除。
+阶段日志归档在 `/var/tmp/vgpu-r620-k8s.DxMrSm/f799/dra-evidence/`，实际注入和退出
+见 `graph-*-natural.log`、`exits.tsv`，删除回收见 `driver-after-delete.log` 和
+`cleanup-paths.log`。
+
 ### 混合 graph 与 SM 成本复验
 
 在精确生产源 `f7997f44` 上追加的 `[AB]` 夹具把 alloc、memset、kernel 和 memcpy
@@ -31,6 +58,30 @@ R620 对照归档 `/var/tmp/vgpu-r620-sm-evidence.prsb2S/`。诊断构建在读�
 未尝试。混合图把所有 kernel 元数据都标记为失败后，三条路径仍通过显存拒绝、余量和
 输出保持、释放重试与 trim 断言。历史、基线与候选诊断库各自的 SHA256，以及两个夹具
 的 SHA256，见该目录 `artifacts.sha256`；普通库只用于输出对照。
+
+精确 `446bed3a` Git 归档复验见 `/var/tmp/vgpu-r620-446bed3a.LC78Le/` 的
+`static.log` 和 `exits.tsv`。CUDA 13.4 静态、ABI、20 对冲突族导出、内部符号及动态
+依赖检查通过。Release 库 SHA256 为
+`ad18bf40cbcb4c859980bf1d726a9cf0916b34f90d0decd725bffb3416e80228`，插桩库为
+`d2bc015a1707313ad3640c9c15379520376fdf1ed469205acfe58d95aa00dccb`，独立诊断库为
+`b6c009d270691e7d6bca21e96a444f441df92c4ad2ac59ef7321676ab94e28d6`。普通夹具
+standard/PTSZ 哈希分别为 `483e27be84623b4da18088ad6003cac6d39a58228360455235cb673364366611`
+和 `3f82932858ee0e46ab3eb3809d98d7b5d48d5c99f4ef6969a753bbec99f4e6ab`；诊断夹具
+分别为 `b3d5e48bc4369410efb54a102ba38423b8eca1cee11ba7eddfefc31606d14aa2` 和
+`128335179cb7737f3cb2cf399fa06b00bbf6faa0bc03ab066c65115f77d9bd00`。
+
+两种 ABI 的正逆序异成本 update 均返回成功，输出 `0/73`、请求 `532480` token；
+conditional、未知成本、部分已知分别请求 `1048576`、`1`、`1048576`，输出
+`73/0`、`0/73`、`73/73`。设置 `CUDA_CORE_LIMIT=50` 后这些正成本路径均观测到
+GAP `attempted=1 active=1`；disabled 为零且 `0/0`。这里的 token 数值为请求而非
+CAS 扣减观察。故障套件直接记录 `kept=1` 和 `foreign=1`，但对应记录均为
+`incomplete=0`，所以未单独证明带这两类记录的 exec 在同一次估价故障下仍保留记录。
+精确插桩库 standard/PTSZ 各两项均 `PASS`，没有 ASan、UBSan 或未抑制 LSan 报告。
+
+精确 Release 单卡套件首轮继承 `LOGGER_LEVEL=3`，导致 `test_dlsym_hijack` 观察不到
+它要求的详细日志。取消外部日志级别后，`single-card-suite-default-logger.log` 汇总
+为 39 PASS、0 FAIL、1 SKIP；唯一跳过 `test_fork_inherit`，子进程原生 CUDA 初始化
+不支持。严格运行器因此退出 1；Python 用例在此轮未纳入。
 
 R620 sanitizer 尝试归档在 `/var/tmp/vgpu-r620-mixed-asan.YWu5ek/`、
 `/var/tmp/vgpu-r620-mixed-asan2.2z17jP/`、`/var/tmp/vgpu-r620-mixed-asan3.n2dD4x/`、
