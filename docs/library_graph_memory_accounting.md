@@ -2503,3 +2503,9 @@ C 侧 `library/src/cuda_hook.c:accumulate_used_memory` 在 cgroup 模式先核�
 精确候选 `2301d16f` 和原生的 Runtime standard/PTDS 各运行启用、禁用、重启用，每阶段同步启动 400 次并检查全部 4096 项输出；`GetEnabled` 返回 `1/0/1`，读回 `73/0/73`，四行退出 0。`cuGraphNodeSetEnabled` 直通驱动；`cuGraphLaunch` / `_ptsz` 在驱动调用前从 `g_graph_cost` 取实例化/更新时的成本，禁用节点不改变这一缓存。无 GPU 工作的禁用阶段，候选 standard/PTDS 分别耗时 0.206 s / 0.093 s，原生均约 0.002 s；启用阶段候选耗时波动较大，暂不以时间比设验收阈值。这组日志没有直接分离 token 等待和 GAP 等待，也未覆盖无效调用、clone 或 exec update；保留节点禁用计价作为独立问题。
 
 证据 `r620-graph-enable.npUS6d/{enable.cu,run.sh,enable-*.log,commands.log,exit-codes.tsv,hash-check.log,idle.tsv}`。另一个 `graph-concurrent-r620.nYWPIo/` 对照候选 4/10、冻结 main 0/10；总脚本退出 0 并不代表逐行通过。`r620-tight-metrics.VPEQGu/` 也有 conditional、library、green 断言/指标不完整的行，两组均保留原始逐行状态，不替代已经校准的主矩阵和串行对照。
+
+#### 导出追踪登记失败对照（2026-12-27）
+
+在 `3da7e660` 的临时源码上为 `test_orphan_registry` 链接 `--wrap=realloc`，只在 `library/src/orphan.c:orphan_track` 首次增长元数据时返回 `ENOMEM`。观察未发布半条记录、未知对象导出保持原 fd、释放不留费用；重试登记后，释放产生 1 MiB 计费，关闭 fd 恢复零。以非特权用户跑完整 registry 夹具为 1302 断言、零失败、退出 0，包含 registry 不可访问及锁已被占用的共享登记降级场景。`cuMemCreate` 仅在限额下的 exportable allocation 调用此追踪，Vulkan 的对应入口为分配成功后的 `hooks_alloc.c`；普通分配不会进入这条路径。该桩不包含真 GPU 的导出/导入或双门控故障矩阵。
+
+证据 WSL `/var/tmp/vgpu-orphan-fail.4eNGBY/{library/test/nogpu/test_orphan_registry.c,build.log,probe-unprivileged.log,probe-unprivileged.exit,artifacts.sha256}`；命令为 CMake Release 的 `test_orphan_registry` target，再用 `runuser -u nobody -- <build>/test_orphan_registry`。
