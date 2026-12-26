@@ -188,6 +188,18 @@ GPU0 完整单卡运行入口退出 0：39 项通过，C 测试 `test_fork_inher
 复用仍待这些前置，现有同机 session 测试与 PID 归属单测单独计入。节点与拓扑探针证据
 见 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/topology.PQXxSY/`，CUDA 原生调用见双卡日志。
 
+### 归档库与远程会话配置兼容性
+
+同机运行真实 CUDA 的 provider 探针，使用 `134cdd1a…`。原夹具的共享上限 1024 MiB
+无法容纳两个各 216 MiB 的 context 加两笔 320 MiB 首分配，第二笔按限额返回 OOM。
+将临时 runner 的共享、独立配额分别校准为 1280 MiB、640 MiB，保留原分配大小和
+断言。完整 runner 退出 0：共享会话按两 PID 合计，同卡独立会话各自预算；两者的
+拒绝均不改指针和余量，释放重试成功，provider 停止后 PID 清单为空。缺会话、缺配额、
+缺或空 PID 清单按预期拒绝；按 `VGPU_CONFIG_SESSION_PATH` 加载有登记 PID 的会话，
+报告 512 MiB。原始失败、校准 patch、哈希和结果分别见归档根目录的
+`serial-followup.2KXEZa/` 和 `session-calibrated.SRSWEI/`。这是库侧 provider/路径
+兼容证据，远程 Kubernetes 仍需真实 CPU-only worker。
+
 ### 双卡单侧 NVML 采样失败与恢复
 
 在 `c07d386d` 单独诊断构建的 compute-process 枚举入口，按物理 UUID 仅让 GPU1 返回
