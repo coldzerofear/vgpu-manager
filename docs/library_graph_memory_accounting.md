@@ -43,7 +43,8 @@ host device`。修复提交为 `c07d386d`，只改 C loader，不改 Go CDI/NRI 
 
 临时 Release 产物 `a7821a2d194c9e8bc454e080e36b01500941a173d9b188b82bbe8bf5e077d13a`
 在 DRA DaemonSet init-install、CDI hostPath、容器 `/proc/1/maps` 和 `sha256sum` 中
-一致。ordinal 0 和固定到第二张物理卡的 ordinal 1 均初始化成功；ordinal 1 实际记录
+一致。配置槽 0 和固定到第二张物理卡的配置槽 1 均初始化成功；槽位号是 CDI 配置索引，
+单卡容器内的 CUDA ordinal 仍为 0。槽 1 实际记录
 `MANAGER_VISIBLE_DEVICE_1=GPU-87197876-39e8-4017-058c-a3b2d1d200cc`、
 `CUDA_MEM_LIMIT_1=3072m`、`CUDA_CORE_LIMIT_1=50`、`CUDA_MEM_RATIO_1=1.00`，CUDA
 UUID 为 `8719787639e84017058ca3b2d1d200cc`。该 Pod 的 launch、upload、
@@ -52,11 +53,19 @@ UUID 为 `8719787639e84017058ca3b2d1d200cc`。该 Pod 的 launch、upload、
 证据目录为 `/var/tmp/vgpu-r620-dra-index.sI5Nlq/`；Vulkan 混合探针已由同构建生成，
 探针 SHA256 为 `3106ccf2109611c91ffec82da5abcaf5b4e78bd905b208c3e208f6c366e00cda`。
 
-本轮删除 ordinal 1 Pod 后，插件日志确认 `NodeUnprepareResources` 成功、checkpoint 删除、
-CDI spec 删除；但让 monitor 运行约 130 秒后，宿主 claim 目录仍为
-`/etc/vgpu-manager/claims/c6f6a85e-91a7-49e4-8c25-2fe4acb99e12/`，未出现 monitor 清理
-日志。因此 CDI/NodeUnprepare 已通过，宿主 claim 目录回收仍保持未闭合，不能作为无泄漏
-验收结论。
+按 namespace 和 Claim UID 对齐 `NodePrepareResources`、运行日志与回收记录：
+
+| 配置槽 | Namespace / Pod | Claim UID | 删除后 |
+| --- | --- | --- | --- |
+| GPU0 / 0 | `graph-dra-green/graph-isolated-final` | `b63d124f-9081-40e7-a809-b2f4f2285f0a` | Unprepare 成功；checkpoint、CDI 和宿主目录均已移除 |
+| GPU1 / 1 | `graph-dra-green/graph-isolated-gpu1` | `345a1e4c-55af-4bde-9493-9e9cc823bc23` | Unprepare 成功；checkpoint、CDI 和宿主目录均已移除 |
+
+此前引用的 `c6f6a85e-91a7-49e4-8c25-2fe4acb99e12` 属于 `graph-dra/graph-isolated-green`，
+审计时仍由运行中的 Pod `b7d1282d-524b-4b29-8fc8-fd4e868b18ac` 持有；ownerReference、
+reservation 和 checkpoint 对齐。它的宿主目录不是上述已释放 claim 的残留。DRA 目录由
+Unprepare 回收，classic monitor 的目录清理窗口不适用于 `claims/`。归档见
+`/var/tmp/vgpu-r620-dra-index.sI5Nlq/cleanup-audit/`；历史已删除的两个 Pod 没有删除前
+API 快照，因此没有用同名重建对象的 Pod UID 填补该证据缺口。
 
 ### 混合 graph 与 SM 成本复验
 
