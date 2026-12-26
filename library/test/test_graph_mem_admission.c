@@ -372,7 +372,7 @@ static int trim_rechecks(void) {
 }
 
 /* --------------------------------------------------------------------- [H] */
-/* A graph allocating on two devices is checked on each of them: its launch is
+/* A graph allocating on two devices is checked on each of them: submission is
  * refused while either device's headroom is taken -- including the device
  * that is not the current context's -- and accepted once freed. Never more
  * than one device lock is held, so it cannot deadlock. Needs two devices. */
@@ -383,8 +383,7 @@ static CUresult launch_and_wait(CUgraphExec ex) {
 }
 
 static CUresult submit_two_device_graph(CUgraphExec ex, int upload) {
-  if (!upload) return launch_and_wait(ex);
-  CUresult r = cuGraphUpload(ex, g_stream);
+  CUresult r = upload ? cuGraphUpload(ex, g_stream) : cuGraphLaunch(ex, g_stream);
   return r == CUDA_SUCCESS ? cuStreamSynchronize(g_stream) : r;
 }
 
