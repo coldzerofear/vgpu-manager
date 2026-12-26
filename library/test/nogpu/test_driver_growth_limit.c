@@ -34,6 +34,8 @@
 extern entry_t cuda_library_entry[];
 extern entry_t nvml_library_entry[];
 extern resource_data_t *g_vgpu_config;
+nvmlReturn_t nvmlDeviceGetCount(unsigned int *count);
+nvmlReturn_t nvmlDeviceGetCount_v2(unsigned int *count);
 void formatUuid(CUuuid uuid, char *uuid_str, int len);
 void init_devices_mapping(void);
 
@@ -221,6 +223,11 @@ static nvmlReturn_t fake_graphics(nvmlDevice_t d, unsigned int *n, nvmlProcessIn
 static CUuuid g_uuid = {{0x11, 0x22, 0x33, 0x44}};
 static nvmlReturn_t fake_init(unsigned int flags) { (void)flags; return NVML_SUCCESS; }
 static nvmlReturn_t fake_count(unsigned int *n) { *n = 1; return NVML_SUCCESS; }
+static nvmlReturn_t fake_legacy_count(unsigned int *n) {
+  if (n == NULL) return NVML_ERROR_INVALID_ARGUMENT;
+  *n = 3;
+  return NVML_SUCCESS;
+}
 static nvmlReturn_t fake_handle(unsigned int i, nvmlDevice_t *d) {
   g_nvml_handle_seq++;
   if (nvml_mask_hit(g_nvml_handle_fail_mask, g_nvml_handle_seq)) {
@@ -691,6 +698,24 @@ static resource_data_t g_config;
 
 #define CUDA_FAKE(sym, fn) cuda_library_entry[CUDA_ENTRY_ENUM(sym)].fn_ptr = (void *)(fn)
 #define NVML_FAKE(sym, fn) nvml_library_entry[NVML_ENTRY_ENUM(sym)].fn_ptr = (void *)(fn)
+
+static void legacy_nvml_count(void) {
+  unsetenv(SESSION_PATH_ENV);
+  session_paths_reset();
+  REQUIRE(!session_enabled() && g_vgpu_config == NULL, "legacy count must run without session or quota config");
+  NVML_FAKE(nvmlDeviceGetCount, fake_legacy_count);
+  NVML_FAKE(nvmlDeviceGetCount_v2, fake_count);
+  unsigned int count = 0;
+  CHECK(nvmlDeviceGetCount(&count) == NVML_SUCCESS && count == 1, "legacy wrapper did not prefer v2");
+  NVML_FAKE(nvmlDeviceGetCount_v2, NULL);
+  CHECK(nvmlDeviceGetCount(&count) == NVML_SUCCESS && count == 3, "legacy-only driver count changed");
+  count = 0;
+  CHECK(nvmlDeviceGetCount_v2(&count) == NVML_SUCCESS && count == 3, "v2 wrapper did not fall back");
+  CHECK(nvmlDeviceGetCount(NULL) == NVML_ERROR_INVALID_ARGUMENT, "legacy driver error changed");
+  NVML_FAKE(nvmlDeviceGetCount, NULL);
+  CHECK(nvmlDeviceGetCount(&count) == NVML_ERROR_FUNCTION_NOT_FOUND && count == 3,
+        "missing driver entries changed the count");
+}
 
 static void install(void) {
   g_config.compatibility_mode = HOST_COMPATIBILITY_MODE;
@@ -2950,6 +2975,7 @@ static void locality_admission(void) {
 }
 
 int main(void) {
+  legacy_nvml_count();
   test_session();
   install();
   init_devices_mapping();
