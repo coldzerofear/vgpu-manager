@@ -2491,3 +2491,9 @@ C 侧 `library/src/cuda_hook.c:accumulate_used_memory` 在 cgroup 模式先核�
 `probe_array_residency` 用 `-DTEST_DEVICE_ID=1` 编译。原生与精确候选 `2301d16f` 的 2D、3D API 和 8 层 mipmap 共六行退出 0。`129×16384` float 数组 payload 为 8,454,144 B，2D/3D 原生驻留 10,485,760 B，mipmap 12,582,912 B。候选在填充后的 10,002,432 B 余量下均返回 OOM 2、句柄为空、余量保持；释放填充后相同创建成功并可销毁。对应 `_cuArrayCreate` / `_cuArray3DCreate` → `array_create_finish`，以及 `cuMipmappedArrayCreate` 自身的后置复查。BC 的专项边界、驱动查询/回滚失败未由这六行覆盖。
 
 证据 `/var/tmp/vgpu-final-node.KU4YJL/r620-api-followup.M6e7Jv/{nvml-run.sh,array-device1-*.log,commands.log,exit-codes.tsv,hash-check.log,idle.tsv}`；`nvml-run.sh <归档绝对路径>` 在私有 mount namespace 执行。
+
+#### R620 NVML 会话受限可见性（2026-12-27）
+
+精确候选 `2301d16f` 的 `library/src/nvml_hook.c:nvmlDeviceGetHandleByIndex_v2` 把会话可见索引映射到配置内目标。原生宿主索引 1 是第二张 RTX 3080，计数 2；显式会话仅放行这张卡，可见索引 0 读到同一 UUID、计数 1、配额 2,684,354,560 B，索引 1 返回 `NVML_ERROR_INVALID_ARGUMENT`（2）。登记当前 PID、在该卡分配 64 MiB 后，v1 和 v2 都读到 293,601,280 B，v2 reserved 为 0；释放回到 226,492,416 B。两行退出 0。先前 `nvml-visible-b` 仅设置 CUDA/manager 可见 env、未激活 NVML 会话门控，读到驱动的 10 GiB 并退出 1；保留为原生直通对照。尚未模拟宿主第 0 张卡在 NVML 句柄查询中返回权限错误。
+
+证据同上目录：`nvml.c`、`nvml-run.sh`、`nvml-{native,session,visible}-b.log`、`exit-codes.tsv`。
