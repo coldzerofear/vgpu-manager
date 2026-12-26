@@ -2228,3 +2228,12 @@ GTX 1050 Ti、驱动 580.196.07、CUDA 12.9。串行运行 `library/test/probes/
 | 同一 Podman 容器，cgroup v2，1024 MiB | 两个 320 MiB 块和 A 的额外 512 MiB 首次申请均成功 | 两个 worker 在 `cuInit` 前均与 runner 同组；提供只读 host procfs，明细日志确认 cgroup 归属，两个进程的配额结果同共享会话（292 → 292 → 612 MiB） |
 
 远程用例在 GPU 服务端的私有挂载命名空间运行；真实 provider 在 `cuInit` 前登记两个 PID，`stop()` 后列表为空。远程模式缺少 session path、缺少可读配额、缺少 `pids.config`、空 `pids.config` 四路分别在对应 FATAL 行记录原因并退出 1；在相同的 512 MiB 配额配置中登记当前活跃进程后，查询成功并报告 466/512 MiB。此轮覆盖单卡服务端 CUDA 和本地容器的配额路径；lupine RPC、集群注入和双卡隔离另行验收。结果未显示需要增加同步或账本机制。
+
+### Async pool 复用及 CUDA 物理分配补测（2026-12-26）
+
+GTX 1050 Ti、驱动 580.196.07、CUDA 12.9。在私有挂载命名空间串行运行原生/预加载对照，预加载额度 1024 MiB，SESSION 模式登记探针 PID，关闭 vmem 跟踪。以下是单卡测量，未修改库行为。
+
+- 普通 async pool（与 Graph 池分开）：默认池 `cuMemAllocAsync` 和显式设备池 `cuMemAllocFromPoolAsync` 均设 512 MiB release threshold，保留 880 MiB 普通分配；申请并异步释放 64 MiB 后同步，此时 `USED_MEM_CURRENT=0`，`RESERVED_MEM_CURRENT=RESERVED_MEM_HIGH=64 MiB`。原生再次申请 64 MiB 成功，`USED_MEM_CURRENT` 增至 64 MiB，reserved、高水位和物理 free 不变，证明复用了已有 backing。预加载余量为 34 MiB，两路重申请均返回 OOM 2，输出指针、余量及池统计不变。`cuMemPoolTrimTo(pool, 0)` 后 reserved 降至 0，高水位仍为 64 MiB，余量恢复到 98 MiB，重试成功；最终清理恢复基线。候选准入需验证 backing 不能复用时的拒绝、并发/跨 stream 依赖、capture 和 `_ptsz`，空闲计数本身不能保证任意申请能复用。
+- 129×8192×4 layered float array 与四级 mipmap 的实际驻留分别为 18/24 MiB，原生和预加载充足时均成功、销毁恢复。紧配额剩 16 MiB 时两路均返回 OOM 2、空句柄且余量不变；相同填充的原生对照均成功。sparse/deferred 属性均返回 1；创建对应普通 array 与四级 mipmap 原生/预加载均成功，创建时增长 0，进一步用 1024×1024 float 创建、8 MiB `cuMemCreate` tile pool、`cuMemMapArrayAsync` 映射/解映射：sparse 单 tile、deferred 全数组均成功，映射未增加驻留，清理恢复。紧配额余 4 MiB 时 array 创建仍成功且零增长，tile pool 返回 OOM 2、句柄为空、余量不变；原生同填充仍可完成映射。deferred 报告 4 MiB backing、64 KiB 对齐。
+- VMM 最小和推荐粒度均为 2 MiB；原生/预加载的粒度 ±1 字节返回 `CUDA_ERROR_INVALID_VALUE`（1）、无句柄或增长；2 MiB 合法请求增长正好 2 MiB、释放完全恢复。16 MiB 配额余量内 2 MiB 成功，20 MiB 返回 OOM 2、输出和余量不变；同填充原生两者均成功。CUDA 13.4 头文件将 localized device/domain 编码放在 `CUmemLocation` 的 union 内，location type 为 6；当前驱动对 locality-domain count（属性 149）两路均返回 1（INVALID_VALUE）。location type 6 的粒度查询两路均返回 2 MiB，但 `cuMemCreate` 两路均返回 1、空句柄；正向准入待支持驱动与设备。
+- Green context 原生和预加载充足额度均成功，`cuGreenCtxCreate` 增长 50 MiB，销毁完全恢复。预加载仅余 16 MiB 时仍成功并使余量归零，原生同填充亦成功；独立缺口待评估。验收应确认拒绝的返回码、句柄、current context 和余量，释放填充后重试成功，撤销失败时保留调用者可清理的句柄。
