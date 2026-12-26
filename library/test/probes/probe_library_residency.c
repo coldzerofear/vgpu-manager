@@ -114,7 +114,9 @@ static int check_split_tight(int file, const CUcontext ctx[2], const CUdevice de
   CUcontext caller = lazy ? target : ctx[0];
   CHECK_DRV_API(cuCtxSetCurrent(caller));
   if (sample("tight before", pair, dev, before)) return 1;
-  if (before[0] != initial[0] || before[1] != split_room) return 1;
+  /* The driver can round the fill allocation up. The observed room is what
+   * must survive refusal, and must be below the native growth threshold. */
+  if (before[0] != initial[0] || before[1] == 0 || before[1] > split_room) return 1;
 
   CUlibrary library = NULL;
   CUfunction fn = NULL;
