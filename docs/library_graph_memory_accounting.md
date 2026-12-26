@@ -4,6 +4,47 @@
 
 ## 2026-12-27 Graph admission 修复复验
 
+### 混合 graph 与 SM 成本复验
+
+在精确生产源 `f7997f44` 上追加的 `[AB]` 夹具把 alloc、memset、kernel 和 memcpy
+放在同一 graph 中，分别走普通 `cuGraphLaunch`、`cuGraphUpload` 和带
+`CUDA_GRAPH_INSTANTIATE_FLAG_UPLOAD` 的 `cuGraphInstantiateWithParams`。R620 运行
+证据 `/var/tmp/vgpu-r620-current-run.Gyjdie/` 使用当前源码构建：库 SHA256
+`1375c45c40dc15d5fe244a47309d721228ef9042de071462361c0a992d0434db`，standard/PTSZ
+夹具 SHA256 分别为 `c5fd76d2f34cf9f3a3e748e2e1c7078a18785433148cc823b6ac191150c4d193`
+和 `5aef356b0a5b3d18c5c3fb20b8644350160d002940e3f970030a2ebedf4a0ba0`，两行退出码
+均为 0。每个入口都实际断言紧额 OOM（`2`）、余量 `496541696` 不变、pool `0`
+不变、输出保持 `0xa5`；释放 filler 后成功，输出为 `73`，销毁并 trim 后 pool 为 0。
+
+`446bed3a` 将 1-token/GAP 兜底限定为 `kernels.incomplete && total == 0`。
+R620 对照归档 `/var/tmp/vgpu-r620-sm-evidence.prsb2S/`。诊断构建在读取 grid=3
+的 kernel 元数据时注入失败。standard/PTSZ 结果一致：
+
+| 场景 | `6254c940` | `f7997f44` | 候选 | GPU 输出 |
+| --- | ---: | ---: | ---: | --- |
+| 已知大 kernel + 读取失败 | 1048576 | 1 | 1048576 | `73/73` |
+| 只有读取失败的 kernel | 1 | 1 | 1 | `0/73` |
+| conditional body 执行 | — | 1048576 | 1048576 | `73/0` |
+| 已知 kernel 被禁用 | — | 0 | 0 | `0/0` |
+
+表内数字为 token 请求值。上述首轮配置下正成本尝试 GAP，实际 `active=0`；零成本
+未尝试。混合图把所有 kernel 元数据都标记为失败后，三条路径仍通过显存拒绝、余量和
+输出保持、释放重试与 trim 断言。历史、基线与候选诊断库各自的 SHA256，以及两个夹具
+的 SHA256，见该目录 `artifacts.sha256`；普通库只用于输出对照。
+
+R620 sanitizer 尝试归档在 `/var/tmp/vgpu-r620-mixed-asan.YWu5ek/`、
+`/var/tmp/vgpu-r620-mixed-asan2.2z17jP/`、`/var/tmp/vgpu-r620-mixed-asan3.n2dD4x/`、
+`/var/tmp/vgpu-r620-mixed-asan4.hw4ywq/`、`/var/tmp/vgpu-r620-mixed-asan5.oCfQvS/`
+和 `/var/tmp/vgpu-r620-mixed-asan6.lzIxxu/`。这些运行分别因 `cuInit` 在受限配置下
+返回 OOM、测试自跳过或 ASan runtime 装载顺序退出。随后按已有 CUDA sanitizer
+运行器设置 `protect_shadow_gap=0`，以未插桩的 Driver API 测试程序配合插桩库运行；
+`LD_PRELOAD=libasan.so:libvgpu-control.so`，`detect_leaks=1:halt_on_error=1`，
+`UBSAN_OPTIONS=halt_on_error=1`，并清空 `LSAN_OPTIONS`。R620 归档
+`/var/tmp/vgpu-r620-graph-lsan.w6hIxP/` 中 standard/PTSZ 的 `--mixed` 与
+`--instantiate-upload` 四项均退出 0，无 ASan、UBSan 或 LSan 诊断，三条混合图路径
+均断言 trim 后 pool 为 0。该轮插桩库 SHA256 为
+`cfe20553362b3ae6726a93530c6a52ffb010a0a5e1b9999a1e801ae21de2aae4`。
+
 提交 `f7997f44` 修复了 `cuGraphInstantiateWithParams` 携带
 `CUDA_GRAPH_INSTANTIATE_FLAG_UPLOAD` 时的显存-only admission 路径。该路径只需要
 alloc-node 显存模型，不提供 kernel 成本列表；因此 SM 估价完整性不能通过空的
