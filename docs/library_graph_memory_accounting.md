@@ -2497,3 +2497,9 @@ C 侧 `library/src/cuda_hook.c:accumulate_used_memory` 在 cgroup 模式先核�
 精确候选 `2301d16f` 的 `library/src/nvml_hook.c:nvmlDeviceGetHandleByIndex_v2` 把会话可见索引映射到配置内目标。原生宿主索引 1 是第二张 RTX 3080，计数 2；显式会话仅放行这张卡，可见索引 0 读到同一 UUID、计数 1、配额 2,684,354,560 B，索引 1 返回 `NVML_ERROR_INVALID_ARGUMENT`（2）。登记当前 PID、在该卡分配 64 MiB 后，v1 和 v2 都读到 293,601,280 B，v2 reserved 为 0；释放回到 226,492,416 B。两行退出 0。先前 `nvml-visible-b` 仅设置 CUDA/manager 可见 env、未激活 NVML 会话门控，读到驱动的 10 GiB 并退出 1；保留为原生直通对照。尚未模拟宿主第 0 张卡在 NVML 句柄查询中返回权限错误。
 
 证据同上目录：`nvml.c`、`nvml-run.sh`、`nvml-{native,session,visible}-b.log`、`exit-codes.tsv`。
+
+#### R620 Graph 节点启停（2026-12-27）
+
+精确候选 `2301d16f` 和原生的 Runtime standard/PTDS 各运行启用、禁用、重启用，每阶段同步启动 400 次并检查全部 4096 项输出；`GetEnabled` 返回 `1/0/1`，读回 `73/0/73`，四行退出 0。`cuGraphNodeSetEnabled` 直通驱动；`cuGraphLaunch` / `_ptsz` 在驱动调用前从 `g_graph_cost` 取实例化/更新时的成本，禁用节点不改变这一缓存。无 GPU 工作的禁用阶段，候选 standard/PTDS 分别耗时 0.206 s / 0.093 s，原生均约 0.002 s；启用阶段候选耗时波动较大，暂不以时间比设验收阈值。这组日志没有直接分离 token 等待和 GAP 等待，也未覆盖无效调用、clone 或 exec update；保留节点禁用计价作为独立问题。
+
+证据 `r620-graph-enable.npUS6d/{enable.cu,run.sh,enable-*.log,commands.log,exit-codes.tsv,hash-check.log,idle.tsv}`。另一个 `graph-concurrent-r620.nYWPIo/` 对照候选 4/10、冻结 main 0/10；总脚本退出 0 并不代表逐行通过。`r620-tight-metrics.VPEQGu/` 也有 conditional、library、green 断言/指标不完整的行，两组均保留原始逐行状态，不替代已经校准的主矩阵和串行对照。
