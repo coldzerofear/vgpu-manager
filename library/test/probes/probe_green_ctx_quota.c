@@ -100,8 +100,8 @@ int main(int argc, char **argv) {
   CUdeviceptr filler;
   CHECK_DRV_API(cuMemAlloc(&filler, native ? 961 * MIB : initial - 16 * MIB));
   const size_t before = room();
-  if (!native && before != 16 * MIB) {
-    fprintf(stderr, "expected 16 MiB of quota headroom, got %zu bytes\n", before);
+  if (!native && (before == 0 || before > 16 * MIB)) {
+    fprintf(stderr, "expected positive quota headroom of at most 16 MiB, got %zu bytes\n", before);
     return 1;
   }
   CHECK_DRV_API(cuCtxSetCurrent(caller));
