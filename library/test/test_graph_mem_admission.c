@@ -104,13 +104,15 @@ static void trim_pool(void) {
 }
 
 /* A captured graph that allocates `bytes`, touches it, and frees it. */
-static CUgraph captured_graph_with_output(size_t bytes, CUdeviceptr output) {
+static CUgraph capture_alloc_graph(size_t bytes, CUdeviceptr output, CUfunction kernel) {
   CUgraph g = NULL;
   CUdeviceptr d = 0;
   if (cuStreamBeginCapture(g_stream, g_mode) != CUDA_SUCCESS) return NULL;
   CUresult a = cuMemAllocAsync(&d, bytes, g_stream);
   if (a == CUDA_SUCCESS) {
+    void *args[] = {&d};
     if (cuMemsetD8Async(d, 1, bytes, g_stream) != CUDA_SUCCESS ||
+        (kernel && cuLaunchKernel(kernel, 1, 1, 1, 1, 1, 1, 0, g_stream, args, NULL) != CUDA_SUCCESS) ||
         (output && cuMemcpyDtoDAsync(output, d, 1, g_stream) != CUDA_SUCCESS) ||
         cuMemFreeAsync(d, g_stream) != CUDA_SUCCESS) {
       cuStreamEndCapture(g_stream, &g);
@@ -128,7 +130,7 @@ static CUgraph captured_graph_with_output(size_t bytes, CUdeviceptr output) {
 }
 
 static CUgraph captured_graph(size_t bytes) {
-  return captured_graph_with_output(bytes, 0);
+  return capture_alloc_graph(bytes, 0, NULL);
 }
 
 /* Take all of the headroom but `leave` bytes. Returns the filler (0 if none). */
@@ -240,7 +242,7 @@ static int instantiate_upload_admission(void) {
   CHECK_DRV_API(cuMemAlloc(&output, 1));
   CHECK_DRV_API(cuMemsetD8(output, 0xa5, 1));
   size_t need = headroom() / 3;
-  CUgraph g = captured_graph_with_output(need, output);
+  CUgraph g = capture_alloc_graph(need, output, NULL);
   if (g == NULL) {
     CHECK_DRV_API(cuMemFree(output));
     return 1;
@@ -289,6 +291,107 @@ static int instantiate_upload_admission(void) {
   CHECK_DRV_API(cuMemFree(output));
   trim_pool();
   if (pool_reserved() != 0) failed = 1;
+  return failed;
+}
+
+enum mixed_entry { MIXED_LAUNCH, MIXED_UPLOAD, MIXED_INSTANTIATE_UPLOAD };
+
+static CUresult mixed_admit(enum mixed_entry entry, CUgraph graph, CUgraphExec *exec,
+                            CUDA_GRAPH_INSTANTIATE_PARAMS *params) {
+  switch (entry) {
+    case MIXED_LAUNCH: return cuGraphLaunch(*exec, g_stream);
+    case MIXED_UPLOAD: return cuGraphUpload(*exec, g_stream);
+    case MIXED_INSTANTIATE_UPLOAD: return cuGraphInstantiateWithParams(exec, graph, params);
+  }
+  return CUDA_ERROR_INVALID_VALUE;
+}
+
+/* The kernel changes the memset value, and memcpy publishes it only on replay. */
+static int mixed_admission_case(enum mixed_entry entry, CUfunction kernel, CUdeviceptr output) {
+  trim_pool();
+  CHECK_DRV_API(cuMemsetD8(output, 0xa5, 1));
+  CHECK_DRV_API(cuCtxSynchronize());
+  size_t need = headroom() / 3;
+  CUgraph graph = capture_alloc_graph(need, output, kernel);
+  if (graph == NULL) return 1;
+
+  CUDA_GRAPH_INSTANTIATE_PARAMS params = {
+      .flags = CUDA_GRAPH_INSTANTIATE_FLAG_UPLOAD, .hUploadStream = g_stream};
+  CUgraphExec sentinel = (CUgraphExec)&params;
+  CUgraphExec exec = NULL;
+  if (entry != MIXED_INSTANTIATE_UPLOAD && cuGraphInstantiateWithFlags(&exec, graph, 0) != CUDA_SUCCESS) {
+    cuGraphDestroy(graph);
+    return 1;
+  }
+  CUgraphExec original = exec;
+  if (entry == MIXED_INSTANTIATE_UPLOAD) exec = sentinel;
+  CUdeviceptr filler = fill_leaving(need / 2);
+  size_t room = headroom();
+  size_t reserved = pool_reserved();
+  unsigned char value = 0;
+  CUresult r = mixed_admit(entry, graph, &exec, &params);
+  describe("mixed graph (headroom taken)", r);
+  CHECK_DRV_API(cuStreamSynchronize(g_stream));
+  CHECK_DRV_API(cuMemcpyDtoH(&value, output, 1));
+  size_t rejected_room = headroom();
+  size_t rejected_pool = pool_reserved();
+  printf("  rejection: room %zu -> %zu, pool %zu -> %zu, output %#x\n",
+         room, rejected_room, reserved, rejected_pool, (unsigned int)value);
+  int failed = !filler || r != CUDA_ERROR_OUT_OF_MEMORY || reserved != 0 ||
+               rejected_pool != reserved || rejected_room != room || value != 0xa5;
+  if (filler) CHECK_DRV_API(cuMemFree(filler));
+  if (entry == MIXED_INSTANTIATE_UPLOAD) {
+    failed |= exec != NULL || params.result_out != CUDA_GRAPH_INSTANTIATE_ERROR;
+    if (r == CUDA_SUCCESS && exec != NULL && exec != sentinel) CHECK_DRV_API(cuGraphExecDestroy(exec));
+    exec = NULL;
+    params.result_out = CUDA_GRAPH_INSTANTIATE_SUCCESS;
+  } else {
+    failed |= exec != original;
+  }
+
+  r = mixed_admit(entry, graph, &exec, &params);
+  describe("mixed graph (headroom freed)", r);
+  if (r == CUDA_SUCCESS && exec != NULL) {
+    CHECK_DRV_API(cuStreamSynchronize(g_stream));
+    if (entry != MIXED_LAUNCH) {
+      CHECK_DRV_API(cuMemcpyDtoH(&value, output, 1));
+      failed |= value != 0xa5 || pool_reserved() < need;
+      CHECK_DRV_API(cuGraphLaunch(exec, g_stream));
+      CHECK_DRV_API(cuStreamSynchronize(g_stream));
+    }
+    CHECK_DRV_API(cuMemcpyDtoH(&value, output, 1));
+    printf("  replay output: %u (expected 73)\n", (unsigned int)value);
+    failed |= value != 73;
+  } else {
+    failed = 1;
+  }
+  if (exec != NULL && exec != sentinel) CHECK_DRV_API(cuGraphExecDestroy(exec));
+  CHECK_DRV_API(cuGraphDestroy(graph));
+  trim_pool();
+  printf("  reserved after destroy and trim: %zu\n", pool_reserved());
+  return failed || pool_reserved() != 0;
+}
+
+static int mixed_graph_admission(void) {
+  static const char ptx[] =
+      ".version 6.0\n.target sm_30\n.address_size 64\n"
+      ".visible .entry mixed_write(.param .u64 data) {\n"
+      " .reg .u64 p; .reg .u32 v; ld.param.u64 p, [data];\n"
+      " ld.global.u8 v, [p]; add.u32 v, v, 72; st.global.u8 [p], v; ret; }\n";
+  CUmodule module;
+  CUfunction kernel;
+  CUdeviceptr output;
+  CHECK_DRV_API(cuModuleLoadData(&module, ptx));
+  CHECK_DRV_API(cuModuleGetFunction(&kernel, module, "mixed_write"));
+  CHECK_DRV_API(cuMemAlloc(&output, 1));
+  puts("  mixed entry: launch");
+  int failed = mixed_admission_case(MIXED_LAUNCH, kernel, output);
+  puts("  mixed entry: upload");
+  failed |= mixed_admission_case(MIXED_UPLOAD, kernel, output);
+  puts("  mixed entry: instantiate with UPLOAD");
+  failed |= mixed_admission_case(MIXED_INSTANTIATE_UPLOAD, kernel, output);
+  CHECK_DRV_API(cuMemFree(output));
+  CHECK_DRV_API(cuModuleUnload(module));
   return failed;
 }
 
@@ -2069,8 +2172,10 @@ int main(int argc, char **argv) {
   int dual_only = argc == 2 && strcmp(argv[1], "--dual") == 0;
   int explicit_sync_only = argc == 2 && strcmp(argv[1], "--explicit-sync") == 0;
   int instantiate_upload_only = argc == 2 && strcmp(argv[1], "--instantiate-upload") == 0;
-  if (argc != 1 && !context_free_only && !dual_only && !explicit_sync_only && !instantiate_upload_only) {
-    fprintf(stderr, "Usage: %s [--context-free|--dual|--explicit-sync]\n", argv[0]);
+  int mixed_only = argc == 2 && strcmp(argv[1], "--mixed") == 0;
+  if (argc != 1 && !context_free_only && !dual_only && !explicit_sync_only &&
+      !instantiate_upload_only && !mixed_only) {
+    fprintf(stderr, "Usage: %s [--context-free|--dual|--explicit-sync|--instantiate-upload|--mixed]\n", argv[0]);
     return 1;
   }
   if (!preloaded()) {
@@ -2090,9 +2195,8 @@ int main(int argc, char **argv) {
   CUcontext ctx;
   CHECK_DRV_API(CUCTX_CREATE(&ctx, 0, g_dev));
   CHECK_DRV_API(cuStreamCreate(&g_stream, CU_STREAM_NON_BLOCKING));
-  if (instantiate_upload_only) {
-    printf("[D] instantiate with the UPLOAD flag refused / accepted\n");
-    int failed = instantiate_upload_admission();
+  if (instantiate_upload_only || mixed_only) {
+    int failed = mixed_only ? mixed_graph_admission() : instantiate_upload_admission();
     CHECK_DRV_API(cuStreamDestroy(g_stream));
     CHECK_DRV_API(cuCtxDestroy(ctx));
     return vgpu_test_verdict(failed, 0);
@@ -2131,6 +2235,7 @@ int main(int argc, char **argv) {
   RUN_CASE("[B] a replay of an already-mapped graph is never refused", steady_replay_not_refused());
   RUN_CASE("[C] cuGraphUpload refused / accepted", upload_admission());
   RUN_CASE("[D] instantiate with the UPLOAD flag refused / accepted", instantiate_upload_admission());
+  RUN_CASE("[AB] mixed alloc/memset/kernel/memcpy graph admission", mixed_graph_admission());
   RUN_CASE("[E] a hand-built alloc-node graph's launch refused / accepted", hand_built_admission());
   RUN_CASE("[F] only the pool's growth is checked", growth_only());
   RUN_CASE("[G] a trim makes the next launch checked again", trim_rechecks());
