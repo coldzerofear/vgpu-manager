@@ -92,9 +92,12 @@ extern int pid_exist(int pid);
 extern fp_dlsym get_real_dlsym();
 
 /* Session id is client-controlled and feeds a filesystem path: allow only a
- * safe charset and reject anything that could traverse (design §6.2.1). */
+ * safe charset and reject anything that could traverse (design §6.2.1).
+ * "." and ".." pass the charset but still name the base directory and its
+ * parent when appended as a path component, so reject them as whole ids. */
 static int valid_session_id(const char *id) {
-  if (id == NULL || id[0] == '\0' || strlen(id) >= SESSION_ID_MAX) {
+  if (id == NULL || id[0] == '\0' || strlen(id) >= SESSION_ID_MAX ||
+      strcmp(id, ".") == 0 || strcmp(id, "..") == 0) {
     return 0;
   }
   for (const char *p = id; *p; p++) {

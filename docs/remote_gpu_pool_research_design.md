@@ -807,7 +807,7 @@ GPU 节点（lupine-server 所在）
    （§4.3.3），再放行首个 CUDA RPC。同一容器所有进程的 `LUPINE_SESSION` 相同 → 子进程读同一会话目录（一致性）；
    不同容器 session 不同 → 读不同会话目录（隔离）。**无全局配置、无跨容器串读**。
 3. **安全（session id 是客户端提供的，不可信）**：
-   - **路径消毒**：session id 必须只允许安全字符（`[A-Za-z0-9_.-]`），拒绝 `/`、`..` 等，防路径穿越。
+   - **路径消毒**：session id 必须只允许安全字符（`[A-Za-z0-9_.-]`），拒绝 `/`、`..` 等；整个 id 恰为 `.` 或 `..` 时即使字符都合法也必须拒绝（它们分别指向会话基目录及其父目录），防路径穿越。
    - **防伪/防冒用**：session id 不应是裸 pod UID（容器可自设 `LUPINE_SESSION` 冒用他人 session 窃配额），应由
      控制面/scheduler 签发**不可预测的令牌**（随机 token），agent 登记；或由 agent 校验连接来源合法性。
    - **fail-closed**：若子进程首个 CUDA 调用时 session 配置区不存在（agent 未登记 / 已过期 / 伪造 session），
