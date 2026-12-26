@@ -339,6 +339,7 @@ static unsigned int g_share_log_tick[MAX_DEVICE_COUNT] = {0};
 static void capture_reg_reset_after_fork(void);
 static void pool_dev_reset_after_fork(void);
 static void graph_use_reset_after_fork(void);
+static void ctx_limit_after_fork(void);
 
 void child_after_fork(void) {
   g_init_set = (pthread_once_t)PTHREAD_ONCE_INIT;
@@ -407,6 +408,8 @@ void child_after_fork(void) {
   graph_cost_after_fork();
   /* Conditional node/body graph handles do not cross fork either. */
   graph_cond_after_fork();
+  /* A parent thread may hold a per-device limit-setter mutex at fork. */
+  ctx_limit_after_fork();
   /* Library residency and learned costs are keyed by handles that do not
    * cross fork; the cache lock may also have been held at fork. */
   library_cache_after_fork();
@@ -8716,24 +8719,40 @@ CUresult cuLibraryGetModule(CUmodule *pMod, CUlibrary library) {
 }
 
 /* Raising CU_LIMIT_STACK_SIZE makes the driver back the new stack for every thread the
- * device can hold, gigabytes for a large one. The device lock is held from reading the
- * old value to restoring it, so that of two threads setting a limit neither puts back a
- * value the other has replaced. Lowering a limit is never refused. */
+ * device can hold, gigabytes for a large one. The driver may also wait for prior work
+ * in the calling context, so a per-device mutex serializes limit setters (keeping the
+ * old-value/restore sequence atomic between two setters) without holding the device
+ * lock across that wait: the device lock is taken only for the post-call growth check
+ * and undo, and another context's allocation is not stalled by this context's wait.
+ * Reset in child_after_fork because a parent thread may hold it at fork. Lowering a
+ * limit is never refused. */
+static pthread_mutex_t g_ctx_limit_lock[MAX_DEVICE_COUNT] = {
+  [0 ... MAX_DEVICE_COUNT - 1] = PTHREAD_MUTEX_INITIALIZER,
+};
+
+static void ctx_limit_after_fork(void) {
+  for (int i = 0; i < MAX_DEVICE_COUNT; i++) {
+    pthread_mutex_init(&g_ctx_limit_lock[i], NULL);
+  }
+}
+
 CUresult cuCtxSetLimit(CUlimit limit, size_t value) {
   gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   driver_growth_t g = {0};
   CUdevice device;
   size_t old = 0;
   int raised = 0;
+  int host_index = -1;
   if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device) == CUDA_SUCCESS) {
-    int host_index = get_host_device_index_by_cuda_device(device);
-    if (host_index >= 0 && get_device_flag(host_index, memory_limit)) {
-      lock_gpu_device(&lock, host_index);
-      CUresult known = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetLimit, &old, limit);
-      raised = known == CUDA_SUCCESS && value > old;
-      if (raised) driver_growth_begin(&g, device);
-    }
+    host_index = get_host_device_index_by_cuda_device(device);
   }
+  if (host_index < 0 || !get_device_flag(host_index, memory_limit)) {
+    return CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxSetLimit, limit, value);
+  }
+  pthread_mutex_lock(&g_ctx_limit_lock[host_index]);
+  CUresult known = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetLimit, &old, limit);
+  raised = known == CUDA_SUCCESS && value > old;
+  if (raised) driver_growth_begin(&g, device);
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxSetLimit, limit, value);
   if (ret == CUDA_SUCCESS && raised && driver_growth_over_limit(&g, &lock)) {
     LOGGER(VERBOSE, "context limit %d refused: device %d is past its memory limit at %zu", limit, device, value);
@@ -8745,6 +8764,7 @@ CUresult cuCtxSetLimit(CUlimit limit, size_t value) {
     }
   }
   unlock_gpu_device(&lock);
+  pthread_mutex_unlock(&g_ctx_limit_lock[host_index]);
   return ret;
 }
 

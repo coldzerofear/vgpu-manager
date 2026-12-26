@@ -2036,12 +2036,12 @@ Context 创建、模块加载和调高 context 上限都可能在驱动内部占
 
 | 调用 | 撤销方式 | 设备锁 |
 |---|---|---|
-| `cuCtxSetLimit`（仅调高时检查） | 恢复旧值 | 从读旧值到恢复旧值全程持有 |
+| `cuCtxSetLimit`（仅调高时检查） | 恢复旧值 | 设定调用由每设备 mutex 串行；设备锁仅在调用后复查和恢复时持有 |
 | `cuCtxCreate`、`_v2`、`_v3`、`_v4` | 销毁新 context | 仅检查时持有 |
 | `cuDevicePrimaryCtxRetain`（仅 context 尚未激活时检查） | 释放这次引用 | 仅检查时持有 |
 | `cuModuleLoad`、`LoadData`、`LoadDataEx`、`LoadFatBinary` | 卸载新模块 | 仅检查时持有 |
 
-- `cuCtxSetLimit` 全程持锁，两个线程同时设置时，不会把对方刚设好的值恢复成旧值。
+- `cuCtxSetLimit` 的读旧值、设定和恢复由每设备 mutex 串行，两个线程同时设置时不会把对方刚设好的值恢复成旧值。驱动调用本身不持设备锁：驱动可能为 `CU_LIMIT_STACK_SIZE` 等待该 context 的已有工作，持设备锁会把等待扩大到整张卡。设备锁只在调用后读取用量、判断增长和恢复时持有。
 - 模块加载可能包含较长的 PTX 编译，设备锁的等待上限是 10 s，因此不在驱动调用期间持锁。检查在锁内进行已经足够：并发的分配与这次调用，后做检查的一方能看到双方的用量。
 - 要求"用量比调用前更多"，是因为超限可能由别的原因造成。没有新占显存的调用不应被拒绝，拒绝它也腾不出显存。
 - 检查沿用普通分配的规则：先回收失效 PID 的残账，再尝试归还本进程空闲的 graph 池，仍超限才拒绝。
@@ -2057,17 +2057,25 @@ Context 创建、模块加载和调高 context 上限都可能在驱动内部占
 
 2026-12-26 追加回滚失败覆盖：context 销毁、primary 释放、module 卸载和上限恢复分别注入错误，检查返回驱动的成功结果、保留可清理的上下文/模块句柄或引用、保持已提高的上限并释放设备锁。修复前 9 项失败（输出被清空并返回 OOM）；修复后普通与 ASan/UBSan 运行均为 1041 项检查、0 失败，无 GPU 全套 38 项通过，hook 一致性、ABI 签名、会话路径、cppcheck 和导出/依赖检查通过。
 
-变异验证，每项单独改动后用例都失败：去掉"用量比调用前更多"的条件、每次 retain 都检查、`cuCtxSetLimit` 不持锁、调低上限也检查、持锁时重复加锁。后两项最初没有被用例发现，补充了"调低上限时另一进程正在增长"和"线程仍可取消"两个断言。
+2026-12-26 追加 `cuCtxSetLimit` 锁等待修复覆盖：假驱动在首次设定中等待条件变量，检查第二个线程被每设备 mutex 串行（未进入驱动）以及驱动调用期间设备锁空闲。修复前该用例与锁断言共 3 项失败；修复后普通与 ASan/UBSan 运行均为 1060 项检查、0 失败，无 GPU 全套 38 项、hook 一致性、ABI 签名、会话路径、cppcheck 和导出/依赖检查通过。
+
+变异验证，每项单独改动后用例都失败：去掉"用量比调用前更多"的条件、每次 retain 都检查、`cuCtxSetLimit` 不持设备锁（当时全程持锁；2026-12-26 改为每设备 mutex 串行设定，见上）、调低上限也检查、持锁时重复加锁。后两项最初没有被用例发现，补充了"调低上限时另一进程正在增长"和"线程仍可取消"两个断言。
 
 2026-12-25 在 GTX 1050 Ti、驱动 580.196.07、CUDA 12.9 工具链运行 `test_ctx_module_limit`。模块采用 EAGER 加载。限额 3072 MiB 时，64 KiB stack、128 MiB globals 的 module 和 context 返回后分别观察到约 802、128 和 46 MiB 增长。压低余量后均返回 OOM，旧 stack 限制、调用者的 current context 和可用显存均恢复，活跃 primary retain 通过。
 
 同一环境补测 `cuModuleLoadDataEx` 和从 PTX 文件加载的 `cuModuleLoad`。两者分别测得 128 MiB 增长，余量约 63.5 MiB 时返回 OOM、清空 module 输出且恢复余量。扩展后的单卡用例通过 25 项检查。
+
+2026-12-26 补测受支持的 context ABI 和 `cuModuleLoadFatBinary`。GTX 1050 Ti、580.196.07、CUDA 12.9、3072 MiB 下，原生和库的 `cuCtxCreate_v2`、`cuCtxCreate_v3`、`cuCtxCreate_v4`（NULL 参数和空参数结构）均返回 0、context 非空、返回时增长 48,234,496 字节、current 切到新 context，销毁后余量完全恢复；SM 亲和性为 1 的 `cuCtxCreate_v4` 两路均返回 224（`CUDA_ERROR_UNSUPPORTED_EXEC_AFFINITY`）、context 为空、无增长。库紧配额下四种受支持入口均返回 2 OOM、context 为空、current 保持、余量不变，释放填充后重试成功；原生同填充对照成功。`cuModuleLoadFatBinary` 加载 128 MiB globals 的 cubin 和有效 PTX fatbin，在 EAGER/LAZY 两路均测得 134,217,728 字节增长、`cuModuleGetFunction` 无新增、卸载归还 128 MiB，原生与库一致；库紧配额返回 2 OOM、module 为空、余量不变，重试成功，原生同填充对照成功。重复/冷热加载仍待补测。
+
+同一环境对照支持的其他 limit：`PRINTF_FIFO_SIZE`、`MALLOC_HEAP_SIZE`、`DEV_RUNTIME_SYNC_DEPTH`、`DEV_RUNTIME_PENDING_LAUNCH_COUNT`、`MAX_L2_FETCH_GRANULARITY` 的设置、回读（含驱动舍入）和恢复均成功，无显存增长；`PERSISTING_L2_CACHE_SIZE` 在原生和库均返回 215（不支持的 limit）。库填充 3,159,932,928 字节（余约 8 MiB）和原生同等余量对照下，这些 limit 均返回 0、回读正确、恢复成功且余量不变。
 
 限额 4096 MiB 时，原用例三轮都因拒绝 stack 扩张后可用显存增加 22 MiB 而报失败。保留实际 stack limit 检查，显存断言只拒绝超过 16 MiB 的残留占用。用例同时检查失败的 module 与 context 调用没有产生输出句柄。更新后在两个额度分别运行三轮，每轮 11 项检查均通过。4096 MiB 贴近物理容量，驱动自身 OOM 可能先发生；3072 MiB 用于验证库的限额拒绝与撤销。其他 context ABI、首次 primary retain、其余 module 入口、长 kernel 并发时的锁等待与双卡仍待单独验证。
 
 #### 已知边界
 
 2026-12-25 补测首次 primary retain。GTX 1050 Ti 上首次 retain 增加约 46 MiB。用普通 context 将 3072 MiB 配额余量压至其下后，retain 返回 OOM，primary 保持未激活，调用者的 current context 保持原样。释放填充后重新 retain 成功。
+
+2026-12-26 实测 `cuCtxSetLimit` 等待对其它 context 的影响。A context 的非阻塞 stream 上 host 回调休眠 800 ms 时，原生修改 A 的 `CU_LIMIT_STACK_SIZE`（升或降）约 800 ms，期间另一 context B 的 1 MiB 分配仅 0.2 ms。修复前库持有设备锁使 B 分配阻塞约 700 ms；回调休眠 12 s 时 B 阻塞 10,000.6 ms 直至锁超时日志后解锁继续。改为每设备 mutex 串行设定调用、设备锁仅用于调用后复查和恢复后，库中 B 分配为 0.3–0.4 ms，两路 setter 仍为 800/12000 ms，与原生一致且无锁超时。其余五个受支持 limit 的修改本身约 0.0–0.4 ms，原生及库的 B 分配均约 1 ms，无此等待。
 
 - 驱动推迟到之后才占用的显存不在检查范围内，例如默认的模块延迟加载（`CUDA_MODULE_LOADING=LAZY`）和首次 launch 时的分配。NVML 会计入，由后续分配的检查承担。
 - CUDA runtime 自带的模块加载可能不经过 `cuModuleLoad*`。CUDA library 的加载和首次取函数是独立入口。
