@@ -2298,6 +2298,8 @@ CUDA 13 显式 context ABI（GTX 1050 Ti，580.196.07，CUDA 13.0 头文件）�
 
 显式 context 驱动桩覆盖缺少符号、参数透传、无 current context 及驱动错误，`test_driver_growth_limit` 1252/1252。CUDA hook 一致性与全部 20 对 ABI 导出检查通过。日志目录 `/var/tmp/vgpu-ctx13.BogBlG`。
 
+VMM import 单卡对照（GTX 1050 Ti、580.196.07、CUDA 12.9、768 MiB、cgroup v2）：同一 4 MiB backing 用原 handle 和导入 handle 各映射一次；释放原 handle、关闭 fd 并只解映射第一半后，第二半仍读回 73。解映射第二半后，单独存活的 import handle 仍精确占 4 MiB。紧配额 `cuMemCreate` 返回 OOM 2、余量不变，释放 import 后恢复到基线，同请求重试成功。原有 orphan 对照均通过，无需调整生产记账。日志 `/var/tmp/vgpu-ctx13.BogBlG/vmm-import.log`。
+
 真实 lupine RPC：配对的 `v2.2.2-cuda-12.9.1` 静态 client/server 在单卡 Podman 节点实跑。客户端没有 GPU 设备或真驱动，只链接 shim，并为两个会话各注入 `LUPINE_SESSION` 和 `LUPINE_WORKLOAD_ID`；服务端使用 host PID、预加载库及 checkpoint provider。主机构建的库要求高于 glibc 2.28，改用该基线重建；托管 CUDA/NVML 的 CDI 目录加入服务端 `LD_LIBRARY_PATH` 后，512/768 MiB 会话均初始化成功，在恰余 64 MiB 时拒绝 96 MiB 请求（OOM 2，空指针、余量不变），释放填充后重试、读回 42 并恢复余量。服务端子进程 PID 在会话中可见，正常断连后删除。无配额会话在 provider 被拒，客户端 `cuInit` 返回 46；普通退出复跑触发客户端清理超时。最终独立探针在负例记录 `cuInit` 后直接退出，有效会话仍走正常退出，整套退出 0。此结果为真实 transport 的验收，与本地 provider 对照及待测的 Kubernetes 注入分开。
 
 ### 单卡完整回归（2026-12-26）

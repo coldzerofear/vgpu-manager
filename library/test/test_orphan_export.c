@@ -139,6 +139,52 @@ static int mapped_then_released(void) {
   return failed;
 }
 
+static int imported_then_released(size_t gran) {
+  const size_t bytes = 2 * gran;
+  size_t base = free_view();
+  CUmemGenericAllocationHandle original, imported;
+  CUdeviceptr va;
+  CHECK_DRV_API(cuMemCreate(&original, bytes, &g_prop, 0));
+  int fd = export_fd(original);
+  if (fd < 0) return 1;
+  CHECK_DRV_API(cuMemImportFromShareableHandle(&imported, (void *)(intptr_t)fd,
+                                             CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR));
+  CUmemAccessDesc access = {.location = g_prop.location, .flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
+  /* Each mapping is a complete physical allocation. Mapping only a slice
+   * of one handle is not supported by all drivers. */
+  CHECK_DRV_API(cuMemAddressReserve(&va, 2 * bytes, 0, 0, 0));
+  CHECK_DRV_API(cuMemMap(va, bytes, 0, original, 0));
+  CHECK_DRV_API(cuMemMap(va + bytes, bytes, 0, imported, 0));
+  CHECK_DRV_API(cuMemSetAccess(va, 2 * bytes, &access, 1));
+  CHECK_DRV_API(cuMemsetD32(va, 73, 1));
+  CHECK_DRV_API(cuCtxSynchronize());
+  CHECK_DRV_API(cuMemRelease(original));
+  if (close(fd) != 0) return 1;
+  CHECK_DRV_API(cuMemUnmap(va, bytes));
+  unsigned value = 0;
+  CHECK_DRV_API(cuMemcpyDtoH(&value, va + bytes, sizeof(value)));
+  size_t mapped = free_view();
+  CHECK_DRV_API(cuMemUnmap(va + bytes, bytes));
+  size_t held = free_view();
+  CUmemAllocationProp plain = g_prop;
+  plain.requestedHandleTypes = CU_MEM_HANDLE_TYPE_NONE;
+  size_t request = (base / gran) * gran;
+  if (request == 0 || request <= held) return 1;
+  CUmemGenericAllocationHandle attempt = 0;
+  CUresult refused = cuMemCreate(&attempt, request, &plain, 0);
+  size_t after = free_view();
+  if (refused == CUDA_SUCCESS) CHECK_DRV_API(cuMemRelease(attempt));
+  CHECK_DRV_API(cuMemRelease(imported));
+  size_t released = free_view();
+  CHECK_DRV_API(cuMemAddressFree(va, 2 * bytes));
+  CUresult retry = cuMemCreate(&attempt, request, &plain, 0);
+  if (retry == CUDA_SUCCESS) CHECK_DRV_API(cuMemRelease(attempt));
+  printf("  import lifetime: bytes=%zu base=%zu mapped=%zu held=%zu after=%zu released=%zu "
+         "value=%u tight=%d retry=%d\n", bytes, base, mapped, held, after, released, value, refused, retry);
+  return base != mapped + bytes || mapped != held || held != after || released != base ||
+         value != 73 || refused != CUDA_ERROR_OUT_OF_MEMORY || retry != CUDA_SUCCESS;
+}
+
 static void send_fd(int sock, int fd) {
   char byte = 'f';
   struct iovec iov = {.iov_base = &byte, .iov_len = 1};
@@ -271,6 +317,8 @@ int main(void) {
     printf("  FAIL: exporter exited with %d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
     failures++;
   }
+  printf("[E] imported handle keeps one charge after the fd and mappings are gone\n");
+  failures += imported_then_released(gran);
   cuCtxDestroy(ctx);
   return vgpu_test_verdict(failures, 0);
 }
