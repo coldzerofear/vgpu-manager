@@ -2443,3 +2443,16 @@ R620 的补充控制必须按串行、空闲 GPU 解读。一次并行启动的�
 - **Graph setter/conditional** `r620-race-session.Lx2czQ/`：standard/PTSZ × 正逆序 4/4；ELF 核对 `cuGraphLaunch` / `cuGraphLaunch_ptsz`，conditional 节点使用同一 `cuGraphAddNode` 入口。并发 setter 返回 0、最终 limit 为 2048、current 保持；tight instantiate 返回 2 和空 exec，两个输出仍为零、两卡余量和 stack 保持（检查前先撤销测试 setter 的显式增长）。释放填充后，两卡均读回 1…128，最终两卡余量恢复。
 - **Session** 同目录：1024 MiB 旧 fixture 在两路都无法容纳两个 216 MiB CUDA context 加两个 320 MiB 首次分配。重新校准共享 1536 MiB、独立各 640 MiB，保持原断言：共享只剩 464 MiB 时，512 MiB 拒绝且余量不变，释放 320 MiB 后重试成功；独立会话各剩 104 MiB、互不串账，各自 OOM/保持输出及余量/释放并重试。`main` 与候选均通过 PID 注册和清理、缺会话/缺配额/缺或空 PID 表拒绝、PID 查询和本地同 cgroup 共享行。
 - **本地 PID namespace** 同目录：两库在原 fixture 的仅 cgroup 模式 `2` 下都未计入 peer；在 R620 开源模块上使用 cgroup + open-kernel 模式 `102` 后，两库的 `local-pidns-open` 行均退出 0，运行前后节点无计算进程。此项验证同 cgroup 内的共享计费；真实 host PID 重用仍未执行。
+
+#### R620 生产 PID 归属核对（2026-12-27）
+
+实测生产树为 `2301d16f`，冻结 `main` 为 `fb762424`，起点 `bbc659e8` 仅有文档差异。沿用 158 项主矩阵和三组空闲串行补测，统一入口仍退出 1。双卡机实际加载 NVIDIA 开源内核模块、CUDA 和 NVML `620.73.04`（内核 `7.0.0-56-generic`，`cgroup2fs`）。该节点没有 kubelet、CRI 运行时或已部署的 classic/DRA，故无实际生效的节点覆盖配置、feature gate 或 Pod 注入模式可观测。
+
+| 路径 | 代码与已部署配置核对 |
+| --- | --- |
+| classic | `pkg/config/vgpu/vgpu_config.go:GetCompatibilityMode` 在 client gate 关闭时按主机 cgroup 版本选 `2`，节点 `openKernelModules=true` 时再按位加 `100` 得 `102`；`false` 时为 `2`。节点配置可覆盖 CLI。`pkg/deviceplugin/vgpu/vnum_plugin.go` 的 Allocate 写入模式 env，关闭 client gate 时挂 `.host_proc`，开启时用 registry（cgroup 位由 `200` 替代，open 开关为真时为 `236`）。现有集群仅在真实控制面节点运行 classic：cgroup v2/systemd，专有模块 `580.196.07`，CLI `--open-kernel-modules=true`，挂载的 NodeConfig 只含示例节点；启动日志确认 `DevicePluginClientMode=false`、`RemoteGPUSupport=false`。按候选代码这套配置生成 `102`，该镜像与 R620 实测库未做同一性认定。 |
+| DRA | `pkg/kubeletplugin/vgpu.go:GetClaimCommonContainerEdits` 在 cgroup v2、client gate 关闭时生成 `102`；这里无条件加入 `100`，client gate 开启则为 `236`。`NRISupport` 改变 partition 的注入时机，不改变公共 CDI env 的模式；关闭 client gate 时公共 CDI 注入 `.host_proc`。`deploy/dra-local` 配置 client gate、NRI 均为 false，`VGPUSupport` 默认 true；当前集群无该插件、ResourceSlice 或 ResourceClaim。 |
+
+C 侧 `library/src/cuda_hook.c:accumulate_used_memory` 在 cgroup 模式先核对 `.host_proc` 中的宿主 PID；开源位允许回退到容器本地 PID，核对 namespace/归属及 NVIDIA 设备 FD，受读权限限制时使用本地 cgroup 检查。串行手工对照 `r620-race-session.Lx2czQ/` 中，两库模式 `2` 都错误放行 512 MiB 并修改输出指针（探针退出 1）；模式 `102` 固定每进程填充 320 MiB、预算 1536 MiB，A 只剩 464 MiB，若去掉 B 的 320 MiB 则可容纳 512 MiB。实际返回 OOM `2`、保留指针与 464 MiB 余量，释放 A 的 320 MiB 后余量 784 MiB，重试成功（两库退出 0）。此对照为手工 PID namespace fixture；正常注入 Pod 的共享、只改变 peer 占用的准入对照及同卡跨 Pod 隔离尚未执行。缺少实际 R620 worker 和相应插件部署，未认定受支持配置存在生产错误。
+
+部署只读证据在 `/var/tmp/vgpu-final-node.KU4YJL/r620-followup.h1FmCJ/{r620-deployment.log,pid-deployment-audit.json,source-shas.txt,hash-check.log}`；手工对照复现入口是同根目录 `r620-race-session.Lx2czQ/{pidns.sh,pidns-open.sh}`，各自传入该目录绝对路径并在私有 mount namespace 运行。
