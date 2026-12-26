@@ -45,17 +45,43 @@ check() {
   rm -f /etc/vgpu-manager/config/vgpu.config
   timeout -k 5 180 env "$@" >"$work/$row.log" 2>&1 || code=$?
   if (( code == 0 )) && grep -Eq "$marker" "$work/$row.log"; then
-    if [[ $row != *-locality-tight ]]; then echo "PASS $row"; fi
+    if [[ $row != *-locality*-tight ]]; then echo "PASS $row"; fi
     return 0
   fi
-  if (( code == 77 )) && [[ $row == *-locality-native ]] &&
-      grep -Eq '^locality (capability|granularity|create): ret=' "$work/$row.log"; then
+  if (( code == 77 )) && [[ $row == *-locality*-native ]] &&
+      grep -Eq '^locality .*: ret=' "$work/$row.log"; then
     echo "NATIVE-BLOCKED $row rc=$code ($(grep '^locality .*ret=' "$work/$row.log" | tail -1))"
     return 1
   fi
   echo "INCOMPLETE $row rc=$code (see $work/$row.log)"
   rc=1
   return 1
+}
+
+check_locality_tight() {
+  local name=$1 exe=$2 hits=$3
+  shift 3
+  local native_error
+  if ! check "$name-tight" '^locality placement and readback: PASS$' \
+      LD_PRELOAD="$lib" LOGGER_LEVEL=3 "$exe" tight "$@"; then
+    return 1
+  fi
+  if ! native_error=$(grep '^locality invalid domain:' "$work/$name-native.log") ||
+      [[ ! $native_error =~ ^locality\ invalid\ domain:\ ret=[1-9][0-9]*\ handle_set=0$ ]] ||
+      [[ $(grep '^locality invalid domain:' "$work/$name-tight.log") != "$native_error" ]]; then
+    echo "FAIL $name-tight (invalid-domain result differs from native)"
+    rc=1
+    return 1
+  fi
+  if ! awk -v expected="$hits" '/metric=oom_/ {
+          if ($0 ~ ("metric=oom_total_limit host_device=0 total=" (2 ^ hits) "$") && hits < expected) ++hits
+          else ++bad
+        } END { exit !(hits == expected && !bad) }' "$work/$name-tight.log"; then
+    echo "FAIL $name-tight (expected $hits total-limit OOM sample(s) on host slot 0)"
+    rc=1
+    return 1
+  fi
+  echo "PASS $name-tight"
 }
 
 for uuid in "$gpu_a" "$gpu_b"; do
@@ -68,26 +94,26 @@ for uuid in "$gpu_a" "$gpu_b"; do
   done
   if check "$uuid-locality-native" '^locality placement and readback: PASS$' \
       "$b/test/probes/probe_locality_domain" native; then
-    if check "$uuid-locality-tight" '^locality placement and readback: PASS$' \
-        LD_PRELOAD="$lib" LOGGER_LEVEL=3 "$b/test/probes/probe_locality_domain" tight; then
-      if ! native_error=$(grep -Ex 'locality invalid domain: ret=[1-9][0-9]* handle_set=0' "$work/$uuid-locality-native.log") ||
-          ! grep -Fxq "$native_error" "$work/$uuid-locality-tight.log"; then
-        echo "FAIL $uuid-locality-tight (invalid-domain result differs from native)"
-        rc=1
-      elif ! awk '/metric=oom_/ { if ($0 ~ /metric=oom_total_limit host_device=0 total=1$/) ++hits; else ++bad }
-                END { exit !(hits == 1 && !bad) }' "$work/$uuid-locality-tight.log"; then
-        echo "FAIL $uuid-locality-tight (expected exactly one total-limit OOM on host slot 0)"
-        rc=1
-      else
-        echo "PASS $uuid-locality-tight"
-        if grep -Eq '^locality result: domain=[1-9][0-9]* value=73$' "$work/$uuid-locality-tight.log"; then
-          localized=1
-        fi
-      fi
+    if check_locality_tight "$uuid-locality" "$b/test/probes/probe_locality_domain" 1 &&
+        grep -Eq '^locality result: domain=[1-9][0-9]* value=73$' "$work/$uuid-locality-tight.log"; then
+      localized=1
     fi
   else
     echo "BLOCKED $uuid-locality-tight (native capability prerequisite)"
   fi
+  for suffix in '' _ptsz; do
+    exe=$b/test/probes/probe_locality_domain$suffix
+    for mode in pool-explicit pool-default pool-current graph-launch graph-upload; do
+      row=$uuid-locality-$mode${suffix:-_standard}
+      hits=1
+      if [[ $mode == graph-* ]]; then hits=2; fi
+      if check "$row-native" '^locality placement and readback: PASS$' "$exe" native "$mode"; then
+        check_locality_tight "$row" "$exe" "$hits" "$mode" || true
+      else
+        echo "BLOCKED $row-tight (native prerequisite)"
+      fi
+    done
+  done
 done
 if (( ! localized )); then
   echo 'INCOMPLETE: require positive placement and quota assertions on a GPU with multiple locality domains'
