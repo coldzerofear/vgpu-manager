@@ -2468,3 +2468,10 @@ C 侧 `library/src/cuda_hook.c:accumulate_used_memory` 在 cgroup 模式先核�
 #### R620 initialized-parent CUDA fork（2026-12-27）
 
 原生 Runtime 探针在 fork 前完成分配、写入、读回和释放，读到 42。子进程 `cudaDeviceReset=3`（`cudaErrorInitializationError`），退出 77；父进程 waitpid 确认子退出 77，重新分配并读回 42，再传播 77。`r620-followup.h1FmCJ/{fork.cu,native-final.sh,fork-native-wait-status.log,exit-codes.tsv}` 保存显式退出状态；`bash native-final.sh <归档绝对路径>` 复现。驱动前置不成立，不执行该分支的两库子进程配额/迭代。精确候选已有 `post-r620-controls.MuYaNG/` 的 child-first、fork+exec 原生与 preload 四路退出 0；另有 `exact-cpu.WKy72E/` 的设备锁、vmem 并发及 Vulkan fork Release/ASan+UBSan 通过。
+
+#### R620 原生能力复查与独立环境（2026-12-27）
+
+- 两张卡各报告一个 locality domain；原生 `probe_locality_domain native` 的域 0 创建/映射成功并读回 73，查询结果 `-1` 表示默认域。正非零域返回 801、无句柄。该探针因成功验证限制而退出 0，统一矩阵仍退出 1。
+- 限定 NVIDIA ICD 的 `vk-native-groups` 枚举成功，两个 RTX 3080 各成一个单成员组，`multi_member_groups=0`、退出 77。真实多成员提交仍缺设备。原始日志与命令见 `r620-followup.h1FmCJ/{locality-native-*.log,vulkan-native-nvidia.log,native-final.sh,commands.log,exit-codes.tsv}`。
+- 当前可用集群没有远程 GPU server/consumer，也没有真实 CPU-only worker；现有 CDI/shim RPC 证据保持独立。现用双卡节点不用于强制 PID 回绕；未发现可用的隔离测试 VM。host PID 重用须额外证明相同 PID 的两个进程 starttime 不同后再核验归属。
+- 三项共享缺陷继续独立记录：普通 launch 首次扩栈越限、device heap 首用越限各是隔离缺口；普通 async pool 复用/capture 则是误拒。以冻结 `main` 的 `main-pascal.FcpNaO/` 及候选 `run.heyMw8/pool-rounded.zP1RLS/` 原始红灯为准。
