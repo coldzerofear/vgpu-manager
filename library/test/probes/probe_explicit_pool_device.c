@@ -13,7 +13,7 @@ static int pool_alloc(CUmemoryPool pool, CUstream stream, CUdevice target, CUres
   CUdeviceptr ptr = 0;
   CUresult ret = cuMemAllocFromPoolAsync(&ptr, bytes, pool, stream);
   printf("explicit device pool: expected %d, got %d\n", expected, ret);
-  int failed = ret != expected;
+  int failed = ret != expected || (ret != CUDA_SUCCESS && ptr != 0);
   if (ret == CUDA_SUCCESS) {
     int ordinal = -1;
     CHECK_DRV_API(cuStreamSynchronize(stream));
@@ -123,6 +123,10 @@ int main(void) {
   verdict |= vmm_alloc(target, CUDA_ERROR_OUT_OF_MEMORY);
   CHECK_DRV_API(cuCtxSetCurrent(target_ctx));
   CHECK_DRV_API(cuMemFree(filler));
+  CHECK_DRV_API(cuCtxSetCurrent(source_ctx));
+  verdict |= pool_alloc(pool, stream, target, CUDA_SUCCESS);
+  verdict |= vmm_alloc(target, CUDA_SUCCESS);
+  if (!verdict) puts("dual pool and VMM: PASS");
 done:
   CHECK_DRV_API(cuCtxSetCurrent(source_ctx));
   CHECK_DRV_API(cuStreamDestroy(stream));

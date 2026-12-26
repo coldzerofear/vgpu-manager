@@ -421,6 +421,7 @@ static int multi_device_operation(int upload) {
   int failed = 0;
   /* Current device full. */
   CUdeviceptr filler = fill_leaving(need / 2);
+  failed |= !filler || headroom() >= need;
   CUresult r = submit_two_device_graph(ex, upload);
   describe(upload ? "cuGraphUpload (current device's headroom taken)" :
                     "cuGraphLaunch (current device's headroom taken)", r);
@@ -430,6 +431,7 @@ static int multi_device_operation(int upload) {
    * current context. */
   CHECK_DRV_API(cuCtxPushCurrent(octx));
   filler = fill_leaving(need / 2);
+  failed |= !filler || headroom() >= need;
   CUcontext popped = NULL;
   CHECK_DRV_API(cuCtxPopCurrent(&popped));
   r = submit_two_device_graph(ex, upload);
@@ -455,6 +457,7 @@ static int multi_device_checked(void) {
   int launch = multi_device_operation(0);
   if (launch < 0) return launch;
   int upload = multi_device_operation(1);
+  if (launch == 0 && upload == 0) puts("dual graph launch and upload: PASS");
   return launch || upload;
 }
 
@@ -1906,13 +1909,10 @@ static CUgraphExec devices_graph(const CUdevice *devs, const size_t *sizes, int 
  * stream, with that device's headroom taken: refused. Only the first device was counted.
  * Contexts are made and headroom taken before parking: either takes long enough to make
  * the next launch one after an idle gap (see keep_busy). */
-static int other_context_and_device_count(CUcontext ctx) {
+static int other_context_count(CUcontext ctx, CUstream s1, CUstream s2) {
   int failed = 0;
   trim_pool();
   size_t x = headroom() / 4, one[1] = {x};
-  CUstream s1 = NULL, s2 = NULL;
-  CHECK_DRV_API(cuStreamCreate(&s1, CU_STREAM_NON_BLOCKING));
-  CHECK_DRV_API(cuStreamCreate(&s2, CU_STREAM_NON_BLOCKING));
   CUgraphExec a = sized_graph(one, 1, 1), b = sized_graph(one, 1, 1);
   if (a == NULL || b == NULL) { printf("  FAIL: could not build the graphs\n"); return 1; }
   CUcontext other = NULL;
@@ -1946,7 +1946,14 @@ static int other_context_and_device_count(CUcontext ctx) {
   cuGraphExecDestroy(a);
   cuGraphExecDestroy(b);
   trim_pool();
+  return failed;
+}
 
+static int other_context_and_device_count(CUcontext ctx, int dual_only) {
+  CUstream s1 = NULL, s2 = NULL;
+  CHECK_DRV_API(cuStreamCreate(&s1, CU_STREAM_NON_BLOCKING));
+  CHECK_DRV_API(cuStreamCreate(&s2, CU_STREAM_NON_BLOCKING));
+  int failed = dual_only ? 0 : other_context_count(ctx, s1, s2);
   int count = 0;
   cuDeviceGetCount(&count);
   if (count < 2) {
@@ -1964,26 +1971,28 @@ static int other_context_and_device_count(CUcontext ctx) {
     CUdevice both[2] = {g_dev, dev1}, second[1] = {dev1};
     size_t both_sizes[2] = {32u << 20, y}, second_sizes[1] = {y};
     CUgraphExec g2 = devices_graph(both, both_sizes, 2), g3 = devices_graph(second, second_sizes, 1);
-    if (g2 == NULL || g3 == NULL) {
-      printf("  FAIL: could not build the two-device graphs\n");
+    if (!filler1 || g2 == NULL || g3 == NULL) {
+      printf("  FAIL: could not squeeze the peer or build the two-device graphs\n");
       failed++;
     } else {
       keep_busy();
       hold(s1);
-      t0 = now_s();
+      double t0 = now_s();
       CUresult r2 = cuGraphLaunch(g2, s1);
-      took = now_s() - t0;
+      double took = now_s() - t0;
       CUresult r3 = cuGraphLaunch(g3, s2);
       g_release = 1;
-      cuCtxSynchronize();
+      CUresult sync = cuCtxSynchronize();
       describe("cuGraphLaunch (S1: a little on this device, much on the other)", r2);
       describe("cuGraphLaunch (S2: as much on the other, its headroom taken)", r3);
       if (took > 2.0) {
         printf("  FAIL: the launch on the parked stream waited %.1f s: not set up as meant\n", took);
         failed++;
-      } else if (r2 != CUDA_SUCCESS || r3 != CUDA_ERROR_OUT_OF_MEMORY) {
+      } else if (r2 != CUDA_SUCCESS || r3 != CUDA_ERROR_OUT_OF_MEMORY || sync != CUDA_SUCCESS) {
         printf("  FAIL: expected the first through and the second refused\n");
         failed++;
+      } else {
+        puts("dual graph peer reservation: PASS");
       }
     }
     CHECK_DRV_API(cuCtxPushCurrent(octx));
@@ -2002,8 +2011,9 @@ static int other_context_and_device_count(CUcontext ctx) {
 
 int main(int argc, char **argv) {
   int context_free_only = argc == 2 && strcmp(argv[1], "--context-free") == 0;
-  if (argc != 1 && !context_free_only) {
-    fprintf(stderr, "Usage: %s [--context-free]\n", argv[0]);
+  int dual_only = argc == 2 && strcmp(argv[1], "--dual") == 0;
+  if (argc != 1 && !context_free_only && !dual_only) {
+    fprintf(stderr, "Usage: %s [--context-free|--dual]\n", argv[0]);
     return 1;
   }
   if (!preloaded()) {
@@ -2011,10 +2021,26 @@ int main(int argc, char **argv) {
     return VGPU_TEST_RC_SKIP;
   }
   CHECK_DRV_API(cuInit(0));
+  if (dual_only) {
+    int count;
+    CHECK_DRV_API(cuDeviceGetCount(&count));
+    if (count != 2) {
+      puts("SKIP (requires exactly two visible GPUs)");
+      return VGPU_TEST_RC_SKIP;
+    }
+  }
   CHECK_DRV_API(cuDeviceGet(&g_dev, TEST_DEVICE_ID));
   CUcontext ctx;
   CHECK_DRV_API(CUCTX_CREATE(&ctx, 0, g_dev));
   CHECK_DRV_API(cuStreamCreate(&g_stream, CU_STREAM_NON_BLOCKING));
+  if (dual_only) {
+    int failures = multi_device_checked();
+    failures += other_context_and_device_count(ctx, 1);
+    trim_pool();
+    CHECK_DRV_API(cuStreamDestroy(g_stream));
+    CHECK_DRV_API(cuCtxDestroy(ctx));
+    return vgpu_test_verdict(failures != 0, 0);
+  }
 
   printf("[AA] a graph free survives destruction of the freeing context\n");
   int context_free_result = external_graph_free_after_context_destroy(ctx);
@@ -2058,7 +2084,7 @@ int main(int argc, char **argv) {
   RUN_CASE("[W] the per-thread default stream is a stream of its own per thread", per_thread_stream_counts(ctx));
   RUN_CASE("[X] a synchronize settles what it waited for", synchronize_settles());
   RUN_CASE("[Y] graphs running on more than 32 streams are all counted", many_streams_count());
-  RUN_CASE("[Z] another context's stream, and a graph's second device, are counted", other_context_and_device_count(ctx));
+  RUN_CASE("[Z] another context's stream, and a graph's second device, are counted", other_context_and_device_count(ctx, 0));
 #undef RUN_CASE
 done:
   trim_pool();

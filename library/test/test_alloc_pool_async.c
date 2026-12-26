@@ -444,6 +444,7 @@ static int managed_cross_device_test(CUdevice current_device, CUcontext keeper) 
   CHECK_DRV_API(cuStreamDestroy(stream));
   CHECK_DRV_API(cuCtxDestroy(stream_ctx));
   CHECK_DRV_API(cuCtxSetCurrent(keeper));
+  if (!failed) puts("dual async ledger: PASS");
   return failed;
 }
 
@@ -456,7 +457,13 @@ static void drop_cached_config(void) {
   }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+  int dual_only = argc == 2 && strcmp(argv[1], "--dual") == 0;
+  if (argc != 1 && !dual_only) {
+    fprintf(stderr, "Usage: %s [--dual]\n", argv[0]);
+    return 1;
+  }
+  if (dual_only) VGPU_REQUIRE_PRELOAD();
   /* Open the oversold window that [D] and [E] need, before the first CUDA call.
    *
    * A ratio above 1 makes real_memory = total / ratio and turns oversubscription
@@ -489,10 +496,29 @@ int main(void) {
   atexit(drop_cached_config);
 
   CHECK_DRV_API(cuInit(0));
+  if (dual_only) {
+    int count;
+    CHECK_DRV_API(cuDeviceGetCount(&count));
+    if (count != 2) {
+      puts("SKIP (requires exactly two visible GPUs)");
+      return VGPU_TEST_RC_SKIP;
+    }
+  }
   CUdevice device;
   CHECK_DRV_API(cuDeviceGet(&device, TEST_DEVICE_ID));
   CUcontext ctx;
   CHECK_DRV_API(CUCTX_CREATE(&ctx, 0, device));
+  if (dual_only) {
+    ledger_open();
+    if (g_ledger_broken) return 1;
+    if (g_ledger == NULL) {
+      puts("SKIP (needs VMEMORY_NODE_ENABLED=1)");
+      return VGPU_TEST_RC_SKIP;
+    }
+    int failed = managed_cross_device_test(device, ctx);
+    CHECK_DRV_API(cuCtxDestroy(ctx));
+    return vgpu_test_verdict(failed, 0);
+  }
   CUstream stream;
   CHECK_DRV_API(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING));
 

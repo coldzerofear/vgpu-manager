@@ -2286,6 +2286,14 @@ CUDA fork：原生与预加载的已初始化父进程对照均为子进程 `cud
 
 双卡入口 SM 解析回归（无 GPU）：按 `probe_launch_device` 的实际输出格式读取第 10 列（第 9 列为 current ordinal 0），分别记录两份日志的样本数与速率。正序和逆序均通过 100.5 → 12.4 launches/s 样例；100.5 → 100.5、缺 control 行（空文件）及缺 limited 行均判为未通过。`bash -n` 通过，真机速率待双卡节点。
 
+CUDA library 双卡验收：`split` 保留 EAGER/LAZY × 内存/文件 × 原生/预加载执行对照，两卡均须读回 73、卸载后恢复各自余量。原生对照需在 peer 实测超过 64 MiB 增长才可解释 `split-tight`：EAGER 对应 ordinal 0 current 时的 load；LAZY 对应已在 peer 学习增长后，在该卡的新 context 取函数。紧配额预期 OOM、空句柄、两卡余量和 caller 不变，释放后重试并复查卸载。源码审查发现 EAGER load 的增长准入只在单可见卡启用；这是一条待原生+预加载对照的独立候选路径，尚无双卡实测缺陷结论。LAZY 的新 context 对照与首个 materialization 的已知边界分别记录。
+
+双进程配额争用另设探针：同 cgroup v2 的父进程在 ordinal 0 留 64 MiB，独立 exec 的 worker 在同卡申请 96 MiB 必须 OOM 且指针/余量不变。父进程在 filler 仍有效时于 ordinal 1 分配并读回 42，释放后 worker 重试成功，两卡余量须恢复。此用例和跨进程 OFD 锁、跨设备 async 账本分别验收。
+
+入口审核和实测：每个进程清理旧缓存配置，避免 100/100 对照把 10/100 覆盖掉。入口先保存物理卡 UUID、驱动和显存，再按正序/逆序保存每项日志和汇总。Graph 和 async ledger 的 `--dual` 只执行目标双设备分项；退出 77 或缺少实际分支标记时不计通过。用模拟进程验证双序正确通过时退出 0，逆序等速、缺速率行或退出 77 时均退出 1。
+
+CUDA 12.9 构建、`bash -n` 和 `git diff --check` 通过。单卡 GTX 1050 Ti（580.196.07）串行复测：矩阵的不存在第二 UUID 对照退出 1；映射/锁、双进程争用、pool/VMM、library split 及 EAGER/LAZY 紧配额、green、conditional、SM、Graph/ledger 两种 ABI 的 `--dual` 均退出 77。单卡 EAGER `quota`、LAZY `lazy-quota`、Graph/ledger 两种 ABI 的常规入口均退出 0，无双卡通过标记。首次手工运行缺被测 `.so`，不计入回归结果；重建 preload 后重跑。真实双卡仍未执行。
+
 真实 lupine RPC：配对的 `v2.2.2-cuda-12.9.1` 静态 client/server 在单卡 Podman 节点实跑。客户端没有 GPU 设备或真驱动，只链接 shim，并为两个会话各注入 `LUPINE_SESSION` 和 `LUPINE_WORKLOAD_ID`；服务端使用 host PID、预加载库及 checkpoint provider。主机构建的库要求高于 glibc 2.28，改用该基线重建；托管 CUDA/NVML 的 CDI 目录加入服务端 `LD_LIBRARY_PATH` 后，512/768 MiB 会话均初始化成功，在恰余 64 MiB 时拒绝 96 MiB 请求（OOM 2，空指针、余量不变），释放填充后重试、读回 42 并恢复余量。服务端子进程 PID 在会话中可见，正常断连后删除。无配额会话在 provider 被拒，客户端 `cuInit` 返回 46；普通退出复跑触发客户端清理超时。最终独立探针在负例记录 `cuInit` 后直接退出，有效会话仍走正常退出，整套退出 0。此结果为真实 transport 的验收，与本地 provider 对照及待测的 Kubernetes 注入分开。
 
 ### 单卡完整回归（2026-12-26）
