@@ -114,6 +114,23 @@ import/map、写入回读 `73`/`91`，再 unmap/release。原生和归档 Releas
 同一路径；双进程配额夹具未传入 `LD_PRELOAD`。两个 Pod 已删除，对象快照和夹具哈希
 见 `/var/tmp/vgpu-classic-quota.otu04x/`。
 
+### R620 CUDA 13.4 构建与单卡 GPU 测试
+
+使用 `c07d386d` 的 Git LF 归档在 R620（620.73.04）重建，`make build-tests` 成功。
+CUDA 13.4 静态检查覆盖 62 个公共结构大小、12 个 ABI 冲突结构的字段偏移、87 个
+版本家族、20 对冲突导出，以及 hook 一致性、会话路径、Vulkan 导出和 `DT_NEEDED`。
+官方头文件没有对应的 `CUeglFrame`，该结构未作布局比对。
+
+Release 库 SHA256：`134cdd1a3550272cd285f0c13b1cb439b58612b421f6c440b5a402eae0eae538`。
+同源诊断库（附独立 patch）为 `1c95fe6ea7471e7f09b1924ed7c998793cfc814d4730beba7cb122d25f9c27a4`；
+同源 ASan+UBSan 库为 `0b5ec0818fb4883cc6bdfd7f0b9040f1faf7c03e2b392eba31868e732978e667`。
+原始哈希、夹具哈希、诊断 patch 和静态日志见 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/`。
+
+GPU0 完整单卡运行入口退出 0：39 项通过，C 测试 `test_fork_inherit` 因驱动不支持
+初始化后 fork 的子进程 `cudaDeviceReset` 而跳过；另有 5 个框架用例缺依赖而跳过。
+同一 Release 的首次双卡逆序与此运行存在时间重叠；单卡结果见 `single.log`、`single.exit`，
+双卡结论以独占复验为准。
+
 ### 混合 graph 与 SM 成本复验
 
 在精确生产源 `f7997f44` 上追加的 `[AB]` 夹具把 alloc、memset、kernel 和 memcpy
