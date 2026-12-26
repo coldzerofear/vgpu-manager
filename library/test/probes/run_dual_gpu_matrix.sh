@@ -89,9 +89,21 @@ for order in forward reverse; do
   run "$order-sm-limited" 'GraphExecUpdate with device 1 current -> 0' LD_PRELOAD="$lib" \
     CUDA_CORE_LIMIT_0="$core_a" CUDA_CORE_LIMIT_1="$core_b" VGPU_PROBE_EXEC_CORE_LIMIT=10 \
     "$probes/probe_launch_device"
-  if ! awk '/^graph on a stream of device 0:/ { rate = $9 + 0; if (FNR == NR) control = rate; else limited = rate }
-            END { exit !(control > 0 && limited > 0 && limited < control) }' \
-    "$out/$order-sm-control.log" "$out/$order-sm-limited.log"; then
+  if LC_ALL=C awk '
+    /^graph on a stream of device 0: current 0 / && $10 ~ /^[0-9]+\.[0-9]+,$/ {
+      rate[FILENAME] = $10 + 0
+      samples[FILENAME]++
+    }
+    END {
+      control = rate[ARGV[1]]
+      limited = rate[ARGV[2]]
+      printf "SM rates: control=%.1f limited=%.1f launches/s (samples: %d/%d)\n",
+             control, limited, samples[ARGV[1]], samples[ARGV[2]]
+      exit !(samples[ARGV[1]] == 1 && samples[ARGV[2]] == 1 &&
+             control > 0 && limited > 0 && limited < control)
+    }' "$out/$order-sm-control.log" "$out/$order-sm-limited.log" >"$out/$order-sm-rate.log"; then
+    echo "PASS $order-sm-rate"
+  else
     echo "INCOMPLETE $order-sm-rate (limited graph rate must be below 100/100 control)"
     failed=1
   fi
