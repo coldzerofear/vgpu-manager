@@ -2464,3 +2464,7 @@ C 侧 `library/src/cuda_hook.c:accumulate_used_memory` 在 cgroup 模式先核�
 这验证超过历史 256 项上限。当前 `g_graph_cost` 初始 4096 槽，slot table 超过 70% 才扩容。另用 2869 个为目标测原生上限，两种 ABI 均止于 619 live，第 620 个 alloc node 返回 `2`，当时物理余量仍为 10,130,554,880 B；探针正常清理并退出 0。该形态无法触发现有真实表 rehash，通用 `test_slot_table` 的无 GPU Release/ASan+UBSan 通过单列。
 
 证据：`r620-followup.h1FmCJ/{graph.c,run.sh,capacity.sh,graph-*.log,elf-*.log,exit-codes.tsv,idle.tsv}`，在上述双卡节点目录下；`run.sh` 传入该归档目录绝对路径并用 `unshare --mount --propagation private` 启动，容量探针单独用 `bash capacity.sh <归档绝对路径>`。
+
+#### R620 initialized-parent CUDA fork（2026-12-27）
+
+原生 Runtime 探针在 fork 前完成分配、写入、读回和释放，读到 42。子进程 `cudaDeviceReset=3`（`cudaErrorInitializationError`），退出 77；父进程 waitpid 确认子退出 77，重新分配并读回 42，再传播 77。`r620-followup.h1FmCJ/{fork.cu,native-final.sh,fork-native-wait-status.log,exit-codes.tsv}` 保存显式退出状态；`bash native-final.sh <归档绝对路径>` 复现。驱动前置不成立，不执行该分支的两库子进程配额/迭代。精确候选已有 `post-r620-controls.MuYaNG/` 的 child-first、fork+exec 原生与 preload 四路退出 0；另有 `exact-cpu.WKy72E/` 的设备锁、vmem 并发及 Vulkan fork Release/ASan+UBSan 通过。
