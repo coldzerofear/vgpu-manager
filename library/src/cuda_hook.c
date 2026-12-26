@@ -8441,6 +8441,7 @@ static CUresult ctx_created(const driver_growth_t *g, CUcontext *pctx, CUresult 
       : CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxDestroy, *pctx);
   if (unlikely(undone != CUDA_SUCCESS)) {
     LOGGER(WARNING, "a refused context could not be destroyed, return: %d", undone);
+    return ret;
   }
   *pctx = NULL;
   return CUDA_ERROR_OUT_OF_MEMORY;
@@ -8499,6 +8500,7 @@ CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
   CUresult undone = real_primary_ctx_release(dev);
   if (unlikely(undone != CUDA_SUCCESS)) {
     LOGGER(WARNING, "a refused primary context could not be released, return: %d", undone);
+    return ret;
   }
   *pctx = NULL;
   return CUDA_ERROR_OUT_OF_MEMORY;
@@ -8518,6 +8520,7 @@ static CUresult module_loaded(const driver_growth_t *g, CUmodule *module, CUresu
   CUresult undone = CUDA_INTERNAL_CHECK(cuda_library_entry, cuModuleUnload, *module);
   if (unlikely(undone != CUDA_SUCCESS)) {
     LOGGER(WARNING, "a refused module could not be unloaded, return: %d", undone);
+    return ret;
   }
   *module = NULL;
   return CUDA_ERROR_OUT_OF_MEMORY;
@@ -8737,8 +8740,9 @@ CUresult cuCtxSetLimit(CUlimit limit, size_t value) {
     CUresult undone = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxSetLimit, limit, old);
     if (unlikely(undone != CUDA_SUCCESS)) {
       LOGGER(WARNING, "context limit %d could not be put back to %zu, return: %d", limit, old, undone);
+    } else {
+      ret = CUDA_ERROR_OUT_OF_MEMORY;
     }
-    ret = CUDA_ERROR_OUT_OF_MEMORY;
   }
   unlock_gpu_device(&lock);
   return ret;

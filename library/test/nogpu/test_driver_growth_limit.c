@@ -91,6 +91,11 @@ static char g_host_buffer;
 static CUresult g_host_undo_ret;
 static CUresult g_array_undo_ret;
 static CUresult g_library_undo_ret;
+static CUresult g_ctx_destroy_ret;
+static CUresult g_module_unload_ret;
+static CUresult g_primary_release_ret;
+static CUresult g_limit_restore_ret;
+static int g_undo_attempts;
 static int g_visible_devices = 1;
 static unsigned long long g_lazy_takes;     /* memory a library takes in each fresh context */
 static unsigned int g_lazy_loaded_mask;     /* fake contexts holding the library */
@@ -403,6 +408,8 @@ static CUresult drv_ctx_create4(CUcontext *pctx, CUctxCreateParams *p, unsigned 
 static CUresult drv_ctx_destroy(CUcontext ctx) {
   int bit = fake_ctx_bit(ctx);
   CHECK(bit != 0, "another context destroyed: %p", (void *)ctx);
+  g_undo_attempts++;
+  if (g_ctx_destroy_ret != CUDA_SUCCESS) return g_ctx_destroy_ret;
   if (g_lazy_loaded_mask & (unsigned int)bit) {
     g_lazy_loaded_mask &= ~(unsigned int)bit;
     g_lazy_contexts--;
@@ -427,6 +434,8 @@ static CUresult drv_primary_retain(CUcontext *pctx, CUdevice dev) {
 }
 static CUresult drv_primary_release(CUdevice dev) {
   (void)dev;
+  g_undo_attempts++;
+  if (g_primary_release_ret != CUDA_SUCCESS) return g_primary_release_ret;
   g_primary_refs--;
   return undo();
 }
@@ -441,6 +450,8 @@ static CUresult drv_load_ex(CUmodule *module, const void *image, unsigned int n,
 }
 static CUresult drv_unload(CUmodule module) {
   CHECK(module == MOD, "another module unloaded: %p", (void *)module);
+  g_undo_attempts++;
+  if (g_module_unload_ret != CUDA_SUCCESS) return g_module_unload_ret;
   return undo();
 }
 static CUresult drv_get_limit(size_t *value, CUlimit limit) {
@@ -451,6 +462,10 @@ static CUresult drv_get_limit(size_t *value, CUlimit limit) {
 static CUresult drv_set_limit(CUlimit limit, size_t value) {
   if (limit != CU_LIMIT_STACK_SIZE) return CUDA_ERROR_UNSUPPORTED_LIMIT;
   g_sets++;
+  if (g_sets == 2) {
+    g_undo_attempts++;
+    if (g_limit_restore_ret != CUDA_SUCCESS) return g_limit_restore_ret;
+  }
   g_lock_free_in_call = device_lock_free();
   g_used = g_used - g_stack * 1024 + value * 1024 + g_takes;   /* g_takes: another process */
   g_stack = value;
@@ -539,9 +554,13 @@ static void state(unsigned long long used, unsigned long long takes) {
   g_used = used;
   g_takes = takes;
   g_driver_ret = CUDA_SUCCESS;
-  g_undone = g_nvml_calls = g_sets = 0;
+  g_undone = g_nvml_calls = g_sets = g_undo_attempts = 0;
   g_primary_refs = 0;
   g_pool = 0;
+  g_ctx_destroy_ret = CUDA_SUCCESS;
+  g_module_unload_ret = CUDA_SUCCESS;
+  g_primary_release_ret = CUDA_SUCCESS;
+  g_limit_restore_ret = CUDA_SUCCESS;
   g_lock_free_in_call = -1;
   g_lazy_takes = 0;
   g_lazy_loaded_mask = 0;
@@ -668,6 +687,52 @@ static void limits(void) {
   r = cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 256 * 1024);
   CHECK(r == CUDA_SUCCESS && g_nvml_calls == 0, "without a limit: ret %d nvml %d", r, g_nvml_calls);
   g_config.devices[0].memory_limit = 1;
+}
+
+static void rollback_failures(void) {
+  CUresult r;
+  void *h = NULL;
+
+  for (size_t i = 0; i < 3; i++) {
+    state(LIMIT - 64 * MIB, 65 * MIB);
+    g_current_ctx = CTX_B;
+    g_ctx_destroy_ret = CUDA_ERROR_UNKNOWN;
+    h = NULL;
+    r = g_calls[i].call(&h);
+    CHECK(r == CUDA_SUCCESS && h == CTX && g_current_ctx == CTX &&
+          g_used == LIMIT + MIB && g_undo_attempts == 1 && device_lock_free(),
+          "%s: failed rollback hid a live context: ret %d handle %p used %llu attempts %d",
+          g_calls[i].name, r, h, g_used / MIB, g_undo_attempts);
+  }
+
+  state(LIMIT - 64 * MIB, 65 * MIB);
+  g_primary_release_ret = CUDA_ERROR_UNKNOWN;
+  h = NULL;
+  r = g_calls[3].call(&h);
+  CHECK(r == CUDA_SUCCESS && h == CTX && g_primary_refs == 1 &&
+        g_used == LIMIT + MIB && g_undo_attempts == 1 && device_lock_free(),
+        "failed primary rollback hid a live reference: ret %d handle %p refs %d used %llu attempts %d",
+        r, h, g_primary_refs, g_used / MIB, g_undo_attempts);
+
+  for (size_t i = 4; i < 8; i++) {
+    state(LIMIT - 64 * MIB, 65 * MIB);
+    g_module_unload_ret = CUDA_ERROR_UNKNOWN;
+    h = NULL;
+    r = g_calls[i].call(&h);
+    CHECK(r == CUDA_SUCCESS && h == MOD && g_used == LIMIT + MIB &&
+          g_undo_attempts == 1 && device_lock_free(),
+          "%s: failed rollback hid a live module: ret %d handle %p used %llu attempts %d",
+          g_calls[i].name, r, h, g_used / MIB, g_undo_attempts);
+  }
+
+  state(LIMIT - 64 * MIB, 0);
+  g_stack = 1024;
+  g_limit_restore_ret = CUDA_ERROR_UNKNOWN;
+  r = cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 128 * 1024);
+  CHECK(r == CUDA_SUCCESS && g_stack == 128 * 1024 && g_sets == 2 &&
+        g_undo_attempts == 1 && g_used == LIMIT + 63 * MIB && device_lock_free(),
+        "failed limit restore hid the raised limit: ret %d stack %zu sets %d used %llu attempts %d",
+        r, g_stack, g_sets, g_used / MIB, g_undo_attempts);
 }
 
 static void pitched_allocation(void) {
@@ -1811,6 +1876,7 @@ int main(void) {
   creations();
   active_primary_context();
   limits();
+  rollback_failures();
   pitched_allocation();
   pinned_host_memory();
   array_residency();
