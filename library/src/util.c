@@ -26,6 +26,7 @@ limitations under the License.
 #include <unistd.h>
 #include <limits.h>
 #include <errno.h>
+#include <ctype.h>
 #include <sched.h>
 #include <sys/file.h>
 #include <fcntl.h>
@@ -229,38 +230,37 @@ int get_mem_limit(uint32_t index, size_t *limit) {
   return 0;
 }
 
-int get_core_limit(uint32_t index, int *limit) {
-  char env[32] = {0};
-  snprintf(env, sizeof(env), "%s_%u", CUDA_CORE_LIMIT_ENV, index);
-  char *str = _getenv(env);
-  if (!str) {
-    str = _getenv(CUDA_CORE_LIMIT_ENV);
-    if (!str) {
-      return -1;
-    }
-  }
-  if (str[0] == '\0') {
-    return -1;
-  }
-  *limit = iec_to_bytes(str);
+static int parse_core_limit(const char *value, int *limit) {
+  if (value == NULL || *value == '\0') return -1;
+  char *end;
+  errno = 0;
+  long parsed = strtol(value, &end, 10);
+  if (errno == ERANGE || value == end || parsed < 0 || parsed > INT_MAX) return -1;
+  while (isspace((unsigned char)*end)) end++;
+  if (*end != '\0') return -1;
+  *limit = (int)parsed;
   return 0;
 }
 
+static int get_device_core_limit(const char *name, uint32_t index, int *limit) {
+  char env[48];
+  snprintf(env, sizeof(env), "%s_%u", name, index);
+  const char *value = _getenv(env);
+  if (value != NULL) {
+    /* Device plugins emit an empty override to request unlimited compute. */
+    if (*value == '\0') return -1;
+    if (parse_core_limit(value, limit) == 0) return 0;
+    LOGGER(WARNING, "invalid %s, falling back to %s", env, name);
+  }
+  return parse_core_limit(_getenv(name), limit);
+}
+
+int get_core_limit(uint32_t index, int *limit) {
+  return get_device_core_limit(CUDA_CORE_LIMIT_ENV, index, limit);
+}
+
 int get_core_soft_limit(uint32_t index, int *limit) {
-  char env[32] = {0};
-  snprintf(env, sizeof(env), "%s_%u", CUDA_CORE_SOFT_LIMIT_ENV, index);
-  char *str = _getenv(env);
-  if (!str) {
-    str = _getenv(CUDA_CORE_SOFT_LIMIT_ENV);
-    if (!str) {
-      return -1;
-    }
-  }
-  if (str[0] == '\0') {
-    return -1;
-  }
-  *limit = iec_to_bytes(str);
-  return 0;
+  return get_device_core_limit(CUDA_CORE_SOFT_LIMIT_ENV, index, limit);
 }
 
 int get_manager_device_uuid(uint32_t index, char *uuid, size_t uuid_size) {

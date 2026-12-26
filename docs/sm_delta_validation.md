@@ -6,6 +6,8 @@
 利用率点（局限于 target≥74、旧公式"灌满到 100%恰好接近目标"的格）。
 断言已固化为 CI 测试 `library/test/nogpu/test_delta_campaign.c`。
 
+**每设备环境变量回退（2026-12-26）**：`CUDA_CORE_LIMIT_<index>` 和 `CUDA_CORE_SOFT_LIMIT_<index>` 的非空值若无法解析为非负整数，回退到对应的全局值。设备插件用空覆盖表示不限额，显式 `0` 也仍禁用对应限制。GTX 1050 Ti / 580.196.07 / CUDA 12.9 上以同一 CUDA spin workload、每组 6 秒做对照：全局 30%、`bogus` 覆盖、显式 `0` 的旧版速率分别为 53.5、208.7、208.4 kernels/s，修订版为 68.7、62.4、209.1；修订版 `bogus` 记录了回退警告和 slot 0 节流指标。硬/软限额解析桩也覆盖尾随垃圾、负数、溢出、空串和显式零。日志：`/var/tmp/vgpu-ctx13.BogBlG/predual-sm.VPNw9k`、`predual-sm.myeVZ9`。
+
 > **2026-10 更新（v14 见第 7 节；v15 基于消耗观测的削减见第 8 节）**：种子从 pool·5/81920 细化为 pool·5/1310720，
 > 并新增"饥饿零读数逃逸"与"1-token 微调下限"两条规则，修掉了 v13 在长 kernel
 > 负载下的 bang-bang（HAMi-core #360 同源）。代际战役
