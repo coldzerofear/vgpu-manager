@@ -85,6 +85,22 @@ NVML 空闲视图分别为 2 GiB 和 3 GiB，used 均为 0。删除前后逐 UID
 `NodeUnprepareResources` 成功且 Pod、Claim、checkpoint、CDI 与宿主路径均已清除。
 夹具 SHA256 与原始记录见 `/var/tmp/vgpu-dra-quota.vdijWL/`。
 
+同一生产归档 Release `134cdd1a…` 复验了自然 CDI 注入。GPU1 两个 Pod 仍只有
+`MANAGER_VISIBLE_DEVICE_1`，各自 CUDA/NVML 上限为 2 GiB、3 GiB；small 在持有期间
+余量 `1920991232 → 620756992 → 1920991232`，large 始终 `2994733056`。GPU0
+对照的 `slot-zero` 只有 `MANAGER_VISIBLE_DEVICE_0`，CUDA 上限 3 GiB；三 Pod 均
+通过 mixed Graph 三入口的 OOM、池及输出不变、重试回读 `73` 和 trim 归零。
+
+| Namespace/Pod | Pod UID | Claim UID |
+| --- | --- | --- |
+| `dra-quota-lzxan1/small` | `2c3f93d7-3753-422f-a41a-5591dd6486f2` | `7d4551c3-6d0d-4a8a-a3e0-7a5a228b592f` |
+| `dra-quota-lzxan1/large` | `f8dea218-7dfa-49ab-a19f-fdd3fb29a427` | `5c4f6080-d1b8-4c8a-ae21-367643024b6e` |
+| `dra-slot0-zr2oh1/slot-zero` | `21c669ca-41b5-4619-b4d2-2b888a05b06c` | `65757a1a-9c3a-4078-8e30-a46ab64b0410` |
+
+按表中 UID 保存了删除前后的对象、checkpoint、CDI、宿主目录和插件日志。三个
+Prepare/Unprepare 均成功，删除后两类对象和对应 checkpoint 条目、CDI 与目录均消失。
+快照和夹具哈希见 `/var/tmp/vgpu-dra-quota.lZxAN1/`、`/var/tmp/vgpu-dra-slot0-final.zR2oH1/`。
+
 无 GPU 回归 `test_device_config_env` 直接调用生产 loader，由 `make test-nogpu` 发现。
 独立子进程分别覆盖仅 `_0`、仅 `_1`、非连续 `_1/_3`（异显存、算力、ratio）、
 旧逗号列表优先和 NVIDIA 回退，同时断言空槽未激活。R620 上修复版五项通过；换回
