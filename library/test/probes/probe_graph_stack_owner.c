@@ -6,12 +6,12 @@
 
 #include "test_utils.h"
 
-static const char ptx[] =
+static const char ptx_format[] =
     ".version 6.0\n.target sm_30\n.address_size 64\n"
     ".visible .entry stack_probe(.param .u64 output) {\n"
-    ".local .align 16 .b8 frame[65536];\n"
+    ".local .align 16 .b8 frame[%zu];\n"
     ".reg .u32 t, v; .reg .u64 p, q;\n"
-    "mov.u32 t, %tid.x; cvt.u64.u32 q, t; shl.b64 q, q, 2;\n"
+    "mov.u32 t, %%tid.x; cvt.u64.u32 q, t; shl.b64 q, q, 2;\n"
     "mov.u64 p, frame; add.u64 p, p, q;\n"
     "st.local.u32 [p], t; ld.local.u32 v, [p];\n"
     "add.u32 v, v, 1; ld.param.u64 p, [output]; add.u64 p, p, q;\n"
@@ -79,6 +79,11 @@ int main(int argc, char **argv) {
   int tight = argc > 2 && strcmp(argv[2], "tight") == 0;
   int dual = !strcmp(kind, "cond-dual");
   int conditional = dual || !strcmp(kind, "cond-cross");
+  /* Keep the dual-device retry inside both quotas, with growth above the
+   * 400 MiB left on the tight GPU. */
+  size_t expected_stack = dual ? 8192 : 65536;
+  char ptx[sizeof(ptx_format) + 16];
+  snprintf(ptx, sizeof(ptx), ptx_format, expected_stack);
   setvbuf(stdout, NULL, _IONBF, 0);
   printf("case=%s tight=%d\n", kind, tight);
   if (tight) VGPU_REQUIRE_PRELOAD();
@@ -353,8 +358,8 @@ int main(int argc, char **argv) {
     size_t other_stack = 0;
     CHECK_DRV_API(cuCtxSetCurrent(other));
     CHECK_DRV_API(sample("other context after", &room, &other_stack));
-    if (tight && iret == CUDA_SUCCESS && other_stack != 65536) {
-      printf("other context stack after retry=%zu expected 65536\n", other_stack);
+    if (tight && iret == CUDA_SUCCESS && other_stack != expected_stack) {
+      printf("other context stack after retry=%zu expected %zu\n", other_stack, expected_stack);
       failed = 1;
     }
     size_t restore = dual ? before_other_stack : 1024;

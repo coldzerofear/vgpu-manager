@@ -6849,6 +6849,7 @@ static void graph_cond_forget_ctx(CUcontext ctx) {
 
 typedef struct {
   CUcontext ctx;
+  int host;
   size_t old_limit;
   int raised;
 } graph_stack_entry_t;
@@ -6861,7 +6862,8 @@ static pthread_mutex_t g_ctx_limit_lock[MAX_DEVICE_COUNT] = {
 
 typedef struct {
   gpu_device_lock_t lock;
-  pthread_mutex_t *limit_lock;
+  unsigned int limit_slots;
+  CUdevice devices[MAX_DEVICE_COUNT];
   int cancel_state;
   graph_stack_entry_t *entries;
   size_t count;
@@ -6869,7 +6871,6 @@ typedef struct {
   CUgraph *graphs;            /* visited graphs, against cycles */
   size_t graphs_count;
   size_t graphs_capacity;
-  CUdevice device;
   int ready;
   int refuse;                 /* conditional ownership could not be verified */
 } graph_stack_check_t;
@@ -7004,6 +7005,7 @@ static void graph_stack_prepare(graph_stack_check_t *check, CUgraph graph) {
     goto DONE;
   }
   if (check->count == 0) goto DONE;
+  unsigned int slots = 0;
   for (size_t i = 0; i < check->count; i++) {
     if (_cuCtxPushCurrent(check->entries[i].ctx) != CUDA_SUCCESS) goto DONE;
     CUdevice device;
@@ -7011,24 +7013,35 @@ static void graph_stack_prepare(graph_stack_check_t *check, CUgraph graph) {
     CUcontext popped;
     CUresult pop = _cuCtxPopCurrent(&popped);
     if (ret != CUDA_SUCCESS || pop != CUDA_SUCCESS) goto DONE;
-    if (i == 0) check->device = device;
-    if (device != check->device) goto DONE;
+    int host = get_host_device_index_by_cuda_device(device);
+    check->entries[i].host = host;
+    if (host < 0 || host >= MAX_DEVICE_COUNT || !get_device_flag(host, memory_limit)) continue;
+    check->devices[host] = device;
+    slots |= 1u << host;
   }
-  int host = get_host_device_index_by_cuda_device(check->device);
-  if (host < 0 || !get_device_flag(host, memory_limit)) goto DONE;
-  check->limit_lock = &g_ctx_limit_lock[host];
-  pthread_mutex_lock(check->limit_lock);
+  if (slots == 0) goto DONE;
   pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &check->cancel_state);
+  check->limit_slots = slots;
+  /* Graphs whose contexts overlap must serialize in the same slot order as
+   * each other, regardless of node traversal or CUDA ordinal order. */
+  for (int host = 0; host < MAX_DEVICE_COUNT; host++) {
+    if (slots & (1u << host)) pthread_mutex_lock(&g_ctx_limit_lock[host]);
+  }
  DONE:
-  pthread_cleanup_pop(check->limit_lock == NULL);
+  pthread_cleanup_pop(check->limit_slots == 0);
 }
 
 static void graph_stack_begin(graph_stack_check_t *check) {
-  if (check->limit_lock == NULL) return;
-  int host = get_host_device_index_by_cuda_device(check->device);
-  /* With upload, alloc-node admission may already own the device lock. */
-  if (check->lock.fd >= 0 ? check->lock.device_index != host
-                           : lock_gpu_device(&check->lock, host) < 0) return;
+  unsigned int slots = check->limit_slots;
+  if (!slots) return;
+  if (!(slots & (slots - 1))) {
+    int host = __builtin_ctz(slots);
+    /* With upload, alloc-node admission may already own the device lock. */
+    if (check->lock.fd >= 0 ? check->lock.device_index != host
+                              : lock_gpu_device(&check->lock, host) < 0) return;
+  }
+  /* On multiple devices the setter mutexes cover the transaction. Take the
+   * cross-process quota locks one at a time during the final recheck. */
   for (size_t i = 0; i < check->count; i++) {
     graph_stack_entry_t *entry = &check->entries[i];
     if (graph_stack_limit(entry->ctx, &entry->old_limit, 0) != CUDA_SUCCESS) return;
@@ -7037,19 +7050,31 @@ static void graph_stack_begin(graph_stack_check_t *check) {
 }
 
 static CUresult graph_stack_finish(graph_stack_check_t *check, CUgraphExec *exec, CUresult ret) {
-  int raised = 0;
+  unsigned int raised_slots = 0;
   if (ret == CUDA_SUCCESS && exec != NULL && check->ready) {
     for (size_t i = 0; i < check->count; i++) {
       graph_stack_entry_t *entry = &check->entries[i];
       size_t limit;
       entry->raised = graph_stack_limit(entry->ctx, &limit, 0) == CUDA_SUCCESS &&
                       limit > entry->old_limit;
-      raised |= entry->raised;
+      if (entry->raised && entry->host >= 0 && entry->host < MAX_DEVICE_COUNT) {
+        raised_slots |= 1u << entry->host;
+      }
     }
   }
-  int host = -1;
-  if (raised &&
-      prepare_memory_allocation(check->device, 0, 0, &host, &check->lock) == MEMORY_PATH_OOM) {
+  unsigned int slots = check->limit_slots;
+  int multi = (slots & (slots - 1)) != 0;
+  if (multi) unlock_gpu_device(&check->lock);
+  unsigned int over_limit = 0;
+  for (int host = 0; host < MAX_DEVICE_COUNT; host++) {
+    if (!(raised_slots & slots & (1u << host))) continue;
+    int checked_host = -1;
+    if (prepare_memory_allocation(check->devices[host], 0, 0, &checked_host, &check->lock) == MEMORY_PATH_OOM) {
+      over_limit |= 1u << host;
+    }
+    if (multi) unlock_gpu_device(&check->lock);
+  }
+  if (over_limit) {
     CUresult destroy = CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphExecDestroy, *exec);
     if (destroy == CUDA_SUCCESS) {
       *exec = NULL;
@@ -7059,7 +7084,9 @@ static CUresult graph_stack_finish(graph_stack_check_t *check, CUgraphExec *exec
         CUresult restore = graph_stack_limit(entry->ctx, &entry->old_limit, 1);
         if (restore != CUDA_SUCCESS) LOGGER(WARNING, "could not restore graph context stack: %d", restore);
       }
-      metrics_record_oom(host, METRICS_OOM_TOTAL_LIMIT);
+      for (int host = 0; host < MAX_DEVICE_COUNT; host++) {
+        if (over_limit & (1u << host)) metrics_record_oom(host, METRICS_OOM_TOTAL_LIMIT);
+      }
       ret = CUDA_ERROR_OUT_OF_MEMORY;
     } else {
       LOGGER(WARNING, "could not destroy an over-limit CUDA graph exec: %d", destroy);
@@ -7067,8 +7094,10 @@ static CUresult graph_stack_finish(graph_stack_check_t *check, CUgraphExec *exec
   }
   graph_stack_free_entries(check);
   unlock_gpu_device(&check->lock);
-  if (check->limit_lock != NULL) {
-    pthread_mutex_unlock(check->limit_lock);
+  if (slots != 0) {
+    for (int host = MAX_DEVICE_COUNT - 1; host >= 0; host--) {
+      if (slots & (1u << host)) pthread_mutex_unlock(&g_ctx_limit_lock[host]);
+    }
     pthread_setcancelstate(check->cancel_state, NULL);
   }
   return ret;
