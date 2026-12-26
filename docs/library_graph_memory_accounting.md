@@ -2244,6 +2244,20 @@ GTX 1050 Ti、驱动 580.196.07、CUDA 12.9。在私有挂载命名空间串行�
 
 `probe_green_ctx_quota` 在 GTX 1050 Ti / 580.196.07 / CUDA 12.9 上按直接调用、五参及四参 `cuGetProcAddress` 各跑原生、旧库和修复库，共 9 路实际执行。原生同量填充后创建增长 50 MiB；旧库 1024 MiB 配额下仅余 16 MiB 仍成功、余量归零。修复库三条入口均为 OOM 2、空句柄、current 保持、余量仍为 16 MiB；释放填充后重试成功，增长 50 MiB，销毁后恢复。跨设备归属留最终双卡窗口。
 
+### 普通 async pool 复用与回滚对照（2026-12-26）
+
+`probe_async_pool_quota{,_ptsz}` 覆盖默认/显式设备池与普通/`_ptsz` 四组；每组 8 路原生和 7 路预加载，共 60 路执行并满足对照断言。预加载使用 1024 MiB 配额，保留 64 MiB pool backing 时余量为 34 MiB。关闭 opportunistic 和 internal dependency reuse，保留显式事件依赖 reuse；host callback 阻塞生产 stream，前后均查询为未完成。
+
+| 场景 | 原生 | 当前库 |
+| --- | --- | --- |
+| 已完成 free、同 stream 排在 free 之后、跨 stream 显式等待 free 事件 | 复用，reserved/high/headroom 不变 | OOM 2，指针与 backing/余量保持：误拒 |
+| 仍持有活跃块、独立 stream 未等事件 | 另增 64 MiB backing | OOM 2，指针与 backing/余量保持：正确拒绝 |
+| 两线程从同一池同时申请 | 两个不同指针，共新增 64 MiB backing | 两路 OOM 2，均未改写指针，池未增长 |
+| Capture | 生成 alloc/free 两节点，无普通池增长 | 拒绝且 capture 可结束，图中零节点 |
+| 阻塞 stream 上 enqueue alloc → async free → trim | `used` 已回 0，但仍新增并保留 64 MiB backing；解除阻塞、同步并再次 trim 后才恢复 | 原生专用对照 |
+
+独立 stream 和显式等待用例在提交前同为 reserved 64 MiB、used 0，实际增长却不同；不能用两者的差值准入。即使串行化两个 hook 调用，普通池属性也不提供可锁定的复用承诺；先提交再异步 free/trim 的候选在阻塞 stream 上无法及时还回 backing，同步则会等待调用者的工作。保留现有生产边界，后续候选须证明每次实际增长的准入、流顺序及清理契约，再改实现。预加载各路清理和 trim 后均可重试并恢复余量。
+
 ### 单卡完整回归（2026-12-26）
 
 在同一 GPU 上以 3072 MiB 显存额度、30% SM 限额并开启 vmem，使用私有挂载命名空间与 Release 库运行 `library/test/run_tests_with_env.sh`。逐项日志中 39 个 C/C++ 测试报告 PASS；`test_fork_inherit` 的子进程在 `cudaDeviceReset` 返回 3（初始化失败），以 77 跳过，仍需支持 fork+CUDA 的环境。单卡 PASS 不覆盖双设备分支。
