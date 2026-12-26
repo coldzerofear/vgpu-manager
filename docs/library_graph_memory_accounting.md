@@ -2316,6 +2316,8 @@ Python 两个 PyTorch 用例和 MXNet 因框架导入失败而跳过；独立导
 
 ### 双卡前的单卡与模拟对照（2026-12-26）
 
+追加单卡全套回归使用当前生产源码（`e121d63a` 至探针提交无生产差异），GTX 1050 Ti / 580.196.07 / CUDA 12.9，私有配置与 `/tmp`、3072 MiB、30% 算力、vmem 开启。预加载 Release 库的测试程序 39 通过，1 跳过（`test_fork_inherit`：reset 3、父 0、子 77）；Python 不在本轮范围。GPU ASan/UBSan 的七个 driver API 进程全部通过，没有 sanitizer 报告。首轮用系统 `gcc` 11 预加载 `libasan.so.6`，而库由 `cc` 13 构建、依赖 `libasan.so.8`，两套 runtime 同时加载在 ASan 初始化时报 shadow 地址冲突。复跑指定 `CC=/usr/bin/cc`，只对被测进程预加载，与库依赖匹配。两套运行的双卡子项和 252/300 live graphs 的容量受限子项均跳过。日志根目录 `/var/tmp/vgpu-ctx13.BogBlG/extra-release.ynhSm2`，摘要 `release-summary.log`、`san-summary.log`、`san-direct-summary.log`、`san-matched-summary.log`，逐项日志在 `logs/`。
+
 普通 `cuLaunchKernel` 首发扩栈只验证了一个候选：同 context 非 capture 路径读取 kernel local bytes 和现有 stack limit，检查空维度和 block 线程总数后复用 `cuCtxSetLimit`。GTX 1050 Ti / 580.196.07 / CUDA 12.9，EAGER/LAZY × standard/PTSZ 四组结果一致。原生、当前库和候选的正常 launch 均写入 1…128；3072 MiB 配额下剩 418955264 字节时，当前库 launch 成功且输出被写入、余量归零，候选返回 OOM 2、全部输出为零、余量与 1024 字节 stack 保持，释放填充后重试写入 1…128。零线程和超大 block 保持原生错误。
 
 同一 PTX kernel 另用合法网格和 block 请求 1 GiB 动态共享内存。原生与当前库返回 `CUDA_ERROR_INVALID_VALUE`（1），stack 和余量均不变；候选在宽配额虽返回 1，却把 stack 从 1024 提至 65536 字节且减少余量 840957952 字节，在紧配额还把返回码改成 OOM 2。候选因此拒绝合入；未继续验证 capture、跨 context 或并发。临时构建与逐项日志：`/var/tmp/vgpu-ctx13.BogBlG/extra-stack.sxtFay`。
