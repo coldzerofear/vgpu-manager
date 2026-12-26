@@ -6200,9 +6200,12 @@ static void capture_graph_cost(CUgraphExec exec, CUgraph src_graph, int update) 
   graph_side_t *side = NULL;
   graph_kernels_t kernels = {0};
   walk_graph_cost(src_graph, &total, &mem, &side, &kernels);
-  /* An incomplete SM estimate keeps the historical one-token/GAP fallback,
-   * while the independently collected memory model remains available. */
-  if (kernels.incomplete) total = 1;
+  /* An incomplete SM estimate keeps the historical one-token/GAP fallback only
+   * when no kernel cost was established. Preserve any positive cost already
+   * read before the estimate failed; replacing it with one token would make a
+   * graph containing a known large kernel cheaper than the evidence supports.
+   * The memory and side models are independent and remain usable either way. */
+  if (kernels.incomplete && total == 0) total = 1;
   graph_cost_remember(exec, total, &mem, side, &kernels, src_graph, update);
 }
 
