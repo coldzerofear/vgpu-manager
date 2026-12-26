@@ -2558,3 +2558,9 @@ R620 `4097×4096`、8 级、BC1/BC7、原生/`3da7e660` 在 ordinal 0 和 1 共�
 - **精确 PTDS 入口。** 原生与 `3da7e660` 使用 `cuMemcpyAtoD_v2_ptds`、`cuMemcpyDtoA_v2_ptds`，覆盖直调、`dlsym` 及四参、五参 `cuGetProcAddress`。探针在两卡共 16 个进程行均退出 0；每行在另一阻塞流释放前读回 1024 字节的 73。证据（R620）：`/var/tmp/vgpu-ptds-array-copy.x93AHD/`。
 - **`VMEMORY_NODE` 拆除。** `8a6f39e1` 通过独立的 standard 和 `--dual` 两行，退出 0；context 销毁、primary reset/release/detach、旧指针失效及最终账本清零均按各模式执行。私有挂载中的本地账本只用来测拆除，Pod 注入另验。证据（R620）：`/var/tmp/vgpu-vmem-teardown.oNg2YJ/`。
 - **池切换重叠。** 128 轮标准原生/候选以及 PTSZ 原生分别实测 3/5/1 轮重叠，退出 0；PTSZ 候选读回、归属与 trim 断言通过，但测得 0 轮重叠、退出 1，尚未接受。证据（R620）：`/var/tmp/vgpu-pool-overlap.tWYvJ5/`。
+
+#### R620 Graph 禁用节点计费修复（2026-12-27）
+
+`4ba42c29` 在实例化及 update 维护 kernel 节点成本，成功的 `cuGraphNodeSetEnabled` 更新 exec 的缓存总量。回放不遍历图；零 token 时跳过限流及 GAP，但继续走 Graph 显存准入。update 保留实例化时的节点句柄；能与原图或 clone 对应的节点保留各自禁用状态及新成本。若多个节点不能可靠配对且仍有启用节点，保守地按新图全成本计价。已有逐节点 exec 参数 setter 的成本刷新边界见 `cuda_hook.c`。
+
+R620 两个 ordinal × standard/PTSZ：旧 `3da7e660` 四行均在禁用后仍有 1,048,576 缓存 token、退出 6；修复库四行均退出 0。每行三段各 400 次回放，缓存成本 `1048576/0/1048576`，读回 `73/0/73`；无效 clone setter 返回 `CUDA_ERROR_INVALID_VALUE`、不改变状态，失败 update 保留禁用零成本，成功 clone update 后仍为零，原句柄重新启用后按新网格计 524,288 token、读回 `73/0`，destroy 后查不到对应缓存项。源、构建产物 SHA256、命令、日志、逐行退出见 R620 `/var/tmp/vgpu-r620-graph-final.gifNpt/`。同一源的 Release 与 WSL ASan/UBSan/未抑制 LSan 增长夹具各 1394 项、0 失败；干净导出的源码构建含 hook 一致性检查，R620 Vulkan mock 10/10。WSL 归档 `/var/tmp/vgpu-graph-clean.PmOQBA/`。
