@@ -163,6 +163,14 @@ if(CU_PROBES AND CUDA_FOUND)
         target_link_libraries(${name} pthread)
         set_target_properties(${name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${_PROBE_BIN_DIR})
     endforeach()
+    if(BUILD_VULKAN_LAYER)
+        set(vulkan_probes ${TEST_SRC_DIR}/vulkan/probes)
+        cuda_add_executable(vk_mixed_probe ${vulkan_probes}/vk_mixed_probe.c ${vulkan_probes}/mixed_cuda.cu)
+        target_include_directories(vk_mixed_probe PRIVATE
+            ${TEST_SRC_DIR}/../include ${TEST_SRC_DIR}/../third_party/vulkan-headers)
+        target_link_libraries(vk_mixed_probe dl pthread)
+        set_target_properties(vk_mixed_probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${_PROBE_BIN_DIR})
+    endif()
 endif()
 
 # ---- copy python smoke tests + runner into build dir ----------------------

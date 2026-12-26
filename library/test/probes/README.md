@@ -108,7 +108,9 @@ then separately checks missing-session rejection at `cuInit` and in server logs.
 
 ### Dual-GPU acceptance
 
-Build with `BUILD_TESTS=ON`, including the CUDA probes. Select two distinct GPUs
+Build with `BUILD_TESTS=ON` and `BUILD_VULKAN_LAYER=ON`, including the CUDA
+probes (`nvcc` on `PATH` or under `CUDA_HOME`). Install the NVIDIA Vulkan ICD
+and a Vulkan loader with `VK_ADD_LAYER_PATH` support. Select two distinct GPUs
 with at least 3.2 GiB of free physical memory each, run serially, and leave the
 host PID namespace visible. Start an isolated mount namespace with a fresh
 `/etc/vgpu-manager` and `/tmp` (keep the build and log directories outside them):
@@ -138,13 +140,15 @@ regression cases cannot determine the dual-device verdict.
 | --- | --- |
 | Mapping and lock | Both ordinal UUIDs and CUDA/NVML quota totals match; the host slot for ordinal 0 is contended in another process while ordinal 1 still allocates. |
 | Two-process contention | In cgroup v2 mode, one process leaves 64 MiB on ordinal 0 and a fresh exec in the same cgroup gets OOM for 96 MiB, with no pointer or room change. While the filler is still live, the parent allocates 96 MiB on ordinal 1 and reads back 42. Check both rooms recover and the worker retries successfully. |
+| OOM metrics | Each device rejects one request with OOM, preserves the pointer slot and room, then reads back 42 on a small allocation. With ordinary quotas only `oom_total_limit` must increment; with per-card quotas temporarily above physical memory and a matching native driver refusal, only `oom_driver_return` must increment. Expect exactly one `total=1` sample per UUID-bound host slot, with no duplicate, second count, or other classification. |
 | Explicit pool and VMM | Allocation targets ordinal 1 while current and stream are on ordinal 0; success when only ordinal 0 is squeezed, OOM when ordinal 1 is squeezed, success after release. |
 | Graph launch/upload | Alloc/free nodes on both devices; launch and upload each refuse on either tight device and synchronize successfully after both fillers are gone. Peer reservation also requires a synchronized first launch and a second-launch OOM on the contended peer. Run both ABIs. |
 | Ledger | Both ABIs verify the cross-device async delta lands in the target slot only and restore all slots after both async free and allocation-context destroy. |
 | CUDA library | EAGER/LAZY, memory/file, native/preload: normal execution on both devices must read back 73 on each and restore both headrooms on unload. A passing native control must show growth above 64 MiB on ordinal 1 before running `split-tight`: EAGER loads from ordinal 0 while only ordinal 1 is squeezed; LAZY learns ordinal 1's growth and tries a fresh context on it. Expect OOM, null handle, unchanged caller and both rooms, then release, retry, execute and unload. Record a confirmed cross-device admission miss separately. |
 | Conditional | `cond-dual` uses a root kernel on ordinal 0 and conditional body on ordinal 1. Native must accept and execute both kernels before interpreting the tight preload result. The preload probe fills only the body device, expects OOM/null exec/unchanged headroom and stack on both devices, zero output, then successful retry on both. Driver rejection and quota failures remain visible. |
 | Green context | Direct and both lookup ABIs, native and preload: ordinal 0 stays current while ordinal 1 owns the resource descriptor, filler, creation and growth. Check both headrooms, handle, retry and destroy. |
-| SM | Compare 100/100 and 10/100 (10 on the exec's physical GPU), including foreign-current launch, GAP timing, and exec update. |
+| SM | Compare 100/100 and 10/100 (10 on the exec's physical GPU), including foreign-current launch, GAP timing, and exec update. The mapping must follow CUDA ordinal reversal; the limited run must log a GAP metric on the exec's UUID-bound host slot and no throttle metric on the peer. The control must log none. |
+| Vulkan and mixed submission | Select each Vulkan GPU by UUID and require completed GPU work and the expected layer-to-host-slot mapping. For mixed cases, require the other physical UUID reported by the CUDA runtime, with positive synchronized CUDA kernel counts both in a Vulkan sampling interval and at exit. Run native before each layer control. This exercises concurrent submissions to separate devices; it does not verify Vulkan device-group masks, quota limits, or an SM performance target. |
 
 On a failing row, keep its log and rerun the same visibility order and API
 sequence in fresh processes, first on the native driver and then under preload.
@@ -155,6 +159,19 @@ and retain the tight preload result in a separate log.
 CUDA 13.4 locality-domain is a separate capability gate: require a driver and
 GPU that return success for attribute 149 and allow `cuMemCreate` with location
 type `0x6` before running positive quota or placement assertions.
+
+### Device malloc heap residency
+
+Compile the device code for the test GPU, for example with CUDA 12.9 and a
+Pascal card: `nvcc -arch=sm_61 -cubin library/test/probes/heap_device_kernel.cu -o /var/tmp/heap.cubin`.
+With one visible GPU and host PID visibility, run
+`probe_device_malloc_heap /var/tmp/heap.cubin used|unused "$gpu_uuid"`
+in fresh processes, with `CUDA_MODULE_LOADING=EAGER` and `LAZY`. For each,
+compare native against 3072 and 512 MiB preload cases in a private config.
+The two functions are in the same cubin and both must read back 73. The probe
+samples NVML through context destruction and reports `exceeded=1` if actual
+residency exceeds the CUDA quota view. This reproduces the open admission gap;
+a successful probe execution can report an overage.
 
 For ordinary launches, run both `probe_launch_stack_quota` and
 `probe_launch_stack_quota_ptsz` in EAGER and LAZY modes. Set

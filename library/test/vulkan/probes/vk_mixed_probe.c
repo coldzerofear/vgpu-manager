@@ -58,11 +58,11 @@ int main(void) {
   unsigned long ms = env_ul("MIXED_CUDA_MS", 5);
   pthread_t t;
   if (ms > 0) {
-    pthread_create(&t, NULL, cuda_thread, (void *)(uintptr_t)ms);
+    if (pthread_create(&t, NULL, cuda_thread, (void *)(uintptr_t)ms)) return 1;
     usleep(500000); /* let the context come up before the first Vulkan submit */
   }
   int rc = vk_sm_main();
-  g_cuda_stop = 1;
+  __atomic_store_n(&g_cuda_stop, 1, __ATOMIC_RELAXED);
   if (ms > 0) pthread_join(t, NULL);
   printf("RESULT MIXED kernels=%lu\n", __atomic_load_n(&g_kernels, __ATOMIC_RELAXED));
   return rc;
