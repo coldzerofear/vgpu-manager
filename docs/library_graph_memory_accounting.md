@@ -2358,3 +2358,88 @@ CUDA 13.4.2 布局检查匹配 62 个类型及 12 个类型的字段偏移；`CU
 EAGER 修正按已映射的配额 slot 分别采样，逐卡加锁复查，解锁后仅卸载该次新建的库。原生返回失败直接保留，回滚失败时保留有效库句柄；已有 capture 跳过保持。紧额探针使用 `9eb548da` 接受填充分配取整后的真实正余量，典型为 66,625,536 字节，拒绝前后必须相同。无 GPU 驱动桩 1297 项通过。
 
 复现入口：设 `CUDA_HOME=/usr/local/cuda-13.4`，以有权限建立私有挂载命名空间的用户运行 `bash library/test/probes/run_dual_gpu_acceptance.sh "$build" "$uuid_a" "$uuid_b"`。对照 `main` 用候选同一份 probe 二进制，仅换 `libvgpu-control.so`；逐行结果保存在 `VGPU_TEST_LOG_DIR`。
+
+#### 候选 `2301d16f` 的单卡、兼容性和已知边界复测
+
+下表测试源码为 `2301d16fa3ad4bc1559680964935a85b74d06810`。GTX 1050 Ti 保持 580.196.07 / CUDA 12.9；日志根目录 `/var/tmp/vgpu-final-2301d16f/run.heyMw8`。
+
+| 项目 | 实际执行及结果 | 日志 |
+| --- | --- | --- |
+| C/CUDA Release | 39 通过，初始化后 fork 1 跳过；Python 单独运行 | `release-summary.log`、`case-logs/` |
+| GPU ASan/UBSan | 3072 MiB，7/7；匹配 ASan runtime 仅预加载到被测进程 | `san-summary.log`、`case-logs/` |
+| Python GPU | PyTorch、TensorFlow、CuPy、MXNet 原生及候选各 4/4，均同步读回 `16777216` | `python-cudnn/` |
+| 普通首发扩栈 | EAGER/LAZY、standard/PTSZ：原生和宽额候选各 4/4，紧额 4/4 仍错误提交；未合入会改变原生错误的 setter 候选 | `known-boundaries/stack-*.log`、`launch-roomy/` |
+| Device malloc heap | EAGER/LAZY 下，512 MiB 使用 heap 的两组读回 73 且 `exceeded=1`；同 cubin 未使用的两组、3072 MiB 对照及原生均读回 73、无越限 | `known-boundaries/heap-*.log` |
+| 普通 async pool | 隐式 `cuMemAllocAsync`、显式 `cuMemAllocFromPoolAsync` 各用 standard/PTSZ：原生 28/28。在候选中 64 MiB backing 已保留、余量实测 35,176,448 字节；`idle/same/wait` 原生复用而候选返回 OOM；`live/independent/race` 返回 OOM 且输出及池统计未改变；capture 原生 2 节点、候选 0 节点。旧探针要求恰好 34 MiB，不能按其候选退出码给增长对照分类 | `known-boundaries/`、`known-boundaries-1024/` |
+| 本地 Kubernetes CDI | 候选 Rocky 8 构建实际注入；单卡 768 MiB、769 MiB 请求返回 OOM `2`、余量不变、读回 42；删除 Pod 后约 125 秒内回收，已还原节点原库 | `local-cdi-exact.zEYe69/` |
+| Shim RPC | 匹配的 lupine 12.9.1 client/server，客户端无 `/dev/nvidiactl`、只加载 shim；512/768 MiB 隔离、OOM `2`、余量不变、重试 42，缺配额 `cuInit=46`；Rocky 8 候选满足 glibc 2.28。Ubuntu 构建不能加载到此服务端镜像 | `rpc.yH9A9N/`、`rpc.pHJmjb/server.log` |
+| 远程 Kubernetes | 现有集群无远程 consumer/server 注入，未执行真实远程消费 Pod 断言 | 单独于本地 CDI 和 shim RPC |
+
+Pascal 节点复现脚本：`run.heyMw8/{run.sh,san-run.sh,python.sh}`、`rocky.QZpdyr/rpc.sh`、`reproduce/vgpu-cdi-exact-deployed.sh`、`reproduce/vgpu-pool-rounded.sh`（均位于 `/var/tmp/vgpu-final-2301d16f/`）。每个脚本使用独立会话或私有挂载；CDI 脚本以 GPU/Pod 空闲检查保护已部署库并在退出时还原。
+
+精确候选 WSL Go `45` 包通过、`28` 包无测试、`5` 测试跳过（`/var/tmp/vgpu-exact-2301d16f.7m7hZX/go-test.log`）。无 GPU Release 39/39、Vulkan mock 10/10；无 GPU sanitizer 39/39、Vulkan mock 9 通过、1 跳过（sanitized 库不导出 `dlsym`），WSL 日志 `/var/tmp/vgpu-exact-cpu-2301d16f.0Bb81l/`。CUDA 13.4.92 构建与 `make -C library check` 通过，含 87 个 ABI 家族、结构布局及会话路径；导出/依赖检查与 ShellCheck 也通过。双卡节点日志根目录 `/var/tmp/vgpu-final-node.KU4YJL`，构建与检查为 `final-2301d16f-{build,static,exports}.log`。`main` 的库不导出候选的 `cuCtxSynchronize_v2`、`cuGreenCtxCreate`、`cuLibraryLoadData`；使用同一探针可验证驱动回落结果，不能据此声称旧库已覆盖这些入口。
+
+同一精确候选在 595.84 上完成两种 UUID 顺序：114 PASS、0 FAIL、0 SKIP，22 个原生 locality 行能力受阻、22 个对应 tight 行未执行，总退出 1。明细在双卡节点 `exact-2301d16f-before.en7mvl/{candidate-summary.log,comparison.jsonl,candidate-rows/}`；包括每个实际运行行的 exit code 与日志路径。原生 Vulkan 返回两组单成员，`multi_member_groups=0`、退出 77；CUDA/Vulkan 混合任务通过实际多设备分流断言。以上为预升级对照；R620 上的原生非零 locality 域和真正多成员 Vulkan device group 仍需分别结论。
+
+补充对照（相同候选库，GTX 1050 Ti）：
+
+- 普通 async pool 使用外置诊断探针（`pool-rounded.zP1RLS/{probe.c,artifacts.sha256,exit-codes.tsv}`），紧额前置条件为正余量且小于 64 MiB 请求，无需恰好等于 34 MiB。原生 28/28、宽额候选 28/28；紧额 `live/independent/race` 12/12 正确拒绝，指针、backing、余量不变，重试和清理恢复通过。紧额 `idle/same/wait/capture` 16/16 仍误拒；原生 capture 生成两个节点，候选紧额生成零节点。覆盖隐式/显式池和 standard/PTSZ。
+- `library-and-fork/`：LAZY 内存和文件各执行原生、候选直调、候选 proc-address，6/6；child-first 和 fork+exec 原生及候选各 2/2，initialized-parent 两者均退出 77。`lazy-mixed.WAVvqh/` 的 global/param 与内存/文件交叉运行，原生、候选共 16/16；已驻留上下文复用无增长且读回 73，新上下文按已学习成本判定，卸载恢复。Managed 方向的 basic、cold-b、invalid、global 以及候选 tight 对照共 9/9。
+- 用相同探针在冻结 `main`（`fb762424`）重跑：普通 launch 紧额 4/4 误放行、宽额 4/4 通过；heap 使用时 512 MiB 的 EAGER/LAZY 均越限，未使用和宽额无越限，均读回 73；普通 async pool 的 16 个紧额误拒、12 个正确拒绝及 28 个宽额对照和候选一致。`main` 的 initialized-parent 同样退出 77。记录在 Pascal 节点 `/var/tmp/vgpu-final-2301d16f/main-pascal.FcpNaO/`。
+- 带显式流、另一同卡 context 当前、以及 `cuLaunchKernelEx` 的普通 launch 对照：EAGER/LAZY × standard/PTSZ，原生、`main`、候选各 12/12。无效 block 配置保留 `CUDA_ERROR_INVALID_VALUE`，无残留 stack 增长；正常提交读回 1…128，外来 current/stack 保持。见 `launch-preflight.UOjuxn/`。
+
+#### 双 RTX 3080：R620 启动与原生拓扑能力
+
+核验包的 SHA256 与签名 APT 索引一致后安装并重启；新 boot ID、`7.0.0-56-generic`、已加载的开源模块 `620.73.04` 及实际 `libcuda.so.1` / `libnvidia-ml.so.1` 均已核验。`cuInit` 成功，CUDA Driver API `13050`，NVML `13.620.73.04` 枚举两卡；探针以 CUDA Toolkit `13.4.92` 构建。安装、启动和环境日志分别见 `driver-install.log`、`r620-post-boot.bfC6EQ/run.log`、`exact-2301d16f-after.h86ocj/environment.log`。
+
+- 原生两卡各报告 `domains=1`；域 0 的 128 MiB VMM 分配、映射及读回 73 实际执行，属性回报 `domain=-1`（默认域）。非零域请求返回 `801`、未产生句柄；因此正的非零域 placement 及 quota 断言仍缺前置能力。保留原始 `locality` 行与总矩阵的 `INCOMPLETE`。
+- 原生 Vulkan `vkEnumeratePhysicalDeviceGroups` 成功，分别枚举两张 RTX 3080，但仍是两个单成员组，`multi_member_groups=0`，探针退出 77；日志 `exact-2301d16f-after.h86ocj/vulkan-groups.log`。
+- 现有本地 Kubernetes 的两个无 GPU 节点是 KWOK 模拟节点，不能执行远程 consumer Pod。远程 Kubernetes 注入、会话生命周期和 GPU 读回仍待真节点，独立于 Pascal 上已实测的本地 CDI 和 shim RPC。
+- 无 GPU 的 Release 和 ASan/UBSan 定向增长桩各通过 1297 个断言；同 context 的 setter 与 Graph 回滚同步对照确实执行。日志 `graph-stub-evidence.NYaikN/{release,sanitize}.log`。
+
+#### R620 正逆序对照：执行断言和复现
+
+配额与物理卡绑定：A `GPU-b2956256-4bc1-195b-5b68-eb11cacd6042` 为 3072 MiB，B `GPU-87197876-39e8-4017-058c-a3b2d1d200cc` 为 2560 MiB。正序为 A/B，逆序为 B/A。候选产物 SHA256 为 `522fcab1cf204a1f40f9d1716b435924b76adffcd6889af25a3d5561896bb5ff`；冻结 `main` 产物 SHA256 为 `7c561dd2c55d3c5b16203ccffacbc5ba98ec2c7fc72bd28d88a1f60b05ad3d7d`。
+
+```bash
+cd /var/tmp/vgpu-final-node.KU4YJL
+bash exact-2301d16f-after.h86ocj/reproduce.sh
+```
+
+该复现入口用候选的同一份 CUDA 13.4 探针测试两份库，在私有挂载命名空间串行执行。适用的单独入口为 `CUDA_HOME=/usr/local/cuda-13.4 bash library/test/probes/run_dual_gpu_acceptance.sh "$build" "$uuid_a" "$uuid_b"`。两套原始汇总、各行退出码和完整日志目录均保留，`exact-2301d16f-after.h86ocj/per-item.md` 按行给出 GPU/顺序、`main`/候选结果、断言及证据链接。
+
+| 用例 | 冻结 `main` | 候选 `2301d16f` |
+| --- | --- | --- |
+| CUDA 13 context ABI 与 Graph 显式同步 | 旧 context 查询探针两卡均执行 0 次显式调用；Graph 用例的显式同步返回成功，但随后因未清正确 context 的 reservation 而误报 OOM | 每卡执行 4 次显式调用，保留原生指针和不可用结果；两卡 × standard/PTSZ 的同步/随后准入 4/4 |
+| 原生 locality 域 0 + VMM | 两卡原生均读回 73；紧额 128 MiB 分配错误成功，句柄非空、约 64 MiB 余量归零 | 两卡紧额 OOM `2`、空句柄、余量不变，重试及读回通过 |
+| locality 默认、当前及显式 pool | 原生与紧额行可执行；不以 pool 行的通过推断 Graph/VMM 也覆盖 locality | 两卡 × 三种池 × standard/PTSZ，原生与紧额共 24/24，匹配原生非法域结果，拒绝、重试、回读及配额事件通过 |
+| locality Graph launch/upload | 原生可执行；紧额错误返回成功并产生输出 | 两卡 × launch/upload × standard/PTSZ，原生与紧额共 16/16，保留非法域结果和正确 OOM 事件数 |
+| 跨卡 conditional Graph | 595.84 同探针下 `main` 与修复前均错误准入 | R620 两个原生读回行和两个紧额行通过：只收紧目标卡，拒绝后无 exec、两卡 stack/余量不变且输出为零，释放后重试两卡读回 1…128 |
+| EAGER/LAZY 对端驻留 | 595.84 的四个 EAGER、四个 LAZY 紧额行错误准入 | R620 原生和候选宽额观察 peer 增长；内存/文件 × 正逆序，紧额 EAGER 4/4 回滚并清空句柄，LAZY 4/4 已学习成本拒绝冷 context，重试读回 73 |
+| Green context 直调/proc/proc-v1 | 595.84 紧额六组错误准入 | R620 原生、紧额各 6/6；紧额拒绝清空 handle、current 和余量保持，成功重试并恢复 |
+| 进程/锁/内存/SM | 同一探针覆盖现有双卡行为 | 争用使同卡请求拒绝，另一卡仍读回 42，重试和两卡余量恢复；CUDA/NVML 总量、物理 slot OOM、两个 ABI 的 ledger/Graph ownership、限流 UUID 均通过 |
+| Vulkan logical device / mixed | 有同探针对照 | 每种 CUDA 顺序、每个 Vulkan UUID 均执行 native/core-off/core-on；混合负载核验另一物理 UUID 有 CUDA kernel，限流仅出现在目标卡 |
+
+已知共享缺口的发布范围仍需决定：普通首发扩栈越限、device malloc heap 首次使用越限、普通 async pool 复用与 capture 误拒；现有实测未证明这三个问题是相对冻结 `main` 的回归。正非零 locality、多成员 Vulkan 组、真实远程 Kubernetes 和真实 host PID 复用分别记录为能力/环境未覆盖。
+
+R620 的补充控制必须按串行、空闲 GPU 解读。一次并行启动的补充批次同时留下了 GPU 进程，导致 session/Green/部分 tight 行不能作为结果；原始日志仍保留在 `r620-extra.IGPm8H/`、`graph-concurrent-r620.nYWPIo/` 和 `r620-tight-metrics.VPEQGu/`。其中 Graph setter 并发日志明确记录 `ret=0`、最终 limit `2048`、current context 保持，且成功控制行 `failed=0`；但同批次的另一行受余量污染，不纳入通过计数。
+
+空闲、串行的 Graph 校准日志在 `/var/tmp/vgpu-final-node.KU4YJL/r620-serial-controls.Xt8L6E/graph/`：候选库的 standard/PTSZ、普通/foreign/mixed 小帧行均返回 0；冻结 `main` 的小帧紧额行错误建立 exec 并返回 1，而候选返回 OOM `2`、空 exec、余量保持。`main` 的大帧对照因其 64 KiB 原生增长已超过可用余量，不能替代小帧 admission 对照；它只证明本机原生的增长行为。候选的全矩阵主验收仍以 `exact-2301d16f-after.h86ocj/` 为准。
+
+**收尾复核。** 对照 `per-item.jsonl`、原始汇总及行日志：`main` 的 126 个可比 PASS 在候选全部保持；另 30 个实际断言失败在候选通过，2 个旧版缺显式入口的用例在候选各执行了 4 次调用并通过。原始 `main` 汇总将这 32 行分成 16 个 `FAIL` 和 16 个逐行 `INCOMPLETE`；后 16 行中 14 个执行后失败、2 个缺旧入口。候选共 158 PASS，统一入口仍退出 1：两卡的非零 locality 请求均返回 801、无句柄，域 0 的 VMM、pool 和 Graph 均通过。比较分组如下，具体行名、两个进程退出码及链接见 `per-item.md`。
+
+| 同一 R620 环境下的断言 | `main` → 候选 |
+| --- | --- |
+| 显式 context 查询（两卡） | 0 次调用，缺旧入口 → 每卡 4 次，保留原生路由结果 |
+| Graph 显式同步（两卡 × standard/PTSZ） | 0/4，reservation 未按目标 context 清理 → 4/4 |
+| 紧额 locality VMM / Graph launch、upload | 0/2、0/8，误准入并改变输出 → 2/2、8/8，OOM `2`、输出和余量保持，重试与回读通过 |
+| 跨卡 conditional Graph（正逆序） | 0/2，紧额产生有效 exec → 2/2，OOM `2`、空 exec、两个输出不变、两卡余量恢复，重试读回 1…128 |
+| EAGER / LAZY（内存、文件 × 正逆序） | 各 0/4，紧额返回有效句柄 → 各 4/4；EAGER 回滚整库，LAZY 拒绝冷 context 后重试读回 73 |
+| Green context（正逆序 × direct/proc/proc-v1） | 0/6，旧版缺配额 hook → 6/6，紧额拒绝、保持 current 和余量，释放后重试恢复 |
+
+空闲检查包围每组定向控制（以下目录均位于双卡节点 `/var/tmp/vgpu-final-node.KU4YJL/`）：
+
+- **Vulkan memory** `r620-vulkan-readback.z0G6kE/`：固定物理 UUID A，运行前实际空闲 9884 MiB，配置 3072 MiB。native/off 各分配 13 × 256 MiB，在最后一个设备显存块写入并经 staging 完整读回 1024 个 `0x5a193c77`；on 成功 11 块、下一块超过配额时返回 `VK_ERROR_OUT_OF_DEVICE_MEMORY` (`-2`)、输出句柄仍空，最后一个成功块也完成同样读回。三路释放后 NVML 增量均为 0、进程退出码均为 0。
+- **Graph setter/conditional** `r620-race-session.Lx2czQ/`：standard/PTSZ × 正逆序 4/4；ELF 核对 `cuGraphLaunch` / `cuGraphLaunch_ptsz`，conditional 节点使用同一 `cuGraphAddNode` 入口。并发 setter 返回 0、最终 limit 为 2048、current 保持；tight instantiate 返回 2 和空 exec，两个输出仍为零、两卡余量和 stack 保持（检查前先撤销测试 setter 的显式增长）。释放填充后，两卡均读回 1…128，最终两卡余量恢复。
+- **Session** 同目录：1024 MiB 旧 fixture 在两路都无法容纳两个 216 MiB CUDA context 加两个 320 MiB 首次分配。重新校准共享 1536 MiB、独立各 640 MiB，保持原断言：共享只剩 464 MiB 时，512 MiB 拒绝且余量不变，释放 320 MiB 后重试成功；独立会话各剩 104 MiB、互不串账，各自 OOM/保持输出及余量/释放并重试。`main` 与候选均通过 PID 注册和清理、缺会话/缺配额/缺或空 PID 表拒绝、PID 查询和本地同 cgroup 共享行。
+- **本地 PID namespace** 同目录：两库在原 fixture 的仅 cgroup 模式 `2` 下都未计入 peer；在 R620 开源模块上使用 cgroup + open-kernel 模式 `102` 后，两库的 `local-pidns-open` 行均退出 0，运行前后节点无计算进程。此项验证同 cgroup 内的共享计费；真实 host PID 重用仍未执行。
