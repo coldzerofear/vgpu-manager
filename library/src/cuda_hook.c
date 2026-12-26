@@ -790,6 +790,9 @@ CUresult cuStreamDestroy(CUstream hStream);
 CUresult cuStreamSynchronize(CUstream hStream);
 CUresult cuStreamSynchronize_ptsz(CUstream hStream);
 CUresult cuCtxSynchronize(void);
+CUresult cuCtxSynchronize_v2(CUcontext ctx);
+CUresult cuCtxGetDevice(CUdevice *device);
+CUresult cuCtxGetDevice_v2(CUdevice *device, CUcontext ctx);
 CUresult cuMemAllocFromPoolAsync(CUdeviceptr *dptr, size_t bytesize,
                                  CUmemoryPool pool, CUstream hStream);
 CUresult cuMemAllocFromPoolAsync_ptsz(CUdeviceptr *dptr, size_t bytesize,
@@ -920,6 +923,9 @@ entry_t cuda_hooks_entry[] = {
     {.name = "cuStreamSynchronize", .fn_ptr = cuStreamSynchronize},
     {.name = "cuStreamSynchronize_ptsz", .fn_ptr = cuStreamSynchronize_ptsz},
     {.name = "cuCtxSynchronize", .fn_ptr = cuCtxSynchronize},
+    {.name = "cuCtxSynchronize_v2", .fn_ptr = cuCtxSynchronize_v2},
+    {.name = "cuCtxGetDevice", .fn_ptr = cuCtxGetDevice},
+    {.name = "cuCtxGetDevice_v2", .fn_ptr = cuCtxGetDevice_v2},
     {.name = "cuMemAllocFromPoolAsync", .fn_ptr = cuMemAllocFromPoolAsync},
     {.name = "cuMemAllocFromPoolAsync_ptsz", .fn_ptr = cuMemAllocFromPoolAsync_ptsz},
     {.name = "cuGraphAddMemAllocNode", .fn_ptr = cuGraphAddMemAllocNode},
@@ -4114,8 +4120,8 @@ CUresult cuGetProcAddress(const char *symbol, void **pfn, int cudaVersion,
      * pointer to *pfn based on cudaVersion (e.g. cuCtxCreate_v4 vs _v2).
      * Overwriting it with whatever we export under the unversioned base name
      * would bind a CUDA 13 caller to our 3-arg v2 wrapper (or vice versa),
-     * misaligning the parameter frame on the next call. Safe to skip: we
-     * don't hook these families, so keeping the real pointer loses nothing. */
+     * misaligning the parameter frame on the next call. Keep the real pointer
+     * if exact routing could not identify its ABI. */
     if (is_abi_conflict_base(symbol)) {
       LOGGER(VERBOSE, "cuGetProcAddress: keep libcuda pointer for ABI-conflict "
                       "family %s (cudaVersion=%d)", symbol, cudaVersion);
@@ -7889,16 +7895,16 @@ static uint64_t graph_sync_snapshot(void) {
   return __atomic_load_n(&g_graph_submitted, __ATOMIC_ACQUIRE);
 }
 
-/* After a synchronize of stream (or of the current context, whole_ctx) succeeded: the
+/* After a synchronize of a stream or context succeeded: the
  * graphs whose launches returned before it began have finished. Their records stop
  * counting, and stop holding on to the largest need of their stream. A launch still
  * under way when it began (pending, or returned after the snapshot) is left alone. */
-static void graph_running_synced(CUstream stream, int ptsz, int whole_ctx, uint64_t snap) {
+static void graph_running_synced(CUstream stream, int ptsz, int whole_ctx, CUcontext ctx, uint64_t snap) {
   if (snap == 0) return;
-  CUcontext ctx = NULL;
   graph_skey_t k;
   memset(&k, 0, sizeof(k));
-  if (whole_ctx || stream == NULL || stream == CU_STREAM_PER_THREAD || stream == CU_STREAM_LEGACY) {
+  if (ctx == NULL &&
+      (whole_ctx || stream == NULL || stream == CU_STREAM_PER_THREAD || stream == CU_STREAM_LEGACY)) {
     if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetCurrent, &ctx) != CUDA_SUCCESS || ctx == NULL) return;
   }
   if (!whole_ctx) {
@@ -7926,21 +7932,28 @@ static void graph_running_synced(CUstream stream, int ptsz, int whole_ctx, uint6
 CUresult cuStreamSynchronize(CUstream hStream) {
   uint64_t snap = graph_sync_snapshot();
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuStreamSynchronize), hStream);
-  if (ret == CUDA_SUCCESS) graph_running_synced(hStream, __CUDA_API_IS_PTSZ, 0, snap);
+  if (ret == CUDA_SUCCESS) graph_running_synced(hStream, __CUDA_API_IS_PTSZ, 0, NULL, snap);
   return ret;
 }
 
 CUresult cuStreamSynchronize_ptsz(CUstream hStream) {
   uint64_t snap = graph_sync_snapshot();
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamSynchronize_ptsz, hStream);
-  if (ret == CUDA_SUCCESS) graph_running_synced(hStream, 1, 0, snap);
+  if (ret == CUDA_SUCCESS) graph_running_synced(hStream, 1, 0, NULL, snap);
   return ret;
 }
 
 CUresult cuCtxSynchronize(void) {
   uint64_t snap = graph_sync_snapshot();
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxSynchronize);
-  if (ret == CUDA_SUCCESS) graph_running_synced(NULL, 0, 1, snap);
+  if (ret == CUDA_SUCCESS) graph_running_synced(NULL, 0, 1, NULL, snap);
+  return ret;
+}
+
+CUresult cuCtxSynchronize_v2(CUcontext ctx) {
+  uint64_t snap = graph_sync_snapshot();
+  CUresult ret = CUDA_ENTRY_CHECK_STRICT(cuda_library_entry, cuCtxSynchronize_v2, ctx);
+  if (ret == CUDA_SUCCESS) graph_running_synced(NULL, 0, 1, ctx, snap);
   return ret;
 }
 

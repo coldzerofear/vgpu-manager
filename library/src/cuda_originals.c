@@ -101,6 +101,10 @@ CUresult cuCtxGetDevice(CUdevice *device) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxGetDevice, device);
 }
 
+CUresult cuCtxGetDevice_v2(CUdevice *device, CUcontext ctx) {
+  return CUDA_ENTRY_CHECK_STRICT(cuda_library_entry, cuCtxGetDevice_v2, device, ctx);
+}
+
 CUresult cuCtxGetLimit(size_t *pvalue, CUlimit limit) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxGetLimit, pvalue, limit);
 }
