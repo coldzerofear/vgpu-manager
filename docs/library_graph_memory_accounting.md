@@ -131,6 +131,14 @@ GPU0 完整单卡运行入口退出 0：39 项通过，C 测试 `test_fork_inher
 同一 Release 的首次双卡逆序与此运行存在时间重叠；单卡结果见 `single.log`、`single.exit`，
 双卡结论以独占复验为准。
 
+### 稀疏索引回归的 ASan/UBSan 验证
+
+以 `46d88c97` 的 Git 归档执行 `make test-sanitize`，退出 0：无 GPU 40 项全过，
+包含 `test_device_config_env`；Vulkan 9 项通过，`test_vk_dlsym` 因插桩库按设计不导出
+`dlsym` 而跳过。此次插桩库 SHA256 为
+`dc1bd2df8e1318ed6cf72b9db4c3ede18d678388eb246ee12b0ce8107fb6544a`，与仅归档生产提交
+的插桩构建号分开记录。证据见 `/var/tmp/vgpu-46d88c97-sanitizer.9dgZYX/`。
+
 ### 混合 graph 与 SM 成本复验
 
 在精确生产源 `f7997f44` 上追加的 `[AB]` 夹具把 alloc、memset、kernel 和 memcpy
