@@ -77,7 +77,8 @@ static int check_contention(int fd, const CUcontext ctx[2]) {
   return 0;
 }
 
-static int check_device(CUdevice dev, const char *expected_uuid, size_t expected_total) {
+static int check_device(CUdevice dev, const char *expected_uuid, size_t expected_total,
+                        size_t native_cuda_total) {
   CUuuid uuid;
   CHECK_DRV_API(cuDeviceGetUuid(&uuid, dev));
   const unsigned char *b = (const unsigned char *)uuid.bytes;
@@ -93,18 +94,53 @@ static int check_device(CUdevice dev, const char *expected_uuid, size_t expected
   printf("device=%d uuid_match=%d quota=%zu expected=%zu nvml_ret=%d nvml_quota=%llu\n",
          dev, !strcmp(text, expected_uuid), total, expected_total, ret,
          ret == NVML_SUCCESS ? memory.total : 0ULL);
-  return strcmp(text, expected_uuid) != 0 || total != expected_total ||
-         ret != NVML_SUCCESS || memory.total != expected_total;
+  size_t cuda_total = native_cuda_total && native_cuda_total < expected_total ? native_cuda_total : expected_total;
+  return strcmp(text, expected_uuid) != 0 || ret != NVML_SUCCESS ||
+         (expected_total && (total != cuda_total || memory.total != expected_total));
+}
+
+static int check_oom_metrics(const CUcontext ctx[2], const char *const requests[2]) {
+  for (int i = 0; i < 2; i++) {
+    char *end;
+    unsigned long mib = strtoul(requests[i], &end, 10);
+    if (!mib || *end || mib > SIZE_MAX / MIB) return 1;
+    CHECK_DRV_API(cuCtxSetCurrent(ctx[i]));
+    size_t before, after, total;
+    CHECK_DRV_API(cuMemGetInfo(&before, &total));
+    CUdeviceptr ptr = 0;
+    printf("oom begin: ordinal=%d\n", i);
+    fflush(stdout);
+    CUresult ret = cuMemAlloc(&ptr, mib * MIB);
+    printf("oom end: ordinal=%d\n", i);
+    fflush(stdout);
+    CHECK_DRV_API(cuMemGetInfo(&after, &total));
+    printf("oom: ordinal=%d request_mib=%lu room=%zu ret=%d pointer_set=%d after=%zu\n",
+           i, mib, before, ret, ptr != 0, after);
+    if (ret != CUDA_ERROR_OUT_OF_MEMORY || ptr || after != before) return 1;
+    unsigned value = 0;
+    CHECK_DRV_API(cuMemAlloc(&ptr, MIB));
+    CHECK_DRV_API(cuMemsetD32(ptr, 42, 1));
+    CHECK_DRV_API(cuMemcpyDtoH(&value, ptr, sizeof(value)));
+    CHECK_DRV_API(cuMemFree(ptr));
+    CHECK_DRV_API(cuMemGetInfo(&after, &total));
+    if (value != 42 || after != before) return 1;
+  }
+  return 0;
 }
 
 int main(int argc, char **argv) {
   if (argc == 3 && !strcmp(argv[1], "worker")) return contention_worker(atoi(argv[2]));
   int contention = argc == 6 && !strcmp(argv[5], "contention");
-  if (argc != 6) {
-    fprintf(stderr, "usage: %s uuid0 quotaMiB0 uuid1 quotaMiB1 locked-host-slot|contention\n", argv[0]);
+  int metrics = (argc == 8 || argc == 10) && !strcmp(argv[5], "metrics");
+  int native = metrics && !strcmp(argv[2], "native") && !strcmp(argv[4], "native");
+  if (argc != 6 && !metrics) {
+    fprintf(stderr, "usage: %s uuid0 quotaMiB0 uuid1 quotaMiB1 locked-host-slot|contention|metrics "
+                    "[requestMiB0 requestMiB1 [nativeBytes0 nativeBytes1]]\n", argv[0]);
     return 2;
   }
-  VGPU_REQUIRE_PRELOAD();
+  if (!native) {
+    VGPU_REQUIRE_PRELOAD();
+  }
   CHECK_DRV_API(cuInit(0));
   int count;
   CHECK_DRV_API(cuDeviceGetCount(&count));
@@ -119,9 +155,22 @@ int main(int argc, char **argv) {
   for (int i = 0; i < 2; i++) {
     CHECK_DRV_API(cuDeviceGet(&dev[i], i));
     CHECK_DRV_API(cuCtxCreate(&ctx[i], 0, dev[i]));
-    failed |= check_device(dev[i], argv[1 + 2 * i], strtoul(argv[2 + 2 * i], NULL, 10) * MIB);
+    size_t expected = native ? 0 : strtoul(argv[2 + 2 * i], NULL, 10) * MIB;
+    if (!native && !expected) return 2;
+    size_t native_total = argc == 10 ? strtoull(argv[8 + i], NULL, 10) : 0;
+    if (argc == 10 && !native_total) return 2;
+    failed |= check_device(dev[i], argv[1 + 2 * i], expected, native_total);
   }
   if (failed) return 1;
+  if (metrics) {
+    const char *requests[] = {argv[6], argv[7]};
+    failed = check_oom_metrics(ctx, requests);
+    CHECK_DRV_API(cuCtxDestroy(ctx[1]));
+    CHECK_DRV_API(cuCtxDestroy(ctx[0]));
+    if (nvmlShutdown() != NVML_SUCCESS) failed = 1;
+    if (!failed) puts("dual OOM controls: PASS");
+    return failed;
+  }
   if (contention) {
     int channel[2], status;
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, channel)) return 1;

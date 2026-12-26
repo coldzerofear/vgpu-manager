@@ -2302,6 +2302,8 @@ VMM import 单卡对照（GTX 1050 Ti、580.196.07、CUDA 12.9、768 MiB、cgrou
 
 Device malloc heap 单卡确认缺口（GTX 1050 Ti、580.196.07、CUDA 12.9）：设置 512 MiB heap 后 NVML 进程驻留仍为 48 MiB；加载带 device `malloc` 的 cubin 后为 56 MiB，取函数不再增长。首次 kernel 实际分配并释放 4 MiB，NVML 驻留增加 514 MiB 到 570 MiB；同步后读回 73，卸载 module 不释放 heap，销毁 context 后归零。原生和 3072 MiB preload、512 MiB preload 三组在 EAGER/LAZY 下均执行成功；512 MiB preload 组报告余量 0 且实际驻留越限 58 MiB。CUDA 13.0 公开函数属性没有指示 kernel 会执行 device malloc 的属性。需另行设计只在真正需要 heap 时生效的准入；不能用 setter 预扣代替。对照源码及六组日志在 `/var/tmp/vgpu-ctx13.BogBlG/heap-*`。
 
+入仓探针 `probe_device_malloc_heap` 将 `used`、`unused` 两个 kernel 放入同一个 cubin。EAGER/LAZY × 原生/3072/512 MiB 共 12 组都读回 73 并在销毁后归零。512 MiB 预加载时，调用 `malloc` 的分支再次达到 570 MiB；同 cubin 中未调用 `malloc` 的分支维持 56 MiB，剩余 473,481,216 字节。以 module 文件是否含 `malloc` 作统一预扣也会误拒该对照。现有公开入口没有可靠的 launch 前判断或 launch 后撤销，暂未改变生产准入。日志 `/var/tmp/vgpu-ctx13.BogBlG/single-matrix.TuOPo3/heap-*.log`。
+
 真实 lupine RPC：配对的 `v2.2.2-cuda-12.9.1` 静态 client/server 在单卡 Podman 节点实跑。客户端没有 GPU 设备或真驱动，只链接 shim，并为两个会话各注入 `LUPINE_SESSION` 和 `LUPINE_WORKLOAD_ID`；服务端使用 host PID、预加载库及 checkpoint provider。主机构建的库要求高于 glibc 2.28，改用该基线重建；托管 CUDA/NVML 的 CDI 目录加入服务端 `LD_LIBRARY_PATH` 后，512/768 MiB 会话均初始化成功，在恰余 64 MiB 时拒绝 96 MiB 请求（OOM 2，空指针、余量不变），释放填充后重试、读回 42 并恢复余量。服务端子进程 PID 在会话中可见，正常断连后删除。无配额会话在 provider 被拒，客户端 `cuInit` 返回 46；普通退出复跑触发客户端清理超时。最终独立探针在负例记录 `cuInit` 后直接退出，有效会话仍走正常退出，整套退出 0。此结果为真实 transport 的验收，与本地 provider 对照及待测的 Kubernetes 注入分开。
 
 ### 单卡完整回归（2026-12-26）
