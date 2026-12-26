@@ -2527,3 +2527,9 @@ R620 CUDA 13.4，原生以及 `3da7e660` 各退出 0。`cuMemcpy_ptds` 和 `cuMe
 R620 原生/`3da7e660` × standard/PTSZ 四路退出 0。共享 context 上，一个线程切换当前池，另一个线程用 barrier 确认切换完成后提交分配；两池交替 8 次。每次 `cuDeviceGetMemPool` 及指针的 `CU_POINTER_ATTRIBUTE_MEMPOOL_HANDLE` 对应选中池，仅该池新增 32 MiB used，写入读回 73。前 7 次 async free 后 used 归零，保留 32 MiB backing；最后 async alloc / sync free 的 used 指标仍为 32 MiB，原生与候选一致，恢复原池并 trim 后两池 reserved 均为 0。另起普通分配，读回 73 后 async free 成功。此对照覆盖同步交接，切换与分配调用重叠时的归属以及紧额复用/捕获误拒仍待独立验证。
 
 证据 `r620-pool-final.xwbzht/{switch.c,run.sh,switch-*.log,elf-*.log,probe.sha256,hash-check.log,commands.log,exit-codes.tsv,idle.tsv}`。前两版强制 mixed free 的 used 立即归零并重复使用该池，均被原生对照否决，保留在 `r620-copy-pool.wmdvWV/` 和 `r620-pool-calibrated.K8geen/`。原始 `test_alloc_pool_async` 两 ABI 的原生/预加载全为 77：原生跳过 UVA，预加载 A–E 断言通过但跳过未开 VMEMORY_NODE 的 teardown。
+
+#### 已禁用 Graph kernel 的缓存计价（2026-12-27）
+
+在 R620 `3da7e660` 上从已校验库的 ELF `g_graph_cost` 符号定位，以 exec 句柄只读观察缓存，运行期间不并发修改该 exec。standard/PTDS 两路中，节点按 `1/0/1` 启停，三阶段 4096 项读回 `73/0/73`，而缓存 token 始终为 **1,048,576**。每阶段传入未关联的 clone 节点执行 setter 均返回 1，随后原节点查询及执行符合预期；同形 clone 的 exec update 返回 0，成本维持原值。原生与候选共四行退出 0。前一版在 update 后直接用 clone 节点做 setter，原生与候选均返回 1；最终探针将该 update 移到启停检查之后。确认禁用状态未反映到缓存成本；实际扣费/等待拆分、不同工作量或禁用状态下的 update、并发启停/launch 语义及修复仍未核销。
+
+证据 `r620-graph-tokens-final.dJv2uH/{tokens.cu,run.sh,tokens-*.log,probe.sha256,hash-check.log,commands.log,exit-codes.tsv,idle.tsv}`；早期 update 顺序的日志在 `r620-graph-tokens.BCZidF/`。
