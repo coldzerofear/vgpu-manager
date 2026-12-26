@@ -16,6 +16,7 @@ The results these were written for are in `docs/library_graph_memory_accounting.
 | `probe_graph_throttle` | Is every graph charged to the core limit, however many live, while the table grows under load? | Read the rates: all about equal and far below the rate without the library |
 | `probe_launch_device` | Is a graph launch charged to the exec's device with another device current, also after an update there? Do the gap events stay in their context, and does such a launch count as activity on its device? | Checked: no rate above 3x the first, a launch after an idle gap waits out its duty cycle, one right after a launch from the other device does not. Run with both limits at 100 for the rate to compare with |
 | `probe_explicit_pool_device` | Do an explicit pool and a VMM allocation on CUDA device 1 use its quota when the stream and current context are on device 0? | Each allocation reports device 1, succeeds with only device 0 squeezed, and gets an OOM with only device 1 squeezed |
+| `probe_green_ctx_quota` | Does green context creation respect 16 MiB of quota headroom? | The old library allows creation and clamps headroom to zero; the fixed library returns OOM with a null handle, unchanged current context and headroom, and succeeds after freeing the filler |
 | `probe_library_residency` | At which API boundaries does a CUDA library allocate and release memory? | Prints samples for EAGER and LAZY. Use `file` for `cuLibraryLoadFromFile` or `split` for two GPUs. With preload, one visible GPU and EAGER mode, `quota` checks rejection, unchanged current context, recovered headroom and successful retry. Set `VGPU_PROBE_LIBRARY_GETPROC=1` to cover procedure lookup |
 | `probe_array_residency` | How much device memory do narrow and tall CUDA arrays commit? | Prints residency before and after destruction. With `quota`, requires OOM and restored headroom, then checks that retry succeeds after releasing the filler. Select `3d-api` for `cuArray3DCreate` or `mipmap` for an eight-level mip chain |
 | `probe_launch_stack_quota` | When does a large local frame increase the context stack? | Run with EAGER and LAZY. `preflight` measures an explicit raise and restore. `graph` samples capture, instantiate, upload and launch, and `graph-foreign` instantiates with another context current. With preload, `graph-quota` and `graph-foreign-quota` check OOM, cleared exec, restored stack and headroom, and correct output after retry. `quota` reproduces the remaining ordinary launch gap |
@@ -40,6 +41,14 @@ after releasing the filler. The current library reproduces the quota failure.
 
 To run the driver-API GPU tests against an instrumented library, see
 `make test-gpu-sanitize`.
+
+Run `probe_green_ctx_quota native|old|fixed direct|proc|proc-v1` on one visible GPU
+with CUDA 12.4 or newer. Use no preload for `native`, and the corresponding
+library with a 1024 MiB memory limit and no overselling for `old`/`fixed`.
+`proc` uses the five-argument resolver; `proc-v1` uses the four-argument ABI.
+The native control uses a 961 MiB filler and reports physical free memory;
+the preload runs fill the configured quota until exactly 16 MiB remains.
+Run each case in a fresh process; unsupported SM resource queries exit 77.
 
 Run `probe_explicit_pool_device` directly from the build's `test/probes`
 directory under `LD_PRELOAD=libvgpu-control.so` in an isolated configuration

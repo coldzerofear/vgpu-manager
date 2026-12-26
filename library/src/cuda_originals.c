@@ -3018,6 +3018,10 @@ CUresult cuStreamGetCtx_v2_ptsz(CUstream hStream, CUcontext *pCtx, CUgreenCtx *p
                          pCtx, pGreenCtx);
 }
 
+CUresult cuGreenCtxDestroy(CUgreenCtx greenCtx) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuGreenCtxDestroy, greenCtx);
+}
+
 CUresult cuGreenCtxStreamCreate(CUstream* phStream, CUgreenCtx greenCtx,
                                 unsigned int flags, int priority) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuGreenCtxStreamCreate, phStream,

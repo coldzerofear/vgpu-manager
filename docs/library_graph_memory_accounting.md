@@ -2238,6 +2238,12 @@ GTX 1050 Ti、驱动 580.196.07、CUDA 12.9。在私有挂载命名空间串行�
 - VMM 最小和推荐粒度均为 2 MiB；原生/预加载的粒度 ±1 字节返回 `CUDA_ERROR_INVALID_VALUE`（1）、无句柄或增长；2 MiB 合法请求增长正好 2 MiB、释放完全恢复。16 MiB 配额余量内 2 MiB 成功，20 MiB 返回 OOM 2、输出和余量不变；同填充原生两者均成功。CUDA 13.4 头文件将 localized device/domain 编码放在 `CUmemLocation` 的 union 内，location type 为 6；当前驱动对 locality-domain count（属性 149）两路均返回 1（INVALID_VALUE）。location type 6 的粒度查询两路均返回 2 MiB，但 `cuMemCreate` 两路均返回 1、空句柄；正向准入待支持驱动与设备。
 - Green context 原生和预加载充足额度均成功，`cuGreenCtxCreate` 增长 50 MiB，销毁完全恢复。预加载仅余 16 MiB 时仍成功并使余量归零，原生同填充亦成功；独立缺口待评估。验收应确认拒绝的返回码、句柄、current context 和余量，释放填充后重试成功，撤销失败时保留调用者可清理的句柄。
 
+### Green context 单卡准入与回滚（2026-12-26）
+
+`cuGreenCtxCreate` 在 `dev` 指定的设备上增长，创建不会切换 current context；`cuGreenCtxDestroy` 释放 green context 对该设备 primary context 的引用。复用 context/module 的驱动增长检查：按 `dev` 采样，通过设备额度锁复查增长，离开该锁后销毁。仅销毁成功才清空输出并返回 OOM；驱动原始错误原样传回，销毁失败保留原成功结果及可清理句柄。销毁转发不引入账本。桩分别覆盖驱动错误、拒绝回滚和销毁失败后调用者清理。
+
+`probe_green_ctx_quota` 在 GTX 1050 Ti / 580.196.07 / CUDA 12.9 上按直接调用、五参及四参 `cuGetProcAddress` 各跑原生、旧库和修复库，共 9 路实际执行。原生同量填充后创建增长 50 MiB；旧库 1024 MiB 配额下仅余 16 MiB 仍成功、余量归零。修复库三条入口均为 OOM 2、空句柄、current 保持、余量仍为 16 MiB；释放填充后重试成功，增长 50 MiB，销毁后恢复。跨设备归属留最终双卡窗口。
+
 ### 单卡完整回归（2026-12-26）
 
 在同一 GPU 上以 3072 MiB 显存额度、30% SM 限额并开启 vmem，使用私有挂载命名空间与 Release 库运行 `library/test/run_tests_with_env.sh`。逐项日志中 39 个 C/C++ 测试报告 PASS；`test_fork_inherit` 的子进程在 `cudaDeviceReset` 返回 3（初始化失败），以 77 跳过，仍需支持 fork+CUDA 的环境。单卡 PASS 不覆盖双设备分支。
