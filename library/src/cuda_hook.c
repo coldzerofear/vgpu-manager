@@ -2972,7 +2972,9 @@ static void balance_batches(int device_count) {
     batches[i].batch_code = i;
     batches[i].vk_host = -1;
     current_index += current_size;
-    (void)active_utilization_notifier(&batches[i]);
+    if (active_utilization_notifier(&batches[i]) != 0) {
+      LOGGER(FATAL, "cannot initialize CUDA without the SM watcher for batch %d", i);
+    }
   }
 }
 
