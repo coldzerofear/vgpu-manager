@@ -85,6 +85,12 @@ NVML 空闲视图分别为 2 GiB 和 3 GiB，used 均为 0。删除前后逐 UID
 `NodeUnprepareResources` 成功且 Pod、Claim、checkpoint、CDI 与宿主路径均已清除。
 夹具 SHA256 与原始记录见 `/var/tmp/vgpu-dra-quota.vdijWL/`。
 
+无 GPU 回归 `test_device_config_env` 直接调用生产 loader，由 `make test-nogpu` 发现。
+独立子进程分别覆盖仅 `_0`、仅 `_1`、非连续 `_1/_3`（异显存、算力、ratio）、
+旧逗号列表优先和 NVIDIA 回退，同时断言空槽未激活。R620 上修复版五项通过；换回
+`c07d386d` 父提交的 loader 后仅 `_1` 断言按预期失败。原始日志见
+`/var/tmp/vgpu-env-test.AuIajm/{green,red}.log`。
+
 ### 混合 graph 与 SM 成本复验
 
 在精确生产源 `f7997f44` 上追加的 `[AB]` 夹具把 alloc、memset、kernel 和 memcpy

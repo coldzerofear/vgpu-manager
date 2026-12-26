@@ -446,6 +446,19 @@ if(BUILD_SM_NODE_TESTS)
         SESSION_FIXTURE_SO_PATH="$<TARGET_FILE:session_downstream_fixture>")
     add_dependencies(test_session_provider session_downstream_fixture)
 
+    add_executable(test_device_config_env
+        test/nogpu/test_device_config_env.c
+        src/cuda_originals.c
+        src/nvml_originals.c
+        src/cuda_hook.c
+        src/nvml_hook.c
+        src/loader.c
+        src/register.c
+        src/checkpoint_provider.c
+        ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_device_config_env PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
     add_executable(test_sm_node_init_lock
         test/nogpu/test_sm_node_init_lock.c
         src/cuda_originals.c
@@ -708,6 +721,7 @@ foreach(vgpu_nogpu_test
         test_session_paths
         test_session_pids_concurrency
         test_session_provider
+        test_device_config_env
         test_cuda_absent
         test_cgroup_match
         test_container_pid
