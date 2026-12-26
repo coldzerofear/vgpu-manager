@@ -2541,3 +2541,7 @@ R620 原生/`3da7e660` × standard/PTSZ 四路退出 0。共享 context 上，�
 R620 `4097×4096`、8 级、BC1/BC7、原生/`3da7e660` 在 ordinal 0 和 1 共八行退出 0。两格式的 base 估计为 8,396,800 / 16,793,600 B，原生实测驻留为 12,582,912 / 23,068,672 B。候选填充后的余量为 10,002,432 / 18,391,040 B，均在 base 与驻留之间；调用返回 OOM 2、空句柄，余量精确保持，释放 filler 后重试及清理恢复原值。OOM 指标分别落到实际设备 slot 0/1。
 
 `3da7e660` 的 `test_driver_growth_limit` 在 Release 与 ASan+UBSan 各 1297 断言通过、退出 0；已有 array fixture 覆盖驱动直接返回错误、后置回滚恢复，以及回滚 destroy 失败时保留成功返回和活句柄。显存采样失败对 BC/mipmap 后置准入的定向矩阵仍开放。证据 `r620-bc-array.2bs0bE/`、`r620-bc-array-device1.cavdlT/` 的源码、运行命令、逐行日志/退出及哈希，和 `r620-3da7e660.nhbHH4/{cpu-build,asan-build}/driver-growth.{log,exit}`、`driver-growth.sha256`。
+
+#### NVML 前序物理卡无权限（2026-12-27）
+
+`3da7e660` 临时 NVML fixture：物理索引 0 返回 `NVML_ERROR_NO_PERMISSION`，索引 1 返回配置的 UUID。通过 `init_devices_mapping` 正常入口后两者都被枚举一次；会话数为 1，查询会话索引 0 只访问物理索引 1，索引 1 越界且输出句柄保持，123 MiB 用量归属正确。Release 8/8、退出 0；ASan+UBSan 8/8、退出 0，LSan 仅对 `read_version_from_proc` 报告的一次 240 B `getline` 泄漏使用具名抑制。初版直接调底层初始化，后续正常入口又初始化一次，导致请求计数断言失败；原始日志及未抑制的泄漏报告继续保留。证据 `r620-nvml-first-denied.ybdiYI/{reproduce.sh,retry.sh,final.sh,*.log,*.exit,*artifacts.sha256}`。泄漏为独立未修项。
