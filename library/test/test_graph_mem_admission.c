@@ -382,7 +382,13 @@ static CUresult launch_and_wait(CUgraphExec ex) {
   return r;
 }
 
-static int multi_device_checked(void) {
+static CUresult submit_two_device_graph(CUgraphExec ex, int upload) {
+  if (!upload) return launch_and_wait(ex);
+  CUresult r = cuGraphUpload(ex, g_stream);
+  return r == CUDA_SUCCESS ? cuStreamSynchronize(g_stream) : r;
+}
+
+static int multi_device_operation(int upload) {
   int count = 0;
   cuDeviceGetCount(&count);
   if (count < 2) { printf("  SKIP (needs 2 devices, have %d)\n", count); return -1; }
@@ -416,8 +422,9 @@ static int multi_device_checked(void) {
   int failed = 0;
   /* Current device full. */
   CUdeviceptr filler = fill_leaving(need / 2);
-  CUresult r = launch_and_wait(ex);
-  describe("cuGraphLaunch (current device's headroom taken)", r);
+  CUresult r = submit_two_device_graph(ex, upload);
+  describe(upload ? "cuGraphUpload (current device's headroom taken)" :
+                    "cuGraphLaunch (current device's headroom taken)", r);
   if (r != CUDA_ERROR_OUT_OF_MEMORY) failed = 1;
   if (filler) cuMemFree(filler);
   /* The other device full: checked by the allocations' location, not by the
@@ -426,22 +433,30 @@ static int multi_device_checked(void) {
   filler = fill_leaving(need / 2);
   CUcontext popped = NULL;
   CHECK_DRV_API(cuCtxPopCurrent(&popped));
-  r = launch_and_wait(ex);
-  describe("cuGraphLaunch (other device's headroom taken)", r);
+  r = submit_two_device_graph(ex, upload);
+  describe(upload ? "cuGraphUpload (other device's headroom taken)" :
+                    "cuGraphLaunch (other device's headroom taken)", r);
   if (r != CUDA_ERROR_OUT_OF_MEMORY) failed = 1;
   if (filler) {
     CHECK_DRV_API(cuCtxPushCurrent(octx));
     cuMemFree(filler);
     CHECK_DRV_API(cuCtxPopCurrent(&popped));
   }
-  r = launch_and_wait(ex);
-  describe("cuGraphLaunch (both freed)", r);
+  r = submit_two_device_graph(ex, upload);
+  describe(upload ? "cuGraphUpload (both freed)" : "cuGraphLaunch (both freed)", r);
   if (r != CUDA_SUCCESS) failed = 1;
   cuGraphExecDestroy(ex);
   cuCtxSynchronize();
   cuDeviceGraphMemTrim(other);
   cuDevicePrimaryCtxRelease(other);
   return failed;
+}
+
+static int multi_device_checked(void) {
+  int launch = multi_device_operation(0);
+  if (launch < 0) return launch;
+  int upload = multi_device_operation(1);
+  return launch || upload;
 }
 
 /* A hand-built alloc-node graph's exec, with its graph gone. */

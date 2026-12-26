@@ -77,13 +77,26 @@ static int check_zero(const char *label, CUdeviceptr dst) {
 int main(int argc, char **argv) {
   const char *kind = argc > 1 ? argv[1] : "kern-null";
   int tight = argc > 2 && strcmp(argv[2], "tight") == 0;
+  int dual = !strcmp(kind, "cond-dual");
+  int conditional = dual || !strcmp(kind, "cond-cross");
   setvbuf(stdout, NULL, _IONBF, 0);
   printf("case=%s tight=%d\n", kind, tight);
   if (tight) VGPU_REQUIRE_PRELOAD();
   CHECK_DRV_API(cuInit(0));
-  CUdevice dev;
+  CUdevice dev, other_dev;
   CUcontext ctx, other = NULL;
   CHECK_DRV_API(cuDeviceGet(&dev, TEST_DEVICE_ID));
+  other_dev = dev;
+  if (dual) {
+    int count;
+    CHECK_DRV_API(cuDeviceGetCount(&count));
+    if (count != 2) {
+      puts("SKIP (cond-dual requires exactly two visible GPUs)");
+      return VGPU_TEST_RC_SKIP;
+    }
+    CHECK_DRV_API(cuDeviceGet(&other_dev, TEST_DEVICE_ID == 0 ? 1 : 0));
+    printf("conditional devices: root=%d body=%d\n", dev, other_dev);
+  }
   CHECK_DRV_API(CUCTX_CREATE(&ctx, 0, dev));
   CUdeviceptr dst = 0, dst2 = 0, dst_other = 0;
   CHECK_DRV_API(cuMemAlloc(&dst, 128 * sizeof(unsigned int)));
@@ -164,8 +177,8 @@ int main(int argc, char **argv) {
       CUresult nr = cuGraphGetNodes(got, NULL, &count);
       printf("moved child nodes ret=%d count=%zu\n", nr, count);
     }
-  } else if (!strcmp(kind, "cond-cross")) {
-    CHECK_DRV_API(CUCTX_CREATE(&other, 0, dev));
+  } else if (conditional) {
+    CHECK_DRV_API(CUCTX_CREATE(&other, 0, other_dev));
     CHECK_DRV_API(cuCtxSetCurrent(other));
     CHECK_DRV_API(cuMemAlloc(&dst_other, 128 * sizeof(unsigned int)));
     CHECK_DRV_API(cuMemsetD32(dst_other, 0, 128));
@@ -216,14 +229,29 @@ int main(int argc, char **argv) {
 
   CHECK_DRV_API(sample("before instantiate", &room, &stack));
   size_t before_room = room, before_stack = stack;
+  size_t before_other_room = 0, before_other_stack = 0;
+  size_t initial_other_room = 0;
   CUdeviceptr filler = 0;
+  if (dual) {
+    CHECK_DRV_API(cuCtxSetCurrent(other));
+    CHECK_DRV_API(sample("before body device fill", &before_other_room, &before_other_stack));
+    initial_other_room = before_other_room;
+    CHECK_DRV_API(cuCtxSetCurrent(ctx));
+  }
   if (tight) {
-    const size_t leave = (size_t)(!strcmp(kind, "cond-cross") ? 1200 : 400) << 20;
-    if (before_room <= leave || cuMemAlloc(&filler, before_room - leave) != CUDA_SUCCESS) {
+    const size_t leave = (size_t)(conditional && !dual ? 1200 : 400) << 20;
+    size_t fill_room = dual ? before_other_room : before_room;
+    if (dual) CHECK_DRV_API(cuCtxSetCurrent(other));
+    if (fill_room <= leave || cuMemAlloc(&filler, fill_room - leave) != CUDA_SUCCESS) {
       printf("SKIP could not fill quota\n");
       return VGPU_TEST_RC_SKIP;
     }
-    CHECK_DRV_API(sample("after filling", &before_room, &before_stack));
+    if (dual) {
+      CHECK_DRV_API(sample("after body device fill", &before_other_room, &before_other_stack));
+      CHECK_DRV_API(cuCtxSetCurrent(ctx));
+    } else {
+      CHECK_DRV_API(sample("after filling", &before_room, &before_stack));
+    }
   }
   CUgraphExec exec = NULL;
   CUresult iret = cuGraphInstantiateWithFlags(&exec, root, 0);
@@ -233,7 +261,7 @@ int main(int argc, char **argv) {
          iret, (void *)exec, room_delta, (long)stack - (long)before_stack);
   if (tight) {
     int refused_ok = iret == CUDA_ERROR_OUT_OF_MEMORY && exec == NULL &&
-                     room_delta == 0 && stack == before_stack;
+                     room == before_room && stack == before_stack;
     printf("tight admission ok=%d\n", refused_ok);
     failed |= !refused_ok;
     if (exec != NULL) {
@@ -244,7 +272,7 @@ int main(int argc, char **argv) {
       size_t other_stack = 0;
       CHECK_DRV_API(cuCtxSetCurrent(other));
       CHECK_DRV_API(sample("other context after refusal", &room, &other_stack));
-      failed |= other_stack != 1024;
+      failed |= dual ? other_stack != before_other_stack || room != before_other_room : other_stack != 1024;
       CHECK_DRV_API(cuCtxSetCurrent(ctx));
     }
     failed |= check_zero("dst-refused", dst);
@@ -254,7 +282,9 @@ int main(int argc, char **argv) {
       CHECK_DRV_API(cuCtxSetCurrent(ctx));
     }
     if (filler) {
+      if (dual) CHECK_DRV_API(cuCtxSetCurrent(other));
       CHECK_DRV_API(cuMemFree(filler));
+      if (dual) CHECK_DRV_API(cuCtxSetCurrent(ctx));
       filler = 0;
       CHECK_DRV_API(sample("after free filler", &room, &stack));
     }
@@ -318,6 +348,7 @@ int main(int argc, char **argv) {
     printf("restore stack ret=%d\n", sr);
     CHECK_DRV_API(sample("after restore", &room, &stack));
   }
+  if (dual && tight) failed |= room != before_room || stack != before_stack;
   if (other != NULL) {
     size_t other_stack = 0;
     CHECK_DRV_API(cuCtxSetCurrent(other));
@@ -326,7 +357,12 @@ int main(int argc, char **argv) {
       printf("other context stack after retry=%zu expected 65536\n", other_stack);
       failed = 1;
     }
-    if (other_stack != 1024) CHECK_DRV_API(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 1024));
+    size_t restore = dual ? before_other_stack : 1024;
+    if (other_stack != restore) CHECK_DRV_API(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, restore));
+    if (dual && tight) {
+      CHECK_DRV_API(sample("body device after restore", &room, &other_stack));
+      failed |= room != initial_other_room || other_stack != restore;
+    }
     if (dst_other != 0) CHECK_DRV_API(cuMemFree(dst_other));
     CHECK_DRV_API(cuCtxSetCurrent(ctx));
   }

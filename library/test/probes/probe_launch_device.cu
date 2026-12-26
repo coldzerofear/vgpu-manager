@@ -170,7 +170,8 @@ int main() {
     }
   }
   /* Only meaningful with a limit on device 0; at 100 this is the rate to compare with. */
-  const char *limit = getenv("CUDA_CORE_LIMIT_0");
+  const char *limit = getenv("VGPU_PROBE_EXEC_CORE_LIMIT");
+  if (limit == NULL) limit = getenv("CUDA_CORE_LIMIT_0");
   if (limit != NULL && atoi(limit) < 100) {
     if (idle < 2 * kernel_ms) {
       printf("FAIL: no duty cycle after an idle gap: the gap events were lost to device 1\n");

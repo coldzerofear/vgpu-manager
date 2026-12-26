@@ -66,6 +66,43 @@ with each GPU's quota below its physical free memory. Set different quotas
 with `CUDA_MEM_LIMIT_0` and `CUDA_MEM_LIMIT_1` when creating the configuration
 from the environment. Repeat after reversing CUDA's visible device order.
 
+### Dual-GPU acceptance
+
+Build with `BUILD_TESTS=ON`, including the CUDA probes. Select two distinct GPUs
+with at least 3.2 GiB of free physical memory each, run serially, and leave the
+host PID namespace visible. Start an isolated mount namespace with a fresh
+`/etc/vgpu-manager` and `/tmp` (keep the build and log directories outside them):
+
+```bash
+sudo unshare --mount --propagation private bash
+work=$(mktemp -d /var/tmp/vgpu-dual-config.XXXXXX)
+mkdir -p "$work/manager/config"
+mount --bind "$work/manager" /etc/vgpu-manager
+mount -t tmpfs -o size=64m tmpfs /tmp
+b=$(realpath library/build)
+bash "$b/test/probes/run_dual_gpu_matrix.sh" "$b" "$gpu_uuid_a" "$gpu_uuid_b"
+```
+
+Use the same physical pair in both directions; the script reverses CUDA ordinals
+while keeping the 3072/2560 MiB quotas attached to their host slots. It requires
+two devices and checks UUID/total pairs before running other rows. An exit 77,
+timeout, failed assertion, or missing case marker leaves the matrix incomplete.
+
+| Case | Required evidence |
+| --- | --- |
+| Mapping and lock | Both ordinal UUIDs and CUDA/NVML quota totals match; the host slot for ordinal 0 is contended in another process while ordinal 1 still allocates. |
+| Explicit pool and VMM | Allocation targets ordinal 1 while current and stream are on ordinal 0; success when only ordinal 0 is squeezed, OOM when ordinal 1 is squeezed. |
+| Graph launch/upload | Alloc/free nodes on both devices; launch and upload each refuse on either tight device and succeed after both fillers are gone. Run both ABIs. |
+| Ledger | Both ABIs report the cross-device async allocation and free, verify the delta lands in the target slot only, and restore all slots. |
+| CUDA library | EAGER/LAZY, memory/file, native/preload: independently observe both devices, verify output 73 on each, and inspect per-device before/load/get/launch/unload samples. This is the split residency control; single-GPU `quota` is a separate test. |
+| Conditional | `cond-dual` uses a root kernel on ordinal 0 and conditional body on ordinal 1. Native must accept and execute both kernels before interpreting the tight preload result. The preload probe fills only the body device, expects OOM/null exec/unchanged headroom and stack on both devices, zero output, then successful retry on both. Driver rejection and quota failures remain visible. |
+| Green context | Direct and both lookup ABIs, native and preload: ordinal 0 stays current while ordinal 1 owns the resource descriptor, filler, creation and growth. Check both headrooms, handle, retry and destroy. |
+| SM | Compare 100/100 and 10/100 (10 on the exec's physical GPU), including foreign-current launch, GAP timing, and exec update. |
+
+CUDA 13.4 locality-domain is a separate capability gate: require a driver and
+GPU that return success for attribute 149 and allow `cuMemCreate` with location
+type `0x6` before running positive quota or placement assertions.
+
 For ordinary launches, run both `probe_launch_stack_quota` and
 `probe_launch_stack_quota_ptsz` in EAGER and LAZY modes. Set
 `VGPU_PROBE_LAUNCH_EX=1` to use `cuLaunchKernelEx` and
