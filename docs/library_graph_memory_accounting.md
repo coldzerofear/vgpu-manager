@@ -2509,3 +2509,11 @@ C 侧 `library/src/cuda_hook.c:accumulate_used_memory` 在 cgroup 模式先核�
 在 `3da7e660` 的临时源码上为 `test_orphan_registry` 链接 `--wrap=realloc`，只在 `library/src/orphan.c:orphan_track` 首次增长元数据时返回 `ENOMEM`。观察未发布半条记录、未知对象导出保持原 fd、释放不留费用；重试登记后，释放产生 1 MiB 计费，关闭 fd 恢复零。以非特权用户跑完整 registry 夹具为 1302 断言、零失败、退出 0，包含 registry 不可访问及锁已被占用的共享登记降级场景。`cuMemCreate` 仅在限额下的 exportable allocation 调用此追踪，Vulkan 的对应入口为分配成功后的 `hooks_alloc.c`；普通分配不会进入这条路径。该桩不包含真 GPU 的导出/导入或双门控故障矩阵。
 
 证据 WSL `/var/tmp/vgpu-orphan-fail.4eNGBY/{library/test/nogpu/test_orphan_registry.c,build.log,probe-unprivileged.log,probe-unprivileged.exit,artifacts.sha256}`；命令为 CMake Release 的 `test_orphan_registry` target，再用 `runuser -u nobody -- <build>/test_orphan_registry`。
+
+#### 最终生产树 R620 主矩阵复跑（2026-12-27）
+
+生产 SHA `3da7e660a0a98a99a25450dfdee4921e285f39ce`，预加载库 SHA256 `95f2a3ce3182e5fe903f2df47ecb9e26ac0c0ed1ed0626c88cca7aa1f3b33671`，冻结 main 库 `7c561dd2c55d3c5b16203ccffacbc5ba98ec2c7fc72bd28d88a1f60b05ad3d7d`；两份库重新校验通过。双 RTX 3080 / 620.73.04 / CUDA 13.4 主矩阵 **158 PASS、0 FAIL、0 SKIP**，与 `2301d16f` 原有逐项索引、顺序及判定一致。两份进程退出表 50+88 行均为 0，其余 PASS 为派生断言。总退出 **1**：两卡各仅报告一个 locality 域；域 0 创建及回读 73，正非零域返回 801/空句柄，共用的 positive-locality 能力要求仍未满足。首次尝试在创建日志根目录时失败，未运行测试；复跑前后无 CUDA compute 进程。
+
+Vulkan 组 mask 同源 mock 226 断言：修复前 16 失败/退出 1，修复后 Release 与 ASan+UBSan 零失败。R620 构建的 Vulkan mocks Release 10/10，ASan+UBSan 9 PASS、1 个 dlsym 退出 77（sanitized 库不导出该符号）。主矩阵的正逆 CUDA 顺序、两个 Vulkan UUID、纯 Vulkan 与 CUDA/Vulkan 混合 SM 比较均通过。另做单成员显存读回：原生与关限额 3328 MiB；打开限额在 2816 MiB 后返回 `-2`；三路均读回 1024 字、释放后 NVML 增量归零、退出 0。真实多成员组仍待原生支持。
+
+R620 原始归档 `/var/tmp/vgpu-final-node.KU4YJL/r620-3da7e660.nhbHH4/`：`source-sha.txt`、`source-archive.sha256`、`libraries.sha256`、`matrix-retry.sh`、`matrix-retry.commands.log`、`matrix.63dFnB/{matrix.log,rows/,exit-codes.tsv,idle.tsv,index-audit.log}`、`mock-exits.tsv`、`asan-exits.tsv`、`vulkan-readback/`。配对的冻结 main 和 `2301d16f` 原始索引仍在 `exact-2301d16f-after.h86ocj/`，此前三个串行补验继续单列。
