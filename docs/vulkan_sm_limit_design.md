@@ -52,7 +52,8 @@ Vulkan 层这边（T8 096b39c）：
 - **挂钩**：`vkQueueSubmit`、`vkQueueSubmit2`、`vkQueueSubmit2KHR`。
   - `vkQueueBindSparse` 只做内存绑定，没有着色器工作，不挂。
   - `vkQueuePresentKHR` 的合成或拷贝由驱动或窗口系统完成，工作量小且不归应用的命令缓冲区，先不挂；B1 记录 present 与 submit 的比例，确认它可以忽略。
-- **从队列找设备**：VkQueue 和它所属的 VkDevice 共用加载器的分发表，第一个字（`vgpu_vk_dispatch_key`）相同。设备登记项加一个 `key` 字段，提交时按 key 找设备，再取它的 host 序号。登记表查找是“加锁、拷出、解锁”，**等令牌时不持有层的任何锁**。
+- **从队列找设备**：VkQueue 和它所属的 VkDevice 共用加载器的分发表，第一个字（`vgpu_vk_dispatch_key`）相同。提交按 key 取登记项，其中保留组成员顺序到已附着 host 序号的映射。登记表查找是“加锁、拷出、解锁”，**等令牌时不持有层的任何锁**。
+- **多成员组**：仅对执行 command buffer 的已附着成员收费，同一队列调用中每张卡扣一次。`vkQueueSubmit` 用 `VkDeviceGroupSubmitInfo` 的 mask，未提供时使用成员 0；`vkQueueSubmit2` 及 KHR 别名用 `VkCommandBufferSubmitInfo::deviceMask`，0 表示全部成员。信号量操作不计为 GPU 命令缓冲区工作。单成员组沿用原来的调用粒度。
 - **多队列、多线程**：`rate_limiter` 对桶只做 CAS，本来就是多线程、多进程安全的。Vulkan 规定同一个队列的提交由应用自己串行，我们在提交前睡眠只挡住这一个线程的这个队列，不影响其他队列和其他线程。
 - **顺序**：先等令牌、扣费，再调下一层的 `vkQueueSubmit`。与 CUDA 的“先 `rate_limiter` 再发 launch”一致。
 - **限流开启时才拦**：`device_route()` 只在设备挂接成功时返回我们的提交函数，否则返回下一层的函数（见 2.4）。
@@ -96,7 +97,7 @@ Vulkan 层这边（T8 096b39c）：
 
 - `vgpu_vk_sm_attach(VkPhysicalDevice)`：取 `VK_NV_shader_sm_builtins` 规模，调 `sm_attach_host()`。
 - `vgpu_vk_QueueSubmit` / `vgpu_vk_QueueSubmit2`：按 key 找设备 → 算扣费 → `rate_limiter` 的对外包装 → 下一层。
-- 设备登记项加 `key`、`host_index`、`sm_limited`、`next_queue_submit*`；`device_route()` 按 `sm_limited` 决定是否返回提交钩子。
+- 设备登记项保存 `key`、`sm_member_mask`、`sm_hosts` 和下层 submit 函数；`device_route()` 在至少一个成员已附着时返回提交钩子。
 - 扣费估计（B2 定方案）。
 
 `rate_limiter` 等函数是 `cuda_hook.c` 里的 static 函数。对 Vulkan 侧只导出一个隐藏可见性的包装 `vgpu_sm_charge(host_index, tokens)` 和 `sm_attach_host()`，不导出公开符号，`check-exports` 不变。
