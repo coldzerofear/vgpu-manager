@@ -41,6 +41,8 @@ CUresult cuCtxCreate_v2(CUcontext *pctx, unsigned int flags, CUdevice dev);
 CUresult cuCtxCreate_v3(CUcontext *pctx, CUexecAffinityParam *params, int n, unsigned int flags, CUdevice dev);
 CUresult cuCtxCreate_v4(CUcontext *pctx, CUctxCreateParams *params, unsigned int flags, CUdevice dev);
 CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev);
+CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev);
+CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev);
 CUresult cuModuleLoad(CUmodule *module, const char *fname);
 CUresult cuModuleLoadData(CUmodule *module, const void *image);
 CUresult cuModuleLoadDataEx(CUmodule *module, const void *image, unsigned int n, CUjit_option *options, void **values);
@@ -98,6 +100,12 @@ static CUresult g_library_undo_ret;
 static CUresult g_ctx_destroy_ret;
 static CUresult g_module_unload_ret;
 static CUresult g_primary_release_ret;
+static CUresult g_primary_reset_ret;
+static int g_primary_retain_calls, g_primary_release_calls, g_primary_reset_calls;
+static int g_primary_created;
+static int g_nvml_hold_primary, g_nvml_primary_entered, g_nvml_primary_release;
+static __thread int tls_primary_state_hold;
+static int g_primary_state_entered, g_primary_state_release;
 static CUresult g_limit_restore_ret;
 static int g_undo_attempts;
 static int g_visible_devices = 1;
@@ -131,6 +139,15 @@ static CUresult drv_ctx_get_current(CUcontext *ctx) {
 static nvmlReturn_t fake_compute(nvmlDevice_t d, unsigned int *n, nvmlProcessInfo_t *p) {
   (void)d;
   g_nvml_calls++;
+  if (g_nvml_hold_primary && g_primary_refs > 0) {
+    pthread_mutex_lock(&g_limit_test_mutex);
+    g_nvml_primary_entered = 1;
+    pthread_cond_broadcast(&g_limit_test_cond);
+    while (!g_nvml_primary_release) {
+      pthread_cond_wait(&g_limit_test_cond, &g_limit_test_mutex);
+    }
+    pthread_mutex_unlock(&g_limit_test_mutex);
+  }
   memset(p, 0, sizeof(*p));
   p[0].pid = 101;
   p[0].usedGpuMemory = g_used > g_nvml_pending ? g_used - g_nvml_pending : 0;
@@ -426,22 +443,48 @@ static CUresult drv_primary_state(CUdevice dev, unsigned int *flags, int *active
   (void)dev;
   *flags = 0;
   *active = g_primary_refs > 0;
+  if (tls_primary_state_hold) {
+    pthread_mutex_lock(&g_limit_test_mutex);
+    g_primary_state_entered = 1;
+    pthread_cond_broadcast(&g_limit_test_cond);
+    while (!g_primary_state_release) {
+      pthread_cond_wait(&g_limit_test_cond, &g_limit_test_mutex);
+    }
+    pthread_mutex_unlock(&g_limit_test_mutex);
+  }
   return CUDA_SUCCESS;
 }
 static CUresult drv_primary_retain(CUcontext *pctx, CUdevice dev) {
   (void)dev;
+  g_primary_retain_calls++;
   *pctx = CTX;
   if (g_primary_refs > 0) { g_primary_refs++; return CUDA_SUCCESS; }
   CUresult r = driver_takes();
-  if (r == CUDA_SUCCESS) g_primary_refs = 1;
+  if (r == CUDA_SUCCESS) {
+    g_primary_refs = 1;
+    g_primary_created++;
+  }
   return r;
 }
 static CUresult drv_primary_release(CUdevice dev) {
   (void)dev;
+  g_primary_release_calls++;
   g_undo_attempts++;
   if (g_primary_release_ret != CUDA_SUCCESS) return g_primary_release_ret;
-  g_primary_refs--;
+  if (g_primary_refs > 0) g_primary_refs--;
+  if (g_primary_refs > 0) return CUDA_SUCCESS;
   return undo();
+}
+static CUresult drv_primary_reset(CUdevice dev) {
+  (void)dev;
+  g_primary_reset_calls++;
+  g_undo_attempts++;
+  if (g_primary_reset_ret != CUDA_SUCCESS) return g_primary_reset_ret;
+  if (g_primary_refs > 0) {
+    g_primary_refs = 0;
+    return undo();
+  }
+  return CUDA_SUCCESS;
 }
 static CUresult drv_load(CUmodule *module, const void *image) {
   (void)image;
@@ -553,6 +596,7 @@ static void install(void) {
   CUDA_FAKE(cuDevicePrimaryCtxGetState, drv_primary_state);
   CUDA_FAKE(cuDevicePrimaryCtxRetain, drv_primary_retain);
   CUDA_FAKE(cuDevicePrimaryCtxRelease_v2, drv_primary_release);
+  CUDA_FAKE(cuDevicePrimaryCtxReset_v2, drv_primary_reset);
   CUDA_FAKE(cuModuleLoad, drv_load);
   CUDA_FAKE(cuModuleLoadData, drv_load);
   CUDA_FAKE(cuModuleLoadDataEx, drv_load_ex);
@@ -570,10 +614,15 @@ static void state(unsigned long long used, unsigned long long takes) {
   g_driver_ret = CUDA_SUCCESS;
   g_undone = g_nvml_calls = g_sets = g_undo_attempts = 0;
   g_primary_refs = 0;
+  g_primary_retain_calls = g_primary_release_calls = g_primary_reset_calls = 0;
+  g_primary_created = 0;
+  g_nvml_hold_primary = g_nvml_primary_entered = g_nvml_primary_release = 0;
+  g_primary_state_entered = g_primary_state_release = 0;
   g_pool = 0;
   g_ctx_destroy_ret = CUDA_SUCCESS;
   g_module_unload_ret = CUDA_SUCCESS;
   g_primary_release_ret = CUDA_SUCCESS;
+  g_primary_reset_ret = CUDA_SUCCESS;
   g_limit_restore_ret = CUDA_SUCCESS;
   g_lock_free_in_call = -1;
   g_limit_test_hold = g_limit_test_entered = g_limit_test_release = 0;
@@ -660,6 +709,148 @@ static void active_primary_context(void) {
   CUresult r = cuDevicePrimaryCtxRetain(&ctx, 0);
   CHECK(r == CUDA_SUCCESS && ctx == CTX && g_primary_refs == 2, "ret %d refs %d", r, g_primary_refs);
   CHECK(g_nvml_calls == 0, "%d NVML queries for an active primary context", g_nvml_calls);
+}
+
+typedef struct {
+  CUcontext ctx;
+  CUresult ret;
+} primary_call_t;
+
+static void *primary_retain_worker(void *arg) {
+  primary_call_t *call = arg;
+  call->ret = cuDevicePrimaryCtxRetain(&call->ctx, 0);
+  return NULL;
+}
+
+static void *primary_held_retain_worker(void *arg) {
+  tls_primary_state_hold = 1;
+  primary_call_t *call = arg;
+  call->ret = cuDevicePrimaryCtxRetain(&call->ctx, 0);
+  tls_primary_state_hold = 0;
+  return NULL;
+}
+
+static void *primary_release_worker(void *arg) {
+  primary_call_t *call = arg;
+  call->ret = cuDevicePrimaryCtxRelease_v2(0);
+  return NULL;
+}
+
+static void *primary_reset_worker(void *arg) {
+  primary_call_t *call = arg;
+  call->ret = cuDevicePrimaryCtxReset_v2(0);
+  return NULL;
+}
+
+/* Primary context lifecycle hooks share a per-device mutex. Without it:
+ * - a retain that arrives while another is between the driver's creation and
+ *   its post-call growth check sees an active primary and skips the check,
+ *   keeping an over-limit primary alive after the first retains are refused;
+ * - release/reset can pass their active probe while a retain is deciding, or
+ *   reset the primary between a retain's active check and driver call so the
+ *   retain recreates it without a growth check. */
+static void primary_serialization(void) {
+  struct timespec pause = {0, 100 * 1000 * 1000};
+  pthread_t t1, t2;
+  const CUcontext unset = (CUcontext)0xdead;
+
+  /* Retain A creates the context, then waits inside the post-call NVML
+   * sample. Retain B must not enter the driver until A is resolved. */
+  state(LIMIT - 64 * MIB, 65 * MIB);
+  primary_call_t first = {.ctx = unset, .ret = CUDA_ERROR_UNKNOWN};
+  primary_call_t second = {.ctx = unset, .ret = CUDA_ERROR_UNKNOWN};
+  pthread_mutex_lock(&g_limit_test_mutex);
+  g_nvml_hold_primary = 1;
+  g_nvml_primary_entered = 0;
+  g_nvml_primary_release = 0;
+  pthread_mutex_unlock(&g_limit_test_mutex);
+  CHECK(pthread_create(&t1, NULL, primary_retain_worker, &first) == 0, "create first retain thread");
+  pthread_mutex_lock(&g_limit_test_mutex);
+  while (!g_nvml_primary_entered) {
+    pthread_cond_wait(&g_limit_test_cond, &g_limit_test_mutex);
+  }
+  pthread_mutex_unlock(&g_limit_test_mutex);
+  CHECK(g_primary_refs == 1 && g_used == LIMIT + MIB, "first retain did not create and grow: refs %d used %llu",
+        g_primary_refs, g_used / MIB);
+  CHECK(pthread_create(&t2, NULL, primary_retain_worker, &second) == 0, "create second retain thread");
+  nanosleep(&pause, NULL);
+  pthread_mutex_lock(&g_limit_test_mutex);
+  CHECK(g_primary_retain_calls == 1, "second retain entered the driver while the first was unresolved: calls %d",
+        g_primary_retain_calls);
+  g_nvml_hold_primary = 0;
+  g_nvml_primary_release = 1;
+  pthread_cond_broadcast(&g_limit_test_cond);
+  pthread_mutex_unlock(&g_limit_test_mutex);
+  pthread_join(t1, NULL);
+  pthread_join(t2, NULL);
+  CHECK(first.ret == CUDA_ERROR_OUT_OF_MEMORY && first.ctx == NULL,
+        "first concurrent retain was not refused: ret %d ctx %p", first.ret, (void *)first.ctx);
+  CHECK(second.ret == CUDA_ERROR_OUT_OF_MEMORY && second.ctx == NULL,
+        "second concurrent retain was not refused: ret %d ctx %p", second.ret, (void *)second.ctx);
+  CHECK(g_primary_refs == 0 && g_primary_created == 2 && g_used == LIMIT - 64 * MIB &&
+        g_primary_retain_calls == 2 && device_lock_free(),
+        "concurrent retain left a primary behind: refs %d created %d used %llu calls %d",
+        g_primary_refs, g_primary_created, g_used / MIB, g_primary_retain_calls);
+
+  /* A retain paused in its active check; a release must wait for it rather
+   * than drop the last reference and let the stale active result recreate it. */
+  state(LIMIT - 64 * MIB, 40 * MIB);
+  g_primary_refs = 1;
+  first = (primary_call_t){.ctx = unset, .ret = CUDA_ERROR_UNKNOWN};
+  primary_call_t release = {.ret = CUDA_ERROR_UNKNOWN};
+  CHECK(pthread_create(&t1, NULL, primary_held_retain_worker, &first) == 0, "create held retain thread");
+  pthread_mutex_lock(&g_limit_test_mutex);
+  while (!g_primary_state_entered) {
+    pthread_cond_wait(&g_limit_test_cond, &g_limit_test_mutex);
+  }
+  pthread_mutex_unlock(&g_limit_test_mutex);
+  CHECK(pthread_create(&t2, NULL, primary_release_worker, &release) == 0, "create release thread");
+  nanosleep(&pause, NULL);
+  pthread_mutex_lock(&g_limit_test_mutex);
+  CHECK(g_primary_release_calls == 0 && g_primary_retain_calls == 0,
+        "release ran while retain was deciding: release %d retain %d",
+        g_primary_release_calls, g_primary_retain_calls);
+  g_primary_state_release = 1;
+  pthread_cond_broadcast(&g_limit_test_cond);
+  pthread_mutex_unlock(&g_limit_test_mutex);
+  pthread_join(t1, NULL);
+  pthread_join(t2, NULL);
+  CHECK(first.ret == CUDA_SUCCESS && first.ctx == CTX && release.ret == CUDA_SUCCESS,
+        "retain/release serialization results: retain %d %p release %d",
+        first.ret, (void *)first.ctx, release.ret);
+  CHECK(g_primary_refs == 1 && g_primary_created == 0 && g_used == LIMIT - 64 * MIB && device_lock_free(),
+        "retain/release recreated the primary: refs %d created %d used %llu",
+        g_primary_refs, g_primary_created, g_used / MIB);
+
+  /* The same race with reset: it must not reset the primary under a retain
+   * whose active check already returned 1, leaving that retain to recreate it. */
+  state(LIMIT - 64 * MIB, 40 * MIB);
+  g_primary_refs = 1;
+  first = (primary_call_t){.ctx = unset, .ret = CUDA_ERROR_UNKNOWN};
+  primary_call_t reset = {.ret = CUDA_ERROR_UNKNOWN};
+  CHECK(pthread_create(&t1, NULL, primary_held_retain_worker, &first) == 0, "create held retain thread for reset");
+  pthread_mutex_lock(&g_limit_test_mutex);
+  while (!g_primary_state_entered) {
+    pthread_cond_wait(&g_limit_test_cond, &g_limit_test_mutex);
+  }
+  pthread_mutex_unlock(&g_limit_test_mutex);
+  CHECK(pthread_create(&t2, NULL, primary_reset_worker, &reset) == 0, "create reset thread");
+  nanosleep(&pause, NULL);
+  pthread_mutex_lock(&g_limit_test_mutex);
+  CHECK(g_primary_reset_calls == 0 && g_primary_retain_calls == 0,
+        "reset ran while retain was deciding: reset %d retain %d",
+        g_primary_reset_calls, g_primary_retain_calls);
+  g_primary_state_release = 1;
+  pthread_cond_broadcast(&g_limit_test_cond);
+  pthread_mutex_unlock(&g_limit_test_mutex);
+  pthread_join(t1, NULL);
+  pthread_join(t2, NULL);
+  CHECK(first.ret == CUDA_SUCCESS && first.ctx == CTX && reset.ret == CUDA_SUCCESS,
+        "retain/reset serialization results: retain %d %p reset %d",
+        first.ret, (void *)first.ctx, reset.ret);
+  CHECK(g_primary_refs == 0 && g_primary_created == 0 && g_used == LIMIT - 104 * MIB && device_lock_free(),
+        "reset/retain recreated the primary: refs %d created %d used %llu",
+        g_primary_refs, g_primary_created, g_used / MIB);
 }
 
 static void limits(void) {
@@ -1945,6 +2136,7 @@ int main(void) {
 
   creations();
   active_primary_context();
+  primary_serialization();
   limits();
   limit_serialization();
   rollback_failures();

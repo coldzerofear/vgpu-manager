@@ -108,7 +108,6 @@ T2 也是 6.1 节"不能把记账持有到首次 launch"的实证：持有的话
 - 捕获登记表可增长（6.9），只有内存耗尽写不进去时才退回到结束时查询，此时被作废的捕获仍会遗留记账，直到 context 拆除或进程退出，捕获内的异步分配也按当前 context 查卡。接入捕获的 stream 同样按当前 context 查卡（6.6）。
 - 导入的池、host 位置的池按当前 context 查卡（6.7）。
 - 普通分配因本进程空闲的 graph 池超限时，先 trim 再检查（6.19）。有捕获打开时不 trim（仍误拒）；trim 与另一线程"增长为 0、不拿锁"的 graph launch 并发时可能越限，上限是那个 graph 的池内存（6.19）。
-- `cuDevicePrimaryCtxRelease` 的"查状态 → retain"之间若另一线程释放了最后一个引用，retain 会重新创建 primary context，随即被撤销的 release 销毁；记账结果不受影响。
 
 ## 6. 空窗 B：研究与实现
 
@@ -2042,6 +2041,7 @@ Context 创建、模块加载和调高 context 上限都可能在驱动内部占
 | `cuModuleLoad`、`LoadData`、`LoadDataEx`、`LoadFatBinary` | 卸载新模块 | 仅检查时持有 |
 
 - `cuCtxSetLimit` 的读旧值、设定和恢复由每设备 mutex 串行，两个线程同时设置时不会把对方刚设好的值恢复成旧值。驱动调用本身不持设备锁：驱动可能为 `CU_LIMIT_STACK_SIZE` 等待该 context 的已有工作，持设备锁会把等待扩大到整张卡。设备锁只在调用后读取用量、判断增长和恢复时持有。
+- `cuDevicePrimaryCtxRetain`、`_cuDevicePrimaryCtxRelease` 与 `_cuDevicePrimaryCtxReset` 共用每设备 primary 生命周期 mutex，覆盖活跃状态检查、释放/重置时获取句柄的临时 retain/release、驱动调用、retain 的增长检查和撤销以及清理。没有它时，另一线程的 retain 可能在创建者刚返回、增长检查尚未拒绝时读到 `active=1`，跳过准入并让超限的 primary context 保持活跃；release/reset 也可能插入 retain 的活跃检查和探测句柄之间，把 primary 重置后由 retain 无检查地重建。该 mutex 不是设备锁：驱动调用可能等待，但不会阻塞其它 context 的分配；设备锁只在增长检查内持有。`child_after_fork` 重置所有设备的 primary 与 limit mutex。
 - 模块加载可能包含较长的 PTX 编译，设备锁的等待上限是 10 s，因此不在驱动调用期间持锁。检查在锁内进行已经足够：并发的分配与这次调用，后做检查的一方能看到双方的用量。
 - 要求"用量比调用前更多"，是因为超限可能由别的原因造成。没有新占显存的调用不应被拒绝，拒绝它也腾不出显存。
 - 检查沿用普通分配的规则：先回收失效 PID 的残账，再尝试归还本进程空闲的 graph 池，仍超限才拒绝。
@@ -2058,6 +2058,8 @@ Context 创建、模块加载和调高 context 上限都可能在驱动内部占
 2026-12-26 追加回滚失败覆盖：context 销毁、primary 释放、module 卸载和上限恢复分别注入错误，检查返回驱动的成功结果、保留可清理的上下文/模块句柄或引用、保持已提高的上限并释放设备锁。修复前 9 项失败（输出被清空并返回 OOM）；修复后普通与 ASan/UBSan 运行均为 1041 项检查、0 失败，无 GPU 全套 38 项通过，hook 一致性、ABI 签名、会话路径、cppcheck 和导出/依赖检查通过。
 
 2026-12-26 追加 `cuCtxSetLimit` 锁等待修复覆盖：假驱动在首次设定中等待条件变量，检查第二个线程被每设备 mutex 串行（未进入驱动）以及驱动调用期间设备锁空闲。修复前该用例与锁断言共 3 项失败；修复后普通与 ASan/UBSan 运行均为 1060 项检查、0 失败，无 GPU 全套 38 项、hook 一致性、ABI 签名、会话路径、cppcheck 和导出/依赖检查通过。
+
+2026-12-26 追加 primary context 生命周期竞争覆盖。桩驱动改为只在引用计数降到零时执行释放撤销，新增 reset 假入口、retain/release/reset 调用计数及可阻塞的 post-retain NVML 采样和 active-state 检查。修复前 7 项断言失败：并发紧配额 retain 中第二个 retain 在第一个尚未完成增长检查时进入驱动并成功，留下 `refs=1`、`used=513 MiB`；retain 与 release 竞争时 release 在 retain 等待 active-state 时进入并重建 primary（`refs=1`、`used=448 MiB`）；retain 与 reset 竞争时 reset 先执行，随后 retain 重建 primary（`refs=1`、`used=448 MiB`）。修复后普通与 ASan/UBSan 运行均为 1087 项检查、0 失败，无 GPU 38 项和 `test-sanitize` 47 项通过（`test_vk_dlsym` 在 sanitize 下按设计 SKIP，未计入），hook 一致性 616 library/616 enum/103 hook/616 wrapper、ABI 签名 85 families、会话路径、cppcheck 2.13（27 文件）、导出符号和 DT_NEEDED 通过；struct-layout 仍只有 CUDA 12.9 头文件的 4 项既有尺寸差异。真机 GTX 1050 Ti、驱动 580.196.07、CUDA 12.9、3072 MiB 配额下，按 `filler_bytes=3147350016` 留出约 19.55 MiB 物理余量并让 2/4/8 线程反复并发 retain：修复前 8 线程 15 轮中有 5 轮异常（1–2 个 retain 成功、其余 OOM，`held=0.00 MiB`、`active=1`）；修复后 2/4/8 线程各 15 轮全部所有 retain 返回 OOM、ctx 为空、`active=0`、余量保持 19.55 MiB，释放填充后恢复 3021.5 MiB。同填充原生 4 线程对照 15 轮全部成功、`active=1`（余量 974.94→928.94 MiB）。充足额度下 4 线程各 8 次 retain/release 循环在原生和预加载两路均 0 失败、结束后 `active=0`、余量无变化；`test_ctx_module_limit` 单卡 56 项通过；启用 vmem 账本的 `test_alloc_async_accounting` 通过，包含 primary reset 和最后一次 release 清空未结束 capture 的 752 MiB 账本归零。
 
 变异验证，每项单独改动后用例都失败：去掉"用量比调用前更多"的条件、每次 retain 都检查、`cuCtxSetLimit` 不持设备锁（当时全程持锁；2026-12-26 改为每设备 mutex 串行设定，见上）、调低上限也检查、持锁时重复加锁。后两项最初没有被用例发现，补充了"调低上限时另一进程正在增长"和"线程仍可取消"两个断言。
 
@@ -2160,7 +2162,7 @@ GTX 1050 Ti 上，纯 kernel 图的普通/ptsz 和 EAGER/LAZY 四组对照均在
 
 `probe_launch_stack_quota graph-mixed-quota` 在两个 context 各建一个 kernel 节点。GTX 1050 Ti 上，两者若都扩张需要约 1.57 GiB。配额只剩约 1.17 GiB 时，原库在 EAGER 和 LAZY 均实例化成功，两条 stack 都从 1 KiB 升到 64 KiB。修复库在两种模式均返回 OOM、清空 exec、恢复两个 stack 和全部可观测余量。释放填充后同一图重试通过两个 kernel 共 256 个输出检查。 WithParams 普通及 `_ptsz` 各运行 EAGER 和 LAZY，四组均通过。
 - 两个进程同时越限时，双方的检查可能都看到对方的占用而都被拒绝。
-- 另一线程在检查期间 retain 了同一个 primary context 时，撤销只释放自己的引用，context 会继续存在。
+- primary context 的 retain/release/reset 已由每设备生命周期 mutex 串行化（见上节），检查期间并发 retain 会先等待撤销完成，不再留下活跃的超限 context。
 
 #### Conditional 节点的归属与可达性（2026-12-26）
 
