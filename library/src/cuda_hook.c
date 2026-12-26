@@ -7833,7 +7833,8 @@ CUresult cuDevicePrimaryCtxReset(CUdevice dev) {
  * unload is CUDA_ERROR_NOT_PERMITTED), while unloading the whole library would
  * take the data other contexts are using. So the first context to materialize
  * a library is deliberately left to driver growth, its observed positive NVML
- * growth is recorded per (library, device), and later fresh contexts are
+ * growth is recorded per (library, device) even when the driver returns an
+ * error after materializing, and later fresh contexts are
  * admitted against that cost before the driver is called. A zero or missing
  * NVML delta is not learned: delayed reporting and a context already
  * materialized through an untracked entry look the same, and caching zero
@@ -8070,16 +8071,22 @@ static library_call_action_t library_call_begin(library_call_t *c, CUlibrary lib
 }
 
 static void library_call_finish(library_call_t *c, CUresult ret) {
-  if (ret == CUDA_SUCCESS) {
-    if (c->lock_held) {
-      size_t after = 0;
-      int after_ok = library_used_bytes(c->host_index, &after);
-      /* Zero growth is also what delayed NVML reporting looks like; do not
-       * turn missing evidence into a cached zero cost. */
-      if (c->before_ok && after_ok && after > c->before) {
-        library_cost_record(c->library, c->device, after - c->before);
-      }
+  if (c->lock_held) {
+    /* The driver can materialize before rejecting an invalid name or index.
+     * Record any positive growth even when the call failed, otherwise a
+     * fresh context whose first call failed would keep the cost unknown and
+     * let the next fresh context grow unchecked. Residency still requires a
+     * successful call: a failed call gives no reliable proof that all of the
+     * library's device state is usable. */
+    size_t after = 0;
+    int after_ok = library_used_bytes(c->host_index, &after);
+    /* Zero growth is also what delayed NVML reporting looks like; do not
+     * turn missing evidence into a cached zero cost. */
+    if (c->before_ok && after_ok && after > c->before) {
+      library_cost_record(c->library, c->device, after - c->before);
     }
+  }
+  if (ret == CUDA_SUCCESS) {
     if (c->mark_resident) library_resident_add(c->library, c->ctx);
   } else if (ret == CUDA_ERROR_OUT_OF_MEMORY && c->lock_held) {
     metrics_record_oom(c->host_index, METRICS_OOM_DRIVER_RETURN);

@@ -95,6 +95,7 @@ static int g_visible_devices = 1;
 static unsigned long long g_lazy_takes;     /* memory a library takes in each fresh context */
 static unsigned int g_lazy_loaded_mask;     /* fake contexts holding the library */
 static int g_lazy_contexts;
+static int g_lazy_take_on_failure;          /* driver materializes before returning an error */
 static int g_kernel_get_calls;
 static int g_library_get_global_calls, g_kernel_get_param_calls;
 static int g_library_get_module_calls, g_kernel_get_library_calls;
@@ -252,7 +253,10 @@ static CUresult drv_kernel_get_function(CUfunction *out, CUkernel kernel) {
   if (g_current_ctx == NULL) return CUDA_ERROR_INVALID_CONTEXT;
   if (out == NULL || kernel == NULL || kernel != KERNEL) return CUDA_ERROR_INVALID_VALUE;
   g_lock_free_in_call = device_lock_free();
-  if (g_driver_ret != CUDA_SUCCESS) return g_driver_ret;
+  if (g_driver_ret != CUDA_SUCCESS) {
+    if (g_lazy_take_on_failure) (void)lazy_materialize();
+    return g_driver_ret;
+  }
   *out = FUNCTION;
   return lazy_materialize();
 }
@@ -271,7 +275,10 @@ static CUresult drv_library_get_global(CUdeviceptr *dptr, size_t *bytes,
     return CUDA_ERROR_INVALID_VALUE;
   }
   g_lock_free_in_call = device_lock_free();
-  if (g_driver_ret != CUDA_SUCCESS) return g_driver_ret;
+  if (g_driver_ret != CUDA_SUCCESS) {
+    if (g_lazy_take_on_failure) (void)lazy_materialize();
+    return g_driver_ret;
+  }
   if (dptr != NULL) *dptr = 0x1234;
   if (bytes != NULL) *bytes = g_lazy_takes;
   return lazy_materialize();
@@ -284,7 +291,10 @@ static CUresult drv_kernel_get_param_info(CUkernel kernel, size_t index,
     return CUDA_ERROR_INVALID_VALUE;
   }
   g_lock_free_in_call = device_lock_free();
-  if (g_driver_ret != CUDA_SUCCESS) return g_driver_ret;
+  if (g_driver_ret != CUDA_SUCCESS) {
+    if (g_lazy_take_on_failure) (void)lazy_materialize();
+    return g_driver_ret;
+  }
   *offset = 8;
   if (size != NULL) *size = 8;
   return lazy_materialize();
@@ -294,7 +304,10 @@ static CUresult drv_library_get_module(CUmodule *out, CUlibrary library) {
   if (g_current_ctx == NULL) return CUDA_ERROR_INVALID_CONTEXT;
   if (out == NULL || library != LIBRARY) return CUDA_ERROR_INVALID_VALUE;
   g_lock_free_in_call = device_lock_free();
-  if (g_driver_ret != CUDA_SUCCESS) return g_driver_ret;
+  if (g_driver_ret != CUDA_SUCCESS) {
+    if (g_lazy_take_on_failure) (void)lazy_materialize();
+    return g_driver_ret;
+  }
   *out = MOD;
   return lazy_materialize();
 }
@@ -533,6 +546,7 @@ static void state(unsigned long long used, unsigned long long takes) {
   g_lazy_takes = 0;
   g_lazy_loaded_mask = 0;
   g_lazy_contexts = 0;
+  g_lazy_take_on_failure = 0;
   g_kernel_get_calls = 0;
   g_library_get_global_calls = g_kernel_get_param_calls = 0;
   g_library_get_module_calls = g_kernel_get_library_calls = 0;
@@ -1291,7 +1305,7 @@ static void library_materializer_failure(void) {
     ret = call_lazy_entry(kind, library, kernel, &o);
     CHECK(ret == CUDA_ERROR_INVALID_VALUE && lazy_entry_outputs_armed(kind, &o) &&
           lazy_entry_calls(kind) == before_calls + 1 && g_used == 64 * MIB &&
-          g_nvml_calls == 1 && g_lock_free_in_call == 0 && device_lock_free(),
+          g_nvml_calls == 2 && g_lock_free_in_call == 0 && device_lock_free(),
           "%s: driver failure pass-through: ret %d used %llu nvml %d",
           name, ret, g_used / MIB, g_nvml_calls);
 
@@ -1309,6 +1323,229 @@ static void library_materializer_failure(void) {
     g_current_ctx = CTX;
     CHECK(cuLibraryUnload(library) == CUDA_SUCCESS && g_lazy_contexts == 0 &&
           g_lazy_loaded_mask == 0, "%s: failure unload failed", name);
+  }
+}
+
+/* The driver can materialize library residency before rejecting a bad name or
+ * index. Positive growth from a failed call is still learned, while residency
+ * remains success-only: a later tight call in the same fresh context may be
+ * conservatively refused until room reaches the learned cost. */
+static void library_materializer_failure_growth(void) {
+  const char code[] = "driver fixture";
+  g_library_undo_ret = CUDA_SUCCESS;
+
+  /* A cold context whose first materializing call fails still teaches cost. */
+  {
+    CUlibrary library = NULL;
+    CUkernel kernel = NULL;
+    CUfunction fn = (CUfunction)0xdead;
+    state(64 * MIB, 0);
+    g_lazy_takes = 128 * MIB;
+    lazy_fixture(&library, &kernel, code);
+    g_current_ctx = CTX;
+    g_driver_ret = CUDA_ERROR_NOT_FOUND;
+    g_lazy_take_on_failure = 1;
+    g_nvml_calls = g_kernel_get_calls = 0;
+    g_lock_free_in_call = -1;
+    CUresult ret = cuKernelGetFunction(&fn, kernel);
+    CHECK(ret == CUDA_ERROR_NOT_FOUND && fn == (CUfunction)0xdead &&
+          g_kernel_get_calls == 1 && g_used == 192 * MIB &&
+          g_nvml_calls == 2 && g_lock_free_in_call == 0 && device_lock_free(),
+          "get-function growth on failure did not learn cost: ret %d fn %p used %llu nvml %d",
+          ret, (void *)fn, g_used / MIB, g_nvml_calls);
+
+    g_driver_ret = CUDA_SUCCESS;
+    g_lazy_take_on_failure = 0;
+    /* A stayed unmarked after its failure and is admitted normally. */
+    fn = NULL;
+    g_kernel_get_calls = g_nvml_calls = 0;
+    g_lock_free_in_call = -1;
+    ret = cuKernelGetFunction(&fn, kernel);
+    CHECK(ret == CUDA_SUCCESS && fn == FUNCTION && g_used == 192 * MIB &&
+          g_kernel_get_calls == 1 && g_nvml_calls == 3 &&
+          g_lock_free_in_call == 0 && device_lock_free(),
+          "failed call marked A resident: ret %d used %llu nvml %d lock_free %d",
+          ret, g_used / MIB, g_nvml_calls, g_lock_free_in_call);
+
+    g_current_ctx = CTX_B;
+    g_used = LIMIT - 64 * MIB;
+    fn = (CUfunction)0xdead;
+    g_kernel_get_calls = g_nvml_calls = 0;
+    ret = cuKernelGetFunction(&fn, kernel);
+    CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && fn == NULL &&
+          g_kernel_get_calls == 0 && g_used == LIMIT - 64 * MIB &&
+          g_nvml_calls > 0 && device_lock_free(),
+          "failed call growth did not guard cold B: ret %d fn %p calls %d",
+          ret, (void *)fn, g_kernel_get_calls);
+
+    g_used = LIMIT - 200 * MIB;
+    fn = NULL;
+    g_kernel_get_calls = g_nvml_calls = 0;
+    g_lock_free_in_call = -1;
+    ret = cuKernelGetFunction(&fn, kernel);
+    CHECK(ret == CUDA_SUCCESS && fn == FUNCTION && g_used == LIMIT - 72 * MIB &&
+          g_kernel_get_calls == 1 && g_nvml_calls == 3 &&
+          g_lock_free_in_call == 0 && device_lock_free(),
+          "B retry after failed-call cost: ret %d used %llu nvml %d",
+          ret, g_used / MIB, g_nvml_calls);
+
+    /* A is resident after its successful call: no lock or NVML sample. */
+    g_current_ctx = CTX;
+    fn = NULL;
+    g_kernel_get_calls = g_nvml_calls = 0;
+    g_lock_free_in_call = -1;
+    ret = cuKernelGetFunction(&fn, kernel);
+    CHECK(ret == CUDA_SUCCESS && fn == FUNCTION && g_used == LIMIT - 72 * MIB &&
+          g_kernel_get_calls == 1 && g_nvml_calls == 0 &&
+          g_lock_free_in_call == 1 && device_lock_free(),
+          "A resident fast path missed: ret %d nvml %d lock_free %d",
+          ret, g_nvml_calls, g_lock_free_in_call);
+    CHECK(cuLibraryUnload(library) == CUDA_SUCCESS && g_lazy_contexts == 0 &&
+          g_lazy_loaded_mask == 0, "get-function failure-growth unload failed");
+  }
+
+  for (int k = 0; k < (int)ENTRY_COUNT; k++) {
+    lazy_entry_t kind = (lazy_entry_t)k;
+    const char *name = lazy_entry_name(kind);
+    CUlibrary library = NULL;
+    CUkernel kernel = NULL;
+    lazy_entry_out_t o;
+    CUresult ret;
+
+    /* First call in a cold context fails after full growth: cost is learned,
+     * cold B is refused tightly, then A and B both succeed after room returns. */
+    state(64 * MIB, 0);
+    g_lazy_takes = 128 * MIB;
+    lazy_fixture(&library, &kernel, code);
+    g_current_ctx = CTX;
+    g_driver_ret = CUDA_ERROR_NOT_FOUND;
+    g_lazy_take_on_failure = 1;
+    lazy_entry_arm(&o);
+    int before_calls = lazy_entry_calls(kind);
+    g_nvml_calls = g_kernel_get_calls = 0;
+    g_lock_free_in_call = -1;
+    ret = call_lazy_entry(kind, library, kernel, &o);
+    CHECK(ret == CUDA_ERROR_NOT_FOUND && lazy_entry_outputs_armed(kind, &o) &&
+          lazy_entry_calls(kind) == before_calls + 1 && g_used == 192 * MIB &&
+          g_nvml_calls == 2 && g_lock_free_in_call == 0 && device_lock_free(),
+          "%s: growth on failure did not learn cost: ret %d used %llu nvml %d",
+          name, ret, g_used / MIB, g_nvml_calls);
+
+    g_driver_ret = CUDA_SUCCESS;
+    g_lazy_take_on_failure = 0;
+    /* A stayed unmarked after its failure and is admitted normally. */
+    CUfunction fn = NULL;
+    g_kernel_get_calls = g_nvml_calls = 0;
+    g_lock_free_in_call = -1;
+    ret = cuKernelGetFunction(&fn, kernel);
+    CHECK(ret == CUDA_SUCCESS && fn == FUNCTION && g_used == 192 * MIB &&
+          g_kernel_get_calls == 1 && g_nvml_calls == 3 &&
+          g_lock_free_in_call == 0 && device_lock_free(),
+          "%s: failed call marked A resident: ret %d nvml %d lock_free %d",
+          name, ret, g_nvml_calls, g_lock_free_in_call);
+
+    g_current_ctx = CTX_B;
+    g_used = LIMIT - 64 * MIB;
+    lazy_entry_arm(&o);
+    before_calls = lazy_entry_calls(kind);
+    g_nvml_calls = g_kernel_get_calls = 0;
+    ret = call_lazy_entry(kind, library, kernel, &o);
+    CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && lazy_entry_outputs_cleared(kind, &o) &&
+          lazy_entry_calls(kind) == before_calls && g_used == LIMIT - 64 * MIB &&
+          g_nvml_calls > 0 && device_lock_free(),
+          "%s: failed call growth did not guard cold B: ret %d calls %d used %llu",
+          name, ret, lazy_entry_calls(kind) - before_calls, g_used / MIB);
+
+    g_used = LIMIT - 200 * MIB;
+    lazy_entry_arm(&o);
+    g_nvml_calls = g_kernel_get_calls = 0;
+    g_lock_free_in_call = -1;
+    ret = call_lazy_entry(kind, library, kernel, &o);
+    CHECK(ret == CUDA_SUCCESS && lazy_entry_outputs_ok(kind, &o) &&
+          lazy_entry_calls(kind) == before_calls + 1 && g_used == LIMIT - 72 * MIB &&
+          g_nvml_calls == 3 && g_lock_free_in_call == 0 && device_lock_free(),
+          "%s: B retry after failed-call cost: ret %d used %llu nvml %d",
+          name, ret, g_used / MIB, g_nvml_calls);
+
+    /* A is resident after its successful call: no lock or NVML sample. */
+    g_current_ctx = CTX;
+    fn = NULL;
+    g_kernel_get_calls = g_nvml_calls = 0;
+    g_lock_free_in_call = -1;
+    ret = cuKernelGetFunction(&fn, kernel);
+    CHECK(ret == CUDA_SUCCESS && fn == FUNCTION && g_used == LIMIT - 72 * MIB &&
+          g_kernel_get_calls == 1 && g_nvml_calls == 0 &&
+          g_lock_free_in_call == 1 && device_lock_free(),
+          "%s: A resident fast path missed: ret %d nvml %d lock_free %d",
+          name, ret, g_nvml_calls, g_lock_free_in_call);
+    g_current_ctx = CTX;
+    CHECK(cuLibraryUnload(library) == CUDA_SUCCESS && g_lazy_contexts == 0 &&
+          g_lazy_loaded_mask == 0, "%s: failure-growth unload failed", name);
+
+    /* Known-cost failure growth also leaves B unmarked: a later tight call is
+     * refused conservatively until room reaches the learned cost again. */
+    state(64 * MIB, 0);
+    g_lazy_takes = 128 * MIB;
+    lazy_fixture(&library, &kernel, code);
+    g_current_ctx = CTX;
+    lazy_entry_arm(&o);
+    ret = call_lazy_entry(kind, library, kernel, &o);
+    CHECK(ret == CUDA_SUCCESS && lazy_entry_outputs_ok(kind, &o) &&
+          g_used == 192 * MIB, "%s: known-cost fixture failed: ret %d used %llu",
+          name, ret, g_used / MIB);
+
+    g_current_ctx = CTX_B;
+    g_used = LIMIT - 200 * MIB;
+    g_driver_ret = CUDA_ERROR_INVALID_VALUE;
+    g_lazy_take_on_failure = 1;
+    lazy_entry_arm(&o);
+    before_calls = lazy_entry_calls(kind);
+    g_nvml_calls = g_kernel_get_calls = 0;
+    g_lock_free_in_call = -1;
+    ret = call_lazy_entry(kind, library, kernel, &o);
+    CHECK(ret == CUDA_ERROR_INVALID_VALUE && lazy_entry_outputs_armed(kind, &o) &&
+          lazy_entry_calls(kind) == before_calls + 1 && g_used == LIMIT - 72 * MIB &&
+          g_nvml_calls == 3 && g_lock_free_in_call == 0 && device_lock_free(),
+          "%s: known-cost failure growth: ret %d outputs armed %d used %llu nvml %d",
+          name, ret, lazy_entry_outputs_armed(kind, &o), g_used / MIB, g_nvml_calls);
+
+    g_driver_ret = CUDA_SUCCESS;
+    g_lazy_take_on_failure = 0;
+    g_used = LIMIT - 64 * MIB;
+    lazy_entry_arm(&o);
+    before_calls = lazy_entry_calls(kind);
+    g_nvml_calls = 0;
+    ret = call_lazy_entry(kind, library, kernel, &o);
+    CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && lazy_entry_outputs_cleared(kind, &o) &&
+          lazy_entry_calls(kind) == before_calls && g_used == LIMIT - 64 * MIB &&
+          g_nvml_calls > 0 && device_lock_free(),
+          "%s: failed call marked B resident: ret %d calls %d used %llu",
+          name, ret, lazy_entry_calls(kind) - before_calls, g_used / MIB);
+
+    g_used = LIMIT - 200 * MIB;
+    lazy_entry_arm(&o);
+    g_nvml_calls = g_kernel_get_calls = 0;
+    g_lock_free_in_call = -1;
+    ret = call_lazy_entry(kind, library, kernel, &o);
+    CHECK(ret == CUDA_SUCCESS && lazy_entry_outputs_ok(kind, &o) &&
+          lazy_entry_calls(kind) == before_calls + 1 && g_used == LIMIT - 200 * MIB &&
+          g_nvml_calls == 3 && g_lock_free_in_call == 0 && device_lock_free(),
+          "%s: B retry after known-cost failure: ret %d used %llu nvml %d",
+          name, ret, g_used / MIB, g_nvml_calls);
+
+    fn = NULL;
+    g_kernel_get_calls = g_nvml_calls = 0;
+    g_lock_free_in_call = -1;
+    ret = cuKernelGetFunction(&fn, kernel);
+    CHECK(ret == CUDA_SUCCESS && fn == FUNCTION && g_used == LIMIT - 200 * MIB &&
+          g_kernel_get_calls == 1 && g_nvml_calls == 0 &&
+          g_lock_free_in_call == 1 && device_lock_free(),
+          "%s: B retry was not marked resident: ret %d nvml %d lock_free %d",
+          name, ret, g_nvml_calls, g_lock_free_in_call);
+
+    g_current_ctx = CTX;
+    CHECK(cuLibraryUnload(library) == CUDA_SUCCESS && g_lazy_contexts == 0 &&
+          g_lazy_loaded_mask == 0, "%s: known-cost failure unload failed", name);
   }
 }
 
@@ -1420,7 +1657,7 @@ static void library_materializer_nullable(void) {
   ret = cuLibraryGetGlobal(NULL, &bytes, library, "big");
   CHECK(ret == CUDA_ERROR_INVALID_VALUE && bytes == 0xdead &&
         g_library_get_global_calls == before + 1 && g_used == LIMIT - 200 * MIB &&
-        g_nvml_calls == 2 && g_lock_free_in_call == 0 && device_lock_free(),
+        g_nvml_calls == 3 && g_lock_free_in_call == 0 && device_lock_free(),
         "global bytes-only driver failure: ret %d bytes %zu nvml %d",
         ret, bytes, g_nvml_calls);
   g_driver_ret = CUDA_SUCCESS;
@@ -1581,6 +1818,7 @@ int main(void) {
   library_lazy_admission();
   library_mixed_entries();
   library_materializer_failure();
+  library_materializer_failure_growth();
   library_materializer_nullable();
   library_delayed_nvml();
   return test_report("test_driver_growth_limit");
