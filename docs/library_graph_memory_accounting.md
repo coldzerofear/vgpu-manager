@@ -2272,6 +2272,20 @@ GTX 1050 Ti、驱动 580.196.07、CUDA 12.9。在私有挂载命名空间串行�
 
 WSL 无 GPU 全量测试在 Release 和 ASan/UBSan 下各通过 39 项，无跳过。首轮脚本在进入 ASan/UBSan 后触发 220 秒外层超时，延长时限后两套完整重跑通过。
 
+### 单卡收尾回归与双卡入口
+
+从 `344c7272` 的 Git 归档在单卡节点重建，私有挂载命名空间内串行运行 Release、GPU ASan/UBSan。首次构建因 CUDA 12.9 头文件上既有四项 struct-layout 尺寸差异停止；按仓库规则用 `VGPU_RUN_HOOK_CHECKS=OFF` 重建。配额 3072 MiB，SM 30%，vmem 开启。Release runner 退出 1：39 个 C/C++ 进程通过、CUDA fork 跳过；三个 Python 脚本因框架导入失败跳过，TensorFlow 2 脚本退出 0 但没有 GPU 执行证据，legacy TensorFlow 入口失败。GPU sanitizer 按匹配的 `CC=cc` 装入 ASan runtime，7 个 Driver API 进程通过，含 Graph admission 两种 ABI、async accounting 两种 ABI、VMM、pool trim 和 capture running。此处 GPU 结果与 WSL 无 GPU 39/39 和定向桩 1247/1247 分开计数。
+
+双卡入口和必查标记见 [探针矩阵](../library/test/probes/README.md#dual-gpu-acceptance)。报告分列 UUID/配额逆序、跨进程设备锁、显式池/VMM、Graph launch/upload、conditional、CUDA library split、green context、SM 与账本；退出 77 或缺少实际双设备分支标记仍属于未验收。普通首次 launch 隐式扩栈、async pool 误拒继续保留原复现。locality-domain 正向验证等待能成功查询属性 149 并支持位置类型 `0x6` 的驱动及设备。
+
+独立 Python GPU 校验：用缓存 CUDA 镜像的 cuDNN 9 库补齐依赖后，PyTorch 2.5.1+cu124 与 TensorFlow 2.21.0 在原生和预加载两路均在 GPU 0 上计算并回读 `16777216`。此结果与 Release runner 的 Python 导入或 legacy TF 结果分开。CuPy wheel 下载未完成；MXNet cu112 原生导入缺 `libnvrtc.so.11.2`，两者没有预加载通过记录。
+
+CUDA fork：原生与预加载的已初始化父进程对照均为子进程 `cudaDeviceReset` 返回 3、退出 77，父进程前后均可执行 CUDA、读回 42。未初始化父进程的 child-first 和已初始化父进程的 fork+exec 对照均在两种模式读回 42、退出 0。原 `test_fork_inherit` 仍因该驱动的初始化前置条件跳过。
+
+双卡探针在单卡节点只执行跳过守卫：UUID/锁、green context、conditional、CUDA library split、显式池/VMM、SM 均退出 77。
+
+真实 lupine RPC：配对的 `v2.2.2-cuda-12.9.1` 静态 client/server 在单卡 Podman 节点实跑。客户端没有 GPU 设备或真驱动，只链接 shim，并为两个会话各注入 `LUPINE_SESSION` 和 `LUPINE_WORKLOAD_ID`；服务端使用 host PID、预加载库及 checkpoint provider。主机构建的库要求高于 glibc 2.28，改用该基线重建；托管 CUDA/NVML 的 CDI 目录加入服务端 `LD_LIBRARY_PATH` 后，512/768 MiB 会话均初始化成功，在恰余 64 MiB 时拒绝 96 MiB 请求（OOM 2，空指针、余量不变），释放填充后重试、读回 42 并恢复余量。服务端子进程 PID 在会话中可见，正常断连后删除。无配额会话在 provider 被拒，客户端 `cuInit` 返回 46；普通退出复跑触发客户端清理超时。最终独立探针在负例记录 `cuInit` 后直接退出，有效会话仍走正常退出，整套退出 0。此结果为真实 transport 的验收，与本地 provider 对照及待测的 Kubernetes 注入分开。
+
 ### 单卡完整回归（2026-12-26）
 
 在同一 GPU 上以 3072 MiB 显存额度、30% SM 限额并开启 vmem，使用私有挂载命名空间与 Release 库运行 `library/test/run_tests_with_env.sh`。逐项日志中 39 个 C/C++ 测试报告 PASS；`test_fork_inherit` 的子进程在 `cudaDeviceReset` 返回 3（初始化失败），以 77 跳过，仍需支持 fork+CUDA 的环境。单卡 PASS 不覆盖双设备分支。

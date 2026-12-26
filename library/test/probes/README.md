@@ -87,6 +87,25 @@ single-GPU quota environment. Each successful CUDA path copies back 42.
 initialization error. The initialized-parent inheritance assertions remain in
 `test_fork_inherit`.
 
+### Real lupine RPC quota probe
+
+On a single-GPU Podman host with NVIDIA CDI, CUDA headers and the matching
+12.9.1 static lupine images, run:
+
+```bash
+bash library/test/probes/run_rpc_quota_probe.sh \
+  "$cuda_build" "$rockylinux8_build/libvgpu-control.so" "$gpu_uuid"
+```
+
+Use a CUDA build containing `vgpu-session-config` and a control library built
+against the server image's glibc baseline (for example, build the library in
+the project base image with glibc 2.28). The server uses host PIDs and its CDI
+driver directory in `LD_LIBRARY_PATH`. The client has no GPU device or local
+driver and links to the matching shim. The probe requires both 512 and 768 MiB
+quotas to reject a 96 MiB request with 64 MiB left, then retry, read back 42,
+and restore headroom. It checks a live session PID and disconnect cleanup,
+then separately checks missing-session rejection at `cuInit` and in server logs.
+
 ### Dual-GPU acceptance
 
 Build with `BUILD_TESTS=ON`, including the CUDA probes. Select two distinct GPUs
