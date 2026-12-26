@@ -74,8 +74,9 @@ standard/PTSZ 哈希分别为 `483e27be84623b4da18088ad6003cac6d39a5822836045523
 conditional、未知成本、部分已知分别请求 `1048576`、`1`、`1048576`，输出
 `73/0`、`0/73`、`73/73`。设置 `CUDA_CORE_LIMIT=50` 后这些正成本路径均观测到
 GAP `attempted=1 active=1`；disabled 为零且 `0/0`。这里的 token 数值为请求而非
-CAS 扣减观察。故障套件直接记录 `kept=1` 和 `foreign=1`，但对应记录均为
-`incomplete=0`，所以未单独证明带这两类记录的 exec 在同一次估价故障下仍保留记录。
+CAS 扣减观察。故障套件在 `GRAPH_TEST_FAIL=all` 下直接记录 `kept=1` 和
+`foreign=1`，且对应记录为 `incomplete=1`；standard/PTSZ 两种 ABI 均退出 0，证明
+side 记录与估价完整性独立保留。
 精确插桩库 standard/PTSZ 各两项均 `PASS`，没有 ASan、UBSan 或未抑制 LSan 报告。
 
 精确 Release 单卡套件首轮继承 `LOGGER_LEVEL=3`，导致 `test_dlsym_hijack` 观察不到
