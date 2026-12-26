@@ -23,6 +23,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <sys/stat.h>
 #include <time.h>
 
 #include "include/cuda-helper.h"
@@ -66,6 +67,8 @@ CUresult cuLibraryUnload(CUlibrary library);
 CUresult cuCtxDestroy_v2(CUcontext ctx);
 CUresult cuMipmappedArrayCreate(CUmipmappedArray *array, const CUDA_ARRAY3D_DESCRIPTOR *desc,
                                unsigned int levels);
+CUresult cuGraphInstantiateWithFlags(CUgraphExec *exec, CUgraph graph, unsigned long long flags);
+CUresult cuGraphExecDestroy(CUgraphExec exec);
 void child_after_fork(void);
 
 #define LIMIT (512 * MIB)
@@ -79,6 +82,9 @@ void child_after_fork(void);
 #define KERNEL ((CUkernel)0x710)
 #define KERNEL_B ((CUkernel)0x711)
 #define FUNCTION ((CUfunction)0x900)
+#define GRAPH ((CUgraph)0x810)
+#define GRAPH_EXEC ((CUgraphExec)0x820)
+#define GRAPH_NODE ((CUgraphNode)0x830)
 #define LOCK_FILE_FORMAT "%s/vgpu_%d.lock" /* src/lock.c */
 
 static unsigned long long g_used;   /* what NVML reports */
@@ -118,7 +124,18 @@ static int g_library_get_global_calls, g_kernel_get_param_calls;
 static int g_library_get_module_calls, g_kernel_get_library_calls;
 static int g_nvml_delay;                    /* hide new usage from NVML */
 static unsigned long long g_nvml_pending;
+static unsigned long long g_driver_take_pending; /* part of the current call hidden from NVML */
+static int g_lock_probe_may_fail;            /* the lock path is deliberately unusable */
+static unsigned int g_nvml_compute_seq, g_nvml_graphics_seq, g_nvml_handle_seq;
+static unsigned int g_nvml_compute_fail_mask, g_nvml_graphics_fail_mask, g_nvml_handle_fail_mask;
+static int g_nvml_failures;                  /* injected NVML failures that fired */
+static unsigned long long g_graphics_part;   /* part of g_used reported in the graphics list */
+static unsigned int g_graph_instantiated, g_graph_destroyed;
 static CUcontext g_current_ctx = CTX;
+
+static int nvml_mask_hit(unsigned int mask, unsigned int seq) {
+  return seq != 0 && (mask & (1u << ((seq - 1) & 31u))) != 0;
+}
 
 static int fake_ctx_bit(CUcontext ctx) {
   switch ((uintptr_t)ctx) {
@@ -139,6 +156,7 @@ static CUresult drv_ctx_get_current(CUcontext *ctx) {
 static nvmlReturn_t fake_compute(nvmlDevice_t d, unsigned int *n, nvmlProcessInfo_t *p) {
   (void)d;
   g_nvml_calls++;
+  g_nvml_compute_seq++;
   if (g_nvml_hold_primary && g_primary_refs > 0) {
     pthread_mutex_lock(&g_limit_test_mutex);
     g_nvml_primary_entered = 1;
@@ -148,22 +166,49 @@ static nvmlReturn_t fake_compute(nvmlDevice_t d, unsigned int *n, nvmlProcessInf
     }
     pthread_mutex_unlock(&g_limit_test_mutex);
   }
+  if (nvml_mask_hit(g_nvml_compute_fail_mask, g_nvml_compute_seq)) {
+    g_nvml_failures++;
+    *n = 7;   /* NVML may rewrite the count on failure; the hook must reset it */
+    return NVML_ERROR_UNKNOWN;
+  }
+  unsigned long long visible = g_used > g_nvml_pending ? g_used - g_nvml_pending : 0;
+  unsigned long long graphics = g_graphics_part < visible ? g_graphics_part : visible;
   memset(p, 0, sizeof(*p));
   p[0].pid = 101;
-  p[0].usedGpuMemory = g_used > g_nvml_pending ? g_used - g_nvml_pending : 0;
+  p[0].usedGpuMemory = visible - graphics;
   *n = 1;
   return NVML_SUCCESS;
 }
 static nvmlReturn_t fake_graphics(nvmlDevice_t d, unsigned int *n, nvmlProcessInfo_t *p) {
   (void)d;
-  (void)p;
-  *n = 0;
+  g_nvml_graphics_seq++;
+  if (nvml_mask_hit(g_nvml_graphics_fail_mask, g_nvml_graphics_seq)) {
+    g_nvml_failures++;
+    *n = 9;
+    return NVML_ERROR_UNKNOWN;
+  }
+  unsigned long long visible = g_used > g_nvml_pending ? g_used - g_nvml_pending : 0;
+  unsigned long long graphics = g_graphics_part < visible ? g_graphics_part : visible;
+  memset(p, 0, sizeof(*p));
+  if (graphics == 0) {
+    *n = 0;
+    return NVML_SUCCESS;
+  }
+  p[0].pid = 202;
+  p[0].usedGpuMemory = graphics;
+  *n = 1;
   return NVML_SUCCESS;
 }
 static CUuuid g_uuid = {{0x11, 0x22, 0x33, 0x44}};
 static nvmlReturn_t fake_init(unsigned int flags) { (void)flags; return NVML_SUCCESS; }
 static nvmlReturn_t fake_count(unsigned int *n) { *n = 1; return NVML_SUCCESS; }
 static nvmlReturn_t fake_handle(unsigned int i, nvmlDevice_t *d) {
+  g_nvml_handle_seq++;
+  if (nvml_mask_hit(g_nvml_handle_fail_mask, g_nvml_handle_seq)) {
+    g_nvml_failures++;
+    *d = NULL;
+    return NVML_ERROR_UNKNOWN;
+  }
   *d = (nvmlDevice_t)(uintptr_t)(i + 1);
   return i == 0 ? NVML_SUCCESS : NVML_ERROR_INVALID_ARGUMENT;
 }
@@ -181,6 +226,7 @@ static int device_lock_free(void) {
   char path[PATH_MAX];
   snprintf(path, sizeof(path), LOCK_FILE_FORMAT, session_path(SESSION_LOCK_DIR), 0);
   int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+  if (fd < 0 && g_lock_probe_may_fail) return -1;
   REQUIRE(fd >= 0, "open %s: %s", path, strerror(errno));
   struct flock fl = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
   int r = fcntl(fd, 37 /* F_OFD_SETLK */, &fl);
@@ -192,12 +238,22 @@ static int device_lock_free(void) {
 
 static CUresult driver_takes(void) {
   g_lock_free_in_call = device_lock_free();
-  if (g_driver_ret == CUDA_SUCCESS) g_used += g_takes;
+  g_driver_take_pending = 0;
+  if (g_driver_ret == CUDA_SUCCESS) {
+    g_used += g_takes;
+    if (g_nvml_delay) {
+      g_nvml_pending += g_takes;
+      g_driver_take_pending = g_takes;
+    }
+  }
   return g_driver_ret;
 }
 static CUresult undo(void) {
   g_undone++;
   g_used -= g_takes;
+  if (g_nvml_pending >= g_driver_take_pending) g_nvml_pending -= g_driver_take_pending;
+  else g_nvml_pending = 0;
+  g_driver_take_pending = 0;
   return CUDA_SUCCESS;
 }
 static void lazy_take(void) {
@@ -215,6 +271,52 @@ static CUresult drv_uuid(CUuuid *uuid, CUdevice dev) {
   return CUDA_SUCCESS;
 }
 static CUresult drv_ctx_device(CUdevice *dev) { *dev = 0; return CUDA_SUCCESS; }
+static CUresult drv_ctx_push(CUcontext ctx) { g_current_ctx = ctx; return CUDA_SUCCESS; }
+static CUresult drv_ctx_pop(CUcontext *ctx) {
+  if (ctx != NULL) *ctx = g_current_ctx;
+  return CUDA_SUCCESS;
+}
+static CUresult drv_graph_get_nodes(CUgraph graph, CUgraphNode *nodes, size_t *count) {
+  if (graph != GRAPH || count == NULL) return CUDA_ERROR_INVALID_HANDLE;
+  if (nodes == NULL) {
+    *count = 1;
+    return CUDA_SUCCESS;
+  }
+  if (*count < 1) return CUDA_ERROR_INVALID_VALUE;
+  nodes[0] = GRAPH_NODE;
+  *count = 1;
+  return CUDA_SUCCESS;
+}
+static CUresult drv_graph_node_type(CUgraphNode node, CUgraphNodeType *type) {
+  if (node != GRAPH_NODE || type == NULL) return CUDA_ERROR_INVALID_HANDLE;
+  *type = CU_GRAPH_NODE_TYPE_KERNEL;
+  return CUDA_SUCCESS;
+}
+static CUresult drv_graph_kernel_params(CUgraphNode node, CUDA_KERNEL_NODE_PARAMS *params) {
+  if (node != GRAPH_NODE || params == NULL) return CUDA_ERROR_INVALID_HANDLE;
+  memset(params, 0, sizeof(*params));
+  params->ctx = CTX;
+  params->gridDimX = params->gridDimY = params->gridDimZ = 1;
+  params->blockDimX = params->blockDimY = params->blockDimZ = 1;
+  return CUDA_SUCCESS;
+}
+/* Instantiating a kernel graph raises the context stack from 1 KiB to 64 KiB. */
+static CUresult drv_graph_instantiate(CUgraphExec *exec, CUgraph graph, unsigned long long flags) {
+  (void)flags;
+  if (exec == NULL || graph != GRAPH) return CUDA_ERROR_INVALID_HANDLE;
+  g_graph_instantiated++;
+  if (g_stack < 64 * 1024) {
+    g_used += (unsigned long long)(64 * 1024 - g_stack) * 1024;
+    g_stack = 64 * 1024;
+  }
+  *exec = GRAPH_EXEC;
+  return CUDA_SUCCESS;
+}
+static CUresult drv_graph_exec_destroy(CUgraphExec exec) {
+  if (exec != GRAPH_EXEC) return CUDA_ERROR_INVALID_HANDLE;
+  g_graph_destroyed++;
+  return CUDA_SUCCESS;
+}
 
 static CUresult drv_device_count(int *count) {
   *count = g_visible_devices;
@@ -524,6 +626,12 @@ static CUresult drv_set_limit(CUlimit limit, size_t value) {
     g_limit_test_hold = 0;
   }
   pthread_mutex_unlock(&g_limit_test_mutex);
+  long long delta = ((long long)value - (long long)g_stack) * 1024;
+  if (g_nvml_delay && delta > 0) g_nvml_pending += (unsigned long long)delta;
+  if (delta < 0) {
+    unsigned long long released = (unsigned long long)(-delta);
+    g_nvml_pending = g_nvml_pending > released ? g_nvml_pending - released : 0;
+  }
   g_used = g_used - g_stack * 1024 + value * 1024 + g_takes;   /* g_takes: another process */
   g_stack = value;
   return CUDA_SUCCESS;
@@ -578,6 +686,13 @@ static void install(void) {
   CUDA_FAKE(cuLibraryGetModule, drv_library_get_module);
   CUDA_FAKE(cuCtxGetCurrent, drv_ctx_get_current);
   CUDA_FAKE(cuCtxGetDevice, drv_ctx_device);
+  CUDA_FAKE(cuCtxPushCurrent_v2, drv_ctx_push);
+  CUDA_FAKE(cuCtxPopCurrent_v2, drv_ctx_pop);
+  CUDA_FAKE(cuGraphGetNodes, drv_graph_get_nodes);
+  CUDA_FAKE(cuGraphNodeGetType, drv_graph_node_type);
+  CUDA_FAKE(cuGraphKernelNodeGetParams_v2, drv_graph_kernel_params);
+  CUDA_FAKE(cuGraphInstantiateWithFlags, drv_graph_instantiate);
+  CUDA_FAKE(cuGraphExecDestroy, drv_graph_exec_destroy);
   CUDA_FAKE(cuMemAllocPitch_v2, drv_alloc_pitch);
   CUDA_FAKE(cuMemFree_v2, drv_free_pitch);
   CUDA_FAKE(cuMemHostRegister_v2, drv_host_register);
@@ -635,6 +750,13 @@ static void state(unsigned long long used, unsigned long long takes) {
   g_library_get_module_calls = g_kernel_get_library_calls = 0;
   g_nvml_delay = 0;
   g_nvml_pending = 0;
+  g_driver_take_pending = 0;
+  g_lock_probe_may_fail = 0;
+  g_nvml_compute_seq = g_nvml_graphics_seq = g_nvml_handle_seq = 0;
+  g_nvml_compute_fail_mask = g_nvml_graphics_fail_mask = g_nvml_handle_fail_mask = 0;
+  g_nvml_failures = 0;
+  g_graphics_part = 0;
+  g_graph_instantiated = g_graph_destroyed = 0;
   g_current_ctx = CTX;
 }
 
@@ -1875,6 +1997,296 @@ static void library_materializer_failure_growth(void) {
   }
 }
 
+static void driver_delayed_nvml(void) {
+  CUcontext ctx = NULL;
+  CUresult ret;
+  size_t visible = 0xdead;
+
+  /* Growth the driver hides from NVML at the post-call check is not refused:
+   * the container is still under the limit as far as the sample shows. */
+  state(LIMIT - 64 * MIB, 65 * MIB);
+  g_nvml_delay = 1;
+  ret = cuCtxCreate_v2(&ctx, 0, 0);
+  CHECK(ret == CUDA_SUCCESS && ctx == CTX && g_undone == 0,
+        "delayed context growth: ret %d ctx %p undone %d", ret, (void *)ctx, g_undone);
+  CHECK(g_used == LIMIT + MIB && g_nvml_pending == 65 * MIB,
+        "delayed context growth accounting: used %llu pending %llu",
+        g_used / MIB, g_nvml_pending / MIB);
+  CHECK(get_used_gpu_memory_by_host_index(0, &visible) == 0 &&
+        visible == LIMIT - 64 * MIB && device_lock_free(),
+        "delayed context growth visible: %zu nvml calls %d", visible, g_nvml_calls);
+
+  /* Once NVML catches up, a zero-growth call over the limit is left alone,
+   * while a later call that grows over the limit is refused and undone. */
+  g_nvml_delay = 0;
+  g_nvml_pending = 0;
+  g_takes = 0;
+  ctx = NULL;
+  ret = cuCtxCreate_v2(&ctx, 0, 0);
+  CHECK(ret == CUDA_SUCCESS && ctx == CTX && g_undone == 0,
+        "zero-growth call after delayed report: ret %d ctx %p undone %d",
+        ret, (void *)ctx, g_undone);
+  visible = 0xdead;
+  CHECK(get_used_gpu_memory_by_host_index(0, &visible) == 0 &&
+        visible == LIMIT + MIB, "caught-up usage: %zu", visible);
+  g_takes = 8 * MIB;
+  ctx = NULL;
+  ret = cuCtxCreate_v2(&ctx, 0, 0);
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && ctx == NULL && g_undone == 1 &&
+        g_used == LIMIT + MIB && g_nvml_pending == 0 && device_lock_free(),
+        "growth after delayed report: ret %d ctx %p undone %d used %llu pending %llu",
+        ret, (void *)ctx, g_undone, g_used / MIB, g_nvml_pending / MIB);
+
+  /* The same lag on a context limit raise. NVML still reports the old stack
+   * figure at the check; lowering the limit later gives the memory back. */
+  state(LIMIT - 2 * MIB, 0);
+  g_stack = 1024;
+  g_nvml_delay = 1;
+  ret = cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 64 * 1024);
+  CHECK(ret == CUDA_SUCCESS && g_stack == 64 * 1024 && g_sets == 1,
+        "delayed stack raise: ret %d stack %zu sets %d", ret, g_stack, g_sets);
+  CHECK(g_used == LIMIT + 61 * MIB && g_nvml_pending == 63 * MIB,
+        "delayed stack accounting: used %llu pending %llu",
+        g_used / MIB, g_nvml_pending / MIB);
+  visible = 0xdead;
+  CHECK(get_used_gpu_memory_by_host_index(0, &visible) == 0 &&
+        visible == LIMIT - 2 * MIB, "delayed stack visible: %zu", visible);
+  g_nvml_delay = 0;
+  g_nvml_pending = 0;
+  ret = cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 1024);
+  CHECK(ret == CUDA_SUCCESS && g_stack == 1024 && g_sets == 2 &&
+        g_used == LIMIT - 2 * MIB && g_nvml_pending == 0 && device_lock_free(),
+        "stack lower after delayed report: ret %d stack %zu sets %d used %llu pending %llu",
+        ret, g_stack, g_sets, g_used / MIB, g_nvml_pending / MIB);
+}
+
+static void lock_open_failure(void) {
+  char path[PATH_MAX];
+  CUcontext ctx = NULL;
+  CUdeviceptr ptr = 0;
+  CUresult ret;
+
+  snprintf(path, sizeof(path), LOCK_FILE_FORMAT, session_path(SESSION_LOCK_DIR), 0);
+  CHECK(session_mkdir_p(session_path(SESSION_LOCK_DIR)) == 0, "create lock directory: %s", strerror(errno));
+  CHECK(unlink(path) == 0 || errno == ENOENT, "clear %s: %s", path, strerror(errno));
+  CHECK(mkdir(path, 0755) == 0, "block %s: %s", path, strerror(errno));
+
+  /* The lock file cannot be opened. The growth decision still runs, just
+   * without serialization, and refuses the over-limit context. */
+  state(LIMIT - 64 * MIB, 65 * MIB);
+  g_lock_probe_may_fail = 1;
+  ret = cuCtxCreate_v2(&ctx, 0, 0);
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && ctx == NULL && g_undone == 1 &&
+        g_used == LIMIT - 64 * MIB,
+        "growth with unusable lock file: ret %d ctx %p undone %d used %llu",
+        ret, (void *)ctx, g_undone, g_used / MIB);
+  CHECK(g_lock_free_in_call == -1, "driver call saw a free lock path: %d", g_lock_free_in_call);
+
+  /* A budget refusal on the allocation path also proceeds without the lock. */
+  state(LIMIT - 64 * MIB, 0);
+  g_lock_probe_may_fail = 1;
+  ptr = 0;
+  ret = cuMemAlloc_v2(&ptr, LIMIT);
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && ptr == 0 && g_used == LIMIT - 64 * MIB,
+        "allocation with unusable lock file: ret %d ptr %p used %llu",
+        ret, (void *)ptr, g_used / MIB);
+
+  CHECK(rmdir(path) == 0, "unblock %s: %s", path, strerror(errno));
+  g_lock_probe_may_fail = 0;
+  CHECK(device_lock_free(), "device lock left held after unusable lock file");
+}
+
+static void driver_nvml_failures(void) {
+  CUcontext ctx = NULL;
+  size_t visible;
+  CUresult ret;
+
+  /* A failed pre-sample leaves g->used at 0. An already over-limit call that
+   * takes no measured memory is then attributed growth and refused. */
+  state(LIMIT + 2 * MIB, 0);
+  g_nvml_compute_fail_mask = 1u << 0;   /* pre-sample only */
+  ret = cuCtxCreate_v2(&ctx, 0, 0);
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && ctx == NULL && g_undone == 1 &&
+        g_used == LIMIT + 2 * MIB && g_nvml_failures == 1 &&
+        g_nvml_compute_seq == 3 && device_lock_free(),
+        "pre-sample failure false growth: ret %d ctx %p undone %d used %llu seq %u fails %d",
+        ret, (void *)ctx, g_undone, g_used / MIB, g_nvml_compute_seq, g_nvml_failures);
+
+  /* A failed comparison sample reports zero, which is not growth: the
+   * over-limit call is left in place. */
+  state(LIMIT - 64 * MIB, 65 * MIB);
+  g_nvml_compute_fail_mask = 1u << 2;   /* comparison sample only */
+  ret = cuCtxCreate_v2(&ctx, 0, 0);
+  CHECK(ret == CUDA_SUCCESS && ctx == CTX && g_undone == 0 &&
+        g_used == LIMIT + MIB && g_nvml_failures == 1 &&
+        g_nvml_compute_seq == 3 && device_lock_free(),
+        "post-sample failure fail-open: ret %d ctx %p undone %d used %llu seq %u fails %d",
+        ret, (void *)ctx, g_undone, g_used / MIB, g_nvml_compute_seq, g_nvml_failures);
+
+  /* A failed prepare sample also stops the growth check as under-limit. */
+  state(LIMIT - 64 * MIB, 65 * MIB);
+  g_nvml_compute_fail_mask = 1u << 1;   /* prepare sample only */
+  ret = cuCtxCreate_v2(&ctx, 0, 0);
+  CHECK(ret == CUDA_SUCCESS && ctx == CTX && g_undone == 0 &&
+        g_used == LIMIT + MIB && g_nvml_failures == 1 &&
+        g_nvml_compute_seq == 2 && device_lock_free(),
+        "prepare-sample failure fail-open: ret %d ctx %p undone %d used %llu seq %u fails %d",
+        ret, (void *)ctx, g_undone, g_used / MIB, g_nvml_compute_seq, g_nvml_failures);
+
+  /* Losing the compute list under-counts by that list even when the
+   * graphics list still succeeds: prepare sees 32 MiB instead of over limit. */
+  state(LIMIT - 64 * MIB, 65 * MIB);
+  g_graphics_part = 32 * MIB;
+  g_nvml_compute_fail_mask = (1u << 1) | (1u << 2);   /* prepare + direct probe */
+  ret = cuCtxCreate_v2(&ctx, 0, 0);
+  CHECK(ret == CUDA_SUCCESS && ctx == CTX && g_undone == 0 &&
+        g_used == LIMIT + MIB && g_nvml_failures == 1 &&
+        g_nvml_compute_seq == 2 && device_lock_free(),
+        "compute partial-list failure: ret %d ctx %p undone %d used %llu seq %u fails %d",
+        ret, (void *)ctx, g_undone, g_used / MIB, g_nvml_compute_seq, g_nvml_failures);
+  visible = 0xdead;
+  CHECK(get_used_gpu_memory_by_host_index(0, &visible) == 0 &&
+        visible == 32 * MIB && g_nvml_compute_seq == 3 &&
+        g_nvml_graphics_seq == 3 && g_nvml_failures == 2,
+        "compute-list loss undercount: visible %zu compute seq %u graphics seq %u fails %d",
+        visible, g_nvml_compute_seq, g_nvml_graphics_seq, g_nvml_failures);
+  g_nvml_compute_fail_mask = 0;
+  visible = 0xdead;
+  CHECK(get_used_gpu_memory_by_host_index(0, &visible) == 0 && visible == LIMIT + MIB,
+        "compute list restored: visible %zu", visible);
+
+  /* Losing the graphics list keeps the compute list but drops that 32 MiB,
+   * leaving the over-limit call under the threshold. */
+  state(LIMIT - 64 * MIB, 65 * MIB);
+  g_graphics_part = 32 * MIB;
+  g_nvml_graphics_fail_mask = 1u << 1;   /* prepare sample */
+  ret = cuCtxCreate_v2(&ctx, 0, 0);
+  CHECK(ret == CUDA_SUCCESS && ctx == CTX && g_undone == 0 &&
+        g_used == LIMIT + MIB && g_nvml_failures == 1 &&
+        g_nvml_graphics_seq == 2 && g_nvml_compute_seq == 2 && device_lock_free(),
+        "graphics partial-list failure: ret %d ctx %p undone %d used %llu gseq %u cseq %u fails %d",
+        ret, (void *)ctx, g_undone, g_used / MIB, g_nvml_graphics_seq,
+        g_nvml_compute_seq, g_nvml_failures);
+  visible = 0xdead;
+  CHECK(get_used_gpu_memory_by_host_index(0, &visible) == 0 &&
+        visible == LIMIT + MIB && g_nvml_graphics_seq == 3 && g_nvml_failures == 1,
+        "graphics-list restored sample: visible %zu gseq %u fails %d",
+        visible, g_nvml_graphics_seq, g_nvml_failures);
+
+  /* Handle lookup failure reports -1 with a zero usage, and later sample
+   * failures behave the same as list failures. */
+  state(LIMIT, 0);
+  g_nvml_handle_fail_mask = 1u << 0;
+  visible = 0xdead;
+  CHECK(get_used_gpu_memory_by_host_index(0, &visible) == -1 && visible == 0 &&
+        g_nvml_handle_seq == 1 && g_nvml_compute_seq == 0 && g_nvml_failures == 1,
+        "handle lookup failure contract: visible %zu hseq %u cseq %u fails %d",
+        visible, g_nvml_handle_seq, g_nvml_compute_seq, g_nvml_failures);
+
+  state(LIMIT + 2 * MIB, 0);
+  g_nvml_handle_fail_mask = 1u << 0;
+  ctx = NULL;
+  ret = cuCtxCreate_v2(&ctx, 0, 0);
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && ctx == NULL && g_undone == 1 &&
+        g_used == LIMIT + 2 * MIB && g_nvml_handle_seq == 3 &&
+        g_nvml_compute_seq == 2 && g_nvml_failures == 1 && device_lock_free(),
+        "pre-sample handle failure false growth: ret %d ctx %p undone %d used %llu hseq %u cseq %u fails %d",
+        ret, (void *)ctx, g_undone, g_used / MIB, g_nvml_handle_seq,
+        g_nvml_compute_seq, g_nvml_failures);
+
+  state(LIMIT - 64 * MIB, 65 * MIB);
+  g_nvml_handle_fail_mask = 1u << 2;   /* comparison sample */
+  ctx = NULL;
+  ret = cuCtxCreate_v2(&ctx, 0, 0);
+  CHECK(ret == CUDA_SUCCESS && ctx == CTX && g_undone == 0 &&
+        g_used == LIMIT + MIB && g_nvml_handle_seq == 3 &&
+        g_nvml_compute_seq == 2 && g_nvml_failures == 1 && device_lock_free(),
+        "post-sample handle failure fail-open: ret %d ctx %p undone %d used %llu hseq %u cseq %u fails %d",
+        ret, (void *)ctx, g_undone, g_used / MIB, g_nvml_handle_seq,
+        g_nvml_compute_seq, g_nvml_failures);
+}
+
+static void lock_timeout(void) {
+  char path[PATH_MAX];
+  int fd;
+  struct flock fl = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+  struct timespec start, now;
+  CUcontext ctx = NULL;
+  CUresult ret;
+  long elapsed_ms;
+
+  snprintf(path, sizeof(path), LOCK_FILE_FORMAT, session_path(SESSION_LOCK_DIR), 0);
+  CHECK(session_mkdir_p(session_path(SESSION_LOCK_DIR)) == 0, "create lock directory: %s", strerror(errno));
+  fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+  REQUIRE(fd >= 0, "open %s: %s", path, strerror(errno));
+  CHECK(fcntl(fd, 37 /* F_OFD_SETLK */, &fl) == 0, "hold %s: %s", path, strerror(errno));
+
+  /* Another open file description holds the device lock. The growth judgment
+   * waits for the bounded timeout and then runs unsynchronised. */
+  state(LIMIT - 64 * MIB, 65 * MIB);
+  clock_gettime(CLOCK_MONOTONIC, &start);
+  ret = cuCtxCreate_v2(&ctx, 0, 0);
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  elapsed_ms = (long)(now.tv_sec - start.tv_sec) * 1000L +
+               (long)(now.tv_nsec - start.tv_nsec) / 1000000L;
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && ctx == NULL && g_undone == 1 &&
+        g_used == LIMIT - 64 * MIB && g_lock_free_in_call == 0,
+        "lock timeout growth refusal: ret %d ctx %p undone %d used %llu lock_free %d",
+        ret, (void *)ctx, g_undone, g_used / MIB, g_lock_free_in_call);
+  CHECK(elapsed_ms >= 9900 && elapsed_ms < 15000, "lock timeout waited %ld ms", elapsed_ms);
+
+  close(fd);
+  CHECK(device_lock_free(), "device lock left held after lock timeout");
+}
+
+static void graph_stack_lock_failure(void) {
+  char path[PATH_MAX];
+  CUgraphExec exec = NULL;
+  CUresult ret;
+
+  /* Control: with a usable lock, instantiation that grows the stack past the
+   * limit is destroyed, the old stack is restored and OOM is returned. */
+  state(LIMIT - 10 * MIB, 0);
+  g_stack = 1024;
+  ret = cuGraphInstantiateWithFlags(&exec, GRAPH, 0);
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && exec == NULL &&
+        g_graph_instantiated == 1 && g_graph_destroyed == 1 &&
+        g_stack == 1024 && g_sets == 1 && g_used == LIMIT - 10 * MIB &&
+        g_nvml_calls == 1 && device_lock_free(),
+        "graph stack refusal control: ret %d exec %p inst %u destroyed %u stack %zu sets %d used %llu nvml %d",
+        ret, (void *)exec, g_graph_instantiated, g_graph_destroyed, g_stack, g_sets,
+        g_used / MIB, g_nvml_calls);
+
+  /* With the lock path unusable, graph stack admission is skipped: the
+   * driver instantiation succeeds over the limit with no stack restore. */
+  snprintf(path, sizeof(path), LOCK_FILE_FORMAT, session_path(SESSION_LOCK_DIR), 0);
+  CHECK(session_mkdir_p(session_path(SESSION_LOCK_DIR)) == 0, "create lock directory: %s", strerror(errno));
+  CHECK(unlink(path) == 0 || errno == ENOENT, "clear %s: %s", path, strerror(errno));
+  CHECK(mkdir(path, 0755) == 0, "block %s: %s", path, strerror(errno));
+  state(LIMIT - 10 * MIB, 0);
+  g_stack = 1024;
+  g_lock_probe_may_fail = 1;
+  exec = NULL;
+  ret = cuGraphInstantiateWithFlags(&exec, GRAPH, 0);
+  CHECK(ret == CUDA_SUCCESS && exec == GRAPH_EXEC &&
+        g_graph_instantiated == 1 && g_graph_destroyed == 0 &&
+        g_stack == 64 * 1024 && g_used == LIMIT + 53 * MIB &&
+        g_nvml_calls == 0 && device_lock_free() == -1,
+        "graph stack lock failure: ret %d exec %p inst %u destroyed %u stack %zu used %llu nvml %d",
+        ret, (void *)exec, g_graph_instantiated, g_graph_destroyed, g_stack,
+        g_used / MIB, g_nvml_calls);
+
+  CHECK(cuGraphExecDestroy(exec) == CUDA_SUCCESS && g_graph_destroyed == 1,
+        "graph exec destroy after lock failure");
+  CHECK(rmdir(path) == 0, "unblock %s: %s", path, strerror(errno));
+  g_lock_probe_may_fail = 0;
+  CHECK(device_lock_free(), "device lock left held after graph stack lock failure");
+  ret = cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 1024);
+  CHECK(ret == CUDA_SUCCESS && g_stack == 1024 && g_used == LIMIT - 10 * MIB,
+        "restore after graph stack lock failure: ret %d stack %zu used %llu",
+        ret, g_stack, g_used / MIB);
+}
+
 static void library_delayed_nvml(void) {
   const char code[] = "driver fixture";
   CUlibrary library = NULL;
@@ -2150,5 +2562,10 @@ int main(void) {
   library_materializer_failure_growth();
   library_materializer_nullable();
   library_delayed_nvml();
+  driver_delayed_nvml();
+  lock_open_failure();
+  driver_nvml_failures();
+  lock_timeout();
+  graph_stack_lock_failure();
   return test_report("test_driver_growth_limit");
 }
