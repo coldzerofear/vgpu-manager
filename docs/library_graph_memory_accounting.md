@@ -67,6 +67,24 @@ Unprepare 回收，classic monitor 的目录清理窗口不适用于 `claims/`�
 `/var/tmp/vgpu-r620-dra-index.sI5Nlq/cleanup-audit/`；历史已删除的两个 Pod 没有删除前
 API 快照，因此没有用同名重建对象的 Pod UID 填补该证据缺口。
 
+### DRA 同卡异额 claim 的隔离与回收
+
+`dra-quota-vdijwl` 中两个单容器 Pod 都经 CDI 自然注入上述 `a7821a2d…` 库，固定到
+`GPU-87197876-39e8-4017-058c-a3b2d1d200cc`（配置槽 1）。CUDA 与 NVML 的 UUID 及
+总显存视图分别对应 2 GiB/30% 和 3 GiB/50% 的 claim；算力百分比来自注入环境。
+
+| Pod / Pod UID | Claim UID | CUDA room：基线 / small 持有 / 释放后（字节） |
+| --- | --- | --- |
+| `small` / `87ed6556-0e63-42a8-b593-402b93b771cf` | `420ce6fc-2da7-48e1-8be8-280557e2cd7f` | 1920991232 / 620756992 / 1920991232 |
+| `large` / `f0fd60e9-d0e3-45ee-a143-fbc35f0fbaf8` | `86ae347a-9de2-4c44-8617-92bdc6ccec1a` | 2994733056 / 2994733056 / 2994733056 |
+
+small 的独立进程持有 1 GiB 分配和 216 MiB CUDA context，只有本 claim 的余量下降。
+两 claim 各自通过 mixed Graph 的 launch、upload 和 `InstantiateWithParams+UPLOAD`：
+紧额 OOM 保留 room/pool/输出哨兵 `0xa5`，释放后重试回读 `73`，trim 后池保留为零。
+NVML 空闲视图分别为 2 GiB 和 3 GiB，used 均为 0。删除前后逐 UID 快照验证两次
+`NodeUnprepareResources` 成功且 Pod、Claim、checkpoint、CDI 与宿主路径均已清除。
+夹具 SHA256 与原始记录见 `/var/tmp/vgpu-dra-quota.vdijWL/`。
+
 ### 混合 graph 与 SM 成本复验
 
 在精确生产源 `f7997f44` 上追加的 `[AB]` 夹具把 alloc、memset、kernel 和 memcpy
