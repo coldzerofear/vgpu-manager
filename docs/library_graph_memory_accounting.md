@@ -135,6 +135,17 @@ GPU0 完整单卡运行入口退出 0：39 项通过，C 测试 `test_fork_inher
 同一 Release 的首次双卡逆序与此运行存在时间重叠；单卡结果见 `single.log`、`single.exit`，
 双卡结论以独占复验为准。
 
+### R620 双卡独占复验与单成员 Vulkan
+
+等待单卡作业结束后，以同一 Release `134cdd1a…` 独占 GPU，按 UUID 正、逆序重跑。
+运行前 NVML 未列出计算进程。双卡矩阵的 88 个执行行退出 0，连同派生断言正、逆序各
+54 个 PASS；入口额外执行的 50 个 context、显式同步及 locality 行也均退出 0。
+两卡、两种顺序下的普通 Vulkan 和 CUDA/Vulkan mixed 单成员共 32 个 PASS 标记，覆盖
+原生、关闭限流、开启限流和 UUID/限流归属校验；mixed 同时验证另一 CUDA 卡确实执行。
+首轮与单卡重叠的逆序失败均未复现。总入口仍退出 1，唯一未满足的是实机非零 locality。
+逐项退出码和原始日志见 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/vgpu-final.LELNVq/`，
+首轮保存在同一归档根目录下的 `vgpu-final.bI8jNm/`。
+
 ### 稀疏索引回归的 ASan/UBSan 验证
 
 以 `46d88c97` 的 Git 归档执行 `make test-sanitize`，退出 0：无 GPU 40 项全过，
