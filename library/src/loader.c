@@ -1483,6 +1483,7 @@ static void read_version_from_proc(void) {
       break;
     }
   }
+  free(line);
   fclose(fp);
 }
 
