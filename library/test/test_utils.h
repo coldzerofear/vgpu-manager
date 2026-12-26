@@ -126,6 +126,14 @@ static inline int vgpu_preloaded(void) {
   #define CUCTX_CREATE(ctx_pp, flags, dev) cuCtxCreate((ctx_pp), (flags), (dev))
 #endif
 
+/* Keep the five-argument graph probe on the original ELF symbol even when
+ * CUDA headers map the unversioned API name to cuGraphAddNode_v2. */
+#ifdef cuGraphAddNode
+#undef cuGraphAddNode
+extern CUresult CUDAAPI cuGraphAddNode(CUgraphNode *, CUgraph,
+                                      const CUgraphNode *, size_t, CUgraphNodeParams *);
+#endif
+
 /* NVML singleton for memory-usage observation. Lazily initialised on first
  * call to get_current_memory_usage() so tests need not worry about ordering
  * relative to cuInit(). */

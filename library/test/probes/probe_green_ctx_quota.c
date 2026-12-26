@@ -69,7 +69,7 @@ int main(int argc, char **argv) {
     }
     CUdevice caller_device;
     CHECK_DRV_API(cuDeviceGet(&caller_device, 0));
-    CHECK_DRV_API(cuCtxCreate(&caller, 0, caller_device));
+    CHECK_DRV_API(CUCTX_CREATE(&caller, 0, caller_device));
   }
   CHECK_DRV_API(cuDeviceGet(&dev, dual ? 1 : 0));
   CUresult r = cuDeviceGetDevResource(dev, &resource, CU_DEV_RESOURCE_TYPE_SM);
@@ -90,7 +90,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "green context entry point not resolved\n");
     return 1;
   }
-  CHECK_DRV_API(cuCtxCreate(&ctx, 0, dev));
+  CHECK_DRV_API(CUCTX_CREATE(&ctx, 0, dev));
   if (!dual) caller = ctx;
   size_t initial = room();
   if ((!native && initial <= 16 * MIB) || (native && initial <= 961 * MIB)) {

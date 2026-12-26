@@ -22,7 +22,7 @@ static int contention_worker(int fd) {
   CUdevice dev;
   CUcontext ctx;
   CHECK_DRV_API(cuDeviceGet(&dev, 0));
-  CHECK_DRV_API(cuCtxCreate(&ctx, 0, dev));
+  CHECK_DRV_API(CUCTX_CREATE(&ctx, 0, dev));
   char cmd;
   if (write(fd, "R", 1) != 1 || read(fd, &cmd, 1) != 1 || cmd != 'T') return 1;
   size_t before, after, total;
@@ -154,7 +154,7 @@ int main(int argc, char **argv) {
   int failed = 0;
   for (int i = 0; i < 2; i++) {
     CHECK_DRV_API(cuDeviceGet(&dev[i], i));
-    CHECK_DRV_API(cuCtxCreate(&ctx[i], 0, dev[i]));
+    CHECK_DRV_API(CUCTX_CREATE(&ctx[i], 0, dev[i]));
     size_t expected = native ? 0 : strtoul(argv[2 + 2 * i], NULL, 10) * MIB;
     if (!native && !expected) return 2;
     size_t native_total = argc == 10 ? strtoull(argv[8 + i], NULL, 10) : 0;

@@ -111,7 +111,7 @@ int main(int argc, char **argv) {
     puts("SKIP (device does not support async pools)");
     return VGPU_TEST_RC_SKIP;
   }
-  CHECK_DRV_API(cuCtxCreate(&ctx, 0, dev));
+  CHECK_DRV_API(CUCTX_CREATE(&ctx, 0, dev));
   if (explicit) {
     CUmemPoolProps props = {.allocType = CU_MEM_ALLOCATION_TYPE_PINNED,
                             .location = {CU_MEM_LOCATION_TYPE_DEVICE, dev}};
