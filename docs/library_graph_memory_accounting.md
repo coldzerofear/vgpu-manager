@@ -116,6 +116,12 @@ import/map、写入回读 `73`/`91`，再 unmap/release。原生和归档 Releas
 未覆盖两个并发 pending import 或跨设备归属。源码、二进制哈希和日志见
 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/vmm-reuse.gGMwGl/`。
 
+补测两卡各有一个尚未 map 的 import，fd 数字复用时第一个 import 仍存活。两笔分别
+为 64 MiB 和 128 MiB，后导入的先 map、回读 `91` 并释放；另一卡仍只保留自身
+charge，随后独立回读 `73`、释放并恢复基线。正逆序 × 原生/Release × standard/PTSZ
+八行均退出 0。此为单进程交叠生命周期，证据和哈希见
+`/var/tmp/vgpu-r620-c07d386d.m7QvVM/vmm-pending.BiW8Yt/`。
+
 ### Classic 同容器共享与同卡跨 Pod 隔离
 
 `graph-classic/quota-holder` 和 `quota-neighbor` 各 3072 MiB、50%，通过 UUID 选择器
