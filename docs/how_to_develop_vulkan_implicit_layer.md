@@ -1853,3 +1853,5 @@ A1.4 故障注入（root 与非 root 全部用例，数字见上表）全部 rc=
 GTX 1050 Ti、驱动 580.196.07、2 GiB 限额。首次执行 `run_entry_paths.sh` 与 `NO_CUDA=1 run_alloc_limit.sh` 因主机缺少 Vulkan 开发头而未编译；设置 `CPATH` 指向仓库自带的 `library/third_party/vulkan-headers` 后重跑。入口脚本中五个 loader 路径（GDPA、GIPA、GIPA→GDPA、导出符号、`RTLD_DEFAULT`）均在 7 个 256 MiB 块后由层返回 `VK_ERROR_OUT_OF_DEVICE_MEMORY`（−2）。脚本退出 1：同卡原生、direct ICD 及关闭层的对照均在 15 块遇到物理 OOM，达不到脚本写死的 16 块；这些对照不能按整套通过记录。
 
 独立在私有挂载命名空间遮蔽 `ldconfig` 中的 libcuda 文件，确认 `dlopen("libcuda.so.1")` 失败后运行无 CUDA 版本。7 个 256 MiB 设备块后返回 −2，设备额度满时 9 个 host memory type 各成功分配 256 MiB，同进程 600 MiB 导出/导入成功。8 线程共取得 31 个 64 MiB 块，两进程共取得 15 个 128 MiB 块；两项均满足配额检查。脚本退出 0，CUDA/Vulkan 混合两项明确跳过。真机只提交符合 Vulkan 契约的参数。当前构建的 Vulkan mock 十项均通过；其中 `test_vk_alloc` 267 项检查无失败，覆盖 NULL 分配描述、NULL 输出和未知设备的转发。
+
+为排除物理容量干扰，在临时脚本副本中将入口矩阵的块大小从 256 MiB 改为 224 MiB，保持 16 块上限和 2 GiB 配额。原生、direct ICD 和禁用层的对照均成功申请 16 块（3584 MiB）；五个显式 loader 入口和启用的隐式层均申请 9 块（2016 MiB），第 10 块返回 −2。脚本退出 0。空 `VK_IMPLICIT_LAYER_PATH` 两路也观察到 9 块；脚本仅对含本层 manifest 的路径断言限额，故不把空路径视为成功禁用层的证据。
