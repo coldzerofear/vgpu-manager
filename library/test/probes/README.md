@@ -22,6 +22,7 @@ The results these were written for are in `docs/library_graph_memory_accounting.
 | `probe_graph_conditional` | Do conditional nodes and their body graphs exist on this driver, when do their kernels grow the stack, and does admission cover every body? | Ample runs verify outputs and stack growth at instantiate for `if`, `ifelse`, `switch`, `while`, nested conditionals, child graphs, captured bodies, and `destroy-node`/`destroy-graph`/`destroy-stress`/`restrict`; `v2` selects `cuGraphAddNode_v2`. Under preload, `tight` refuses with OOM before any growth, leaves outputs zero and stack/headroom unchanged, then succeeds with correct outputs and a restorable stack after the filler is freed |
 | `probe_graph_stack_owner` | Do graphs whose kernel or child context ownership is null, implicit, or in another context extend the right stack? | Ample runs print the resolved context and match native output; with preload, `tight` refuses before materialization, keeps the other context's stack unchanged, and succeeds with correct outputs after the filler is freed for `kern-null`, `func-ctx-null`, `kern-ctx`, `graph-move`, `graph-clone` and `cond-cross` |
 | `probe_pool_reuse` | How the graph pool reuses memory inside a graph and across graphs, and whether the library's checks agree. Run by hand, with and without the library: see 6.14 and 6.15 for the commands and the known refusals | Prints; `recapture` returns 1 when the second capture is refused. `model N` and `dagmodel N` compare `include/graph_pool_sim.h` with the driver, on one dependency line and on random graphs |
+| `run_session_probes.sh` | Do two processes share a quota in one remote session or one local container, and do separate remote sessions stay isolated? | Native allocations succeed. Preloaded workers see the expected shared or separate quota, refuse with OOM without changing the output pointer or headroom, and succeed after freeing space. Remote setup errors exit 1 with the matching FATAL message |
 | `torch_pool_reuse.py` | The same two questions with real torch graphs, on the `cudaMallocAsync` backend | Prints |
 | `torch_many_graphs.py` | Real `CUDAGraph` objects at the number vLLM's piecewise mode keeps | Completes, and `table stats` shows the cost table empty |
 
@@ -78,3 +79,30 @@ alternating destroy rounds) and `restrict`. Under preload, `tight` requires
 preload, so native tight runs skip. Run `probe_graph_stack_owner <kind> [tight]`
 with the same rule for `kern-null`, `func-ctx-null`, `kern-ctx`, `graph-move`,
 `graph-clone` and `cond-cross`; `cond-cross` uses two contexts on one device.
+
+### Multi-process quota and session probes
+
+Build `vgpu-control`, `vgpu-session-config`, `probe_session_client`, and
+`vgpu_copy_test_scripts`. Run each case serially on an idle GPU with at least
+1.25 GiB of physical memory free and no system-wide preload. The runner uses
+the first GPU reported by `nvidia-smi` and retains logs in a fresh directory
+under `TMPDIR` (default `/tmp`).
+
+```bash
+b=$(realpath library/build)
+bash "$b/test/probes/run_session_probes.sh" "$b/test/probes" "$b/libvgpu-control.so"
+```
+
+Run this command on the GPU server in a private mount namespace with a fresh
+`/etc/vgpu-manager` and `/tmp`, and with the host PID namespace so NVML and
+the provider use the same PIDs. The runner calls the real checkpoint provider
+and checks `pids.config` before CUDA initialization and after provider stop.
+It tests server-side CUDA without the lupine RPC transport. Set
+`VGPU_SESSION_CONFIG` if the quota writer is not beside the preload library.
+
+For local container accounting, run the same command with `local` appended
+inside a GPU-enabled cgroup v2 container with its own PID namespace, fresh
+`/etc/vgpu-manager/config` and `/tmp`, and host procfs visible read-only at
+`/etc/vgpu-manager/.host_proc`. Both workers must share the runner's cgroup.
+This case uses a 1024 MiB quota with virtual-memory tracking disabled. In both
+shared-quota cases A must fit a 512 MiB retry while B continues holding 320 MiB.

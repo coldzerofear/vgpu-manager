@@ -179,6 +179,8 @@ add_custom_target(vgpu_copy_test_scripts ALL
     COMMAND ${CMAKE_COMMAND} -E copy
             ${TEST_SRC_DIR}/probes/run_probes.sh ${TEST_BIN_DIR}/probes/run_probes.sh
     COMMAND ${CMAKE_COMMAND} -E copy
+            ${TEST_SRC_DIR}/probes/run_session_probes.sh ${TEST_BIN_DIR}/probes/run_session_probes.sh
+    COMMAND ${CMAKE_COMMAND} -E copy
             ${TEST_SRC_DIR}/probes/torch_many_graphs.py ${TEST_BIN_DIR}/probes/torch_many_graphs.py
     COMMENT "[vgpu] stage python/ + run_all_tests.sh into test build dir"
     VERBATIM)
