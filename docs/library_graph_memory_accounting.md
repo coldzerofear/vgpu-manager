@@ -21,9 +21,8 @@ library/test/test_graph_mem_admission_ptsz
 
 `[D]` 现在也支持 `--instantiate-upload` 定向运行。其 R620 隔离复验使用
 CUDA 13.4、GPU 0、`CUDA_MEM_LIMIT=3072m`，候选库由当前工作树构建，库 SHA256
-为 `5693fda4afcf7f17cedcefd1244c240346022361178af28b7f8468a80dfde99d`（该库对应
-提交前的同一修复构建；提交后对已知非 kernel 节点分类又做了源码收紧，最终库
-哈希需在完整回归重建后更新）。standard
+为 `e5f29d0fba652d532978e3ed00ade8aa0bac5510e50d12fc06ea23af150ec428`，由精确
+提交 `f7997f44` 的 Release 源码归档重建。standard
 和 PTSZ 均退出码 0，并断言：
 
 - 紧额实例化返回 `CUDA_ERROR_OUT_OF_MEMORY`，输出 exec 保持 NULL；
