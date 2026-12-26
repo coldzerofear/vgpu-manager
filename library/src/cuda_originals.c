@@ -3627,10 +3627,6 @@ CUresult  cuGraphNodeGetEnabled(CUgraphExec hGraphExec, CUgraphNode hNode, unsig
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphNodeGetEnabled, hGraphExec, hNode, isEnabled);
 }
 
-CUresult  cuGraphNodeSetEnabled(CUgraphExec hGraphExec, CUgraphNode hNode, unsigned int isEnabled){
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphNodeSetEnabled, hGraphExec, hNode, isEnabled);
-}
-
 //CUresult cuModuleGetLoadingMode(CUmoduleLoadingMode *mode){
 //  return CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleGetLoadingMode, mode);
 //}

@@ -789,6 +789,7 @@ CUresult cuGraphExecDestroy(CUgraphExec hGraphExec);
 CUresult cuGraphExecUpdate(CUgraphExec hGraphExec, CUgraph hGraph,
                            CUgraphNode *hErrorNode_out,
                            CUgraphExecUpdateResult *updateResult_out);
+CUresult cuGraphNodeSetEnabled(CUgraphExec exec, CUgraphNode node, unsigned int enabled);
 CUresult cuGraphExecUpdate_v2(CUgraphExec hGraphExec, CUgraph hGraph,
                               CUgraphExecUpdateResultInfo *resultInfo);
 CUresult cuFuncSetBlockShape(CUfunction hfunc, int x, int y, int z);
@@ -947,6 +948,7 @@ entry_t cuda_hooks_entry[] = {
     {.name = "cuGraphUpload_ptsz", .fn_ptr = cuGraphUpload_ptsz},
     {.name = "cuGraphExecDestroy", .fn_ptr = cuGraphExecDestroy},
     {.name = "cuGraphExecUpdate", .fn_ptr = cuGraphExecUpdate},
+    {.name = "cuGraphNodeSetEnabled", .fn_ptr = cuGraphNodeSetEnabled},
     {.name = "cuGraphExecUpdate_v2", .fn_ptr = cuGraphExecUpdate_v2},
     {.name = "cuFuncSetBlockShape", .fn_ptr = cuFuncSetBlockShape},
     {.name = "cuMemAllocAsync", .fn_ptr = cuMemAllocAsync},
@@ -5496,12 +5498,10 @@ CUresult cuLaunchCooperativeKernelMultiDevice(CUDA_LAUNCH_PARAMS *launchParamsLi
  * graph on every launch would defeat graphs' whole latency win (PyTorch 2.x
  * replays them hundreds of times per second).
  *
- * Strategy: walk the source graph once at cuGraphInstantiate, sum gridDim
- * products across every kernel node (recursing into child graphs), cache it
- * keyed by the resulting CUgraphExec. cuGraphLaunch then consults the cache
- * in O(1); cuGraphExecDestroy frees the slot. Both cuGraphExecUpdate and
- * _v2 are hooked (rewalk + replace) since CUDA 12+ headers redirect callers
- * between them at compile time, so both ABIs surface in practice.
+ * Walk the source graph at instantiation and update, and cache the kernel
+ * costs and their enabled total by CUgraphExec. Recompute that total after
+ * a successful node enable/disable. Launch reads the total without walking
+ * nodes or calling the driver for their state. Destroy frees the slot.
  *
  * Known limitations, accepted as imprecision: cuGraphExecKernelNodeSetParams
  * (and _v2) can replace a node's grid/block after instantiation without us
@@ -5765,6 +5765,19 @@ static void graph_mem_free(const graph_mem_t *mem, graph_walk_t *w, CUdeviceptr 
   w->foreign[w->nforeign++] = dptr;
 }
 
+typedef struct {
+  CUgraphNode node;         /* handle accepted by the driver for this exec */
+  int64_t tokens;
+  unsigned int disabled;
+} graph_kernel_cost_t;
+
+typedef struct {
+  graph_kernel_cost_t *nodes;
+  size_t count;
+  size_t capacity;
+  int incomplete;
+} graph_kernels_t;
+
 /* One live exec. Growable (include/slot_table.h), because vLLM's default piecewise
  * mode alone captures a graph per submodule per batch size, into the thousands, and
  * an exec that does not fit goes unthrottled and unchecked. Consulted on every
@@ -5772,7 +5785,10 @@ static void graph_mem_free(const graph_mem_t *mem, graph_walk_t *w, CUdeviceptr 
  * allocating on several devices keeps its list on the heap. */
 typedef struct {
   slot_header_t h;        /* the exec */
-  int64_t tokens;         /* sum of sm_launch_tokens() over all kernel nodes */
+  int64_t tokens;         /* enabled kernel cost, ready for replay */
+  graph_kernels_t kernels;
+  int64_t full_tokens;    /* conservative charge if update-node pairing is unknown */
+  int uncertain_pairing;
   CUcontext ctx;          /* current at instantiation: its teardown takes the exec along */
   int launch_dev;         /* that context's device, what the tokens are charged to; -1 unknown */
   int mem_n;              /* devices allocated on, as graph_mem_t.n */
@@ -5795,7 +5811,27 @@ static void graph_cost_after_fork(void) {
 
 extern CUresult _cuGraphKernelNodeGetParams(CUgraphNode hNode, CUDA_KERNEL_NODE_PARAMS *nodeParams);
 
-static void walk_graph_nodes(CUgraph graph, int64_t *tokens, graph_mem_t *mem, graph_walk_t *w, int as_node) {
+static void graph_kernel_append(graph_kernels_t *kernels, CUgraphNode node, int64_t tokens) {
+  if (kernels == NULL || kernels->incomplete) return;
+  if (kernels->count == kernels->capacity) {
+    if (kernels->capacity > SIZE_MAX / sizeof(*kernels->nodes) / 2) {
+      kernels->incomplete = 1;
+      return;
+    }
+    size_t cap = kernels->capacity ? kernels->capacity * 2 : 4;
+    graph_kernel_cost_t *nodes = realloc(kernels->nodes, cap * sizeof(*nodes));
+    if (nodes == NULL) {
+      kernels->incomplete = 1;
+      return;
+    }
+    kernels->nodes = nodes;
+    kernels->capacity = cap;
+  }
+  kernels->nodes[kernels->count++] = (graph_kernel_cost_t){.node = node, .tokens = tokens};
+}
+
+static void walk_graph_nodes(CUgraph graph, int64_t *tokens, graph_mem_t *mem,
+                             graph_walk_t *w, int as_node, graph_kernels_t *kernels) {
   if (unlikely(!graph)) return;
   /* Driver-availability guard: CUDA_INTERNAL_CHECK calls fn_ptr directly
    * without a NULL check, and cuGraphInstantiate succeeding doesn't
@@ -5841,6 +5877,7 @@ static void walk_graph_nodes(CUgraph graph, int64_t *tokens, graph_mem_t *mem, g
         if (_cuGraphKernelNodeGetParams(nodes[i], &params) != CUDA_SUCCESS) continue;
         int64_t t = sm_launch_tokens(params.gridDimX, params.gridDimY, params.gridDimZ,
                                      params.blockDimX, params.blockDimY, params.blockDimZ);
+        graph_kernel_append(kernels, nodes[i], t);
         *tokens = *tokens > SM_LAUNCH_TOKENS_MAX - t ? SM_LAUNCH_TOKENS_MAX : *tokens + t;
       } else if (type == CU_GRAPH_NODE_TYPE_GRAPH) {
         if (unlikely(!CUDA_FIND_ENTRY(cuda_library_entry, cuGraphChildGraphNodeGetGraph))) {
@@ -5849,7 +5886,7 @@ static void walk_graph_nodes(CUgraph graph, int64_t *tokens, graph_mem_t *mem, g
         CUgraph child = NULL;
         if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphChildGraphNodeGetGraph,
                                 nodes[i], &child) == CUDA_SUCCESS) {
-          walk_graph_nodes(child, tokens, mem, w, node);
+          walk_graph_nodes(child, tokens, mem, w, node, kernels);
         }
       } else if (type == CU_GRAPH_NODE_TYPE_MEM_ALLOC &&
                  CUDA_FIND_ENTRY(cuda_library_entry, cuGraphMemAllocNodeGetParams)) {
@@ -5880,11 +5917,12 @@ static void walk_graph_nodes(CUgraph graph, int64_t *tokens, graph_mem_t *mem, g
 /* Node by node in the order cuGraphGetNodes gives, the creation order, which is the
  * driver's: see include/graph_pool_sim.h. *side, if asked for, gets what a launch
  * changes in what the process holds, or NULL. */
-static void walk_graph_cost(CUgraph graph, int64_t *tokens, graph_mem_t *mem, graph_side_t **side) {
+static void walk_graph_cost(CUgraph graph, int64_t *tokens, graph_mem_t *mem,
+                            graph_side_t **side, graph_kernels_t *kernels) {
   graph_walk_t *w = (graph_walk_t *)calloc(1, sizeof(*w));
   if (side != NULL) *side = NULL;
   if (w == NULL) return;   /* nothing is learnt: tokens stay, the graph goes unchecked */
-  walk_graph_nodes(graph, tokens, mem, w, -1);
+  walk_graph_nodes(graph, tokens, mem, w, -1, kernels);
   size_t nkept = 0;
   for (int i = 0; i < mem->n; i++) {
     mem->d[i].kept = w->sims[i].live_bytes;
@@ -5935,15 +5973,59 @@ static void graph_cost_store_mem(graph_cost_entry_t *e, const graph_mem_t *mem) 
   memcpy(e->mem_more, mem->d, (size_t)mem->n * sizeof(*e->mem_more));
 }
 
-/* tokens <= 0 (no kernel work, but alloc nodes) is stored as 1, the cost an
- * exec not in the cache is launched at, so caching it changes nothing there.
- * An update changes what the exec does, not whose it is: its context and device stay
+static void graph_kernel_recount(graph_cost_entry_t *e) {
+  int64_t total = 0;
+  for (size_t i = 0; i < e->kernels.count; i++) {
+    graph_kernel_cost_t *node = &e->kernels.nodes[i];
+    if (!node->disabled) {
+      int64_t cost = node->tokens;
+      total = total > SM_LAUNCH_TOKENS_MAX - cost ? SM_LAUNCH_TOKENS_MAX : total + cost;
+    }
+  }
+  e->tokens = e->uncertain_pairing && total > 0 ? e->full_tokens : total;
+}
+
+/* Updates keep the enable bits and the original node handles. For a replacement
+ * graph with one kernel, its corresponding original kernel is unambiguous.
+ * Match original or cloned handles when available. Never infer correspondence
+ * from enumeration order: CUDA pairs by topology and dependency order. If we cannot pair all
+ * nodes, retain the original handles, and charge the full new cost if any
+ * kernel is still enabled. */
+static void graph_kernel_update(graph_cost_entry_t *e, const graph_kernels_t *next, CUgraph graph) {
+  graph_kernels_t *old = &e->kernels;
+  if (next->incomplete || next->count != old->count || old->incomplete) {
+    old->incomplete = 1;
+    return;
+  }
+  if (next->count == 1) {
+    old->nodes[0].tokens = next->nodes[0].tokens;
+    e->uncertain_pairing = 0;
+    return;
+  }
+  e->uncertain_pairing = 0;
+  for (size_t i = 0; i < old->count; i++) {
+    CUgraphNode node = old->nodes[i].node;
+    size_t j = 0;
+    while (j < next->count && next->nodes[j].node != node) j++;
+    if (j == next->count && CUDA_FIND_ENTRY(cuda_library_entry, cuGraphNodeFindInClone) &&
+        CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphNodeFindInClone, &node,
+                            old->nodes[i].node, graph) == CUDA_SUCCESS) {
+      j = 0;
+      while (j < next->count && next->nodes[j].node != node) j++;
+    }
+    if (j == next->count) {
+      e->uncertain_pairing = 1;
+    } else {
+      old->nodes[i].tokens = next->nodes[j].tokens;
+    }
+  }
+}
+
+/* An update changes what the exec does, not whose it is: its context and device stay
  * as they were, whatever is current now. A new exec overwrites all of a record: one
  * at that address belongs to an exec long gone. */
 static void graph_cost_remember(CUgraphExec exec, int64_t tokens, const graph_mem_t *mem,
-                                graph_side_t *side, int update) {
-  if (unlikely(!exec)) return;
-  if (tokens <= 0) tokens = 1;
+                                graph_side_t *side, graph_kernels_t *kernels, CUgraph graph, int update) {
   CUcontext ctx = NULL;
   if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetCurrent, &ctx) != CUDA_SUCCESS) {
     ctx = NULL;   /* never swept by context: cuGraphExecDestroy still clears it */
@@ -5958,7 +6040,17 @@ static void graph_cost_remember(CUgraphExec exec, int64_t tokens, const graph_me
   pthread_mutex_lock(&g_graph_cost_lock);
   graph_cost_entry_t *e = (graph_cost_entry_t *)slot_table_insert(&g_graph_cost, (uintptr_t)exec, 0, &created);
   if (e != NULL) {
+    if (!created && update) {
+      graph_kernel_update(e, kernels, graph);
+    } else {
+      if (!created) free(e->kernels.nodes);
+      e->kernels = *kernels;
+      kernels->nodes = NULL;
+      e->uncertain_pairing = 0;
+    }
+    e->full_tokens = tokens;
     e->tokens = tokens;
+    if (!e->kernels.incomplete) graph_kernel_recount(e);
     if (created || !update) {
       e->ctx = ctx;
       e->launch_dev = launch_dev;
@@ -5976,6 +6068,7 @@ static void graph_cost_remember(CUgraphExec exec, int64_t tokens, const graph_me
   }
   pthread_mutex_unlock(&g_graph_cost_lock);
   graph_side_free(side);
+  free(kernels->nodes);
 }
 
 static void graph_own_held(const graph_side_t *side, graph_mem_t *mem);
@@ -6010,6 +6103,7 @@ static void graph_cost_forget(CUgraphExec exec) {
   graph_cost_entry_t *e = (graph_cost_entry_t *)slot_table_find(&g_graph_cost, (uintptr_t)exec, 0);
   if (e != NULL) {
     free(e->mem_more);
+    free(e->kernels.nodes);
     graph_side_free(e->side);
     slot_table_remove(&g_graph_cost, e);
   }
@@ -6019,6 +6113,7 @@ static void graph_cost_forget(CUgraphExec exec) {
 static int graph_cost_of_ctx(void *cell, void *arg) {
   graph_cost_entry_t *e = (graph_cost_entry_t *)cell;
   if (e->ctx != (CUcontext)arg) return 0;
+  free(e->kernels.nodes);
   free(e->mem_more);
   graph_side_free(e->side);
   return 1;
@@ -6040,21 +6135,34 @@ static void capture_graph_cost(CUgraphExec exec, CUgraph src_graph, int update) 
   mem.n = 0;
   mem.side = 0;
   graph_side_t *side = NULL;
-  walk_graph_cost(src_graph, &total, &mem, &side);
+  graph_kernels_t kernels = {0};
+  walk_graph_cost(src_graph, &total, &mem, &side, &kernels);
   if (total > 0 || mem.n > 0 || side != NULL) {
-    graph_cost_remember(exec, total, &mem, side, update);
-    return;
+    graph_cost_remember(exec, total, &mem, side, &kernels, src_graph, update);
+  } else {
+    free(kernels.nodes);
+    graph_cost_forget(exec);
   }
-  /* Walk found no kernel work in this graph. For cuGraphInstantiate this
-   * is a no-op (no prior entry to clear). For cuGraphExecUpdate / _v2,
-   * leaving any prior entry in place would lock the exec to the OLD
-   * graph's cost forever -- a strict regression vs the previous
-   * forget-then-remember design when the update degenerates the graph
-   * to zero kernel work. Explicit forget keeps graph_cost_remember's
-   * in-place overwrite contract complete: every successful instantiate /
-   * update path settles the cache to a state that reflects the current
-   * graph. */
-  graph_cost_forget(exec);
+}
+
+CUresult cuGraphNodeSetEnabled(CUgraphExec exec, CUgraphNode node, unsigned int enabled) {
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphNodeSetEnabled, exec, node, enabled);
+  if (ret != CUDA_SUCCESS || node == NULL) return ret;
+
+  pthread_mutex_lock(&g_graph_cost_lock);
+  graph_cost_entry_t *e = slot_table_find(&g_graph_cost, (uintptr_t)exec, 0);
+  if (e != NULL && !e->kernels.incomplete) {
+    for (size_t i = 0; i < e->kernels.count; i++) {
+      graph_kernel_cost_t *kernel = &e->kernels.nodes[i];
+      if (kernel->node == node) {
+        kernel->disabled = !enabled;
+        graph_kernel_recount(e);
+        break;
+      }
+    }
+  }
+  pthread_mutex_unlock(&g_graph_cost_lock);
+  return ret;
 }
 
 /* What of the graph pools this process cannot reuse, though they have it reserved
@@ -7218,7 +7326,7 @@ static CUresult instantiate_with_params(CUgraphExec *phGraphExec, CUgraph hGraph
     graph_mem_t mem;
     mem.n = 0;   /* only n needs initialising: entries past it are never read */
     mem.side = 0;
-    walk_graph_cost(hGraph, &tokens, &mem, NULL);
+    walk_graph_cost(hGraph, &tokens, &mem, NULL, NULL);
     graph_skey_t k;
     graph_skey_of(instantiateParams->hUploadStream, ptsz, &k);
     CUresult admit = graph_mem_admit(&mem, &k, NULL, &check.lock, NULL);
@@ -7275,7 +7383,7 @@ CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
    * graph_mem_admit holds the cross-process device lock -- nor can the check
    * run before it and drop the lock, since another process could then take
    * the headroom while this one sleeps. */
-  launch_rate_limiter(tokens, host_index, hStream, __CUDA_API_IS_PTSZ);
+  if (tokens > 0) launch_rate_limiter(tokens, host_index, hStream, __CUDA_API_IS_PTSZ);
   gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   /* The running record spans device admission, including the waits in
    * a multi-device graph. Settle its ticket before allowing cancellation. */
@@ -7290,7 +7398,7 @@ CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
     pthread_setcancelstate(cancel_state, NULL);
     goto DONE;
   }
-  int gap = graph_gap_begin(host_index, hStream, __CUDA_API_IS_PTSZ, current == device);
+  int gap = tokens > 0 && graph_gap_begin(host_index, hStream, __CUDA_API_IS_PTSZ, current == device);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuGraphLaunch),
                          hGraphExec, hStream);
   /* The mapping is done once the call returns; gap_end may synchronize and
@@ -7326,7 +7434,7 @@ CUresult cuGraphLaunch_ptsz(CUgraphExec hGraphExec, CUstream hStream) {
    * graph_mem_admit holds the cross-process device lock -- nor can the check
    * run before it and drop the lock, since another process could then take
    * the headroom while this one sleeps. */
-  launch_rate_limiter(tokens, host_index, hStream, 1);
+  if (tokens > 0) launch_rate_limiter(tokens, host_index, hStream, 1);
   gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   /* The running record spans device admission, including the waits in
    * a multi-device graph. Settle its ticket before allowing cancellation. */
@@ -7341,7 +7449,7 @@ CUresult cuGraphLaunch_ptsz(CUgraphExec hGraphExec, CUstream hStream) {
     pthread_setcancelstate(cancel_state, NULL);
     goto DONE;
   }
-  int gap = graph_gap_begin(host_index, hStream, 1, current == device);
+  int gap = tokens > 0 && graph_gap_begin(host_index, hStream, 1, current == device);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphLaunch_ptsz,
                          hGraphExec, hStream);
   /* The mapping is done once the call returns; gap_end may synchronize and
