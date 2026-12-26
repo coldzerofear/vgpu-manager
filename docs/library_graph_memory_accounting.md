@@ -2534,6 +2534,8 @@ R620 原生/`3da7e660` × standard/PTSZ 四路退出 0。共享 context 上，�
 
 证据 `r620-graph-tokens-final.dJv2uH/{tokens.cu,run.sh,tokens-*.log,probe.sha256,hash-check.log,commands.log,exit-codes.tsv,idle.tsv}`；早期 update 顺序的日志在 `r620-graph-tokens.BCZidF/`。
 
+同源临时诊断库仅在 `rate_limiter` 的 CAS 成功后打印扣减量及计数前后值。两个 ABI 在启用、禁用、重启用各 400 次，每次实扣 1,048,576 token（每阶段 419,430,400），日志中前值减后值与扣减量一致，原生/诊断库四路退出 0。禁用阶段确有 token 扣减；此插桩不用于估计等待时长。证据 `r620-graph-rate-trace.d58Rdc/{library/src/cuda_hook.c,instrumented.sha256,debit-audit.log,tokens-*.log,exit-codes.tsv,idle.tsv}`。
+
 #### BC1/BC7 mipmap 后置准入（2026-12-27）
 
 R620 `4097×4096`、8 级、BC1/BC7、原生/`3da7e660` 在 ordinal 0 和 1 共八行退出 0。两格式的 base 估计为 8,396,800 / 16,793,600 B，原生实测驻留为 12,582,912 / 23,068,672 B。候选填充后的余量为 10,002,432 / 18,391,040 B，均在 base 与驻留之间；调用返回 OOM 2、空句柄，余量精确保持，释放 filler 后重试及清理恢复原值。OOM 指标分别落到实际设备 slot 0/1。
