@@ -2521,3 +2521,9 @@ R620 原始归档 `/var/tmp/vgpu-final-node.KU4YJL/r620-3da7e660.nhbHH4/`：`sou
 #### PTDS legacy copy（2026-12-27）
 
 R620 CUDA 13.4，原生以及 `3da7e660` 各退出 0。`cuMemcpy_ptds` 和 `cuMemcpyDtoD_v2_ptds` 各走直接链接、`dlsym`、四参 `cuGetProcAddress` 与五参 `cuGetProcAddress_v2` 四类入口；设置及读回显式用 `CU_STREAM_PER_THREAD`，每一条检查 1024 个值均为 73。候选日志确认两个 getproc ABI 均返回对应 hook，直接入口地址来自候选库。证据 `r620-copy-pool.wmdvWV/{copy.c,copy-*.log,elf.log,probe.sha256,hash-check.log,commands.log,exit-codes.tsv,idle.tsv}`。
+
+#### 跨线程当前池切换与 mixed free（2026-12-27）
+
+R620 原生/`3da7e660` × standard/PTSZ 四路退出 0。共享 context 上，一个线程切换当前池，另一个线程用 barrier 确认切换完成后提交分配；两池交替 8 次。每次 `cuDeviceGetMemPool` 及指针的 `CU_POINTER_ATTRIBUTE_MEMPOOL_HANDLE` 对应选中池，仅该池新增 32 MiB used，写入读回 73。前 7 次 async free 后 used 归零，保留 32 MiB backing；最后 async alloc / sync free 的 used 指标仍为 32 MiB，原生与候选一致，恢复原池并 trim 后两池 reserved 均为 0。另起普通分配，读回 73 后 async free 成功。此对照覆盖同步交接，切换与分配调用重叠时的归属以及紧额复用/捕获误拒仍待独立验证。
+
+证据 `r620-pool-final.xwbzht/{switch.c,run.sh,switch-*.log,elf-*.log,probe.sha256,hash-check.log,commands.log,exit-codes.tsv,idle.tsv}`。前两版强制 mixed free 的 used 立即归零并重复使用该池，均被原生对照否决，保留在 `r620-copy-pool.wmdvWV/` 和 `r620-pool-calibrated.K8geen/`。原始 `test_alloc_pool_async` 两 ABI 的原生/预加载全为 77：原生跳过 UVA，预加载 A–E 断言通过但跳过未开 VMEMORY_NODE 的 teardown。
