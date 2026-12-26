@@ -100,6 +100,20 @@ import/map、写入回读 `73`/`91`，再 unmap/release。原生和归档 Releas
 未覆盖两个并发 pending import 或跨设备归属。源码、二进制哈希和日志见
 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/vmm-reuse.gGMwGl/`。
 
+### Classic 同容器共享与同卡跨 Pod 隔离
+
+`graph-classic/quota-holder` 和 `quota-neighbor` 各 3072 MiB、50%，通过 UUID 选择器
+固定到 GPU0。两 Pod PID 1 映射和容器 SHA256 均确认自然加载 Git 归档 Release 库
+`134cdd1a…`。holder 在同一容器内由独立 CUDA 进程持有 1 GiB，peer 的 2 GiB
+申请返回 OOM，余量在拒绝前后相同（392167424 字节）、回读为 `73`；释放后同一
+申请成功，回读仍为 `73`。同一时段另一 Pod 的 2 GiB 申请成功且回读 `73`，其独立
+账本未出现 1 GiB 扣减；进程间快照的空闲量差异不作为逐字节隔离断言。
+
+同一容器的 mixed Graph 三入口也通过 OOM、余量/池/哨兵不变和释放后回读 `73`。
+该夹具要求 `LD_PRELOAD` 字符串判据，所以执行 Graph 时显式传入已由容器天然加载的
+同一路径；双进程配额夹具未传入 `LD_PRELOAD`。两个 Pod 已删除，对象快照和夹具哈希
+见 `/var/tmp/vgpu-classic-quota.otu04x/`。
+
 ### 混合 graph 与 SM 成本复验
 
 在精确生产源 `f7997f44` 上追加的 `[AB]` 夹具把 alloc、memset、kernel 和 memcpy
