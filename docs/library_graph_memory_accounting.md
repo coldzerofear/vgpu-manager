@@ -52,6 +52,12 @@ UUID 为 `8719787639e84017058ca3b2d1d200cc`。该 Pod 的 launch、upload、
 证据目录为 `/var/tmp/vgpu-r620-dra-index.sI5Nlq/`；Vulkan 混合探针已由同构建生成，
 探针 SHA256 为 `3106ccf2109611c91ffec82da5abcaf5b4e78bd905b208c3e208f6c366e00cda`。
 
+本轮删除 ordinal 1 Pod 后，插件日志确认 `NodeUnprepareResources` 成功、checkpoint 删除、
+CDI spec 删除；但让 monitor 运行约 130 秒后，宿主 claim 目录仍为
+`/etc/vgpu-manager/claims/c6f6a85e-91a7-49e4-8c25-2fe4acb99e12/`，未出现 monitor 清理
+日志。因此 CDI/NodeUnprepare 已通过，宿主 claim 目录回收仍保持未闭合，不能作为无泄漏
+验收结论。
+
 ### 混合 graph 与 SM 成本复验
 
 在精确生产源 `f7997f44` 上追加的 `[AB]` 夹具把 alloc、memset、kernel 和 memcpy
