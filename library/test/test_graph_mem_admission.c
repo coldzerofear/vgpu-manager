@@ -104,14 +104,19 @@ static void trim_pool(void) {
 }
 
 /* A captured graph that allocates `bytes`, touches it, and frees it. */
-static CUgraph captured_graph(size_t bytes) {
+static CUgraph captured_graph_with_output(size_t bytes, CUdeviceptr output) {
   CUgraph g = NULL;
   CUdeviceptr d = 0;
   if (cuStreamBeginCapture(g_stream, g_mode) != CUDA_SUCCESS) return NULL;
   CUresult a = cuMemAllocAsync(&d, bytes, g_stream);
   if (a == CUDA_SUCCESS) {
-    cuMemsetD8Async(d, 1, bytes, g_stream);
-    cuMemFreeAsync(d, g_stream);
+    if (cuMemsetD8Async(d, 1, bytes, g_stream) != CUDA_SUCCESS ||
+        (output && cuMemcpyDtoDAsync(output, d, 1, g_stream) != CUDA_SUCCESS) ||
+        cuMemFreeAsync(d, g_stream) != CUDA_SUCCESS) {
+      cuStreamEndCapture(g_stream, &g);
+      if (g != NULL) cuGraphDestroy(g);
+      return NULL;
+    }
   }
   cuStreamEndCapture(g_stream, &g);
   if (a != CUDA_SUCCESS) {
@@ -120,6 +125,10 @@ static CUgraph captured_graph(size_t bytes) {
     return NULL;
   }
   return g;
+}
+
+static CUgraph captured_graph(size_t bytes) {
+  return captured_graph_with_output(bytes, 0);
 }
 
 /* Take all of the headroom but `leave` bytes. Returns the filler (0 if none). */
@@ -226,9 +235,16 @@ static int upload_admission(void) {
 /* --------------------------------------------------------------------- [D] */
 static int instantiate_upload_admission(void) {
   trim_pool();
+  CUdeviceptr output;
+  unsigned char value = 0;
+  CHECK_DRV_API(cuMemAlloc(&output, 1));
+  CHECK_DRV_API(cuMemsetD8(output, 0xa5, 1));
   size_t need = headroom() / 3;
-  CUgraph g = captured_graph(need);
-  if (g == NULL) return 1;
+  CUgraph g = captured_graph_with_output(need, output);
+  if (g == NULL) {
+    CHECK_DRV_API(cuMemFree(output));
+    return 1;
+  }
 
   CUDA_GRAPH_INSTANTIATE_PARAMS p;
   memset(&p, 0, sizeof(p));
@@ -237,14 +253,19 @@ static int instantiate_upload_admission(void) {
 
   int failed = 0;
   CUdeviceptr filler = fill_leaving(need / 2);
-  CUgraphExec ex = NULL;
+  size_t room = headroom();
+  CUgraphExec ex = (CUgraphExec)&p;
   CUresult r = cuGraphInstantiateWithParams(&ex, g, &p);
-  cuStreamSynchronize(g_stream);
+  CHECK_DRV_API(cuStreamSynchronize(g_stream));
+  CHECK_DRV_API(cuMemcpyDtoH(&value, output, 1));
   describe("InstantiateWithParams+UPLOAD (headroom taken)", r);
-  if (r != CUDA_ERROR_OUT_OF_MEMORY || pool_reserved() != 0) {
-    printf("  FAIL: instantiate-with-upload was not refused (pool %.0f MiB)\n", MIB(pool_reserved()));
+  if (!filler || r != CUDA_ERROR_OUT_OF_MEMORY || ex != NULL ||
+      pool_reserved() != 0 || headroom() != room || value != 0xa5) {
+    printf("  FAIL: instantiate-with-upload refusal changed exec, pool or headroom "
+           "(exec %p, pool %.0f MiB, room %.0f / %.0f MiB)\n",
+           (void *)ex, MIB(pool_reserved()), MIB(headroom()), MIB(room));
     failed = 1;
-    if (r == CUDA_SUCCESS) cuGraphExecDestroy(ex);
+    if (r == CUDA_SUCCESS && ex != NULL && ex != (CUgraphExec)&p) cuGraphExecDestroy(ex);
   }
   if (r == CUDA_ERROR_OUT_OF_MEMORY && p.result_out != CUDA_GRAPH_INSTANTIATE_ERROR) {
     printf("  FAIL: refused, but result_out says %d\n", (int)p.result_out);
@@ -254,11 +275,20 @@ static int instantiate_upload_admission(void) {
   if (filler) cuMemFree(filler);
   ex = NULL;
   r = cuGraphInstantiateWithParams(&ex, g, &p);
-  cuStreamSynchronize(g_stream);
+  CHECK_DRV_API(cuStreamSynchronize(g_stream));
   describe("InstantiateWithParams+UPLOAD (headroom freed)", r);
-  if (r != CUDA_SUCCESS || pool_reserved() < need) failed = 1;
-  if (r == CUDA_SUCCESS) cuGraphExecDestroy(ex);
-  cuGraphDestroy(g);
+  if (r != CUDA_SUCCESS || ex == NULL || pool_reserved() < need) failed = 1;
+  if (r == CUDA_SUCCESS && ex != NULL) {
+    CHECK_DRV_API(cuGraphLaunch(ex, g_stream));
+    CHECK_DRV_API(cuStreamSynchronize(g_stream));
+    CHECK_DRV_API(cuMemcpyDtoH(&value, output, 1));
+    if (value != 1) failed = 1;
+    CHECK_DRV_API(cuGraphExecDestroy(ex));
+  }
+  CHECK_DRV_API(cuGraphDestroy(g));
+  CHECK_DRV_API(cuMemFree(output));
+  trim_pool();
+  if (pool_reserved() != 0) failed = 1;
   return failed;
 }
 
@@ -2038,7 +2068,8 @@ int main(int argc, char **argv) {
   int context_free_only = argc == 2 && strcmp(argv[1], "--context-free") == 0;
   int dual_only = argc == 2 && strcmp(argv[1], "--dual") == 0;
   int explicit_sync_only = argc == 2 && strcmp(argv[1], "--explicit-sync") == 0;
-  if (argc != 1 && !context_free_only && !dual_only && !explicit_sync_only) {
+  int instantiate_upload_only = argc == 2 && strcmp(argv[1], "--instantiate-upload") == 0;
+  if (argc != 1 && !context_free_only && !dual_only && !explicit_sync_only && !instantiate_upload_only) {
     fprintf(stderr, "Usage: %s [--context-free|--dual|--explicit-sync]\n", argv[0]);
     return 1;
   }
@@ -2059,6 +2090,13 @@ int main(int argc, char **argv) {
   CUcontext ctx;
   CHECK_DRV_API(CUCTX_CREATE(&ctx, 0, g_dev));
   CHECK_DRV_API(cuStreamCreate(&g_stream, CU_STREAM_NON_BLOCKING));
+  if (instantiate_upload_only) {
+    printf("[D] instantiate with the UPLOAD flag refused / accepted\n");
+    int failed = instantiate_upload_admission();
+    CHECK_DRV_API(cuStreamDestroy(g_stream));
+    CHECK_DRV_API(cuCtxDestroy(ctx));
+    return vgpu_test_verdict(failed, 0);
+  }
   if (explicit_sync_only) {
     void *driver = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!driver || !dlsym(driver, "cuCtxSynchronize_v2")) {

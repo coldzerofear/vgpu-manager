@@ -5725,6 +5725,7 @@ typedef struct {
   graph_pool_sim_t sims[MAX_DEVICE_COUNT];   /* with mem->d[] */
   graph_deps_t deps;
   int have_deps;
+  int complete;
   CUdeviceptr *foreign;
   size_t nforeign, cap_foreign;
 } graph_walk_t;
@@ -5838,12 +5839,8 @@ static int graph_cond_copy_bodies(CUgraphNode node, CUgraph **bodies, unsigned i
 static int walk_graph_nodes(CUgraph graph, int64_t *tokens, graph_mem_t *mem,
                             graph_walk_t *w, int as_node, graph_kernels_t *kernels) {
   if (unlikely(!graph)) return 0;
-  /* Driver-availability guard: CUDA_INTERNAL_CHECK calls fn_ptr directly
-   * without a NULL check, and cuGraphInstantiate succeeding doesn't
-   * guarantee these graph APIs are loaded on an old driver. Bail if
-   * cuGraphGetNodes/cuGraphNodeGetType is absent, or if BOTH
-   * KernelNodeGetParams variants are absent (only one needs to exist,
-   * since _cuGraphKernelNodeGetParams dispatches v2-preferred-v1 itself). */
+  /* Enumeration is needed for both models. Kernel metadata is optional and
+   * is queried only when estimating replay cost. */
   if (unlikely(!CUDA_FIND_ENTRY(cuda_library_entry, cuGraphGetNodes) ||
                !CUDA_FIND_ENTRY(cuda_library_entry, cuGraphNodeGetType))) {
     return 0;
@@ -5884,18 +5881,17 @@ static int walk_graph_nodes(CUgraph graph, int64_t *tokens, graph_mem_t *mem,
       CUgraphNodeType type = types[i];
       /* A child graph's nodes count as the child node itself, in the parent's order. */
       int node = as_node >= 0 ? as_node : (int)(i > INT32_MAX ? INT32_MAX : i);
-      if (type == CU_GRAPH_NODE_TYPE_KERNEL && kernel_api) {
+      if (type == CU_GRAPH_NODE_TYPE_KERNEL) {
+        if (kernels == NULL) continue;
         CUDA_KERNEL_NODE_PARAMS params = {0};
-         if (_cuGraphKernelNodeGetParams(nodes[i], &params) != CUDA_SUCCESS) {
-           complete = 0;
-           continue;
-         }
+        if (!kernel_api || _cuGraphKernelNodeGetParams(nodes[i], &params) != CUDA_SUCCESS) {
+          complete = 0;
+          continue;
+        }
         int64_t t = sm_launch_tokens(params.gridDimX, params.gridDimY, params.gridDimZ,
                                      params.blockDimX, params.blockDimY, params.blockDimZ);
         graph_kernel_append(kernels, nodes[i], t);
         *tokens = *tokens > SM_LAUNCH_TOKENS_MAX - t ? SM_LAUNCH_TOKENS_MAX : *tokens + t;
-      } else if (type == CU_GRAPH_NODE_TYPE_KERNEL) {
-        complete = 0;
       } else if (type == CU_GRAPH_NODE_TYPE_GRAPH) {
         if (unlikely(!CUDA_FIND_ENTRY(cuda_library_entry, cuGraphChildGraphNodeGetGraph))) {
           complete = 0;
@@ -5923,11 +5919,11 @@ static int walk_graph_nodes(CUgraph graph, int64_t *tokens, graph_mem_t *mem,
         }
       } else if (type == CU_GRAPH_NODE_TYPE_MEM_ALLOC) {
         complete = 0;
-      } else if (type == CU_GRAPH_NODE_TYPE_MEM_FREE &&
-                  CUDA_FIND_ENTRY(cuda_library_entry, cuGraphMemFreeNodeGetParams)) {
+      } else if (type == CU_GRAPH_NODE_TYPE_MEM_FREE) {
         CUdeviceptr dptr = 0;
-        if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphMemFreeNodeGetParams,
-                                nodes[i], &dptr) == CUDA_SUCCESS) {
+        if (CUDA_FIND_ENTRY(cuda_library_entry, cuGraphMemFreeNodeGetParams) &&
+            CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphMemFreeNodeGetParams,
+                                 nodes[i], &dptr) == CUDA_SUCCESS) {
           graph_mem_free(mem, w, dptr, node);
         } else {
           complete = 0;
@@ -5949,10 +5945,21 @@ static int walk_graph_nodes(CUgraph graph, int64_t *tokens, graph_mem_t *mem,
           }
           free(bodies);
         }
-      } else if (type != CU_GRAPH_NODE_TYPE_EMPTY) {
+      } else if (type == CU_GRAPH_NODE_TYPE_MEMCPY ||
+                 type == CU_GRAPH_NODE_TYPE_MEMSET ||
+                 type == CU_GRAPH_NODE_TYPE_HOST ||
+                 type == CU_GRAPH_NODE_TYPE_WAIT_EVENT ||
+                 type == CU_GRAPH_NODE_TYPE_EVENT_RECORD ||
+                 type == CU_GRAPH_NODE_TYPE_EXT_SEMAS_SIGNAL ||
+                 type == CU_GRAPH_NODE_TYPE_EXT_SEMAS_WAIT ||
+                 type == CU_GRAPH_NODE_TYPE_BATCH_MEM_OP ||
+                 type == CU_GRAPH_NODE_TYPE_EMPTY) {
+        /* These nodes may do work, but they do not have an SM kernel estimate
+         * in this model. They are known graph node types, so do not discard a
+         * valid alloc/side model merely because they are present. */
+      } else {
         /* Do not call an unrecognised executable node a known zero-cost graph.
-         * The conservative uncached fallback protects newer node types and
-         * driver APIs that this walker does not understand yet. */
+         * The conservative fallback still applies to newer node types. */
         complete = 0;
       }
     }
@@ -5965,12 +5972,18 @@ static int walk_graph_nodes(CUgraph graph, int64_t *tokens, graph_mem_t *mem,
 /* Node by node in the order cuGraphGetNodes gives, the creation order, which is the
  * driver's: see include/graph_pool_sim.h. *side, if asked for, gets what a launch
  * changes in what the process holds, or NULL. */
-static int walk_graph_cost(CUgraph graph, int64_t *tokens, graph_mem_t *mem,
+static void walk_graph_cost(CUgraph graph, int64_t *tokens, graph_mem_t *mem,
                            graph_side_t **side, graph_kernels_t *kernels) {
   graph_walk_t *w = (graph_walk_t *)calloc(1, sizeof(*w));
   if (side != NULL) *side = NULL;
-  if (w == NULL) return 0;   /* nothing is learnt: the graph goes unchecked */
-  int complete = walk_graph_nodes(graph, tokens, mem, w, -1, kernels);
+  if (w == NULL) {
+    if (kernels != NULL) kernels->incomplete = 1;
+    return;
+  }
+  w->complete = walk_graph_nodes(graph, tokens, mem, w, -1, kernels);
+  if (!w->complete && kernels != NULL) {
+    kernels->incomplete = 1;
+  }
   size_t nkept = 0;
   for (int i = 0; i < mem->n; i++) {
     mem->d[i].kept = w->sims[i].live_bytes;
@@ -6001,11 +6014,9 @@ static int walk_graph_cost(CUgraph graph, int64_t *tokens, graph_mem_t *mem,
   free(w->deps.free_index);
   free(w->deps.bits);
   free(w->foreign);
+  int complete = w->complete;
   free(w);
-  /* A failed kernel-cost append is an incomplete estimate even though the
-   * graph APIs themselves all returned successfully. Keep the conservative
-   * uncached fallback for that case too. */
-  return complete && !kernels->incomplete;
+  if (kernels != NULL && !complete) kernels->incomplete = 1;
 }
 
 static void graph_cost_store_mem(graph_cost_entry_t *e, const graph_mem_t *mem) {
@@ -6188,20 +6199,11 @@ static void capture_graph_cost(CUgraphExec exec, CUgraph src_graph, int update) 
   mem.side = 0;
   graph_side_t *side = NULL;
   graph_kernels_t kernels = {0};
-  int complete = walk_graph_cost(src_graph, &total, &mem, &side, &kernels);
-  if (complete && (total > 0 || mem.n > 0 || side != NULL || kernels.count > 0)) {
-    graph_cost_remember(exec, total, &mem, side, &kernels, src_graph, update);
-  } else if (complete) {
-    /* A fully traversed graph can be genuinely zero-cost (for example, all
-     * executable work is inside a disabled conditional body). Keep that fact
-     * in the replay cache so launch does not fall back to one token and GAP. */
-    graph_cost_remember(exec, 0, &mem, side, &kernels, src_graph, update);
-  } else {
-    /* An incomplete walk must retain the historical conservative fallback:
-     * an uncached launch is charged one token and remains GAP-protected. */
-    free(kernels.nodes);
-    graph_cost_forget(exec);
-  }
+  walk_graph_cost(src_graph, &total, &mem, &side, &kernels);
+  /* An incomplete SM estimate keeps the historical one-token/GAP fallback,
+   * while the independently collected memory model remains available. */
+  if (kernels.incomplete) total = 1;
+  graph_cost_remember(exec, total, &mem, side, &kernels, src_graph, update);
 }
 
 CUresult cuGraphNodeSetEnabled(CUgraphExec exec, CUgraphNode node, unsigned int enabled) {
@@ -7401,15 +7403,15 @@ static CUresult instantiate_with_params(CUgraphExec *phGraphExec, CUgraph hGraph
     graph_stack_prepare(&check, hGraph);
   }
   if (instantiateParams != NULL && (instantiateParams->flags & CUDA_GRAPH_INSTANTIATE_FLAG_UPLOAD)) {
-    int64_t tokens = 0;
     graph_mem_t mem;
     mem.n = 0;   /* only n needs initialising: entries past it are never read */
     mem.side = 0;
-    walk_graph_cost(hGraph, &tokens, &mem, NULL, NULL);
+    walk_graph_cost(hGraph, NULL, &mem, NULL, NULL);
     graph_skey_t k;
     graph_skey_of(instantiateParams->hUploadStream, ptsz, &k);
     CUresult admit = graph_mem_admit(&mem, &k, NULL, &check.lock, NULL);
     if (unlikely(admit != CUDA_SUCCESS)) {
+      if (phGraphExec != NULL) *phGraphExec = NULL;
       instantiateParams->result_out = CUDA_GRAPH_INSTANTIATE_ERROR;
       return graph_stack_finish(&check, phGraphExec, admit);
     }
