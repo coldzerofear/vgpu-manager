@@ -192,6 +192,16 @@ ordinal 下分别执行原生、普通库、注入故障三个对照，六行退
 后置确认路径。注入命中、patch、库和夹具哈希见
 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/nvml-fault.HLuB8s/`。
 
+### Mixed free 拒绝后保留计费并重试
+
+在 `134cdd1a…` 下同时保留 32 MiB 默认 CUDA 池分配和一笔 oversold UVA 分配，
+用 `CU_POINTER_ATTRIBUTE_IS_MANAGED` 确认后者真实进入退款账本。standard/PTSZ 都在
+capture 中调用 `cuMemFreeAsync`，返回 900；capture 正常结束，两指针回读 `73/91`，
+池的 33554432 字节与 UVA 的 1932735282 字节 charge 均不变。结束 capture 后用同一
+入口重试成功、charge 归零；普通池分配用同步 free 清理，trim 后驻留归零。
+夹具和库哈希在 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/mixed-free.48jvf0/`，退出码和
+日志在同一归档根目录的 `serial-followup.2KXEZa/`。
+
 ### 混合 graph 与 SM 成本复验
 
 在精确生产源 `f7997f44` 上追加的 `[AB]` 夹具把 alloc、memset、kernel 和 memcpy
