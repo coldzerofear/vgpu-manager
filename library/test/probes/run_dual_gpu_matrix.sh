@@ -75,6 +75,7 @@ run() {
   # The previous process may have cached different limits (e.g. SM 100 vs 10).
   rm -f -- "$config" || exit 1
   timeout -k 5 180 env LC_ALL=C "$@" >"$out/$label.log" 2>&1 || rc=$?
+  printf '%s\t%d\n' "$label" "$rc" >>"$out/exit-codes.tsv"
   if (( rc == 0 )) && grep -Eq "$marker" "$out/$label.log"; then
     echo "PASS $label"
     return 0

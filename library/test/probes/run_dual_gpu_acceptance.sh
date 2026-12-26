@@ -45,6 +45,7 @@ check() {
   shift 2
   rm -f /etc/vgpu-manager/config/vgpu.config
   timeout -k 5 180 env "$@" >"$work/$row.log" 2>&1 || code=$?
+  printf '%s\t%d\n' "$row" "$code" >>"$work/exit-codes.tsv"
   if (( code == 0 )) && grep -Eq "$marker" "$work/$row.log"; then
     if [[ $row != *-locality*-tight ]]; then echo "PASS $row"; fi
     return 0
