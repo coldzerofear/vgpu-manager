@@ -2517,3 +2517,7 @@ C 侧 `library/src/cuda_hook.c:accumulate_used_memory` 在 cgroup 模式先核�
 Vulkan 组 mask 同源 mock 226 断言：修复前 16 失败/退出 1，修复后 Release 与 ASan+UBSan 零失败。R620 构建的 Vulkan mocks Release 10/10，ASan+UBSan 9 PASS、1 个 dlsym 退出 77（sanitized 库不导出该符号）。主矩阵的正逆 CUDA 顺序、两个 Vulkan UUID、纯 Vulkan 与 CUDA/Vulkan 混合 SM 比较均通过。另做单成员显存读回：原生与关限额 3328 MiB；打开限额在 2816 MiB 后返回 `-2`；三路均读回 1024 字、释放后 NVML 增量归零、退出 0。真实多成员组仍待原生支持。
 
 R620 原始归档 `/var/tmp/vgpu-final-node.KU4YJL/r620-3da7e660.nhbHH4/`：`source-sha.txt`、`source-archive.sha256`、`libraries.sha256`、`matrix-retry.sh`、`matrix-retry.commands.log`、`matrix.63dFnB/{matrix.log,rows/,exit-codes.tsv,idle.tsv,index-audit.log}`、`mock-exits.tsv`、`asan-exits.tsv`、`vulkan-readback/`。配对的冻结 main 和 `2301d16f` 原始索引仍在 `exact-2301d16f-after.h86ocj/`，此前三个串行补验继续单列。
+
+#### PTDS legacy copy（2026-12-27）
+
+R620 CUDA 13.4，原生以及 `3da7e660` 各退出 0。`cuMemcpy_ptds` 和 `cuMemcpyDtoD_v2_ptds` 各走直接链接、`dlsym`、四参 `cuGetProcAddress` 与五参 `cuGetProcAddress_v2` 四类入口；设置及读回显式用 `CU_STREAM_PER_THREAD`，每一条检查 1024 个值均为 73。候选日志确认两个 getproc ABI 均返回对应 hook，直接入口地址来自候选库。证据 `r620-copy-pool.wmdvWV/{copy.c,copy-*.log,elf.log,probe.sha256,hash-check.log,commands.log,exit-codes.tsv,idle.tsv}`。
