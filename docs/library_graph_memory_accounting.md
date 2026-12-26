@@ -2243,3 +2243,7 @@ GTX 1050 Ti、驱动 580.196.07、CUDA 12.9。在私有挂载命名空间串行�
 在同一 GPU 上以 3072 MiB 显存额度、30% SM 限额并开启 vmem，使用私有挂载命名空间与 Release 库运行 `library/test/run_tests_with_env.sh`。逐项日志中 39 个 C/C++ 测试报告 PASS；`test_fork_inherit` 的子进程在 `cudaDeviceReset` 返回 3（初始化失败），以 77 跳过，仍需支持 fork+CUDA 的环境。单卡 PASS 不覆盖双设备分支。
 
 Python 两个 PyTorch 用例和 MXNet 因框架导入失败而跳过；独立导入对照分别缺 `libcudnn.so.9` 和 `libnvrtc.so.11.2`。TensorFlow 2.21.0 的 `limit_tensorflow2.py` 退出 0，但设备枚举为空，不能计为 GPU 验收；旧版 `limit_tensorflow.py` 因缺 `tf.Session` 在到达限额检查前退出 1。整套 runner 退出 1，逐项计数为 40 PASS、1 FAIL、4 SKIP（runner 的 `total=42` 未计入 3 个导入阶段跳过）。
+
+### 单卡 GPU ASan/UBSan（2026-12-26）
+
+使用 `-DVGPU_SANITIZE=ON` 构建库，按 `library/test/run_gpu_sanitize.sh` 的直接 Driver API 矩阵验证。首次手动命令漏装被测库，断言因 preload 前置条件不满足而跳过；随后默认 `gcc` 预加载 ASan 6，而 CMake 的 `cc` 构建依赖 ASan 8，诊断对照确认两个运行时同时加载并触发 shadow mapping 冲突，7 路均在启动时报错。重跑指定 `CC=cc`，仍用 3072 MiB、30% SM、开启 vmem，将 preload 放在 `timeout` 启动的测试进程上。`test_graph_mem_admission{,_ptsz}`、`test_alloc_async_accounting{,_ptsz}`、`test_vmm_accounting`、`test_graph_pool_trim`、`test_graph_capture_running` 均报告 PASS，runner 退出 0、无 ASan/UBSan 报告。此矩阵不覆盖双设备分支或 Python、CUDA runtime 的符号拦截。
