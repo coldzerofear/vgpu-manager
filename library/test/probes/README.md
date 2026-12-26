@@ -172,7 +172,9 @@ CUDA 13.4 locality-domain checks first require native support for attribute 149,
 allocation granularity and `cuMemCreate` with location type `0x6` on each UUID.
 The probe verifies pointer placement and readback natively, then repeats under
 preload after requiring a tight-quota OOM, unchanged handle/room, and exactly
-one total-limit metric. A single-domain device returns ordinary device memory;
+one total-limit metric. An out-of-range domain must return the same driver
+error and leave the handle unset both natively and with a tight quota.
+A single-domain device returns ordinary device memory;
 at least one tested GPU must expose multiple domains and place memory in domain
 1. Native capability rejection is retained with its return code and blocks
 the corresponding tight-quota row. If neither GPU supplies positive localized

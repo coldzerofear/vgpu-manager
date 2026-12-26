@@ -43,6 +43,17 @@ CUresult cuCtxCreate_v3(CUcontext *pctx, CUexecAffinityParam *params, int n, uns
 CUresult cuCtxCreate_v4(CUcontext *pctx, CUctxCreateParams *params, unsigned int flags, CUdevice dev);
 CUresult cuCtxGetDevice_v2(CUdevice *device, CUcontext ctx);
 CUresult cuCtxSynchronize_v2(CUcontext ctx);
+CUresult cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
+                     const CUmemAllocationProp *prop, unsigned long long flags);
+CUresult cuMemRelease(CUmemGenericAllocationHandle handle);
+CUresult cuMemPoolCreate(CUmemoryPool *pool, const CUmemPoolProps *props);
+CUresult cuMemGetDefaultMemPool(CUmemoryPool *pool, CUmemLocation *location, CUmemAllocationType type);
+CUresult cuMemGetMemPool(CUmemoryPool *pool, CUmemLocation *location, CUmemAllocationType type);
+CUresult cuMemAllocFromPoolAsync(CUdeviceptr *ptr, size_t bytes, CUmemoryPool pool, CUstream stream);
+CUresult cuMemAllocFromPoolAsync_ptsz(CUdeviceptr *ptr, size_t bytes, CUmemoryPool pool, CUstream stream);
+CUresult cuGraphAddMemAllocNode(CUgraphNode *node, CUgraph graph, const CUgraphNode *deps,
+                                size_t dep_count, CUDA_MEM_ALLOC_NODE_PARAMS *params);
+CUresult cuGraphUpload(CUgraphExec exec, CUstream stream);
 CUresult cuGreenCtxCreate(CUgreenCtx *pctx, CUdevResourceDesc desc, CUdevice dev, unsigned int flags);
 CUresult cuGreenCtxDestroy(CUgreenCtx ctx);
 CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev);
@@ -2720,6 +2731,224 @@ static void explicit_context_abi(void) {
   g_current_ctx = CTX;
 }
 
+static int g_locality_calls;
+static CUmemoryPool const locality_pool = (CUmemoryPool)0x401;
+static CUmemoryPool const locality_default_pool = (CUmemoryPool)0x402;
+static CUmemoryPool const locality_current_pool = (CUmemoryPool)0x403;
+static CUDA_MEM_ALLOC_NODE_PARAMS g_locality_graph_params;
+
+static CUresult drv_locality_count(int *count, CUdevice_attribute attr, CUdevice device) {
+  if (device != 0) return CUDA_ERROR_INVALID_DEVICE;
+  if (attr != CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT) return CUDA_ERROR_INVALID_VALUE;
+  *count = 2;
+  return CUDA_SUCCESS;
+}
+
+static CUresult drv_locality_create(CUmemGenericAllocationHandle *handle, size_t bytes,
+                                    const CUmemAllocationProp *prop, unsigned long long flags) {
+  g_locality_calls++;
+  if (prop->location.type != CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN || flags != 0 ||
+      !handle || prop->location.localized.localityDomainId >= 2) return CUDA_ERROR_INVALID_VALUE;
+  if (prop->location.localized.deviceId != 0) return CUDA_ERROR_INVALID_DEVICE;
+  if (g_driver_ret != CUDA_SUCCESS) return g_driver_ret;
+  *handle = 73;
+  g_used += bytes;
+  return CUDA_SUCCESS;
+}
+
+static CUresult drv_locality_release(CUmemGenericAllocationHandle handle) {
+  if (handle != 73) return CUDA_ERROR_INVALID_HANDLE;
+  g_used -= 64 * MIB;
+  return CUDA_SUCCESS;
+}
+
+static CUresult drv_locality_pool(CUmemoryPool *pool, const CUmemPoolProps *props) {
+  if (props->location.localized.localityDomainId >= 2) return CUDA_ERROR_INVALID_VALUE;
+  *pool = locality_pool;
+  return CUDA_SUCCESS;
+}
+
+static CUresult drv_locality_pool_alloc(CUdeviceptr *ptr, size_t bytes, CUmemoryPool pool, CUstream stream) {
+  (void)bytes;
+  (void)stream;
+  g_locality_calls++;
+  if (pool != locality_pool && pool != locality_default_pool && pool != locality_current_pool)
+    return CUDA_ERROR_INVALID_HANDLE;
+  if (g_driver_ret != CUDA_SUCCESS) return g_driver_ret;
+  *ptr = 73;
+  return CUDA_SUCCESS;
+}
+
+static CUresult drv_locality_default_pool(CUmemoryPool *pool, CUmemLocation *location, CUmemAllocationType type) {
+  if (location->localized.localityDomainId != 1 || type != CU_MEM_ALLOCATION_TYPE_PINNED)
+    return CUDA_ERROR_INVALID_VALUE;
+  *pool = locality_default_pool;
+  return CUDA_SUCCESS;
+}
+
+static CUresult drv_locality_current_pool(CUmemoryPool *pool, CUmemLocation *location, CUmemAllocationType type) {
+  CUresult ret = drv_locality_default_pool(pool, location, type);
+  if (ret == CUDA_SUCCESS) *pool = locality_current_pool;
+  return ret;
+}
+
+static CUresult drv_locality_graph_add(CUgraphNode *node, CUgraph graph, const CUgraphNode *deps,
+                                       size_t dep_count, CUDA_MEM_ALLOC_NODE_PARAMS *params) {
+  (void)deps;
+  (void)dep_count;
+  g_locality_calls++;
+  if (graph != GRAPH) return CUDA_ERROR_INVALID_HANDLE;
+  if (params->poolProps.location.localized.localityDomainId >= 2) return CUDA_ERROR_INVALID_VALUE;
+  *node = GRAPH_NODE;
+  params->dptr = 73;
+  g_locality_graph_params = *params;
+  return CUDA_SUCCESS;
+}
+
+static CUresult drv_locality_graph_type(CUgraphNode node, CUgraphNodeType *type) {
+  if (node != GRAPH_NODE) return CUDA_ERROR_INVALID_HANDLE;
+  *type = CU_GRAPH_NODE_TYPE_MEM_ALLOC;
+  return CUDA_SUCCESS;
+}
+
+static CUresult drv_locality_graph_params(CUgraphNode node, CUDA_MEM_ALLOC_NODE_PARAMS *params) {
+  if (node != GRAPH_NODE) return CUDA_ERROR_INVALID_HANDLE;
+  *params = g_locality_graph_params;
+  return CUDA_SUCCESS;
+}
+
+static CUresult drv_locality_graph_upload(CUgraphExec exec, CUstream stream) {
+  (void)stream;
+  if (exec != GRAPH_EXEC) return CUDA_ERROR_INVALID_HANDLE;
+  g_locality_calls++;
+  return CUDA_SUCCESS;
+}
+
+static CUresult drv_other_ctx_device(CUdevice *dev) {
+  *dev = 1;  /* deliberately not the configured target */
+  return CUDA_SUCCESS;
+}
+
+static void locality_admission(void) {
+  const size_t request = 64 * MIB;
+  const size_t tight = LIMIT - request / 2;
+  CUmemLocation location = {.type = CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN,
+                            .localized = {.deviceId = 0, .localityDomainId = 1}};
+  CUmemAllocationProp prop = {.type = CU_MEM_ALLOCATION_TYPE_PINNED, .location = location};
+  state(tight, 0);
+  CUDA_FAKE(cuCtxGetDevice, drv_other_ctx_device);
+  CUDA_FAKE(cuDeviceGetAttribute, drv_locality_count);
+  CUDA_FAKE(cuMemCreate, drv_locality_create);
+  CUDA_FAKE(cuMemRelease, drv_locality_release);
+  CUmemGenericAllocationHandle handle = 99;
+  g_locality_calls = 0;
+  CUresult ret = cuMemCreate(&handle, request, &prop, 0);
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && handle == 99 && !g_locality_calls && g_used == tight,
+        "localized VMM: ret %d, driver calls %d, used %llu", ret, g_locality_calls, g_used);
+
+  state(tight, 0);
+  handle = 99;
+  prop.location.localized.localityDomainId = 2;
+  ret = cuMemCreate(&handle, request, &prop, 0);
+  CHECK(ret == CUDA_ERROR_INVALID_VALUE && handle == 99 && g_used == tight,
+        "invalid locality domain: ret %d", ret);
+  prop.location = location;
+  prop.location.localized.deviceId = 1;
+  ret = cuMemCreate(&handle, request, &prop, 0);
+  CHECK(ret == CUDA_ERROR_INVALID_DEVICE && handle == 99 && g_used == tight,
+        "invalid locality device: ret %d", ret);
+  prop.location = location;
+  g_driver_ret = CUDA_ERROR_NOT_SUPPORTED;
+  CUDA_FAKE(cuDeviceGetAttribute, NULL);
+  ret = cuMemCreate(&handle, request, &prop, 0);
+  CHECK(ret == CUDA_ERROR_NOT_SUPPORTED && handle == 99 && g_used == tight,
+        "old driver locality rejection: ret %d", ret);
+  CUDA_FAKE(cuDeviceGetAttribute, drv_locality_count);
+  state(LIMIT - request, 0);
+  g_driver_ret = CUDA_ERROR_INVALID_CONTEXT;
+  ret = cuMemCreate(&handle, request, &prop, 0);
+  CHECK(ret == CUDA_ERROR_INVALID_CONTEXT && handle == 99 && g_used == LIMIT - request,
+        "native VMM error on admitted request: ret %d", ret);
+  g_driver_ret = CUDA_SUCCESS;
+  ret = cuMemCreate(&handle, request, &prop, 0);
+  CHECK(ret == CUDA_SUCCESS && handle == 73 && g_used == LIMIT &&
+        cuMemRelease(handle) == CUDA_SUCCESS && g_used == LIMIT - request && device_lock_free(),
+        "localized VMM retry/release: ret %d", ret);
+
+  state(tight, 0);
+  CUDA_FAKE(cuMemPoolCreate, drv_locality_pool);
+  CUDA_FAKE(cuMemAllocFromPoolAsync, drv_locality_pool_alloc);
+  CUDA_FAKE(cuMemAllocFromPoolAsync_ptsz, drv_locality_pool_alloc);
+  CUmemPoolProps pool_props = {.allocType = CU_MEM_ALLOCATION_TYPE_PINNED, .location = location};
+  CUmemoryPool pool = NULL;
+  REQUIRE(cuMemPoolCreate(&pool, &pool_props) == CUDA_SUCCESS && pool == locality_pool,
+          "localized pool creation failed");
+  CUdeviceptr ptr = 99;
+  g_locality_calls = 0;
+  ret = cuMemAllocFromPoolAsync(&ptr, request, pool, NULL);
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && ptr == 99 && !g_locality_calls,
+        "localized explicit pool standard: ret %d, driver calls %d", ret, g_locality_calls);
+  ptr = 99;
+  g_locality_calls = 0;
+  ret = cuMemAllocFromPoolAsync_ptsz(&ptr, request, pool, NULL);
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && ptr == 99 && !g_locality_calls,
+        "localized explicit pool PTSZ: ret %d, driver calls %d", ret, g_locality_calls);
+  g_used = LIMIT - request;
+  g_driver_ret = CUDA_ERROR_INVALID_CONTEXT;
+  ret = cuMemAllocFromPoolAsync(&ptr, request, pool, NULL);
+  CHECK(ret == CUDA_ERROR_INVALID_CONTEXT && ptr == 99 && device_lock_free(), "localized pool native error: %d", ret);
+  g_driver_ret = CUDA_SUCCESS;
+  g_locality_calls = 0;
+  CHECK(cuMemAllocFromPoolAsync(&ptr, request, pool, NULL) == CUDA_SUCCESS && ptr == 73 &&
+        g_locality_calls == 1 && device_lock_free(), "localized explicit pool retry failed");
+  g_used = tight;
+
+  CUDA_FAKE(cuMemGetDefaultMemPool, drv_locality_default_pool);
+  CUDA_FAKE(cuMemGetMemPool, drv_locality_current_pool);
+  REQUIRE(cuMemGetDefaultMemPool(&pool, &location, pool_props.allocType) == CUDA_SUCCESS &&
+          pool == locality_default_pool, "localized default pool lookup failed");
+  ptr = 99;
+  g_locality_calls = 0;
+  ret = cuMemAllocFromPoolAsync(&ptr, request, pool, NULL);
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && ptr == 99 && !g_locality_calls, "localized default pool admission: %d", ret);
+  REQUIRE(cuMemGetMemPool(&pool, &location, pool_props.allocType) == CUDA_SUCCESS &&
+          pool == locality_current_pool, "localized current pool lookup failed");
+  ret = cuMemAllocFromPoolAsync_ptsz(&ptr, request, pool, NULL);
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && ptr == 99 && !g_locality_calls, "localized current pool admission: %d", ret);
+
+  CUDA_FAKE(cuGraphAddMemAllocNode, drv_locality_graph_add);
+  CUDA_MEM_ALLOC_NODE_PARAMS params = {.poolProps = pool_props, .bytesize = request, .dptr = 99};
+  CUgraphNode node = NULL;
+  g_locality_calls = 0;
+  ret = cuGraphAddMemAllocNode(&node, GRAPH, NULL, 0, &params);
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && !node && params.dptr == 99 && !g_locality_calls,
+        "localized Graph node admission: ret %d, driver calls %d", ret, g_locality_calls);
+  params.poolProps.location.localized.localityDomainId = 2;
+  ret = cuGraphAddMemAllocNode(&node, GRAPH, NULL, 0, &params);
+  CHECK(ret == CUDA_ERROR_INVALID_VALUE && g_used == tight, "invalid Graph locality: ret %d", ret);
+
+  state(LIMIT - request, 0);
+  params.poolProps.location = location;
+  REQUIRE(cuGraphAddMemAllocNode(&node, GRAPH, NULL, 0, &params) == CUDA_SUCCESS &&
+          node == GRAPH_NODE && params.dptr == 73, "localized Graph node retry failed");
+  CUDA_FAKE(cuGraphNodeGetType, drv_locality_graph_type);
+  CUDA_FAKE(cuGraphMemAllocNodeGetParams, drv_locality_graph_params);
+  CUDA_FAKE(cuGraphUpload, drv_locality_graph_upload);
+  CUgraphExec exec = NULL;
+  REQUIRE(cuGraphInstantiateWithFlags(&exec, GRAPH, 0) == CUDA_SUCCESS && exec == GRAPH_EXEC,
+          "localized Graph instantiation failed");
+  state(tight, 0);
+  g_locality_calls = 0;
+  ret = cuGraphUpload(exec, NULL);
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && !g_locality_calls && g_used == tight && device_lock_free(),
+        "localized Graph upload admission: ret %d, driver calls %d", ret, g_locality_calls);
+  state(LIMIT - request, 0);
+  g_locality_calls = 0;
+  CHECK(cuGraphUpload(exec, NULL) == CUDA_SUCCESS && g_locality_calls == 1 &&
+        cuGraphExecDestroy(exec) == CUDA_SUCCESS, "localized Graph upload retry failed");
+  CUDA_FAKE(cuCtxGetDevice, drv_ctx_device);
+}
+
 int main(void) {
   test_session();
   install();
@@ -2753,5 +2982,6 @@ int main(void) {
   driver_nvml_failures();
   lock_timeout();
   graph_stack_lock_failure();
+  locality_admission();
   return test_report("test_driver_growth_limit");
 }

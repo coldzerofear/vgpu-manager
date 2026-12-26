@@ -45,7 +45,7 @@ check() {
   rm -f /etc/vgpu-manager/config/vgpu.config
   timeout -k 5 180 env "$@" >"$work/$row.log" 2>&1 || code=$?
   if (( code == 0 )) && grep -Eq "$marker" "$work/$row.log"; then
-    echo "PASS $row"
+    if [[ $row != *-locality-tight ]]; then echo "PASS $row"; fi
     return 0
   fi
   if (( code == 77 )) && [[ $row == *-locality-native ]] &&
@@ -70,12 +70,19 @@ for uuid in "$gpu_a" "$gpu_b"; do
       "$b/test/probes/probe_locality_domain" native; then
     if check "$uuid-locality-tight" '^locality placement and readback: PASS$' \
         LD_PRELOAD="$lib" LOGGER_LEVEL=3 "$b/test/probes/probe_locality_domain" tight; then
-      if ! awk '/metric=oom_/ { if ($0 ~ /metric=oom_total_limit host_device=0 total=1$/) ++hits; else ++bad }
+      if ! native_error=$(grep -Ex 'locality invalid domain: ret=[1-9][0-9]* handle_set=0' "$work/$uuid-locality-native.log") ||
+          ! grep -Fxq "$native_error" "$work/$uuid-locality-tight.log"; then
+        echo "FAIL $uuid-locality-tight (invalid-domain result differs from native)"
+        rc=1
+      elif ! awk '/metric=oom_/ { if ($0 ~ /metric=oom_total_limit host_device=0 total=1$/) ++hits; else ++bad }
                 END { exit !(hits == 1 && !bad) }' "$work/$uuid-locality-tight.log"; then
         echo "FAIL $uuid-locality-tight (expected exactly one total-limit OOM on host slot 0)"
         rc=1
-      elif grep -Eq '^locality result: domain=[1-9][0-9]* value=73$' "$work/$uuid-locality-tight.log"; then
-        localized=1
+      else
+        echo "PASS $uuid-locality-tight"
+        if grep -Eq '^locality result: domain=[1-9][0-9]* value=73$' "$work/$uuid-locality-tight.log"; then
+          localized=1
+        fi
       fi
     fi
   else

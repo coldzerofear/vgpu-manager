@@ -2316,6 +2316,10 @@ Python 两个 PyTorch 用例和 MXNet 因框架导入失败而跳过；独立导
 
 ### 双卡前的单卡与模拟对照（2026-12-26）
 
+后续 disposition：device malloc heap 首用越限列为已知缺陷暂缓；恢复时须证明提交前拒绝、输出与余量不变、释放后重试以及未用 heap、capture、并发语义。初始化后 CUDA fork 与远程 Kubernetes 注入为独立未验项，均不阻塞双卡。前者需要原生子进程能继续，再验证预加载读回、迭代、配额与清理；后者需要真实远程消费 Pod 在本地无 GPU/真驱动且经集群注入的条件下验证会话注册、配额拒绝、读回、断开/删除回收及缺配额拒连。本地 CDI、有效及缺配额 shim RPC、child-first 和 fork+exec 的实测结果仍有效。普通首发隐式扩栈和 async pool 复用误拒维持暂缓；GPU 迁移单独跟踪。
+
+CUDA 13.4.2 布局检查匹配 62 个类型及 12 个类型的字段偏移；`CUmemLocation` 保持旧 `id` 的布局，localized 的设备和域分别位于独立字节。桩在当前设备与目标设备不同、域号为 1 时复现了 VMM、显式 pool standard/PTSZ、Graph alloc node 和 upload 共五处超限调用。修订后统一按 `localized.deviceId` 查设备配额；域能力查询不支持或域无效时，VMM 和 Graph node 仍由驱动返回错误；池仅在创建或查询成功后记录归属。Graph 仍沿用设备级 pool 统计；不同域间 pool 复用能力及实际 Graph 放置须靠支持硬件确认。真机统一入口比较原生与紧额度下的无效域返回码，并要求非零域放置和读回，GTX 1050 Ti 原生能力仍受阻。
+
 - GTX 1050 Ti 保持驱动 580.196.07 和 CUDA 12.9。原生和预加载用同一笔 4097 MiB 请求，物理总量 4096 MiB，预加载配置额度 5120 MiB。两路都返回 OOM 2、空指针、余量不变，小申请读回 42；预加载仅报一次 `oom_driver_return host_device=0 total=1`。768 MiB 配额下申请 769 MiB 的独立对照归为 `oom_total_limit`。高于物理的配置下 `cuMemGetInfo` 总量受原生 CUDA 总量限制，NVML 仍报告配置额度；双卡 runner 同时核对两种视图。日志 `oom-recheck.RcfyA9`。
 - 单卡 Vulkan-only 使用同一 GPU、同一层、同一 30% cap，各跑 10 秒。core-off 309.3 submits/s、无节流上报；core-on 94.7 submits/s、10 条 rate-limit 样本均落在 slot 0。重复使用 off 日志作为 on 或改查 slot 1 均失败（`vk-throttle.mwwHFW`）。双序模拟对照（`mock.xUgE8u`）全通过；重复/错分类/反序错 slot 的 OOM、SM 未降速/缺行/跳过/错 slot、混合 UUID 错配以及 Vulkan 零工作/速率相同/off 有节流/错 slot 均退出 1。真实双卡混合节流和反序 UUID 归属仍待硬件。
 - 四个 Python GPU smoke 的原生和预加载校验和均为 `16777216`：PyTorch 2.5.1+cu124、TensorFlow 2.21.0、CuPy 13.6.0、MXNet 1.9.1。MXNet 使用 CUDA 11.8 wheel 的 NVRTC 11.2 和本地 `np.bool` 兼容包装。两个独立 cgroup v2/PID namespace 中的进程均为本地 PID 1，各以 512 MiB 配额占用 384 MiB 并读回 42；真实 host PID 重用没有实测。

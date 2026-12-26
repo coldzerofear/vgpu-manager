@@ -65,7 +65,10 @@ set_root(ROOT)
 # convention, so a size-only check is not enough.
 ABI_CONFLICT_OFFSET_CHECKS = [
     ("CUctxCreateParams", ["execAffinityParams", "numExecAffinityParams", "cigParams"]),
-    ("CUmemLocation",     ["type", "id"]),
+    ("CUmemLocation",     ["type", "id", "localized.deviceId", "localized.localityDomainId"]),
+    ("CUmemAllocationProp", ["location", "win32HandleMetaData", "allocFlags"]),
+    ("CUmemPoolProps", ["location", "win32SecurityAttributes", "maxSize"]),
+    ("CUDA_MEM_ALLOC_NODE_PARAMS", ["poolProps", "accessDescs", "bytesize", "dptr"]),
     ("CUgraphEdgeData",   ["from_port", "reserved", "to_port", "type"]),
 
     # Graph node params. NVIDIA extends these by APPENDING, and the library
@@ -115,7 +118,7 @@ def collect_subset_structs(subset_text: str) -> list[StructDecl]:
 
     # typedef struct <TAG> { ... } <VERSIONED_NAME>;
     struct_pat = re.compile(
-        r"typedef\s+struct\s+([A-Za-z_][A-Za-z0-9_]*?)\s*\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}\s*"
+        r"typedef\s+struct\s+([A-Za-z_][A-Za-z0-9_]*?)\s*\{[^{}]*(?:\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}[^{}]*)*\}\s*"
         r"([A-Za-z_][A-Za-z0-9_]*)\s*;",
         re.S,
     )
