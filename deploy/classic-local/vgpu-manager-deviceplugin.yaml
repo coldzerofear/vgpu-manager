@@ -161,7 +161,7 @@ spec:
             - --open-kernel-modules=true
             # CDI device injection (set deviceListStrategy to cdi-annotations and/or
             # cdi-cri in the node config to enable). The nvidia-cdi-hook binary is
-            # bundled in the image and installed to $HOST_MANAGER_DIR/nvidia-cdi-hook
+            # bundled in the image and installed to $HOST_MANAGER_DIR/tools/nvidia-cdi-hook
             # on the host by the install init container, and referenced automatically.
             # Tune the spec generation below if needed:
 #            - --cdi-annotation-prefix=cdi.k8s.io/
