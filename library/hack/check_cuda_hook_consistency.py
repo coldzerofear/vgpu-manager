@@ -136,6 +136,12 @@ R5_ALLOWLIST: set = {
     # its charges would have no key to be retired by. The one-argument and
     # two-argument wrappers each call the entry of their own name.
     "cuStreamBeginCapture",
+    # cuGraphAddNode and _v2 are both hooked because a conditional node's body
+    # graphs are only handed back through phGraph_out when the node is added;
+    # stack admission has to follow those bodies at instantiation. Each
+    # wrapper binds its own entry (the base takes no CUgraphEdgeData, _v2 does)
+    # and substitution picks between them by the driver pointer.
+    "cuGraphAddNode",
 }
 
 # Families upstream gave two ABIs where this library deliberately implements

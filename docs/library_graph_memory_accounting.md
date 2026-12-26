@@ -2141,13 +2141,25 @@ GTX 1050 Ti 上，Flags 和 WithParams 的紧配额探针验证了 OOM、空 exe
 
 GTX 1050 Ti 上，纯 kernel 图的普通/ptsz 和 EAGER/LAZY 四组对照均在旧库成功越限、修复库返回 OOM，空 exec、stack 和余量恢复，释放填充后重试的 128 个结果正确。带 8 MiB alloc/free 节点的四组均拒绝超限实例化并恢复 stack。驱动在销毁 exec 后仍报告 Graph 池保留 32 MiB，显式 trim 后池内用量归零且余量恢复。用例同时验证这一段余量差全部由池解释，避免把 stack 残留误算作池保留。
 
-嵌入式 child graph 会把同一个 kernel context 的增长带进父 Graph 实例化。单卡在旧库复现父图实例化成功并耗尽额度。修复后沿 child 节点收集 kernel context。只有所有 kernel 节点的 context 均可识别才执行该检查。父图的 EAGER/LAZY、有无 upload、同一或另一个 current context 共八组均验证拒绝、恢复和 128 个正确的重试输出。conditional 节点和跨设备的归属、并发及撤销仍待验证。
+嵌入式 child graph 会把同一个 kernel context 的增长带进父 Graph 实例化。单卡在旧库复现父图实例化成功并耗尽额度。修复后沿 child 节点收集 kernel context。只有所有 kernel 节点的 context 均可识别才执行该检查。父图的 EAGER/LAZY、有无 upload、同一或另一个 current context 共八组均验证拒绝、恢复和 128 个正确的重试输出。conditional 节点随后已完成单卡实现与验证（见下节），跨设备的归属、并发及撤销仍待验证。
 
-同卡多个 kernel context 的实例化现在对各 context 去重，在同一设备锁下记录每个 stack 的旧值。观察到扩栈且实际用量超限时，销毁待返回的 exec，并逐个恢复发生增长的 stack。每次调用的临时快照在退出前释放。跨设备和 conditional 节点仍需独立处理。
+同卡多个 kernel context 的实例化现在对各 context 去重，在同一设备锁下记录每个 stack 的旧值。观察到扩栈且实际用量超限时，销毁待返回的 exec，并逐个恢复发生增长的 stack。每次调用的临时快照在退出前释放。跨设备和 conditional 节点曾需独立处理，其中 conditional 节点的单卡路径已在下一节闭环。
 
 `probe_launch_stack_quota graph-mixed-quota` 在两个 context 各建一个 kernel 节点。GTX 1050 Ti 上，两者若都扩张需要约 1.57 GiB。配额只剩约 1.17 GiB 时，原库在 EAGER 和 LAZY 均实例化成功，两条 stack 都从 1 KiB 升到 64 KiB。修复库在两种模式均返回 OOM、清空 exec、恢复两个 stack 和全部可观测余量。释放填充后同一图重试通过两个 kernel 共 256 个输出检查。 WithParams 普通及 `_ptsz` 各运行 EAGER 和 LAZY，四组均通过。
 - 两个进程同时越限时，双方的检查可能都看到对方的占用而都被拒绝。
 - 另一线程在检查期间 retain 了同一个 primary context 时，撤销只释放自己的引用，context 会继续存在。
+
+#### Conditional 节点的归属与可达性（2026-12-26）
+
+GTX 1050 Ti、驱动 580.196.07、CUDA 12.9、3072 MiB 配额下先验证可达性（探针 `probe_graph_conditional`）：原生与预加载的 `CU_GRAPH_COND_TYPE_IF`、`IFELSE`、`WHILE`、`SWITCH`、嵌套 conditional、body 内 child graph、嵌套 child graph，以及 body 在创建后通过 `cuStreamBeginCaptureToGraph` 填充，均能实例化并得到正确输出。内核在 body 内的 stack 增长只发生在实例化，upload 和 launch 不增加占用；两种 `cuGraphAddNode`/`_v2` 入口均覆盖。CUDA 12.9 禁止把含 conditional 节点的图作为 child graph、按 clone 节点加入或整体 `cuGraphClone`，三条入口均返回 801；body 与 child 组合、重复销毁均保持原生结果。
+
+旧库对带 conditional 节点的图完全跳过 stack 准入：紧配额预加载下 `IF`、`IFELSE`、`WHILE`、`SWITCH`、嵌套、child 和 `_v2` 均在实例化返回 0，余量减少 418,955,264 字节，stack 从 1024 升到 65536；跨同一设备两个 context 的 body 用例仍在当前 context 扩栈到 65536 并把 1,257,816,064 字节余量耗尽。驱动在 `cuGraphAddNode` 成功时才通过 `phGraph_out` 返回本节点所有 body graph 句柄，且数组只在该节点生命周期内有效；库没有可用的 `cuGraphConditionalNodeGetParams` 读取入口，因此必须在添加节点时记录。
+
+实现将 `cuGraphAddNode` 与 `cuGraphAddNode_v2` 挂入库：驱动成功后复制 `phGraph_out` 的 body 数组，连同 owner graph、conditional context 和 size 存入带互斥锁的 `slot_table`；节点句柄复用时覆盖旧记录，fork 子进程重置锁并丢弃继承的记录。实例化递归遍历 conditional body 与 child graph，按图去重防止环，收集 conditional context 及所有 kernel 节点 context；conditional 记录缺失、body 数组无效或任一 body 无法验证时返回显式拒绝，而不是按未知节点跳过。实例化入口在调用驱动前对拒绝返回 `CUDA_ERROR_OUT_OF_MEMORY`（2）、清空 exec，WithParams 同时写 `CUDA_GRAPH_INSTANTIATE_ERROR`；若 upload 准入已持有同卡设备锁，拒绝路径也释放锁并回收遍历快照。`cuGraphDestroyNode` 清理该节点及递归 body 自有记录，`cuGraphDestroy` 清理图自有记录和引用被销毁 body 的父记录，context destroy/detach/primary release/reset 按记录的 context 清理。
+
+修复后条件矩阵预加载紧配额均返回 OOM 2、exec 为空、余量及 stack 不变，输出保持为零；释放填充后重试实例化返回 0，launch 输出正确，stack 从 1024 升到 65536，显式恢复后余量和 1024 stack 复原。`IF`/`IFELSE`/`SWITCH`/`WHILE`、嵌套、child、嵌套 child、capture body、销毁重建和 200 轮交替销毁节点/图压力等组全部通过。跨 context 的 conditional body 紧配额下同样 OOM 2，两个 context 的 stack 均保持 1024 且余量不变；释放填充后重试使两个 context 的 stack 均升至 65536（合计新增 1,681,915,904 字节占用）并输出两个 kernel 的正确结果，仅恢复当前 context 时另一 context 保持 65536。对应的 owner 路径矩阵（`probe_graph_stack_owner`：kernel `ctx` 为空、`func` 缺 `ctx`、异 context kernel、graph move/clone、conditional 跨 context）在原生、预加载充足配额及预加载紧配额下全部与驱动语义一致：拒绝后无残留并可重试。
+
+静态回归：hook 一致性 616 library/616 enum/103 hook/616 wrapper，ABI 签名 85 families，会话路径、导出符号、DT_NEEDED 通过；拆分被 cppcheck 误解析的比较表达式后 cppcheck 2.13 也通过，不再保留旧 `internalAstError`；struct-layout 仍有 CUDA 12.9 头文件的 4 项既有尺寸差异。无 GPU 38 项测试全部通过。未覆盖：conditional 记录分配失败或驱动异常缺记录只能走代码审查的安全拒绝路径，公开 API 无法无故障注入触发；跨设备 conditional（各 context 在不同 GPU）仍等待双卡节点，当前沿用多设备跳过准入的既有边界。普通 launch 首次隐式扩栈仍是已登记的已知缺陷。
 
 ### 显式 host NUMA pool 的预算归属（2026-12-25）
 

@@ -87,6 +87,7 @@ extern int get_sm_shared_bucket(int *out);
 extern void loader_child_after_fork(void);
 
 static void graph_cost_after_fork(void);
+static void graph_cond_after_fork(void);
 
 static void library_cache_after_fork(void);
 static void library_resident_forget_ctx(CUcontext ctx);
@@ -404,6 +405,8 @@ void child_after_fork(void) {
    * handles are also invalid in the child, so this also wipes the cache to
    * avoid stale-pointer collisions with newly allocated execs. */
   graph_cost_after_fork();
+  /* Conditional node/body graph handles do not cross fork either. */
+  graph_cond_after_fork();
   /* Library residency and learned costs are keyed by handles that do not
    * cross fork; the cache lock may also have been held at fork. */
   library_cache_after_fork();
@@ -795,6 +798,13 @@ CUresult cuMemFreeAsync_ptsz(CUdeviceptr dptr, CUstream hStream);
 CUresult cuStreamEndCapture(CUstream hStream, CUgraph *phGraph);
 CUresult cuStreamEndCapture_ptsz(CUstream hStream, CUgraph *phGraph);
 CUresult cuGraphDestroy(CUgraph hGraph);
+CUresult cuGraphDestroyNode(CUgraphNode hNode);
+CUresult cuGraphAddNode(CUgraphNode *phGraphNode, CUgraph hGraph,
+                        const CUgraphNode *dependencies, size_t numDependencies,
+                        CUgraphNodeParams *nodeParams);
+CUresult cuGraphAddNode_v2(CUgraphNode *phGraphNode, CUgraph hGraph,
+                           const CUgraphNode *dependencies, const CUgraphEdgeData *dependencyData,
+                           size_t numDependencies, CUgraphNodeParams *nodeParams);
 CUresult cuStreamBeginCapture(CUstream hStream);
 CUresult cuStreamBeginCapture_v2(CUstream hStream, CUstreamCaptureMode mode);
 CUresult cuStreamBeginCapture_ptsz(CUstream hStream);
@@ -912,6 +922,9 @@ entry_t cuda_hooks_entry[] = {
     {.name = "cuStreamEndCapture", .fn_ptr = cuStreamEndCapture},
     {.name = "cuStreamEndCapture_ptsz", .fn_ptr = cuStreamEndCapture_ptsz},
     {.name = "cuGraphDestroy", .fn_ptr = cuGraphDestroy},
+    {.name = "cuGraphDestroyNode", .fn_ptr = cuGraphDestroyNode},
+    {.name = "cuGraphAddNode", .fn_ptr = cuGraphAddNode},
+    {.name = "cuGraphAddNode_v2", .fn_ptr = cuGraphAddNode_v2},
     {.name = "cuStreamBeginCapture", .fn_ptr = cuStreamBeginCapture},
     {.name = "cuStreamBeginCapture_v2", .fn_ptr = cuStreamBeginCapture_v2},
     {.name = "cuStreamBeginCapture_ptsz", .fn_ptr = cuStreamBeginCapture_ptsz},
@@ -6670,6 +6683,151 @@ extern CUresult _cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph,
                                     CUgraphNode *phErrorNode, char *logBuffer,
                                     size_t bufferSize);
 
+/* A conditional node's body graphs are created by the driver inside
+ * cuGraphAddNode and returned through nodeParams->conditional.phGraph_out.
+ * Stack growth from kernels inside those bodies happens at instantiation, so
+ * admission has to follow the body graphs. The handle array is driver-owned
+ * and valid only for the node's lifetime: copy it on creation and drop the
+ * record whenever the node, its graph/context, or the fork ends it. A
+ * conditional node whose record is missing is refused at instantiate, never
+ * admitted without checking. */
+typedef struct {
+  slot_header_t h;        /* conditional node handle */
+  CUgraph owner;          /* graph that owns the node */
+  CUcontext ctx;          /* context the conditional node runs on */
+  CUgraph *bodies;        /* copy of phGraph_out, size entries */
+  unsigned int size;
+} graph_cond_entry_t;
+
+static slot_table_t g_graph_cond = SLOT_TABLE_INIT(graph_cond_entry_t, 1024, 1u << 20);
+static pthread_mutex_t g_graph_cond_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Called from child_after_fork, like graph_cost_after_fork(). */
+static void graph_cond_after_fork(void) {
+  pthread_mutex_init(&g_graph_cond_lock, NULL);
+  slot_table_abandon(&g_graph_cond);
+}
+
+static void graph_cond_store(CUgraph owner, CUgraphNode node, CUgraphNodeParams *params,
+                             unsigned int size) {
+  if (owner == NULL || node == NULL || params == NULL) return;
+  CUgraph *bodies = params->conditional.phGraph_out;
+  if (bodies == NULL || size == 0 || (size_t)size > SIZE_MAX / sizeof(*bodies)) {
+    LOGGER(WARNING, "conditional node has no usable body graph list; instantiate will refuse it");
+    return;
+  }
+  CUgraph *copy = malloc((size_t)size * sizeof(*copy));
+  if (copy == NULL) {
+    LOGGER(WARNING, "out of memory: conditional body graphs are not tracked; "
+                    "instantiate will refuse the node");
+    return;
+  }
+  memcpy(copy, bodies, (size_t)size * sizeof(*copy));
+  CUcontext ctx = params->conditional.ctx;
+  if (ctx == NULL &&
+      CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetCurrent, &ctx) != CUDA_SUCCESS) {
+    ctx = NULL;
+  }
+  pthread_mutex_lock(&g_graph_cond_lock);
+  int created = 0;
+  graph_cond_entry_t *e = (graph_cond_entry_t *)slot_table_insert(&g_graph_cond, (uintptr_t)node, 0, &created);
+  if (e == NULL) {
+    pthread_mutex_unlock(&g_graph_cond_lock);
+    free(copy);
+    LOGGER(WARNING, "conditional node tracking table full; instantiate will refuse the node");
+    return;
+  }
+  if (!created) free(e->bodies);   /* the node handle was reused without our seeing its end */
+  e->owner = owner;
+  e->ctx = ctx;
+  e->bodies = copy;
+  e->size = size;
+  pthread_mutex_unlock(&g_graph_cond_lock);
+}
+
+/* Retire records owned by graph and, recursively, by the bodies of its
+ * conditional nodes. Caller holds g_graph_cond_lock. */
+static void graph_cond_purge_owned_locked(CUgraph graph) {
+  for (;;) {
+    graph_cond_entry_t *found = NULL;
+    for (size_t i = 0; i < g_graph_cond.capacity; i++) {
+      slot_header_t *h = slot_table_cell(&g_graph_cond, i);
+      if (h->key == 0) continue;
+      graph_cond_entry_t *e = (graph_cond_entry_t *)h;
+      if (e->owner == graph) { found = e; break; }
+    }
+    if (found == NULL) return;
+    CUgraph *bodies = found->bodies;
+    unsigned int size = found->size;
+    slot_table_remove(&g_graph_cond, found);
+    for (unsigned int i = 0; i < size; i++) graph_cond_purge_owned_locked(bodies[i]);
+    free(bodies);
+  }
+}
+
+/* Destroying graph invalidates records it owns and, if graph was itself a
+ * conditional body, any record still pointing at it: that node stays alive
+ * but can no longer be checked, so its record must go too. */
+static void graph_cond_forget_graph(CUgraph graph) {
+  if (graph == NULL) return;
+  pthread_mutex_lock(&g_graph_cond_lock);
+  graph_cond_purge_owned_locked(graph);
+  for (;;) {
+    graph_cond_entry_t *found = NULL;
+    for (size_t i = 0; i < g_graph_cond.capacity; i++) {
+      slot_header_t *h = slot_table_cell(&g_graph_cond, i);
+      if (h->key == 0) continue;
+      graph_cond_entry_t *e = (graph_cond_entry_t *)h;
+      for (unsigned int b = 0; b < e->size; b++) {
+        if (e->bodies[b] == graph) { found = e; break; }
+      }
+      if (found != NULL) break;
+    }
+    if (found == NULL) break;
+    CUgraph *bodies = found->bodies;
+    unsigned int size = found->size;
+    slot_table_remove(&g_graph_cond, found);
+    for (unsigned int i = 0; i < size; i++) {
+      if (bodies[i] != graph) graph_cond_purge_owned_locked(bodies[i]);
+    }
+    free(bodies);
+  }
+  pthread_mutex_unlock(&g_graph_cond_lock);
+}
+
+static void graph_cond_forget_node(CUgraphNode node) {
+  if (node == NULL) return;
+  pthread_mutex_lock(&g_graph_cond_lock);
+  graph_cond_entry_t *e = (graph_cond_entry_t *)slot_table_find(&g_graph_cond, (uintptr_t)node, 0);
+  if (e != NULL) {
+    CUgraph *bodies = e->bodies;
+    unsigned int size = e->size;
+    slot_table_remove(&g_graph_cond, e);
+    for (unsigned int i = 0; i < size; i++) graph_cond_purge_owned_locked(bodies[i]);
+    free(bodies);
+  }
+  pthread_mutex_unlock(&g_graph_cond_lock);
+}
+
+/* Context teardown destroys its graphs without cuGraphDestroy, so records
+ * charged to that context have to go with it. */
+static void graph_cond_forget_ctx(CUcontext ctx) {
+  if (ctx == NULL) return;
+  pthread_mutex_lock(&g_graph_cond_lock);
+  for (size_t i = 0; i < g_graph_cond.capacity;) {
+    graph_cond_entry_t *e = (graph_cond_entry_t *)slot_table_cell(&g_graph_cond, i);
+    if (e->h.key == 0) { i++; continue; }
+    if (e->ctx != ctx) { i++; continue; }
+    CUgraph *bodies = e->bodies;
+    unsigned int size = e->size;
+    slot_table_remove(&g_graph_cond, e);
+    for (unsigned int b = 0; b < size; b++) graph_cond_purge_owned_locked(bodies[b]);
+    free(bodies);
+    /* remove() may move a record into this cell: re-inspect i */
+  }
+  pthread_mutex_unlock(&g_graph_cond_lock);
+}
+
 typedef struct {
   CUcontext ctx;
   size_t old_limit;
@@ -6681,8 +6839,12 @@ typedef struct {
   graph_stack_entry_t *entries;
   size_t count;
   size_t capacity;
+  CUgraph *graphs;            /* visited graphs, against cycles */
+  size_t graphs_count;
+  size_t graphs_capacity;
   CUdevice device;
   int ready;
+  int refuse;                 /* conditional ownership could not be verified */
 } graph_stack_check_t;
 
 static int graph_stack_add_context(graph_stack_check_t *check, CUcontext ctx) {
@@ -6701,8 +6863,31 @@ static int graph_stack_add_context(graph_stack_check_t *check, CUcontext ctx) {
   return 1;
 }
 
-/* Unknown kernel ownership makes stack rollback ambiguous. */
+/* 1 if graph is still new and can be walked, 0 if it was already visited, -1 on
+ * allocation failure. */
+static int graph_stack_seen_add(graph_stack_check_t *check, CUgraph graph) {
+  for (size_t i = 0; i < check->graphs_count; i++) {
+    if (check->graphs[i] == graph) return 0;
+  }
+  if (check->graphs_count == check->graphs_capacity) {
+    if (check->graphs_capacity > SIZE_MAX / (2 * sizeof(*check->graphs))) return -1;
+    size_t capacity = check->graphs_capacity ? 2 * check->graphs_capacity : 8;
+    CUgraph *graphs = realloc(check->graphs, capacity * sizeof(*graphs));
+    if (graphs == NULL) return -1;
+    check->graphs = graphs;
+    check->graphs_capacity = capacity;
+  }
+  check->graphs[check->graphs_count++] = graph;
+  return 1;
+}
+
+/* 1: every kernel/conditional ownership is known; 0: unknown, leave to the
+ * driver as before; -1: a conditional node is present but unverifiable, which
+ * must refuse instead of skipping the stack check. Caller holds
+ * g_graph_cond_lock. */
 static int graph_stack_collect_contexts(CUgraph graph, graph_stack_check_t *check) {
+  int seen = graph_stack_seen_add(check, graph);
+  if (seen <= 0) return seen < 0 ? 0 : 1;
   size_t count = 0;
   if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphGetNodes, graph, NULL, &count) != CUDA_SUCCESS ||
       count > SIZE_MAX / sizeof(CUgraphNode)) return 0;
@@ -6710,22 +6895,45 @@ static int graph_stack_collect_contexts(CUgraph graph, graph_stack_check_t *chec
   CUgraphNode *nodes = malloc(count * sizeof(*nodes));
   if (nodes == NULL) return 0;
   size_t capacity = count;
-  int known = CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphGetNodes, graph, nodes, &count) == CUDA_SUCCESS &&
-              count <= capacity;
-  for (size_t i = 0; known && i < count; i++) {
+  CUresult get_ret = CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphGetNodes, graph, nodes, &count);
+  int known = get_ret == CUDA_SUCCESS && count <= capacity ? 1 : 0;
+  for (size_t i = 0; known == 1 && i < count; i++) {
     CUgraphNodeType type;
-    if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphNodeGetType, nodes[i], &type) != CUDA_SUCCESS ||
-        type == CU_GRAPH_NODE_TYPE_CONDITIONAL) {
+    if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphNodeGetType, nodes[i], &type) != CUDA_SUCCESS) {
       known = 0;
     } else if (type == CU_GRAPH_NODE_TYPE_GRAPH) {
       CUgraph child = NULL;
-      known = CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphChildGraphNodeGetGraph,
-                                  nodes[i], &child) == CUDA_SUCCESS && child != NULL &&
-              graph_stack_collect_contexts(child, check);
+      if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphChildGraphNodeGetGraph,
+                              nodes[i], &child) != CUDA_SUCCESS || child == NULL) {
+        known = 0;
+      } else {
+        known = graph_stack_collect_contexts(child, check);
+      }
     } else if (type == CU_GRAPH_NODE_TYPE_KERNEL) {
       CUDA_KERNEL_NODE_PARAMS params = {0};
-      known = _cuGraphKernelNodeGetParams(nodes[i], &params) == CUDA_SUCCESS &&
-              params.ctx != NULL && graph_stack_add_context(check, params.ctx);
+      if (_cuGraphKernelNodeGetParams(nodes[i], &params) != CUDA_SUCCESS ||
+          params.ctx == NULL || !graph_stack_add_context(check, params.ctx)) {
+        known = 0;
+      }
+    } else if (type == CU_GRAPH_NODE_TYPE_CONDITIONAL) {
+      const graph_cond_entry_t *e =
+          (const graph_cond_entry_t *)slot_table_find(&g_graph_cond, (uintptr_t)nodes[i], 0);
+      if (e == NULL || e->bodies == NULL || e->size == 0) {
+        known = -1;
+        break;
+      }
+      if (e->ctx != NULL && !graph_stack_add_context(check, e->ctx)) {
+        known = -1;
+        break;
+      }
+      for (unsigned int b = 0; b < e->size && known == 1; b++) {
+        CUgraph body = e->bodies[b];
+        if (body == NULL || graph_stack_collect_contexts(body, check) != 1) {
+          /* Any unverifiable part of a conditional body makes the whole
+           * conditional's stack ownership unsafe to admit. */
+          known = -1;
+        }
+      }
     }
   }
   free(nodes);
@@ -6749,13 +6957,26 @@ static void graph_stack_free_entries(void *arg) {
   graph_stack_check_t *check = arg;
   free(check->entries);
   check->entries = NULL;
+  check->count = 0;
+  check->capacity = 0;
+  free(check->graphs);
+  check->graphs = NULL;
+  check->graphs_count = 0;
+  check->graphs_capacity = 0;
 }
 
 static void graph_stack_begin(graph_stack_check_t *check, CUgraph graph) {
   if (graph == NULL || capture_maybe_open() ||
       !CUDA_FIND_ENTRY(cuda_library_entry, cuGraphKernelNodeGetParams_v2)) return;
   pthread_cleanup_push(graph_stack_free_entries, check);
-  if (!graph_stack_collect_contexts(graph, check) || check->count == 0) goto DONE;
+  pthread_mutex_lock(&g_graph_cond_lock);
+  int collected = graph_stack_collect_contexts(graph, check);
+  pthread_mutex_unlock(&g_graph_cond_lock);
+  if (collected != 1) {
+    if (collected < 0) check->refuse = 1;
+    goto DONE;
+  }
+  if (check->count == 0) goto DONE;
   for (size_t i = 0; i < check->count; i++) {
     if (_cuCtxPushCurrent(check->entries[i].ctx) != CUDA_SUCCESS) goto DONE;
     CUdevice device;
@@ -6814,11 +7035,33 @@ static CUresult graph_stack_finish(graph_stack_check_t *check, CUgraphExec *exec
   return ret;
 }
 
+/* A conditional node whose body list could not be recorded must not fall back
+ * to instantiation without a stack check. Refuse before the driver call, the
+ * same way an over-limit admission does. */
+static CUresult graph_stack_refused(graph_stack_check_t *check, CUgraphExec *phGraphExec,
+                                    CUDA_GRAPH_INSTANTIATE_PARAMS *params) {
+  if (!check->refuse) return CUDA_SUCCESS;
+  if (phGraphExec != NULL) *phGraphExec = NULL;
+  if (params != NULL) params->result_out = CUDA_GRAPH_INSTANTIATE_ERROR;
+  LOGGER(VERBOSE, "graph instantiate refused: conditional body ownership could not be verified");
+  return CUDA_ERROR_OUT_OF_MEMORY;
+}
+
+static CUresult graph_stack_abort_refused(graph_stack_check_t *check,
+                                          CUgraphExec *phGraphExec, CUresult refused) {
+  /* begin() may share the device lock acquired by WithParams upload admission;
+   * finish() releases it and frees whatever collection allocated even though
+   * the driver call never happened. */
+  return graph_stack_finish(check, phGraphExec, refused);
+}
+
 static CUresult instantiate_and_capture(CUgraphExec *phGraphExec, CUgraph hGraph,
                                         CUgraphNode *phErrorNode, char *logBuffer,
                                         size_t bufferSize) {
   graph_stack_check_t check = {.lock = GPU_DEVICE_LOCK_INITIALIZER};
   if (phGraphExec != NULL) graph_stack_begin(&check, hGraph);
+  CUresult refused = graph_stack_refused(&check, phGraphExec, NULL);
+  if (refused != CUDA_SUCCESS) return graph_stack_abort_refused(&check, phGraphExec, refused);
   CUresult ret = _cuGraphInstantiate(phGraphExec, hGraph, phErrorNode,
                                      logBuffer, bufferSize);
   ret = graph_stack_finish(&check, phGraphExec, ret);
@@ -6846,6 +7089,8 @@ CUresult cuGraphInstantiateWithFlags(CUgraphExec *phGraphExec, CUgraph hGraph,
                                      unsigned long long flags) {
   graph_stack_check_t check = {.lock = GPU_DEVICE_LOCK_INITIALIZER};
   if (phGraphExec != NULL) graph_stack_begin(&check, hGraph);
+  CUresult refused = graph_stack_refused(&check, phGraphExec, NULL);
+  if (refused != CUDA_SUCCESS) return graph_stack_abort_refused(&check, phGraphExec, refused);
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphInstantiateWithFlags,
                                   phGraphExec, hGraph, flags);
   ret = graph_stack_finish(&check, phGraphExec, ret);
@@ -6879,6 +7124,8 @@ static CUresult instantiate_with_params(CUgraphExec *phGraphExec, CUgraph hGraph
   if (phGraphExec != NULL && instantiateParams != NULL) {
     graph_stack_begin(&check, hGraph);
   }
+  CUresult refused = graph_stack_refused(&check, phGraphExec, instantiateParams);
+  if (refused != CUDA_SUCCESS) return graph_stack_abort_refused(&check, phGraphExec, refused);
   CUresult ret = ptsz
       ? CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphInstantiateWithParams_ptsz,
                          phGraphExec, hGraph, instantiateParams)
@@ -7675,6 +7922,45 @@ CUresult cuGraphDestroy(CUgraph hGraph) {
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphDestroy, hGraph);
   if (ret == CUDA_SUCCESS) {
     free_gpu_virt_memory_by_graph(hGraph);
+    graph_cond_forget_graph(hGraph);
+  }
+  return ret;
+}
+
+CUresult cuGraphDestroyNode(CUgraphNode hNode) {
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphDestroyNode, hNode);
+  if (ret == CUDA_SUCCESS) {
+    graph_cond_forget_node(hNode);
+  }
+  return ret;
+}
+
+/* cuGraphAddNode and _v2 keep their own ABIs; each wrapper binds its own entry
+ * and records a conditional node's driver-owned body graphs on success. */
+CUresult cuGraphAddNode(CUgraphNode *phGraphNode, CUgraph hGraph,
+                        const CUgraphNode *dependencies, size_t numDependencies,
+                        CUgraphNodeParams *nodeParams) {
+  int conditional = nodeParams != NULL && nodeParams->type == CU_GRAPH_NODE_TYPE_CONDITIONAL;
+  unsigned int size = conditional ? nodeParams->conditional.size : 0;
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphAddNode, phGraphNode, hGraph,
+                                  dependencies, numDependencies, nodeParams);
+  if (ret == CUDA_SUCCESS && conditional) {
+    graph_cond_store(hGraph, phGraphNode != NULL ? *phGraphNode : NULL, nodeParams, size);
+  }
+  return ret;
+}
+
+CUresult cuGraphAddNode_v2(CUgraphNode *phGraphNode, CUgraph hGraph,
+                           const CUgraphNode *dependencies, const CUgraphEdgeData *dependencyData,
+                           size_t numDependencies, CUgraphNodeParams *nodeParams) {
+  /* ABI-conflict new-ABI: adds CUgraphEdgeData*. No fallback to _v1. */
+  int conditional = nodeParams != NULL && nodeParams->type == CU_GRAPH_NODE_TYPE_CONDITIONAL;
+  unsigned int size = conditional ? nodeParams->conditional.size : 0;
+  CUresult ret = CUDA_ENTRY_CHECK_STRICT(cuda_library_entry, cuGraphAddNode_v2, phGraphNode,
+                                         hGraph, dependencies, dependencyData, numDependencies,
+                                         nodeParams);
+  if (ret == CUDA_SUCCESS && conditional) {
+    graph_cond_store(hGraph, phGraphNode != NULL ? *phGraphNode : NULL, nodeParams, size);
   }
   return ret;
 }
@@ -7734,6 +8020,7 @@ CUresult _cuCtxDestroy(CUcontext ctx) {
     free_gpu_virt_memory_by_ctx(ctx, through, 1);
     capture_reg_forget(NULL, ctx);
     graph_cost_forget_ctx(ctx);
+    graph_cond_forget_ctx(ctx);
     library_resident_forget_ctx(ctx);
   }
   return ret;
@@ -7758,6 +8045,7 @@ CUresult cuCtxDetach(CUcontext ctx) {
       /* Graph teardown state has its own lifecycle. The legacy wrapper
        * only reconciles actual managed allocations. */
       free_gpu_virt_memory_by_ctx(ctx, through, 0);
+      graph_cond_forget_ctx(ctx);
       library_resident_forget_ctx(ctx);
     }
   }
@@ -7780,6 +8068,7 @@ CUresult _cuDevicePrimaryCtxRelease(CUdevice dev) {
     free_gpu_virt_memory_by_ctx(ctx, through, 1);
     capture_reg_forget(NULL, ctx);
     graph_cost_forget_ctx(ctx);
+    graph_cond_forget_ctx(ctx);
     graph_use_forget_ctx(ctx);
     library_resident_forget_ctx(ctx);
   }
@@ -7811,6 +8100,7 @@ CUresult _cuDevicePrimaryCtxReset(CUdevice dev) {
     free_gpu_virt_memory_by_ctx(ctx, through, 1);
     capture_reg_forget(NULL, ctx);
     graph_cost_forget_ctx(ctx);
+    graph_cond_forget_ctx(ctx);
     library_resident_forget_ctx(ctx);
   }
   return ret;

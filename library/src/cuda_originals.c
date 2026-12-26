@@ -2726,12 +2726,9 @@ CUresult cuGraphCreate(CUgraph *phGraph, unsigned int flags) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphCreate, phGraph, flags);
 }
 
-/* cuGraphDestroy is hooked in cuda_hook.c: destroying the graph is the second
- * point at which a capture charge has to come off. */
-
-CUresult cuGraphDestroyNode(CUgraphNode hNode) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphDestroyNode, hNode);
-}
+/* cuGraphDestroy and cuGraphDestroyNode are hooked in cuda_hook.c: destroying
+ * the graph is the second point at which a capture charge has to come off,
+ * and both drop conditional node body graph tracking records. */
 
 /* cuGraphExecDestroy: public symbol now provided by the cache-cleanup hook
  * in cuda_hook.c (P2 CUDA Graph throttling). */
@@ -3636,19 +3633,8 @@ CUresult cuMemGetHandleForAddressRange(void *handle, CUdeviceptr dptr, size_t si
                           dptr, size, handleType, flags);
 }
 
-CUresult cuGraphAddNode_v2(CUgraphNode* phGraphNode, CUgraph hGraph,
-                           const CUgraphNode* dependencies, const CUgraphEdgeData* dependencyData,
-                           size_t numDependencies, CUgraphNodeParams* nodeParams) {
-  /* ABI-conflict new-ABI: adds CUgraphEdgeData*. No fallback to _v1. */
-  return CUDA_ENTRY_CHECK_STRICT(cuda_library_entry, cuGraphAddNode_v2, phGraphNode, hGraph,
-                                 dependencies, dependencyData, numDependencies, nodeParams);
-}
-
-CUresult cuGraphAddNode(CUgraphNode* phGraphNode, CUgraph hGraph, const CUgraphNode* dependencies,
-                        size_t numDependencies, CUgraphNodeParams* nodeParams){
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphAddNode, phGraphNode, hGraph,
-                          dependencies, numDependencies, nodeParams);
-}
+/* cuGraphAddNode and cuGraphAddNode_v2 are hooked in cuda_hook.c to record
+ * conditional node body graphs, each wrapper binding its own ABI's entry. */
 
 CUresult cuGraphExecGetFlags(CUgraphExec hGraphExec, cuuint64_t* flags){
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphExecGetFlags, hGraphExec, flags);
