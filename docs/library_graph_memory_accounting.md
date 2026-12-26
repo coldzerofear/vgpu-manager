@@ -2316,6 +2316,10 @@ Python 两个 PyTorch 用例和 MXNet 因框架导入失败而跳过；独立导
 
 ### 双卡前的单卡与模拟对照（2026-12-26）
 
+普通 `cuLaunchKernel` 首发扩栈只验证了一个候选：同 context 非 capture 路径读取 kernel local bytes 和现有 stack limit，检查空维度和 block 线程总数后复用 `cuCtxSetLimit`。GTX 1050 Ti / 580.196.07 / CUDA 12.9，EAGER/LAZY × standard/PTSZ 四组结果一致。原生、当前库和候选的正常 launch 均写入 1…128；3072 MiB 配额下剩 418955264 字节时，当前库 launch 成功且输出被写入、余量归零，候选返回 OOM 2、全部输出为零、余量与 1024 字节 stack 保持，释放填充后重试写入 1…128。零线程和超大 block 保持原生错误。
+
+同一 PTX kernel 另用合法网格和 block 请求 1 GiB 动态共享内存。原生与当前库返回 `CUDA_ERROR_INVALID_VALUE`（1），stack 和余量均不变；候选在宽配额虽返回 1，却把 stack 从 1024 提至 65536 字节且减少余量 840957952 字节，在紧配额还把返回码改成 OOM 2。候选因此拒绝合入；未继续验证 capture、跨 context 或并发。临时构建与逐项日志：`/var/tmp/vgpu-ctx13.BogBlG/extra-stack.sxtFay`。
+
 追加 locality 探针：统一入口按 UUID 串行检查显式/default/current 池及 Graph launch/upload，每项运行 standard/PTSZ。先跑原生 placement/readback，再验证紧额 OOM、未改变输出与余量、释放重试、非法域原生错误一致；Graph 分别在建节点和提交阶段检查 OOM，同一进程预期 slot 0 计数 1、2。成功重试检查 pointer domain 并读回 73；此处是 cold placement，跨域 backing 复用仍未验证。CUDA 13.4.2 两种 ABI 构建成功；GTX 1050 Ti 十个原生子项均在属性 149 返回 1、退出 77（`/var/tmp/vgpu-ctx13.BogBlG/extra-locality.tBMT89`），没有执行池或 Graph 分配。runner fixture 正例通过，拒绝非法域结果缺失/失配、缺 Graph 第二样本、错误 host slot、既有 Graph PTSZ/双序错误和无非零域证据；原生 upload 不支持时显示原返回码 801，紧额项受阻（`/var/tmp/vgpu-ctx13.BogBlG/mock-locality-pool-graph.1vMbbW`）。
 
 最终回归：无 GPU 39/39、Vulkan mock 10/10，定向驱动桩 Release 与 ASan/UBSan 各 1294/1294（含无配额 legacy NVML count）；CUDA 13.4.2 严格 ABI 检查 87 家族通过。统一 runner fixture 接受原生与预加载错误一致，拒绝无效域错误缺失/失配、缺额度指标、Graph PTSZ 跳过、双卡矩阵失败及无多域正证据（`/var/tmp/vgpu-ctx13.BogBlG/mock-locality-errors.4MyABZ`）。
