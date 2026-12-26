@@ -2530,7 +2530,7 @@ R620 原生/`3da7e660` × standard/PTSZ 四路退出 0。共享 context 上，�
 
 #### 已禁用 Graph kernel 的缓存计价（2026-12-27）
 
-在 R620 `3da7e660` 上从已校验库的 ELF `g_graph_cost` 符号定位，以 exec 句柄只读观察缓存，运行期间不并发修改该 exec。standard/PTDS 两路中，节点按 `1/0/1` 启停，三阶段 4096 项读回 `73/0/73`，而缓存 token 始终为 **1,048,576**。每阶段传入未关联的 clone 节点执行 setter 均返回 1，随后原节点查询及执行符合预期；同形 clone 的 exec update 返回 0，成本维持原值。原生与候选共四行退出 0。前一版在 update 后直接用 clone 节点做 setter，原生与候选均返回 1；最终探针将该 update 移到启停检查之后。确认禁用状态未反映到缓存成本；实际扣费/等待拆分、不同工作量或禁用状态下的 update、并发启停/launch 语义及修复仍未核销。
+在 R620 `3da7e660` 上从已校验库的 ELF `g_graph_cost` 符号定位，以 exec 句柄只读观察缓存，运行期间不并发修改该 exec。standard/PTDS 两路中，节点按 `1/0/1` 启停，三阶段 4096 项读回 `73/0/73`，而缓存 token 始终为 **1,048,576**。每阶段传入未关联的 clone 节点执行 setter 均返回 1，随后原节点查询及执行符合预期；同形 clone 的 exec update 返回 0，成本维持原值。原生与候选共四行退出 0。前一版在 update 后直接用 clone 节点做 setter，原生与候选均返回 1；最终探针将该 update 移到启停检查之后。这是修复前的缓存对照；扣费诊断见下段，修复后的 update 与回放对照见「R620 Graph 禁用节点计费修复」。
 
 证据 `r620-graph-tokens-final.dJv2uH/{tokens.cu,run.sh,tokens-*.log,probe.sha256,hash-check.log,commands.log,exit-codes.tsv,idle.tsv}`；早期 update 顺序的日志在 `r620-graph-tokens.BCZidF/`。
 
@@ -2544,11 +2544,11 @@ R620 `4097×4096`、8 级、BC1/BC7、原生/`3da7e660` 在 ordinal 0 和 1 共�
 
 #### NVML 前序物理卡无权限（2026-12-27）
 
-`3da7e660` 临时 NVML fixture：物理索引 0 返回 `NVML_ERROR_NO_PERMISSION`，索引 1 返回配置的 UUID。通过 `init_devices_mapping` 正常入口后两者都被枚举一次；会话数为 1，查询会话索引 0 只访问物理索引 1，索引 1 越界且输出句柄保持，123 MiB 用量归属正确。Release 8/8、退出 0；ASan+UBSan 8/8、退出 0，LSan 仅对 `read_version_from_proc` 报告的一次 240 B `getline` 泄漏使用具名抑制。初版直接调底层初始化，后续正常入口又初始化一次，导致请求计数断言失败；原始日志及未抑制的泄漏报告继续保留。证据 `r620-nvml-first-denied.ybdiYI/{reproduce.sh,retry.sh,final.sh,*.log,*.exit,*artifacts.sha256}`。泄漏为独立未修项。
+`3da7e660` 临时 NVML fixture：物理索引 0 返回 `NVML_ERROR_NO_PERMISSION`，索引 1 返回配置的 UUID。通过 `init_devices_mapping` 正常入口后两者都被枚举一次；会话数为 1，查询会话索引 0 只访问物理索引 1，索引 1 越界且输出句柄保持，123 MiB 用量归属正确。Release 8/8、退出 0；ASan+UBSan 8/8、退出 0，LSan 仅对 `read_version_from_proc` 报告的一次 240 B `getline` 泄漏使用具名抑制。初版直接调底层初始化，后续正常入口又初始化一次，导致请求计数断言失败；原始日志及未抑制的泄漏报告继续保留。证据 `r620-nvml-first-denied.ybdiYI/{reproduce.sh,retry.sh,final.sh,*.log,*.exit,*artifacts.sha256}`。该泄漏随后由独立提交 `b84425e5` 修复，未抑制的重试见审计后续。
 
 #### BC1 mipmap 后置采样失败（2026-12-27）
 
-`3da7e660` 临时增长 fixture：余量 10 MiB，新链增长 12 MiB。只在后置检查注入故障。健康对照与仅 graphics 列表失败（用量由 compute 返回）都 OOM 2、空句柄、回滚一次、恢复用量。compute 列表或获取设备句柄失败时得到成功及活句柄，真实用量 `LIMIT+2 MiB`，未触发回滚；夹具显式销毁后恢复。Release 与 ASan+UBSan 各 1325 断言、零失败，断言用于校验故障确实发生并且资源可清理；矩阵中两个越限结果是未修的产品问题。证据 `r620-array-query-fault.RSgkPp/{library/test/nogpu/test_driver_growth_limit.c,release.log,asan.log,*.exit,artifacts.sha256,source-check.log}`。
+`3da7e660` 临时增长 fixture：余量 10 MiB，新链增长 12 MiB。只在后置检查注入故障。健康对照与仅 graphics 列表失败（用量由 compute 返回）都 OOM 2、空句柄、回滚一次、恢复用量。compute 列表或获取设备句柄失败时得到成功及活句柄，真实用量 `LIMIT+2 MiB`，未触发回滚；夹具显式销毁后恢复。Release 与 ASan+UBSan 各 1325 断言、零失败，断言用于校验故障确实发生并且资源可清理；矩阵中的两个越限结果是 `3da7e660` 的产品缺陷；修复对照见审计后续。证据 `r620-array-query-fault.RSgkPp/{library/test/nogpu/test_driver_growth_limit.c,release.log,asan.log,*.exit,artifacts.sha256,source-check.log}`。
 
 #### `84256775` 审计后续：dense mipmap、loader、PTDS 与池（2026-12-27）
 
@@ -2564,3 +2564,7 @@ R620 `4097×4096`、8 级、BC1/BC7、原生/`3da7e660` 在 ordinal 0 和 1 共�
 `4ba42c29` 在实例化及 update 维护 kernel 节点成本，成功的 `cuGraphNodeSetEnabled` 更新 exec 的缓存总量。回放不遍历图；零 token 时跳过限流及 GAP，但继续走 Graph 显存准入。update 保留实例化时的节点句柄；能与原图或 clone 对应的节点保留各自禁用状态及新成本。若多个节点不能可靠配对且仍有启用节点，保守地按新图全成本计价。已有逐节点 exec 参数 setter 的成本刷新边界见 `cuda_hook.c`。
 
 R620 两个 ordinal × standard/PTSZ：旧 `3da7e660` 四行均在禁用后仍有 1,048,576 缓存 token、退出 6；修复库四行均退出 0。每行三段各 400 次回放，缓存成本 `1048576/0/1048576`，读回 `73/0/73`；无效 clone setter 返回 `CUDA_ERROR_INVALID_VALUE`、不改变状态，失败 update 保留禁用零成本，成功 clone update 后仍为零，原句柄重新启用后按新网格计 524,288 token、读回 `73/0`，destroy 后查不到对应缓存项。源、构建产物 SHA256、命令、日志、逐行退出见 R620 `/var/tmp/vgpu-r620-graph-final.gifNpt/`。同一源的 Release 与 WSL ASan/UBSan/未抑制 LSan 增长夹具各 1394 项、0 失败；干净导出的源码构建含 hook 一致性检查，R620 Vulkan mock 10/10。WSL 归档 `/var/tmp/vgpu-graph-clean.PmOQBA/`。
+
+使用同一探针修正原生行的空 offset 环境变量后，两卡 × 两 ABI 原生四行均退出 0；首次未到达断言的退出 5 保留。池切换在同一最终生产库上以 2048 轮重试：standard 原生/预加载实测重叠 16/59 轮，PTSZ 原生/预加载 9/201 轮，四行全退出 0，读回 73、分配归属正确，两池均 trim 至零。证据 `/var/tmp/vgpu-r620-followup.jo3EL3/`。
+
+最终生产库 `4ba42c291f56cc2485deaa170346e02060ebfc94`，R620 产物 SHA256 `dba22b949fdb57f20f1bbae2aa4f0b95ead7de55ad8f9cb38a2e310a88103e9b`。双卡正逆序矩阵 **158 PASS、0 FAIL、0 普通 SKIP**，138 个进程行全部退出 0；总退出 1 唯一原因是正非零 locality 缺原生能力。汇总、逐行命令和退出、物理卡以及归档校验见 `/var/tmp/vgpu-r620-graph-final.gifNpt/{matrix.log,matrix-exit.tsv,rows/,acceptance-index.tsv}`。R620 的 classic/DRA Pod 注入及隔离仍缺 kubelet/CRI（同目录 `prerequisites/r620-kubelet-cri.tsv`）；远程 CPU-only Pod 与真实 host PID 复用分别缺合适 worker 与隔离主机。原生 Vulkan 仍为两个单成员组。
