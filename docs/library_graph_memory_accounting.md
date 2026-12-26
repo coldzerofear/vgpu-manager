@@ -2316,6 +2316,10 @@ Python 两个 PyTorch 用例和 MXNet 因框架导入失败而跳过；独立导
 
 ### 双卡前的单卡与模拟对照（2026-12-26）
 
+最终回归：无 GPU 39/39、Vulkan mock 10/10，定向驱动桩 Release 与 ASan/UBSan 各 1294/1294（含无配额 legacy NVML count）；CUDA 13.4.2 严格 ABI 检查 87 家族通过。统一 runner fixture 接受原生与预加载错误一致，拒绝无效域错误缺失/失配、缺额度指标、Graph PTSZ 跳过、双卡矩阵失败及无多域正证据（`/var/tmp/vgpu-ctx13.BogBlG/mock-locality-errors.4MyABZ`）。
+
+最终库在 GTX 1050 Ti / 580.196.07 / CUDA 12.9，以私有配置、3072 MiB 显存、30% 算力并启用 vmem，串行重跑 standard/PTSZ async 和 Graph、运行中 Graph capture、runtime capture 六个进程，均退出 0 并报告 PASS。async 跨线程结束、joined/unjoined/NULL 结束、多 context 和多线程 PTDS 已执行；Graph [W] 停驻线程与另一线程的拒绝已执行。双卡子项仍跳过；Graph 表扩容用例在 252/300 个原生 live graphs 达容量上限，未计通过。日志：`/var/tmp/vgpu-ctx13.BogBlG/predual-ptds.G63c3C`。两个独立 cgroup-v2/PID namespace 均在 local PID 1 上独立占用 384/512 MiB 并读回 42；实际 host PID 重用仍未验证。
+
 后续 disposition：device malloc heap 首用越限列为已知缺陷暂缓；恢复时须证明提交前拒绝、输出与余量不变、释放后重试以及未用 heap、capture、并发语义。初始化后 CUDA fork 与远程 Kubernetes 注入为独立未验项，均不阻塞双卡。前者需要原生子进程能继续，再验证预加载读回、迭代、配额与清理；后者需要真实远程消费 Pod 在本地无 GPU/真驱动且经集群注入的条件下验证会话注册、配额拒绝、读回、断开/删除回收及缺配额拒连。本地 CDI、有效及缺配额 shim RPC、child-first 和 fork+exec 的实测结果仍有效。普通首发隐式扩栈和 async pool 复用误拒维持暂缓；GPU 迁移单独跟踪。
 
 CUDA 13.4.2 布局检查匹配 62 个类型及 12 个类型的字段偏移；`CUmemLocation` 保持旧 `id` 的布局，localized 的设备和域分别位于独立字节。桩在当前设备与目标设备不同、域号为 1 时复现了 VMM、显式 pool standard/PTSZ、Graph alloc node 和 upload 共五处超限调用。修订后统一按 `localized.deviceId` 查设备配额；域能力查询不支持或域无效时，VMM 和 Graph node 仍由驱动返回错误；池仅在创建或查询成功后记录归属。Graph 仍沿用设备级 pool 统计；不同域间 pool 复用能力及实际 Graph 放置须靠支持硬件确认。真机统一入口比较原生与紧额度下的无效域返回码，并要求非零域放置和读回，GTX 1050 Ti 原生能力仍受阻。
