@@ -2342,3 +2342,19 @@ CUDA 13.4.2 布局检查匹配 62 个类型及 12 个类型的字段偏移；`CU
 ### 单卡 GPU ASan/UBSan（2026-12-26）
 
 使用 `-DVGPU_SANITIZE=ON` 构建库，按 `library/test/run_gpu_sanitize.sh` 的直接 Driver API 矩阵验证。首次手动命令漏装被测库，断言因 preload 前置条件不满足而跳过；随后默认 `gcc` 预加载 ASan 6，而 CMake 的 `cc` 构建依赖 ASan 8，诊断对照确认两个运行时同时加载并触发 shadow mapping 冲突，7 路均在启动时报错。重跑指定 `CC=cc`，仍用 3072 MiB、30% SM、开启 vmem，将 preload 放在 `timeout` 启动的测试进程上。`test_graph_mem_admission{,_ptsz}`、`test_alloc_async_accounting{,_ptsz}`、`test_vmm_accounting`、`test_graph_pool_trim`、`test_graph_capture_running` 均报告 PASS，runner 退出 0、无 ASan/UBSan 报告。此矩阵不覆盖双设备分支或 Python、CUDA runtime 的符号拦截。
+### 双卡合并候选的预升级对照（2026-12-27）
+
+基线 `fb762424981929ff46da63c62b970ff5e66a103e` 与实施分支 `956236b069c31f7e06b7b42d273d66f24b3c0ba1` 的真实两父合并点为 `fadff0951142d53f2f25f1d717ad0c83683b4e70`。以下为验收中间结果。节点有两张 RTX 3080（各 10240 MiB），实测使用已加载驱动 595.84、CUDA 13.4.92 编译器；3072/2560 MiB 配额跟随物理 UUID，正逆序只交换 CUDA ordinal。
+
+| 用例 | 原生或 main | 候选 | 证据 |
+| --- | --- | --- | --- |
+| CUDA 13.4 全量编译 | `main` 生产库可构建；初始候选探针编译失败 | `b8c92c8c` 通过；ELF 同时引用旧及 `_v2` Graph 节点入口 | `candidate-original-full-build.log`、`candidate-fixed-build.log` |
+| EAGER 内存/文件 × 正逆序 | 原生两卡均增长 128 MiB，卸载恢复；`main` 和修复前均错误放行、目标余量归零 | `38c45f47` 四组均 OOM `2`、新句柄为空，双卡余量恢复；OOM 只记目标 UUID 的 slot | `library-before-order*.log`、`pre-upgrade-rounded-{main,candidate}`、`pre-upgrade-fixed-candidate` |
+| LAZY 已学成本 × 内存/文件 × 正逆序 | `main` 四组错误放行 | `38c45f47` 四组均 OOM `2`、函数句柄为空，目标余量不变，释放填充后重试读回 73 | 同上 |
+| 跨卡 conditional 实例化 × 正逆序 | 原生长栈增长 748,683,264 字节、两卡读回；`main` 与修复前紧额错误放行 | 收紧目标卡至约 400 MiB，两组均 OOM `2`、exec 和输出为空、两卡 stack/余量恢复，重试两卡读回 1…128，OOM 仅记目标 slot | `graph-triage-run.log`、`graph-{native,main,candidate,graph-triage}.*` |
+| Green context 三入口 × 正逆序 | 原生 6/6；`main` 六组紧额错误放行 | 候选 6/6：返回 OOM `2`、空句柄、16,293,888 字节余量不变、current 保持、重试成功并恢复 | 同上 |
+| 原生 locality 与 Vulkan device group | 该驱动上 locality 属性返回 CUDA `1`，探针退出 `77`；Vulkan 返回两组单成员，均为实卡 UUID | 尚无非零 locality domain 或真实多成员组正向结果 | `strict-before-upgrade/`、`vk-native-groups-before.log` |
+
+EAGER 修正按已映射的配额 slot 分别采样，逐卡加锁复查，解锁后仅卸载该次新建的库。原生返回失败直接保留，回滚失败时保留有效库句柄；已有 capture 跳过保持。紧额探针使用 `9eb548da` 接受填充分配取整后的真实正余量，典型为 66,625,536 字节，拒绝前后必须相同。无 GPU 驱动桩 1297 项通过。
+
+复现入口：设 `CUDA_HOME=/usr/local/cuda-13.4`，以有权限建立私有挂载命名空间的用户运行 `bash library/test/probes/run_dual_gpu_acceptance.sh "$build" "$uuid_a" "$uuid_b"`。对照 `main` 用候选同一份 probe 二进制，仅换 `libvgpu-control.so`；逐行结果保存在 `VGPU_TEST_LOG_DIR`。
