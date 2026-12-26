@@ -99,6 +99,7 @@ static int g_lock_free_in_call;     /* the device lock, seen from inside the dri
 static pthread_mutex_t g_limit_test_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_limit_test_cond = PTHREAD_COND_INITIALIZER;
 static int g_limit_test_hold, g_limit_test_entered, g_limit_test_release;
+static int g_hold_graph, g_graph_entered, g_graph_release, g_probe_done;
 static size_t g_stack = 1024;       /* 1 KiB of device memory per byte of stack */
 static unsigned long long g_pool;   /* idle graph pool, part of g_used */
 static CUresult g_pitch_free_ret;
@@ -136,7 +137,7 @@ static unsigned int g_nvml_compute_fail_mask, g_nvml_graphics_fail_mask, g_nvml_
 static int g_nvml_failures;                  /* injected NVML failures that fired */
 static unsigned long long g_graphics_part;   /* part of g_used reported in the graphics list */
 static unsigned int g_graph_instantiated, g_graph_destroyed;
-static CUcontext g_current_ctx = CTX;
+static __thread CUcontext g_current_ctx = CTX;
 
 static int nvml_mask_hit(unsigned int mask, unsigned int seq) {
   return seq != 0 && (mask & (1u << ((seq - 1) & 31u))) != 0;
@@ -309,6 +310,13 @@ static CUresult drv_graph_kernel_params(CUgraphNode node, CUDA_KERNEL_NODE_PARAM
 static CUresult drv_graph_instantiate(CUgraphExec *exec, CUgraph graph, unsigned long long flags) {
   (void)flags;
   if (exec == NULL || graph != GRAPH) return CUDA_ERROR_INVALID_HANDLE;
+  pthread_mutex_lock(&g_limit_test_mutex);
+  if (g_hold_graph) {
+    g_graph_entered = 1;
+    pthread_cond_broadcast(&g_limit_test_cond);
+    while (!g_graph_release) pthread_cond_wait(&g_limit_test_cond, &g_limit_test_mutex);
+  }
+  pthread_mutex_unlock(&g_limit_test_mutex);
   g_graph_instantiated++;
   if (g_stack < 64 * 1024) {
     g_used += (unsigned long long)(64 * 1024 - g_stack) * 1024;
@@ -635,7 +643,7 @@ static CUresult drv_set_limit(CUlimit limit, size_t value) {
   }
   g_lock_free_in_call = device_lock_free();
   pthread_mutex_lock(&g_limit_test_mutex);
-  if (g_limit_test_hold) {
+  if (g_limit_test_hold == g_sets) {
     g_limit_test_entered = 1;
     pthread_cond_broadcast(&g_limit_test_cond);
     while (!g_limit_test_release) {
@@ -762,6 +770,7 @@ static void state(unsigned long long used, unsigned long long takes) {
   g_limit_restore_ret = CUDA_SUCCESS;
   g_lock_free_in_call = -1;
   g_limit_test_hold = g_limit_test_entered = g_limit_test_release = 0;
+  g_hold_graph = g_graph_entered = g_graph_release = g_probe_done = 0;
   g_lazy_takes = 0;
   g_lazy_loaded_mask = 0;
   g_lazy_contexts = 0;
@@ -1118,6 +1127,99 @@ static void limit_serialization(void) {
         "limit serialization: sets %d stack %zu used %llu undo %d", g_sets, g_stack,
         g_used / MIB, g_undo_attempts);
   CHECK(device_lock_free(), "limit serialization left the device lock held");
+}
+
+static void signal_probe_done(void) {
+  pthread_mutex_lock(&g_limit_test_mutex);
+  g_probe_done = 1;
+  pthread_cond_broadcast(&g_limit_test_cond);
+  pthread_mutex_unlock(&g_limit_test_mutex);
+}
+
+/* Called with the test mutex held; a blocked call is released by the caller. */
+static int probe_completed(void) {
+  struct timespec until;
+  clock_gettime(CLOCK_REALTIME, &until);
+  until.tv_sec++;
+  while (!g_probe_done) {
+    int rc = pthread_cond_timedwait(&g_limit_test_cond, &g_limit_test_mutex, &until);
+    if (rc != 0) break;
+  }
+  return g_probe_done;
+}
+
+static void *other_context_alloc(void *arg) {
+  CUresult *ret = arg;
+  g_current_ctx = CTX_B;
+  CUdeviceptr ptr = 0;
+  size_t pitch = 0;
+  *ret = cuMemAllocPitch_v2(&ptr, &pitch, 1, 32768, 4);
+  signal_probe_done();
+  return NULL;
+}
+
+static void limit_waits_do_not_block_allocation(void) {
+  for (int call = 1; call <= 2; call++) {
+    state(LIMIT - 64 * MIB, 0);
+    g_stack = 1024;
+    g_limit_test_hold = call;
+    limit_call_t setter = {.value = 128 * 1024};
+    CUresult allocation = CUDA_ERROR_UNKNOWN;
+    pthread_t set_thread, alloc_thread;
+    if (pthread_create(&set_thread, NULL, limit_thread, &setter)) abort();
+    pthread_mutex_lock(&g_limit_test_mutex);
+    while (!g_limit_test_entered) pthread_cond_wait(&g_limit_test_cond, &g_limit_test_mutex);
+    /* An unrelated process can free backing while the setter is in the driver. */
+    if (call == 2) g_used -= 80 * MIB;
+    CHECK(g_lock_free_in_call == 1, "setter driver call %d holds the device lock", call);
+    if (pthread_create(&alloc_thread, NULL, other_context_alloc, &allocation)) abort();
+    int completed = probe_completed();
+    CHECK(completed && allocation == CUDA_SUCCESS, "another context could not allocate during setter call %d", call);
+    g_limit_test_release = 1;
+    pthread_cond_broadcast(&g_limit_test_cond);
+    pthread_mutex_unlock(&g_limit_test_mutex);
+    pthread_join(set_thread, NULL);
+    pthread_join(alloc_thread, NULL);
+    CHECK(setter.ret == CUDA_ERROR_OUT_OF_MEMORY && g_stack == 1024 && g_sets == 2 &&
+          allocation == CUDA_SUCCESS && device_lock_free(), "setter call %d did not cleanly restore", call);
+  }
+}
+
+static void *graph_instantiate_worker(void *arg) {
+  CUresult *ret = arg;
+  CUgraphExec exec = NULL;
+  *ret = cuGraphInstantiateWithFlags(&exec, GRAPH, 0);
+  CHECK(!exec, "over-limit graph left an executable handle");
+  return NULL;
+}
+
+static void *graph_limit_setter(void *arg) {
+  limit_thread(arg);
+  signal_probe_done();
+  return NULL;
+}
+
+static void graph_and_setter_do_not_overwrite_stack(void) {
+  state(LIMIT - 16 * MIB, 0);
+  g_stack = 32 * 1024;
+  g_hold_graph = 1;
+  CUresult graph_ret = CUDA_ERROR_UNKNOWN;
+  limit_call_t setter = {.value = 16 * 1024};
+  pthread_t graph_thread, set_thread;
+  if (pthread_create(&graph_thread, NULL, graph_instantiate_worker, &graph_ret)) abort();
+  pthread_mutex_lock(&g_limit_test_mutex);
+  while (!g_graph_entered) pthread_cond_wait(&g_limit_test_cond, &g_limit_test_mutex);
+  if (pthread_create(&set_thread, NULL, graph_limit_setter, &setter)) abort();
+  CHECK(!probe_completed(), "same-context setter finished during graph stack admission");
+  g_graph_release = 1;
+  pthread_cond_broadcast(&g_limit_test_cond);
+  pthread_mutex_unlock(&g_limit_test_mutex);
+  pthread_join(graph_thread, NULL);
+  pthread_join(set_thread, NULL);
+  CHECK(graph_ret == CUDA_ERROR_OUT_OF_MEMORY && setter.ret == CUDA_SUCCESS &&
+        g_stack == setter.value && g_used == LIMIT - 32 * MIB && device_lock_free(),
+        "graph rollback overwrote the same-context setter: graph=%d setter=%d stack=%zu used=%llu",
+        graph_ret, setter.ret, g_stack, g_used / MIB);
 }
 
 static void rollback_failures(void) {
@@ -2599,6 +2701,8 @@ int main(void) {
   primary_serialization();
   limits();
   limit_serialization();
+  limit_waits_do_not_block_allocation();
+  graph_and_setter_do_not_overwrite_stack();
   rollback_failures();
   green_context();
   pitched_allocation();
