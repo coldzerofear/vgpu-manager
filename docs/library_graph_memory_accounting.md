@@ -2533,3 +2533,9 @@ R620 原生/`3da7e660` × standard/PTSZ 四路退出 0。共享 context 上，�
 在 R620 `3da7e660` 上从已校验库的 ELF `g_graph_cost` 符号定位，以 exec 句柄只读观察缓存，运行期间不并发修改该 exec。standard/PTDS 两路中，节点按 `1/0/1` 启停，三阶段 4096 项读回 `73/0/73`，而缓存 token 始终为 **1,048,576**。每阶段传入未关联的 clone 节点执行 setter 均返回 1，随后原节点查询及执行符合预期；同形 clone 的 exec update 返回 0，成本维持原值。原生与候选共四行退出 0。前一版在 update 后直接用 clone 节点做 setter，原生与候选均返回 1；最终探针将该 update 移到启停检查之后。确认禁用状态未反映到缓存成本；实际扣费/等待拆分、不同工作量或禁用状态下的 update、并发启停/launch 语义及修复仍未核销。
 
 证据 `r620-graph-tokens-final.dJv2uH/{tokens.cu,run.sh,tokens-*.log,probe.sha256,hash-check.log,commands.log,exit-codes.tsv,idle.tsv}`；早期 update 顺序的日志在 `r620-graph-tokens.BCZidF/`。
+
+#### BC1/BC7 mipmap 后置准入（2026-12-27）
+
+R620 `4097×4096`、8 级、BC1/BC7、原生/`3da7e660` 在 ordinal 0 和 1 共八行退出 0。两格式的 base 估计为 8,396,800 / 16,793,600 B，原生实测驻留为 12,582,912 / 23,068,672 B。候选填充后的余量为 10,002,432 / 18,391,040 B，均在 base 与驻留之间；调用返回 OOM 2、空句柄，余量精确保持，释放 filler 后重试及清理恢复原值。OOM 指标分别落到实际设备 slot 0/1。
+
+`3da7e660` 的 `test_driver_growth_limit` 在 Release 与 ASan+UBSan 各 1297 断言通过、退出 0；已有 array fixture 覆盖驱动直接返回错误、后置回滚恢复，以及回滚 destroy 失败时保留成功返回和活句柄。显存采样失败对 BC/mipmap 后置准入的定向矩阵仍开放。证据 `r620-bc-array.2bs0bE/`、`r620-bc-array-device1.cavdlT/` 的源码、运行命令、逐行日志/退出及哈希，和 `r620-3da7e660.nhbHH4/{cpu-build,asan-build}/driver-growth.{log,exit}`、`driver-growth.sha256`。
