@@ -229,6 +229,33 @@ capture 中调用 `cuMemFreeAsync`，返回 900；capture 正常结束，两指�
 夹具和库哈希在 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/mixed-free.48jvf0/`，退出码和
 日志在同一归档根目录的 `serial-followup.2KXEZa/`。
 
+### 慢 PTX JIT 期间的同卡与跨卡并发
+
+在 GPU0 使用 `CUDA_CACHE_DISABLE=1`、`CUDA_MODULE_LOADING=EAGER` 冷加载 PTX，
+同时在 GPU0 的另一 context 和 GPU1 执行 async alloc/free 与 Graph launch，逐轮同步。
+首轮 PTX 7.0 与目标 `sm_86` 不兼容，原生也返回 218；修为 PTX 7.1 并通过 `ptxas`
+后，原生、冻结 main（`7c561dd2…`）、归档 Release（`134cdd1a…`）各三轮均退出 0，
+回读 `73`。JIT 耗时 5.54–6.26 秒；下表为三轮内每种 API 的最大值（毫秒）。
+
+| 对照 | 同卡 alloc / free / launch | 跨卡 alloc / free / launch |
+| --- | --- | --- |
+| 原生 | 10.675 / 0.405 / 0.040 | 9.352 / 5.502 / 0.117 |
+| 冻结 main | 15.799 / 0.042 / 6.835 | 48.319 / 0.054 / 0.027 |
+| 归档 Release | 38.335 / 0.034 / 0.025 | 39.233 / 0.029 / 0.027 |
+
+另开 INFO 日志复跑：两版库在各卡第 2048 次成功获取设备锁的日志点，累计等待
+24.6–26.3 ms，超时均为 0。冻结 main 此轮和后续 busy 对照的 Graph launch 峰值分别达
+80.693 和 91.282 ms。这些是 API 耗时及采样点的锁累计值，未观察到与整段 JIT 等长的
+停顿，不能据此把短时峰值归因到设备锁，或给出单次锁等待上界。
+
+再用 idle/busy 对照保持两个已预热的 peer context 存活，直到卸载后余量采完；三种
+库对照共六行退出 0。六行均在加载后观测到 GPU0 余量减少 8 MiB，卸载后恢复到各自
+基线；并发池操作未改变本次观测到的净增量，进程退出前后外部 NVML 列表一致。
+该对照测的是余量差，不是逐模块账本；也未覆盖紧额时的并发增长归因。原始失败、有效
+PTX、日志、退出码和库/夹具哈希见 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/` 下的
+`serial-followup.2KXEZa/`、`jit.rnMNQo/`、`jit-final.CqjpUL/`、`jit-locks.gO4mcb/`
+及 `jit-attribution.xml3Zl/`。
+
 ### 混合 graph 与 SM 成本复验
 
 在精确生产源 `f7997f44` 上追加的 `[AB]` 夹具把 alloc、memset、kernel 和 memcpy
