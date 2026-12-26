@@ -774,6 +774,28 @@ CUresult cuGraphExecUpdate_v2(CUgraphExec hGraphExec, CUgraph hGraph,
 CUresult cuFuncSetBlockShape(CUfunction hfunc, int x, int y, int z);
 CUresult cuMemAllocAsync(CUdeviceptr *dptr, size_t bytesize, CUstream hStream);
 CUresult cuMemAllocAsync_ptsz(CUdeviceptr *dptr, size_t bytesize, CUstream hStream);
+/* Memory location selects the quota owner independently of the current context. */
+static int memory_location_device(const CUmemLocation *location, CUdevice *device) {
+  if (location->type == CU_MEM_LOCATION_TYPE_DEVICE) {
+    *device = location->id;
+    return 1;
+  }
+  if (location->type == CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN) {
+    *device = location->localized.deviceId;
+    return 1;
+  }
+  return 0;
+}
+
+/* The attribute is absent on old drivers. An invalid or unverified domain
+ * goes straight to the allocation API for its canonical error. */
+static int locality_domain_valid(const CUmemLocation *location, CUdevice device) {
+  int count = 0;
+  return CUDA_INTERNAL_CHECK(cuda_library_entry, cuDeviceGetAttribute, &count,
+                             CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT, device) == CUDA_SUCCESS &&
+         location->localized.localityDomainId < count;
+}
+
 CUresult cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
                      const CUmemAllocationProp *prop, unsigned long long flags);
 CUresult cuMemExportToShareableHandle(void *shareableHandle, CUmemGenericAllocationHandle handle,
@@ -5000,34 +5022,14 @@ CUresult cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
     goto CALL;
   }
 
-  /* Skip budget bookkeeping entirely for non-DEVICE allocations.
-   *
-   * cuMemCreate's prop->location.type can be:
-   *   - CU_MEM_LOCATION_TYPE_DEVICE          -> GPU VRAM, count toward budget
-   *   - CU_MEM_LOCATION_TYPE_HOST            -> pinned host RAM
-   *   - CU_MEM_LOCATION_TYPE_HOST_NUMA       -> NUMA-pinned host RAM
-   *   - CU_MEM_LOCATION_TYPE_HOST_NUMA_CURRENT -> ditto, current NUMA node
-   *
-   * Host-typed allocations live in pinned host RAM and are governed by the
-   * K8s pod memory cgroup, not our GPU-VRAM budget. Running
-   * prepare_memory_allocation for these would over-charge the device
-   * budget and risk falsely OOM'ing later true-VRAM allocations.
-   *
-   * NULL prop is also forwarded straight to the driver so the caller sees
-   * the canonical INVALID_VALUE error instead of us silently treating it
-   * as DEVICE. */
-  if (prop == NULL || prop->location.type != CU_MEM_LOCATION_TYPE_DEVICE) {
+  /* Host locations belong to the pod's memory cgroup. */
+  CUdevice device;
+  if (prop == NULL || !memory_location_device(&prop->location, &device)) {
     goto CALL;
   }
-
-  /* Use prop->location.id (the VMM target device) rather than the current
-   * context's device -- they differ in cross-device VMM on multi-GPU pods,
-   * where the app may hold a context on device A while explicitly creating
-   * VMM allocations on device B. CUDA defines location.id as the device
-   * ordinal for DEVICE-typed allocations, identical to a CUdevice value, so
-   * the cast is safe, and skipping cuCtxGetDevice here also sidesteps its
-   * failure path entirely. */
-  CUdevice device = (CUdevice)prop->location.id;
+  if (prop->location.type == CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN &&
+      (size == 0 || flags != 0 || prop->type != CU_MEM_ALLOCATION_TYPE_PINNED ||
+       !locality_domain_valid(&prop->location, device))) goto CALL;
 
   size_t request_size = size;
   path = prepare_memory_allocation(device, request_size, 0, &host_index, &lock);
@@ -5478,8 +5480,7 @@ CUresult cuLaunchCooperativeKernelMultiDevice(CUDA_LAUNCH_PARAMS *launchParamsLi
  * pool of the device they reside on at upload or launch: see graph_mem_admit().
  * Only the devices the graph actually allocates on are listed, so a graph
  * without alloc nodes has n == 0 and the usual single-device graph n == 1.
- * dev is the CUDA ordinal of poolProps.location.id, the same ordinal
- * cuMemAlloc's device is. */
+ * dev is the CUDA ordinal selected by the allocation node's pool location. */
 typedef struct {
   int dev;          /* CUDA ordinal, 0 <= dev < MAX_DEVICE_COUNT */
   size_t need;      /* what they take from the pool: include/graph_pool_sim.h */
@@ -5823,8 +5824,9 @@ static void walk_graph_nodes(CUgraph graph, int64_t *tokens, graph_mem_t *mem, g
                                 nodes[i], &params) != CUDA_SUCCESS) {
           continue;
         }
-        if (params.poolProps.location.type == CU_MEM_LOCATION_TYPE_DEVICE) {
-          graph_mem_alloc(mem, w, params.poolProps.location.id, params.dptr, params.bytesize, node);
+        CUdevice device;
+        if (memory_location_device(&params.poolProps.location, &device)) {
+          graph_mem_alloc(mem, w, device, params.dptr, params.bytesize, node);
         }
       } else if (type == CU_GRAPH_NODE_TYPE_MEM_FREE &&
                  CUDA_FIND_ENTRY(cuda_library_entry, cuGraphMemFreeNodeGetParams)) {
@@ -7447,8 +7449,9 @@ static CUresult pool_alloc_device(CUmemoryPool pool, CUdevice *device) {
 
 static void pool_dev_remember_location(CUmemoryPool *pool, const CUmemLocation *location) {
   if (pool == NULL || location == NULL) return;
-  if (location->type == CU_MEM_LOCATION_TYPE_DEVICE) {
-    pool_dev_remember(*pool, location->id);
+  CUdevice device;
+  if (memory_location_device(location, &device)) {
+    pool_dev_remember(*pool, device);
   } else if (location->type == CU_MEM_LOCATION_TYPE_HOST_NUMA) {
     pool_dev_remember(*pool, POOL_HOST_NUMA);
   }
@@ -7601,11 +7604,13 @@ CUresult cuGraphAddMemAllocNode(CUgraphNode *phGraphNode, CUgraph hGraph,
   /* Declared before `goto CALL`; see _cuArrayCreate. */
   int host_index = -1;
   /* NULL-arg fast path; the driver reports its own error. */
-  if (unlikely(nodeParams == NULL ||
-               nodeParams->poolProps.location.type != CU_MEM_LOCATION_TYPE_DEVICE)) {
+  CUdevice device;
+  if (unlikely(nodeParams == NULL || !memory_location_device(&nodeParams->poolProps.location, &device))) {
     goto CALL;
   }
-  CUdevice device = (CUdevice)nodeParams->poolProps.location.id;
+  const CUmemLocation *location = &nodeParams->poolProps.location;
+  if (location->type == CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN &&
+      (phGraphNode == NULL || hGraph == NULL || !locality_domain_valid(location, device))) goto CALL;
   path = prepare_allocation(device, nodeParams->bytesize, 0, 1, NULL, 0, &host_index, &lock, NULL);
   if (path == MEMORY_PATH_OOM) {
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);

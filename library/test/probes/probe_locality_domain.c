@@ -3,9 +3,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include <cuda.h>
+#include <limits.h>
 #include "test_utils.h"
 
 #if CUDA_VERSION >= 13040
+static int check_invalid_domain(CUmemAllocationProp prop, size_t bytes, int domains) {
+  prop.location.localized.localityDomainId = domains;
+  CUmemGenericAllocationHandle handle = 0;
+  CUresult ret = cuMemCreate(&handle, bytes, &prop, 0);
+  printf("locality invalid domain: ret=%d handle_set=%d\n", ret, handle != 0);
+  if (ret == CUDA_SUCCESS) CHECK_DRV_API(cuMemRelease(handle));
+  return ret == CUDA_SUCCESS || handle != 0;
+}
+
 static int run_locality(int tight) {
   CHECK_DRV_API(cuInit(0));
   CUdevice dev;
@@ -37,6 +47,7 @@ static int run_locality(int tight) {
   if (!granularity) return 1;
   size_t requested = 128UL << 20;
   size_t bytes = ((requested - 1) / granularity + 1) * granularity;
+  if (domains > UCHAR_MAX) return 1;
   CUmemGenericAllocationHandle handle = 0;
   if (tight) {
     size_t initial, total, before, after;
@@ -46,6 +57,7 @@ static int run_locality(int tight) {
     CHECK_DRV_API(cuMemAlloc(&filler, initial - bytes / 2));
     CHECK_DRV_API(cuMemGetInfo(&before, &total));
     if (before >= bytes) return 1;
+    if (check_invalid_domain(prop, bytes, domains)) return 1;
     ret = cuMemCreate(&handle, bytes, &prop, 0);
     CHECK_DRV_API(cuMemGetInfo(&after, &total));
     printf("locality tight: bytes=%zu ret=%d handle_set=%d before=%zu after=%zu\n",
@@ -63,6 +75,7 @@ static int run_locality(int tight) {
     return VGPU_TEST_RC_SKIP;
   }
   CHECK_DRV_API(ret);
+  if (!tight && check_invalid_domain(prop, bytes, domains)) return 1;
   CUdeviceptr ptr;
   CUmemAccessDesc access = {.location = {.type = CU_MEM_LOCATION_TYPE_DEVICE, .id = dev},
                             .flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
