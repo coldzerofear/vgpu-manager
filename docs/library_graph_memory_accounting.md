@@ -2549,3 +2549,12 @@ R620 `4097×4096`、8 级、BC1/BC7、原生/`3da7e660` 在 ordinal 0 和 1 共�
 #### BC1 mipmap 后置采样失败（2026-12-27）
 
 `3da7e660` 临时增长 fixture：余量 10 MiB，新链增长 12 MiB。只在后置检查注入故障。健康对照与仅 graphics 列表失败（用量由 compute 返回）都 OOM 2、空句柄、回滚一次、恢复用量。compute 列表或获取设备句柄失败时得到成功及活句柄，真实用量 `LIMIT+2 MiB`，未触发回滚；夹具显式销毁后恢复。Release 与 ASan+UBSan 各 1325 断言、零失败，断言用于校验故障确实发生并且资源可清理；矩阵中两个越限结果是未修的产品问题。证据 `r620-array-query-fault.RSgkPp/{library/test/nogpu/test_driver_growth_limit.c,release.log,asan.log,*.exit,artifacts.sha256,source-check.log}`。
+
+#### `84256775` 审计后续：dense mipmap、loader、PTDS 与池（2026-12-27）
+
+- **Dense mipmap 后置采样（`8a6f39e1`）。** 不完整快照重试一次；即使快照仍不完整，有效的用量下界也可证明越限。用量仍不可验证且回滚成功时返回 `CUDA_ERROR_UNKNOWN`、清空句柄；若驱动拒绝回滚，保留原始成功返回和活句柄。驱动创建错误与无限额路径保持原语义。匹配的独立 fixture：`fb762424` 67 项/18 失败（未到达后置采样），`3da7e660` 和 `84256775` 各 69 项/11 失败，修复树 76 项/0 失败，退出码分别为 1/1/1/0。完整增长 fixture 在 `84256775` 为 1387 项/11 失败，修复树 Release、ASan/UBSan/未抑制 LSan 均为 1394 项/0 失败。证据（WSL）：`/var/tmp/vgpu-mipmap-compare.qnqywY/`、`/var/tmp/vgpu-admission.vH74fp/`。
+- **R620 BC1/BC7。** 两个 ordinal × 两种格式：原生、`3da7e660` 和 `8a6f39e1` 各四行退出 0；冻结 `fb762424` 四行退出 3，紧额创建成功且留下活句柄。证据（R620）：`/var/tmp/vgpu-bc-8a6f39e1.D7NPnQ/`。
+- **Loader（`b84425e5`）。** `read_version_from_proc` 独立释放 `getline` 缓冲区，保留解析及初始化。R620 首卡 `NVML_ERROR_NO_PERMISSION` fixture 的匹配重试显式取消 `LSAN_OPTIONS`：旧库报告 240 B 泄漏、退出 1；修复库仍解析 `620.73.04`、9 项断言通过、退出 0。证据（R620）：`/var/tmp/vgpu-getline.kMRdJ9/retry.*`。
+- **精确 PTDS 入口。** 原生与 `3da7e660` 使用 `cuMemcpyAtoD_v2_ptds`、`cuMemcpyDtoA_v2_ptds`，覆盖直调、`dlsym` 及四参、五参 `cuGetProcAddress`。探针在两卡共 16 个进程行均退出 0；每行在另一阻塞流释放前读回 1024 字节的 73。证据（R620）：`/var/tmp/vgpu-ptds-array-copy.x93AHD/`。
+- **`VMEMORY_NODE` 拆除。** `8a6f39e1` 通过独立的 standard 和 `--dual` 两行，退出 0；context 销毁、primary reset/release/detach、旧指针失效及最终账本清零均按各模式执行。私有挂载中的本地账本只用来测拆除，Pod 注入另验。证据（R620）：`/var/tmp/vgpu-vmem-teardown.oNg2YJ/`。
+- **池切换重叠。** 128 轮标准原生/候选以及 PTSZ 原生分别实测 3/5/1 轮重叠，退出 0；PTSZ 候选读回、归属与 trim 断言通过，但测得 0 轮重叠、退出 1，尚未接受。证据（R620）：`/var/tmp/vgpu-pool-overlap.tWYvJ5/`。
