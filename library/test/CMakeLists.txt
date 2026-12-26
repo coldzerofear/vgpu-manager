@@ -191,6 +191,8 @@ add_custom_target(vgpu_copy_test_scripts ALL
     COMMAND ${CMAKE_COMMAND} -E copy
             ${TEST_SRC_DIR}/probes/run_dual_gpu_matrix.sh ${TEST_BIN_DIR}/probes/run_dual_gpu_matrix.sh
     COMMAND ${CMAKE_COMMAND} -E copy
+            ${TEST_SRC_DIR}/probes/run_dual_gpu_acceptance.sh ${TEST_BIN_DIR}/probes/run_dual_gpu_acceptance.sh
+    COMMAND ${CMAKE_COMMAND} -E copy
             ${TEST_SRC_DIR}/probes/probe_python_gpu.py ${TEST_BIN_DIR}/probes/probe_python_gpu.py
     COMMAND ${CMAKE_COMMAND} -E copy
             ${TEST_SRC_DIR}/probes/torch_many_graphs.py ${TEST_BIN_DIR}/probes/torch_many_graphs.py

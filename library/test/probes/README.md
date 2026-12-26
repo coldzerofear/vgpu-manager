@@ -111,9 +111,21 @@ then separately checks missing-session rejection at `cuInit` and in server logs.
 Build with `BUILD_TESTS=ON` and `BUILD_VULKAN_LAYER=ON`, including the CUDA
 probes (`nvcc` on `PATH` or under `CUDA_HOME`). Install the NVIDIA Vulkan ICD
 and a Vulkan loader with `VK_ADD_LAYER_PATH` support. Select two distinct GPUs
-with at least 3.2 GiB of free physical memory each, run serially, and leave the
-host PID namespace visible. Start an isolated mount namespace with a fresh
-`/etc/vgpu-manager` and `/tmp` (keep the build and log directories outside them):
+with at least 3277 MiB of free physical memory each. Record the model, UUID,
+compute capability and available memory of both GPUs before selecting a driver
+and CUDA toolkit. For final acceptance, build with CUDA 13.4+ headers, leave the
+host PID namespace visible and run the combined entry point:
+
+```bash
+sudo env CUDA_HOME=/usr/local/cuda-13.4 bash \
+  library/build/test/probes/run_dual_gpu_acceptance.sh library/build "$gpu_uuid_a" "$gpu_uuid_b"
+```
+
+The entry point mounts a fresh private `/etc/vgpu-manager` and `/tmp`, checks
+both query ABIs and standard/PTSZ explicit Graph synchronization on each UUID,
+then runs the strict matrix in both orders serially. Logs default to `/var/tmp`;
+keep the build and log directories outside the private mounts. To rerun only
+the strict matrix in a fresh mount namespace:
 
 ```bash
 sudo unshare --mount --propagation private bash
@@ -148,7 +160,7 @@ regression cases cannot determine the dual-device verdict.
 | Conditional | `cond-dual` uses a root kernel on ordinal 0 and conditional body on ordinal 1. Native must accept and execute both kernels before interpreting the tight preload result. The preload probe fills only the body device, expects OOM/null exec/unchanged headroom and stack on both devices, zero output, then successful retry on both. Driver rejection and quota failures remain visible. |
 | Green context | Direct and both lookup ABIs, native and preload: ordinal 0 stays current while ordinal 1 owns the resource descriptor, filler, creation and growth. Check both headrooms, handle, retry and destroy. |
 | SM | Compare 100/100 and 10/100 (10 on the exec's physical GPU), including foreign-current launch, GAP timing, and exec update. The mapping must follow CUDA ordinal reversal; the limited run must log a GAP metric on the exec's UUID-bound host slot and no throttle metric on the peer. The control must log none. |
-| Vulkan and mixed submission | Select each Vulkan GPU by UUID and require completed GPU work and the expected layer-to-host-slot mapping. For mixed cases, require the other physical UUID reported by the CUDA runtime, with positive synchronized CUDA kernel counts both in a Vulkan sampling interval and at exit. Run native before each layer control. This exercises concurrent submissions to separate devices; it does not verify Vulkan device-group masks, quota limits, or an SM performance target. |
+| Vulkan and mixed submission | Select each Vulkan GPU by UUID and run native first. Both layer-loaded runs use the same UUID-bound 30% cap; core-off must log no throttle metric, while core-on must complete GPU work at a lower positive submit rate and log rate-limit hits only on the target host slot. Both layer runs must map the UUID to that slot. In mixed runs, the CUDA runtime must report the other UUID and show positive synchronized kernel counts within a Vulkan sampling interval and at exit. Vulkan device-group masks are a separate case. |
 
 On a failing row, keep its log and rerun the same visibility order and API
 sequence in fresh processes, first on the native driver and then under preload.
@@ -156,9 +168,16 @@ Record native capability errors separately from quota refusals. When a native
 case cannot use a vGPU-derived filler, use its unconstrained growth/control
 and retain the tight preload result in a separate log.
 
-CUDA 13.4 locality-domain is a separate capability gate: require a driver and
-GPU that return success for attribute 149 and allow `cuMemCreate` with location
-type `0x6` before running positive quota or placement assertions.
+CUDA 13.4 locality-domain checks first require native support for attribute 149,
+allocation granularity and `cuMemCreate` with location type `0x6` on each UUID.
+The probe verifies pointer placement and readback natively, then repeats under
+preload after requiring a tight-quota OOM, unchanged handle/room, and exactly
+one total-limit metric. A single-domain device returns ordinary device memory;
+at least one tested GPU must expose multiple domains and place memory in domain
+1. Native capability rejection is retained with its return code and blocks
+the corresponding tight-quota row. If neither GPU supplies positive localized
+placement and quota evidence, acceptance remains incomplete. The GTX 1050 Ti
+cannot supply this evidence.
 
 ### Device malloc heap residency
 
