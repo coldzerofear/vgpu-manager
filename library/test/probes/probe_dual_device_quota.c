@@ -7,11 +7,75 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include "test_utils.h"
 
 #define MIB ((size_t)1 << 20)
+
+static const size_t leave = 64 * MIB;
+static const size_t request = 96 * MIB;
+
+static int contention_worker(int fd) {
+  CHECK_DRV_API(cuInit(0));
+  CUdevice dev;
+  CUcontext ctx;
+  CHECK_DRV_API(cuDeviceGet(&dev, 0));
+  CHECK_DRV_API(cuCtxCreate(&ctx, 0, dev));
+  char cmd;
+  if (write(fd, "R", 1) != 1 || read(fd, &cmd, 1) != 1 || cmd != 'T') return 1;
+  size_t before, after, total;
+  CUdeviceptr ptr = 0;
+  CHECK_DRV_API(cuMemGetInfo(&before, &total));
+  CUresult ret = cuMemAlloc(&ptr, request);
+  CHECK_DRV_API(cuMemGetInfo(&after, &total));
+  printf("contender: ordinal=0 ret=%d pointer_set=%d before=%zu after=%zu\n",
+         ret, ptr != 0, before, after);
+  if (ret != CUDA_ERROR_OUT_OF_MEMORY || ptr || before != leave || after != before) return 1;
+  if (write(fd, "O", 1) != 1 || read(fd, &cmd, 1) != 1 || cmd != 'F') return 1;
+  CHECK_DRV_API(cuMemGetInfo(&before, &total));
+  CHECK_DRV_API(cuMemAlloc(&ptr, request));
+  CHECK_DRV_API(cuMemFree(ptr));
+  CHECK_DRV_API(cuMemGetInfo(&after, &total));
+  if (before != after) return 1;
+  CHECK_DRV_API(cuCtxDestroy(ctx));
+  puts("contender: ordinal=0 retry succeeded");
+  return 0;
+}
+
+static int check_contention(int fd, const CUcontext ctx[2]) {
+  char ready;
+  if (read(fd, &ready, 1) != 1 || ready != 'R') return 1;
+  size_t target_before, peer_before, room, total;
+  CHECK_DRV_API(cuCtxSetCurrent(ctx[1]));
+  CHECK_DRV_API(cuMemGetInfo(&peer_before, &total));
+  CHECK_DRV_API(cuCtxSetCurrent(ctx[0]));
+  CHECK_DRV_API(cuMemGetInfo(&target_before, &total));
+  if (target_before <= request || peer_before <= request) return 1;
+  CUdeviceptr filler;
+  CHECK_DRV_API(cuMemAlloc(&filler, target_before - leave));
+  if (write(fd, "T", 1) != 1 || read(fd, &ready, 1) != 1 || ready != 'O') return 1;
+  CHECK_DRV_API(cuCtxSetCurrent(ctx[1]));
+  CHECK_DRV_API(cuMemGetInfo(&room, &total));
+  if (room != peer_before) return 1;
+  CUdeviceptr peer;
+  CHECK_DRV_API(cuMemAlloc(&peer, request));
+  unsigned int value;
+  CHECK_DRV_API(cuMemsetD32(peer, 42, 1));
+  CHECK_DRV_API(cuMemcpyDtoH(&value, peer, sizeof(value)));
+  CHECK_DRV_API(cuMemFree(peer));
+  CHECK_DRV_API(cuMemGetInfo(&room, &total));
+  if (value != 42 || room != peer_before) return 1;
+  CHECK_DRV_API(cuCtxSetCurrent(ctx[0]));
+  CHECK_DRV_API(cuMemGetInfo(&room, &total));
+  if (room != leave) return 1;
+  CHECK_DRV_API(cuMemFree(filler));
+  CHECK_DRV_API(cuMemGetInfo(&room, &total));
+  if (room != target_before || write(fd, "F", 1) != 1) return 1;
+  puts("contention: ordinal=0 refused, ordinal=1 read back 42, both rooms restored");
+  return 0;
+}
 
 static int check_device(CUdevice dev, const char *expected_uuid, size_t expected_total) {
   CUuuid uuid;
@@ -34,15 +98,20 @@ static int check_device(CUdevice dev, const char *expected_uuid, size_t expected
 }
 
 int main(int argc, char **argv) {
+  if (argc == 3 && !strcmp(argv[1], "worker")) return contention_worker(atoi(argv[2]));
+  int contention = argc == 6 && !strcmp(argv[5], "contention");
   if (argc != 6) {
-    fprintf(stderr, "usage: %s uuid0 quotaMiB0 uuid1 quotaMiB1 locked-host-slot\n", argv[0]);
+    fprintf(stderr, "usage: %s uuid0 quotaMiB0 uuid1 quotaMiB1 locked-host-slot|contention\n", argv[0]);
     return 2;
   }
   VGPU_REQUIRE_PRELOAD();
   CHECK_DRV_API(cuInit(0));
   int count;
   CHECK_DRV_API(cuDeviceGetCount(&count));
-  if (count != 2) return VGPU_TEST_RC_SKIP;
+  if (count != 2) {
+    puts("SKIP (requires exactly two visible GPUs)");
+    return VGPU_TEST_RC_SKIP;
+  }
   if (nvmlInit() != NVML_SUCCESS) return 1;
   CUdevice dev[2];
   CUcontext ctx[2];
@@ -53,6 +122,29 @@ int main(int argc, char **argv) {
     failed |= check_device(dev[i], argv[1 + 2 * i], strtoul(argv[2 + 2 * i], NULL, 10) * MIB);
   }
   if (failed) return 1;
+  if (contention) {
+    int channel[2], status;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, channel)) return 1;
+    char fd[32];
+    snprintf(fd, sizeof(fd), "%d", channel[1]);
+    pid_t worker = fork();
+    if (worker < 0) return 1;
+    if (worker == 0) {
+      close(channel[0]);
+      /* The worker initializes CUDA only after exec. */
+      execl("/proc/self/exe", argv[0], "worker", fd, (char *)NULL);
+      _exit(1);
+    }
+    close(channel[1]);
+    failed = check_contention(channel[0], ctx);
+    close(channel[0]);
+    if (waitpid(worker, &status, 0) != worker || !WIFEXITED(status) || WEXITSTATUS(status)) failed = 1;
+    CHECK_DRV_API(cuCtxDestroy(ctx[1]));
+    CHECK_DRV_API(cuCtxDestroy(ctx[0]));
+    if (nvmlShutdown() != NVML_SUCCESS) failed = 1;
+    if (!failed) puts("dual process contention: PASS");
+    return failed;
+  }
   CUdeviceptr ptr = 0;
   CHECK_DRV_API(cuCtxSetCurrent(ctx[0]));
   CHECK_DRV_API(cuMemAlloc(&ptr, MIB));
