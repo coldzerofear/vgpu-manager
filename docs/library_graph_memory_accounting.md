@@ -2270,6 +2270,8 @@ GTX 1050 Ti、驱动 580.196.07、CUDA 12.9。在私有挂载命名空间串行�
 
 修复后 `test_driver_growth_limit` 在 Release 和 ASan/UBSan 下各 1247 项通过；日志中的锁超时及不可用为故障注入。WSL 未安装 CUDA SDK，ABI 分类在 GPU 节点使用 CUDA 头文件验证；CUDA hook 一致性、会话路径及导出检查通过。
 
+WSL 无 GPU 全量测试在 Release 和 ASan/UBSan 下各通过 39 项，无跳过。首轮脚本在进入 ASan/UBSan 后触发 220 秒外层超时，延长时限后两套完整重跑通过。
+
 ### 单卡完整回归（2026-12-26）
 
 在同一 GPU 上以 3072 MiB 显存额度、30% SM 限额并开启 vmem，使用私有挂载命名空间与 Release 库运行 `library/test/run_tests_with_env.sh`。逐项日志中 39 个 C/C++ 测试报告 PASS；`test_fork_inherit` 的子进程在 `cudaDeviceReset` 返回 3（初始化失败），以 77 跳过，仍需支持 fork+CUDA 的环境。单卡 PASS 不覆盖双设备分支。
