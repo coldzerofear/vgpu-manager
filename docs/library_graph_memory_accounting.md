@@ -2475,3 +2475,7 @@ C 侧 `library/src/cuda_hook.c:accumulate_used_memory` 在 cgroup 模式先核�
 - 限定 NVIDIA ICD 的 `vk-native-groups` 枚举成功，两个 RTX 3080 各成一个单成员组，`multi_member_groups=0`、退出 77。真实多成员提交仍缺设备。原始日志与命令见 `r620-followup.h1FmCJ/{locality-native-*.log,vulkan-native-nvidia.log,native-final.sh,commands.log,exit-codes.tsv}`。
 - 当前可用集群没有远程 GPU server/consumer，也没有真实 CPU-only worker；现有 CDI/shim RPC 证据保持独立。现用双卡节点不用于强制 PID 回绕；未发现可用的隔离测试 VM。host PID 重用须额外证明相同 PID 的两个进程 starttime 不同后再核验归属。
 - 三项共享缺陷继续独立记录：普通 launch 首次扩栈越限、device heap 首用越限各是隔离缺口；普通 async pool 复用/capture 则是误拒。以冻结 `main` 的 `main-pascal.FcpNaO/` 及候选 `run.heyMw8/pool-rounded.zP1RLS/` 原始红灯为准。
+
+#### R620 kernel Graph cost 表实际扩容（2026-12-27）
+
+纯 kernel 节点不受前述 alloc-node 上限约束。原生和候选的 CUDA Runtime standard/PTDS 构建均同时保留 3000 个 exec；候选另两行从校验后的同一库中只读观察 `g_graph_cost`，看到 8192 槽、3000 条记录，证明实际越过初始 4096 槽的扩容阈值。扩容后早期 exec 0 与新增 exec 2999 各同步执行 400 次，4096 个输出均为 73，销毁全部 exec，退出 0。原始源码、命令、日志、校验和在 `r620-graph-enable.npUS6d/{enable.cu,observe.cu,run.sh,observe.sh,cost-*.log,exit-codes.tsv,hash-check.log}`。
