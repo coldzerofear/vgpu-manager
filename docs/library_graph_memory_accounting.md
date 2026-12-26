@@ -107,6 +107,17 @@ Prepare/Unprepare 均成功，删除后两类对象和对应 checkpoint 条目�
 `c07d386d` 父提交的 loader 后仅 `_1` 断言按预期失败。原始日志见
 `/var/tmp/vgpu-env-test.AuIajm/{green,red}.log`。
 
+### Classic 已删除 Pod 的宿主目录回收
+
+用实际加载 `134cdd1a…` 的原配额用例对照删除前 Pod 对象和插件的配置路径日志。
+`graph-classic/quota-holder`（`46874e60-c25d-433c-8aef-88197c5db15c`）和
+`graph-classic/quota-neighbor`（`da4e09d5-42d6-466d-8aae-492aa1f17e76`）的 `first`
+容器，均在同一 `device-monitor` 实例中有添加配置、释放映射与删除目录三条同 UID 日志。
+该实例自 22:42:36 UTC 运行，Ready、重启数为 0；22:46:21 记录两项删除。23:43:47 UTC
+快照确认两个 Pod 及 `/etc/vgpu-manager/<Pod UID>_first` 路径均不存在。审计退出 0，
+原 UID、路径、monitor 状态和日志及输入哈希在
+`/var/tmp/vgpu-r620-c07d386d.m7QvVM/classic-cleanup.zRYBgQ/`。
+
 ### R620 VMM 导出 fd 数字复用
 
 在 GPU1 两次独立创建 64 MiB VMM 分配，导出后复用同一进程内的 fd 数字，分别
