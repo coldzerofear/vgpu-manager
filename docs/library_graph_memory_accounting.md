@@ -2456,3 +2456,11 @@ R620 的补充控制必须按串行、空闲 GPU 解读。一次并行启动的�
 C 侧 `library/src/cuda_hook.c:accumulate_used_memory` 在 cgroup 模式先核对 `.host_proc` 中的宿主 PID；开源位允许回退到容器本地 PID，核对 namespace/归属及 NVIDIA 设备 FD，受读权限限制时使用本地 cgroup 检查。串行手工对照 `r620-race-session.Lx2czQ/` 中，两库模式 `2` 都错误放行 512 MiB 并修改输出指针（探针退出 1）；模式 `102` 固定每进程填充 320 MiB、预算 1536 MiB，A 只剩 464 MiB，若去掉 B 的 320 MiB 则可容纳 512 MiB。实际返回 OOM `2`、保留指针与 464 MiB 余量，释放 A 的 320 MiB 后余量 784 MiB，重试成功（两库退出 0）。此对照为手工 PID namespace fixture；正常注入 Pod 的共享、只改变 peer 占用的准入对照及同卡跨 Pod 隔离尚未执行。缺少实际 R620 worker 和相应插件部署，未认定受支持配置存在生产错误。
 
 部署只读证据在 `/var/tmp/vgpu-final-node.KU4YJL/r620-followup.h1FmCJ/{r620-deployment.log,pid-deployment-audit.json,source-shas.txt,hash-check.log}`；手工对照复现入口是同根目录 `r620-race-session.Lx2czQ/{pidns.sh,pidns-open.sh}`，各自传入该目录绝对路径并在私有 mount namespace 运行。
+
+#### R620 Graph 同时存活 exec（2026-12-27）
+
+固定第一张 RTX 3080，先原生后候选，standard/PTSZ 四行全部退出 0。用 `test_graph_mem_admission.c` 的 alloc/free-node helper 保持 300 个 1 MiB exec 同时存活，ELF 确认 `cuGraphLaunch`/`cuGraphLaunch_ptsz`。候选另创建 128 MiB exec，实际余量 66,625,536 B 时 launch 返回 OOM `2`，余量保持；第一个 exec 仍 launch/sync 成功。清理、trim 后回到 2,990,055,424 B，graph pool reserved 为 0。
+
+这验证超过历史 256 项上限。当前 `g_graph_cost` 初始 4096 槽，slot table 超过 70% 才扩容。另用 2869 个为目标测原生上限，两种 ABI 均止于 619 live，第 620 个 alloc node 返回 `2`，当时物理余量仍为 10,130,554,880 B；探针正常清理并退出 0。该形态无法触发现有真实表 rehash，通用 `test_slot_table` 的无 GPU Release/ASan+UBSan 通过单列。
+
+证据：`r620-followup.h1FmCJ/{graph.c,run.sh,capacity.sh,graph-*.log,elf-*.log,exit-codes.tsv,idle.tsv}`，在上述双卡节点目录下；`run.sh` 传入该归档目录绝对路径并用 `unshare --mount --propagation private` 启动，容量探针单独用 `bash capacity.sh <归档绝对路径>`。
