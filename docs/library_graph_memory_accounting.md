@@ -2570,3 +2570,7 @@ R620 两个 ordinal × standard/PTSZ：旧 `3da7e660` 四行均在禁用后仍�
 最终生产库 `4ba42c291f56cc2485deaa170346e02060ebfc94`，R620 产物 SHA256 `dba22b949fdb57f20f1bbae2aa4f0b95ead7de55ad8f9cb38a2e310a88103e9b`。双卡正逆序矩阵 **158 PASS、0 FAIL、0 普通 SKIP**，138 个进程行全部退出 0；总退出 1 唯一原因是正非零 locality 缺原生能力。汇总、逐行命令和退出、物理卡以及归档校验见 `/var/tmp/vgpu-r620-graph-final.gifNpt/{matrix.log,matrix-exit.tsv,rows/,acceptance-index.tsv}`。R620 的 classic/DRA Pod 注入及隔离仍缺 kubelet/CRI（同目录 `prerequisites/r620-kubelet-cri.tsv`）；远程 CPU-only Pod 与真实 host PID 复用分别缺合适 worker 与隔离主机。原生 Vulkan 仍为两个单成员组。
 
 同一源码的无 GPU sanitizer 套件 39/39；Vulkan mock 9 PASS、1 预期 SKIP（sanitized 库不导出 `dlsym`）；`/var/tmp/vgpu-graph-clean.PmOQBA/make-sanitize.log`。R620 的 hook 一致性、CUDA 13.4 布局、87 组版本化 ABI、导出及动态依赖检查通过（`abi-exports.log`），检查后重新校验库哈希与矩阵产物一致。
+
+最终 Graph 插桩对照（两卡 × standard/PTSZ）四行退出 0。CAS 扣减次数为启用 400、禁用 **0**、重启用 400；第三段之后的新工作量追加一次 524,288 token 扣减。日志中第三段合计含该次额外回放，为 401 次、419,954,688 token。生产库的回放计时保留在 `*-fixed.log`，含 GPU 同步及限流等待；不作为独立 CPU 开销基准。两个线程各自使用独立的双 kernel graph/exec，clone update、启停和分段读回在原生与生产库、两卡及两 ABI 共八行退出 0。证据 `/var/tmp/vgpu-r620-graph-final.gifNpt/{trace/,concurrency/}`。
+
+最终库单卡补测：分别只暴露两张卡之一，Graph admission standard/PTSZ、capture-running、runtime replay、Graph pool trim、async accounting standard/PTSZ、2D/3D array 共 18 个进程退出 0；需要双卡的子项由正逆序矩阵覆盖。独立 `VMEMORY_NODE` 拆除用最终库重跑 `test_alloc_pool_async{,_ptsz}` 普通及 `--dual`，四行退出 0 并报告 PASS。证据 `/var/tmp/vgpu-r620-single-final.3JH7Pq/`、`/var/tmp/vgpu-r620-vmem-final.F0H4T9/`。
