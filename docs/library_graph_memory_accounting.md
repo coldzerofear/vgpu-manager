@@ -139,6 +139,18 @@ GPU0 完整单卡运行入口退出 0：39 项通过，C 测试 `test_fork_inher
 `dc1bd2df8e1318ed6cf72b9db4c3ede18d678388eb246ee12b0ce8107fb6544a`，与仅归档生产提交
 的插桩构建号分开记录。证据见 `/var/tmp/vgpu-46d88c97-sanitizer.9dgZYX/`。
 
+### R620 硬件与节点验收前置
+
+两张 RTX 3080 的 NVML 拓扑显示 PCIe Host Bridge、同一 CPU NUMA 节点，GPU NUMA ID
+均为 N/A。CUDA 原生 locality 探针在两卡都能回读 `73`，但返回 `domain=-1`，
+因此不能计为非零 locality 放置通过。使用 NVIDIA ICD 原生枚举 Vulkan 得到两个各有
+一个成员的 physical device group；同节点双卡不能作为真实组内多成员提交的对照。
+
+当前隔离 K3s 只注册 R620 GPU 节点，未接入真实 CPU-only kubelet/containerd worker；
+宿主未发现 `/dev/kvm` 或 QEMU。远程 Kubernetes 验收及隔离 VM 上的真实 host PID
+复用仍待这些前置，现有同机 session 测试与 PID 归属单测单独计入。节点与拓扑探针证据
+见 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/topology.PQXxSY/`，CUDA 原生调用见双卡日志。
+
 ### 混合 graph 与 SM 成本复验
 
 在精确生产源 `f7997f44` 上追加的 `[AB]` 夹具把 alloc、memset、kernel 和 memcpy
