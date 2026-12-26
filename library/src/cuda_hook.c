@@ -6843,8 +6843,16 @@ typedef struct {
   int raised;
 } graph_stack_entry_t;
 
+/* Stack transactions must serialize with explicit setters before either takes
+ * the cross-process device lock for quota accounting. */
+static pthread_mutex_t g_ctx_limit_lock[MAX_DEVICE_COUNT] = {
+    [0 ... MAX_DEVICE_COUNT - 1] = PTHREAD_MUTEX_INITIALIZER,
+};
+
 typedef struct {
   gpu_device_lock_t lock;
+  pthread_mutex_t *limit_lock;
+  int cancel_state;
   graph_stack_entry_t *entries;
   size_t count;
   size_t capacity;
@@ -6974,7 +6982,7 @@ static void graph_stack_free_entries(void *arg) {
   check->graphs_capacity = 0;
 }
 
-static void graph_stack_begin(graph_stack_check_t *check, CUgraph graph) {
+static void graph_stack_prepare(graph_stack_check_t *check, CUgraph graph) {
   if (graph == NULL || capture_maybe_open() ||
       !CUDA_FIND_ENTRY(cuda_library_entry, cuGraphKernelNodeGetParams_v2)) return;
   pthread_cleanup_push(graph_stack_free_entries, check);
@@ -6998,16 +7006,24 @@ static void graph_stack_begin(graph_stack_check_t *check, CUgraph graph) {
   }
   int host = get_host_device_index_by_cuda_device(check->device);
   if (host < 0 || !get_device_flag(host, memory_limit)) goto DONE;
+  check->limit_lock = &g_ctx_limit_lock[host];
+  pthread_mutex_lock(check->limit_lock);
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &check->cancel_state);
+ DONE:
+  pthread_cleanup_pop(check->limit_lock == NULL);
+}
+
+static void graph_stack_begin(graph_stack_check_t *check) {
+  if (check->limit_lock == NULL) return;
+  int host = get_host_device_index_by_cuda_device(check->device);
   /* With upload, alloc-node admission may already own the device lock. */
   if (check->lock.fd >= 0 ? check->lock.device_index != host
-                          : lock_gpu_device(&check->lock, host) < 0) goto DONE;
+                           : lock_gpu_device(&check->lock, host) < 0) return;
   for (size_t i = 0; i < check->count; i++) {
     graph_stack_entry_t *entry = &check->entries[i];
-    if (graph_stack_limit(entry->ctx, &entry->old_limit, 0) != CUDA_SUCCESS) goto DONE;
+    if (graph_stack_limit(entry->ctx, &entry->old_limit, 0) != CUDA_SUCCESS) return;
   }
   check->ready = 1;
-DONE:
-  pthread_cleanup_pop(!check->ready);
 }
 
 static CUresult graph_stack_finish(graph_stack_check_t *check, CUgraphExec *exec, CUresult ret) {
@@ -7041,6 +7057,10 @@ static CUresult graph_stack_finish(graph_stack_check_t *check, CUgraphExec *exec
   }
   graph_stack_free_entries(check);
   unlock_gpu_device(&check->lock);
+  if (check->limit_lock != NULL) {
+    pthread_mutex_unlock(check->limit_lock);
+    pthread_setcancelstate(check->cancel_state, NULL);
+  }
   return ret;
 }
 
@@ -7068,9 +7088,10 @@ static CUresult instantiate_and_capture(CUgraphExec *phGraphExec, CUgraph hGraph
                                         CUgraphNode *phErrorNode, char *logBuffer,
                                         size_t bufferSize) {
   graph_stack_check_t check = {.lock = GPU_DEVICE_LOCK_INITIALIZER};
-  if (phGraphExec != NULL) graph_stack_begin(&check, hGraph);
+  if (phGraphExec != NULL) graph_stack_prepare(&check, hGraph);
   CUresult refused = graph_stack_refused(&check, phGraphExec, NULL);
   if (refused != CUDA_SUCCESS) return graph_stack_abort_refused(&check, phGraphExec, refused);
+  graph_stack_begin(&check);
   CUresult ret = _cuGraphInstantiate(phGraphExec, hGraph, phErrorNode,
                                      logBuffer, bufferSize);
   ret = graph_stack_finish(&check, phGraphExec, ret);
@@ -7097,9 +7118,10 @@ CUresult cuGraphInstantiate_v2(CUgraphExec *phGraphExec, CUgraph hGraph,
 CUresult cuGraphInstantiateWithFlags(CUgraphExec *phGraphExec, CUgraph hGraph,
                                      unsigned long long flags) {
   graph_stack_check_t check = {.lock = GPU_DEVICE_LOCK_INITIALIZER};
-  if (phGraphExec != NULL) graph_stack_begin(&check, hGraph);
+  if (phGraphExec != NULL) graph_stack_prepare(&check, hGraph);
   CUresult refused = graph_stack_refused(&check, phGraphExec, NULL);
   if (refused != CUDA_SUCCESS) return graph_stack_abort_refused(&check, phGraphExec, refused);
+  graph_stack_begin(&check);
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphInstantiateWithFlags,
                                   phGraphExec, hGraph, flags);
   ret = graph_stack_finish(&check, phGraphExec, ret);
@@ -7116,6 +7138,9 @@ static CUresult instantiate_with_params(CUgraphExec *phGraphExec, CUgraph hGraph
                                         CUDA_GRAPH_INSTANTIATE_PARAMS *instantiateParams,
                                         int ptsz) {
   graph_stack_check_t check = {.lock = GPU_DEVICE_LOCK_INITIALIZER};
+  if (phGraphExec != NULL && instantiateParams != NULL) {
+    graph_stack_prepare(&check, hGraph);
+  }
   if (instantiateParams != NULL && (instantiateParams->flags & CUDA_GRAPH_INSTANTIATE_FLAG_UPLOAD)) {
     int64_t tokens = 0;
     graph_mem_t mem;
@@ -7127,14 +7152,12 @@ static CUresult instantiate_with_params(CUgraphExec *phGraphExec, CUgraph hGraph
     CUresult admit = graph_mem_admit(&mem, &k, NULL, &check.lock, NULL);
     if (unlikely(admit != CUDA_SUCCESS)) {
       instantiateParams->result_out = CUDA_GRAPH_INSTANTIATE_ERROR;
-      return admit;
+      return graph_stack_finish(&check, phGraphExec, admit);
     }
-  }
-  if (phGraphExec != NULL && instantiateParams != NULL) {
-    graph_stack_begin(&check, hGraph);
   }
   CUresult refused = graph_stack_refused(&check, phGraphExec, instantiateParams);
   if (refused != CUDA_SUCCESS) return graph_stack_abort_refused(&check, phGraphExec, refused);
+  graph_stack_begin(&check);
   CUresult ret = ptsz
       ? CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphInstantiateWithParams_ptsz,
                          phGraphExec, hGraph, instantiateParams)
@@ -8785,16 +8808,11 @@ CUresult cuLibraryGetModule(CUmodule *pMod, CUlibrary library) {
 
 /* Raising CU_LIMIT_STACK_SIZE makes the driver back the new stack for every thread the
  * device can hold, gigabytes for a large one. The driver may also wait for prior work
- * in the calling context, so a per-device mutex serializes limit setters (keeping the
- * old-value/restore sequence atomic between two setters) without holding the device
- * lock across that wait: the device lock is taken only for the post-call growth check
- * and undo, and another context's allocation is not stalled by this context's wait.
+ * in the calling context, so a per-device mutex serializes limit setters and graph
+ * stack transactions. Keep the device lock only for the post-call growth check;
+ * neither the initial setter nor its restore holds it while waiting in the driver.
  * Reset in child_after_fork because a parent thread may hold it at fork. Lowering a
  * limit is never refused. */
-static pthread_mutex_t g_ctx_limit_lock[MAX_DEVICE_COUNT] = {
-  [0 ... MAX_DEVICE_COUNT - 1] = PTHREAD_MUTEX_INITIALIZER,
-};
-
 static void ctx_limit_after_fork(void) {
   for (int i = 0; i < MAX_DEVICE_COUNT; i++) {
     pthread_mutex_init(&g_ctx_limit_lock[i], NULL);
@@ -8802,7 +8820,6 @@ static void ctx_limit_after_fork(void) {
 }
 
 CUresult cuCtxSetLimit(CUlimit limit, size_t value) {
-  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   driver_growth_t g = {0};
   CUdevice device;
   size_t old = 0;
@@ -8815,11 +8832,13 @@ CUresult cuCtxSetLimit(CUlimit limit, size_t value) {
     return CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxSetLimit, limit, value);
   }
   pthread_mutex_lock(&g_ctx_limit_lock[host_index]);
+  int cancel_state;
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
   CUresult known = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetLimit, &old, limit);
   raised = known == CUDA_SUCCESS && value > old;
   if (raised) driver_growth_begin(&g, device);
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxSetLimit, limit, value);
-  if (ret == CUDA_SUCCESS && raised && driver_growth_over_limit(&g, &lock)) {
+  if (ret == CUDA_SUCCESS && raised && driver_growth_refused(&g)) {
     LOGGER(VERBOSE, "context limit %d refused: device %d is past its memory limit at %zu", limit, device, value);
     CUresult undone = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxSetLimit, limit, old);
     if (unlikely(undone != CUDA_SUCCESS)) {
@@ -8828,8 +8847,8 @@ CUresult cuCtxSetLimit(CUlimit limit, size_t value) {
       ret = CUDA_ERROR_OUT_OF_MEMORY;
     }
   }
-  unlock_gpu_device(&lock);
   pthread_mutex_unlock(&g_ctx_limit_lock[host_index]);
+  pthread_setcancelstate(cancel_state, NULL);
   return ret;
 }
 

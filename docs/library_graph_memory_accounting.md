@@ -2260,6 +2260,16 @@ GTX 1050 Ti、驱动 580.196.07、CUDA 12.9。在私有挂载命名空间串行�
 
 另以临时显式池副本在创建时设 `CUmemPoolProps.maxSize=64 MiB`。两版 ABI 的池计数均显示：空闲/同流/显式事件等待可复用，活跃和独立流由驱动拒绝，两线程恰一成功，失败输出被驱动置零；capture 仍生成两个节点。首轮按预加载语义断言失败指针保持，并要求原生全卡余量逐字节恢复，因驱动输出和设备余量波动未通过。按原生输出重跑的 14 路中，13 路通过，普通入口竞争组仅全卡余量快照相差 2 MiB，池计数与竞争结果符合预期；单独再跑竞争组，每个 ABI 3 轮均通过。这个上限只能在创建显式池时设定，不能对既有池或默认池临时设定，不能作为通用修复。
 
+### 显式 setter 等待与 Graph stack 恢复（2026-12-26）
+
+在增长桩中分别阻塞首次 `cuCtxSetLimit` 和超限恢复调用。旧库首次调用时另一 context 可分配，恢复调用则占着设备额度锁；桩模拟同时释放无关显存后，即使额度足够，另一 context 的分配仍等恢复退出。同 context 竞争另有可重复反例：Graph 读取原 stack 32 KiB，显式 setter 成功设为 16 KiB，Graph 扩栈超限回滚时把成功的设置覆盖成 32 KiB。修复前 1245 项检查有 4 项失败。
+
+显式 setter 与已识别的同设备 Graph stack 检查共用进程内每设备 mutex，覆盖读取、驱动调用和回滚；两者均先取该 mutex，再取设备额度锁（包括 WithParams upload 准入）。显式 setter 仅在增长复查期间持设备额度锁，初次调用和恢复均在锁外；恢复失败仍保留驱动原成功结果。桩中两次等待期间另一 context 均能分配；Graph 回滚完成后 setter 生效，最终为 16 KiB。Graph 驱动调用期间仍沿用既有设备额度锁。此轮不处理普通 launch 首次隐式扩栈，也不改变跨设备 Graph 待验范围。
+
+真机以 3072 MiB、30% SM、vmem 开启重跑：同 context 的 blocker 让首次 setter 等约 800 ms，另一 context 的 1 MiB 分配约 0.4 ms。`test_ctx_module_limit` 56 检查、Graph admission 普通/`_ptsz`（含 WithParams+UPLOAD 拒绝与重试）、capture running、conditional `ifelse` 紧配额和同卡双 context `cond-cross` 均通过。两条 conditional 探针确认 OOM、exec 空、输出为零、拒绝时 stack/余量不变和重试输出正确；`ifelse` 恢复原 stack/余量，`cond-cross` 探针在重试后只显式恢复调用方 stack，另一 context 保留成功实例化后的 stack，随清理销毁。Graph admission 双设备和驱动容量受限的 300 活图分项跳过（实际 252）；首轮漏设 SM 限额的 GAP 分项跳过，补设后执行。超限恢复等待和同 context setter/Graph 的受控交错由桩验证。
+
+修复后 `test_driver_growth_limit` 在 Release 和 ASan/UBSan 下各 1247 项通过；日志中的锁超时及不可用为故障注入。WSL 未安装 CUDA SDK，ABI 分类在 GPU 节点使用 CUDA 头文件验证；CUDA hook 一致性、会话路径及导出检查通过。
+
 ### 单卡完整回归（2026-12-26）
 
 在同一 GPU 上以 3072 MiB 显存额度、30% SM 限额并开启 vmem，使用私有挂载命名空间与 Release 库运行 `library/test/run_tests_with_env.sh`。逐项日志中 39 个 C/C++ 测试报告 PASS；`test_fork_inherit` 的子进程在 `cudaDeviceReset` 返回 3（初始化失败），以 77 跳过，仍需支持 fork+CUDA 的环境。单卡 PASS 不覆盖双设备分支。
