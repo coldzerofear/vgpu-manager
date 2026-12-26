@@ -168,6 +168,15 @@ GPU0 完整单卡运行入口退出 0：39 项通过，C 测试 `test_fork_inher
 逐项退出码和原始日志见 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/vgpu-final.LELNVq/`，
 首轮保存在同一归档根目录下的 `vgpu-final.bI8jNm/`。
 
+### 双卡未配置算力限额的邻居
+
+用归档库 `134cdd1a…` 在两个 CUDA UUID 顺序下分别运行原生、两卡未配置算力限额、
+仅 CUDA ordinal 0 配置 10% 的三个对照，六行退出 0。loader 显示邻居算力限额 disabled；
+`gap_throttle` 和 `kernel_rate_limit_hit` 仅归属受限物理卡，双卡不限时无相应事件。
+目标 Graph 发射率从 28.5 降至 2.8 次/秒、反序从 28.3 降至 2.6 次/秒；以邻居
+context 为 current 的 launch 和 update 仍归目标 Graph 的设备。日志和夹具哈希在
+`/var/tmp/vgpu-r620-c07d386d.m7QvVM/serial-followup.2KXEZa/`。
+
 ### 稀疏索引回归的 ASan/UBSan 验证
 
 以 `46d88c97` 的 Git 归档执行 `make test-sanitize`，退出 0：无 GPU 40 项全过，
