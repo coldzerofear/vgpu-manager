@@ -2756,6 +2756,33 @@ static void explicit_context_abi(void) {
   g_current_ctx = CTX;
 }
 
+extern int get_core_limit(uint32_t index, int *limit);
+extern int get_core_soft_limit(uint32_t index, int *limit);
+
+static void core_limit_env(void) {
+  setenv("CUDA_CORE_LIMIT", "30", 1);
+  setenv("CUDA_CORE_SOFT_LIMIT", "70", 1);
+  setenv("CUDA_CORE_LIMIT_0", "bogus", 1);
+  setenv("CUDA_CORE_SOFT_LIMIT_0", "60oops", 1);
+  int limit = -1;
+  CHECK(get_core_limit(0, &limit) == 0 && limit == 30, "invalid hard override: %d", limit);
+  CHECK(get_core_soft_limit(0, &limit) == 0 && limit == 70, "invalid soft override: %d", limit);
+  setenv("CUDA_CORE_LIMIT_0", "-1", 1);
+  CHECK(get_core_limit(0, &limit) == 0 && limit == 30, "negative hard override: %d", limit);
+  setenv("CUDA_CORE_LIMIT_0", "9999999999999999999999", 1);
+  CHECK(get_core_limit(0, &limit) == 0 && limit == 30, "overflowing hard override: %d", limit);
+  setenv("CUDA_CORE_LIMIT_0", "", 1);
+  CHECK(get_core_limit(0, &limit) != 0, "empty hard override should still disable the limit");
+  setenv("CUDA_CORE_LIMIT_0", "0", 1);
+  CHECK(get_core_limit(0, &limit) == 0 && limit == 0, "explicit zero hard override: %d", limit);
+  setenv("CUDA_CORE_SOFT_LIMIT_0", " 45 ", 1);
+  CHECK(get_core_soft_limit(0, &limit) == 0 && limit == 45, "valid soft override: %d", limit);
+  unsetenv("CUDA_CORE_LIMIT_0");
+  unsetenv("CUDA_CORE_SOFT_LIMIT_0");
+  unsetenv("CUDA_CORE_LIMIT");
+  unsetenv("CUDA_CORE_SOFT_LIMIT");
+}
+
 static int g_locality_calls;
 static CUmemoryPool const locality_pool = (CUmemoryPool)0x401;
 static CUmemoryPool const locality_default_pool = (CUmemoryPool)0x402;
@@ -3009,5 +3036,6 @@ int main(void) {
   lock_timeout();
   graph_stack_lock_failure();
   locality_admission();
+  core_limit_env();
   return test_report("test_driver_growth_limit");
 }
