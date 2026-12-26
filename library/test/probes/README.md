@@ -66,6 +66,27 @@ with each GPU's quota below its physical free memory. Set different quotas
 with `CUDA_MEM_LIMIT_0` and `CUDA_MEM_LIMIT_1` when creating the configuration
 from the environment. Repeat after reversing CUDA's visible device order.
 
+### Single-GPU Python and fork controls
+
+With one visible GPU, run a native checksum for each installed framework before
+running it under preload. Use the same Python environment for both commands:
+
+```bash
+env -u LD_PRELOAD python3 library/test/probes/probe_python_gpu.py torch
+env LD_PRELOAD="$b/libvgpu-control.so" python3 library/test/probes/probe_python_gpu.py torch
+```
+
+Replace `torch` with `tensorflow`, `cupy` or `mxnet` as needed. A pass requires
+device 0 and a synchronized checksum of 16777216. An import or native CUDA
+failure blocks the corresponding preload check.
+
+Run `probe_cuda_fork_control` with `child-first`, `initialized` and `fork-exec`
+in separate native processes; then repeat with `LD_PRELOAD` under the usual
+single-GPU quota environment. Each successful CUDA path copies back 42.
+`initialized` reports exit 77 if the child's `cudaDeviceReset` returns a CUDA
+initialization error. The initialized-parent inheritance assertions remain in
+`test_fork_inherit`.
+
 ### Dual-GPU acceptance
 
 Build with `BUILD_TESTS=ON`, including the CUDA probes. Select two distinct GPUs

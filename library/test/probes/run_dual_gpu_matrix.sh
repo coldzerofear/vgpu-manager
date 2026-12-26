@@ -56,7 +56,9 @@ for order in forward reverse; do
       "$b/test/test_graph_mem_admission$abi"
     if ! grep -Eq 'cuGraphLaunch \(other device.s headroom taken\).*-> 2' "$out/$order-graph$abi.log" ||
        ! grep -Eq 'cuGraphLaunch \(both freed\).*-> 0' "$out/$order-graph$abi.log" ||
-       ! grep -Eq 'cuGraphUpload \(both freed\).*-> 0' "$out/$order-graph$abi.log"; then
+       ! grep -Eq 'cuGraphUpload \(both freed\).*-> 0' "$out/$order-graph$abi.log" ||
+       ! grep -Eq 'cuGraphLaunch \(S1: a little on this device, much on the other\).*-> 0' "$out/$order-graph$abi.log" ||
+       ! grep -Eq 'cuGraphLaunch \(S2: as much on the other, its headroom taken\).*-> 2' "$out/$order-graph$abi.log"; then
       echo "INCOMPLETE $order-graph$abi (two-device launch/upload assertions)"
       failed=1
     fi
