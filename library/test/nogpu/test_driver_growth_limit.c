@@ -41,6 +41,8 @@ void init_devices_mapping(void);
 CUresult cuCtxCreate_v2(CUcontext *pctx, unsigned int flags, CUdevice dev);
 CUresult cuCtxCreate_v3(CUcontext *pctx, CUexecAffinityParam *params, int n, unsigned int flags, CUdevice dev);
 CUresult cuCtxCreate_v4(CUcontext *pctx, CUctxCreateParams *params, unsigned int flags, CUdevice dev);
+CUresult cuGreenCtxCreate(CUgreenCtx *pctx, CUdevResourceDesc desc, CUdevice dev, unsigned int flags);
+CUresult cuGreenCtxDestroy(CUgreenCtx ctx);
 CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev);
 CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev);
 CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev);
@@ -77,6 +79,8 @@ void child_after_fork(void);
 #define CTX_C ((CUcontext)0x102)
 #define CTX_D ((CUcontext)0x103)
 #define CTX_E ((CUcontext)0x104)
+#define GREEN_CTX ((CUgreenCtx)0x105)
+#define GREEN_DESC ((CUdevResourceDesc)0x106)
 #define MOD ((CUmodule)0x200)
 #define LIBRARY ((CUlibrary)0x700)
 #define KERNEL ((CUkernel)0x710)
@@ -104,6 +108,7 @@ static CUresult g_host_undo_ret;
 static CUresult g_array_undo_ret;
 static CUresult g_library_undo_ret;
 static CUresult g_ctx_destroy_ret;
+static CUresult g_green_destroy_ret;
 static CUresult g_module_unload_ret;
 static CUresult g_primary_release_ret;
 static CUresult g_primary_reset_ret;
@@ -541,6 +546,19 @@ static CUresult drv_ctx_destroy(CUcontext ctx) {
   if (g_current_ctx == ctx) g_current_ctx = NULL;
   return undo();
 }
+static CUresult drv_green_create(CUgreenCtx *ctx, CUdevResourceDesc desc, CUdevice dev,
+                                 unsigned int flags) {
+  CHECK(desc == GREEN_DESC && dev == 0 && flags == 1, "wrong green context arguments");
+  CUresult ret = driver_takes();
+  if (ret == CUDA_SUCCESS) *ctx = GREEN_CTX;
+  return ret;
+}
+static CUresult drv_green_destroy(CUgreenCtx ctx) {
+  CHECK(ctx == GREEN_CTX && device_lock_free(), "wrong green handle or lock during destroy");
+  g_undo_attempts++;
+  if (g_green_destroy_ret != CUDA_SUCCESS) return g_green_destroy_ret;
+  return undo();
+}
 static CUresult drv_primary_state(CUdevice dev, unsigned int *flags, int *active) {
   (void)dev;
   *flags = 0;
@@ -708,6 +726,8 @@ static void install(void) {
   CUDA_FAKE(cuCtxCreate_v3, drv_ctx_create3);
   CUDA_FAKE(cuCtxCreate_v4, drv_ctx_create4);
   CUDA_FAKE(cuCtxDestroy_v2, drv_ctx_destroy);
+  CUDA_FAKE(cuGreenCtxCreate, drv_green_create);
+  CUDA_FAKE(cuGreenCtxDestroy, drv_green_destroy);
   CUDA_FAKE(cuDevicePrimaryCtxGetState, drv_primary_state);
   CUDA_FAKE(cuDevicePrimaryCtxRetain, drv_primary_retain);
   CUDA_FAKE(cuDevicePrimaryCtxRelease_v2, drv_primary_release);
@@ -735,6 +755,7 @@ static void state(unsigned long long used, unsigned long long takes) {
   g_primary_state_entered = g_primary_state_release = 0;
   g_pool = 0;
   g_ctx_destroy_ret = CUDA_SUCCESS;
+  g_green_destroy_ret = CUDA_SUCCESS;
   g_module_unload_ret = CUDA_SUCCESS;
   g_primary_release_ret = CUDA_SUCCESS;
   g_primary_reset_ret = CUDA_SUCCESS;
@@ -820,6 +841,33 @@ static void creations(void) {
           "%s without a limit: ret %d undone %d nvml %d", name, r, g_undone, g_nvml_calls);
     g_config.devices[0].memory_limit = 1;
   }
+}
+
+static void green_context(void) {
+  const size_t before = LIMIT - 16 * MIB;
+  CUgreenCtx ctx = GREEN_CTX;
+  state(before, 50 * MIB);
+  g_current_ctx = CTX_B;
+  g_driver_ret = CUDA_ERROR_INVALID_VALUE;
+  CUresult ret = cuGreenCtxCreate(&ctx, GREEN_DESC, 0, 1);
+  CHECK(ret == CUDA_ERROR_INVALID_VALUE && ctx == GREEN_CTX && g_current_ctx == CTX_B &&
+        g_used == before && g_undo_attempts == 0, "green context driver error changed output or state");
+
+  state(before, 50 * MIB);
+  g_current_ctx = CTX_B;
+  ret = cuGreenCtxCreate(&ctx, GREEN_DESC, 0, 1);
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && !ctx && g_current_ctx == CTX_B && g_used == before &&
+        g_undo_attempts == 1 && g_lock_free_in_call == 1, "green context refusal did not restore state");
+
+  state(before, 50 * MIB);
+  g_current_ctx = CTX_B;
+  g_green_destroy_ret = CUDA_ERROR_UNKNOWN;
+  ret = cuGreenCtxCreate(&ctx, GREEN_DESC, 0, 1);
+  CHECK(ret == CUDA_SUCCESS && ctx == GREEN_CTX && g_current_ctx == CTX_B &&
+        g_used == before + 50 * MIB && g_undo_attempts == 1, "failed rollback hid a live green context");
+  g_green_destroy_ret = CUDA_SUCCESS;
+  CHECK(cuGreenCtxDestroy(ctx) == CUDA_SUCCESS && g_used == before && g_current_ctx == CTX_B &&
+        g_undo_attempts == 2, "caller could not clean up the green context");
 }
 
 /* The runtime retains the primary context over and over: only the retain that
@@ -2552,6 +2600,7 @@ int main(void) {
   limits();
   limit_serialization();
   rollback_failures();
+  green_context();
   pitched_allocation();
   pinned_host_memory();
   array_residency();

@@ -831,6 +831,8 @@ CUresult cuCtxCreate_v3(CUcontext *pctx, CUexecAffinityParam *paramsArray,
                         int numParams, unsigned int flags, CUdevice dev);
 CUresult cuCtxCreate_v4(CUcontext *pctx, CUctxCreateParams *ctxCreateParams,
                         unsigned int flags, CUdevice dev);
+CUresult cuGreenCtxCreate(CUgreenCtx *pctx, CUdevResourceDesc desc,
+                          CUdevice dev, unsigned int flags);
 CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev);
 CUresult cuModuleLoad(CUmodule *module, const char *fname);
 CUresult cuModuleLoadData(CUmodule *module, const void *image);
@@ -947,6 +949,7 @@ entry_t cuda_hooks_entry[] = {
     {.name = "cuCtxCreate_v2", .fn_ptr = cuCtxCreate_v2},
     {.name = "cuCtxCreate_v3", .fn_ptr = cuCtxCreate_v3},
     {.name = "cuCtxCreate_v4", .fn_ptr = cuCtxCreate_v4},
+    {.name = "cuGreenCtxCreate", .fn_ptr = cuGreenCtxCreate},
     {.name = "cuDevicePrimaryCtxRetain", .fn_ptr = cuDevicePrimaryCtxRetain},
     {.name = "cuModuleLoad", .fn_ptr = cuModuleLoad},
     {.name = "cuModuleLoadData", .fn_ptr = cuModuleLoadData},
@@ -8530,6 +8533,25 @@ CUresult cuCtxCreate_v4(CUcontext *pctx, CUctxCreateParams *ctxCreateParams,
   CUresult ret = CUDA_ENTRY_CHECK_STRICT(cuda_library_entry, cuCtxCreate_v4, pctx,
                                          ctxCreateParams, flags, dev);
   return ctx_created(&g, pctx, ret);
+}
+
+/* A green context takes memory on dev, even if another context is current.
+ * The driver retains the primary context; destroying the green context
+ * releases that reference without changing the caller's current context. */
+CUresult cuGreenCtxCreate(CUgreenCtx *pctx, CUdevResourceDesc desc,
+                          CUdevice dev, unsigned int flags) {
+  driver_growth_t g;
+  driver_growth_begin(&g, dev);
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGreenCtxCreate, pctx, desc, dev, flags);
+  if (ret != CUDA_SUCCESS || !driver_growth_refused(&g)) return ret;
+  LOGGER(VERBOSE, "green context refused: device %d is past its memory limit with it", dev);
+  CUresult undone = CUDA_INTERNAL_CHECK(cuda_library_entry, cuGreenCtxDestroy, *pctx);
+  if (unlikely(undone != CUDA_SUCCESS)) {
+    LOGGER(WARNING, "a refused green context could not be destroyed, return: %d", undone);
+    return ret;
+  }
+  *pctx = NULL;
+  return CUDA_ERROR_OUT_OF_MEMORY;
 }
 
 /* Only the retain that creates the primary context takes memory. */

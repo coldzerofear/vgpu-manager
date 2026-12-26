@@ -1007,6 +1007,8 @@ typedef enum {
   CUDA_ENTRY_ENUM(cuMemGetDefaultMemPool),
   /** cuMemGetMemPool */
   CUDA_ENTRY_ENUM(cuMemGetMemPool),
+  CUDA_ENTRY_ENUM(cuGreenCtxCreate),
+  CUDA_ENTRY_ENUM(cuGreenCtxDestroy),
   CUDA_ENTRY_ENUM(cuGreenCtxStreamCreate),
   /** cuStreamIsCapturing */
   CUDA_ENTRY_ENUM(cuStreamIsCapturing),

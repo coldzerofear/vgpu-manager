@@ -124,6 +124,7 @@ typedef struct CUasyncCallbackEntry_st *CUasyncCallbackHandle;            /**< C
  * Created via ::cuGreenCtxCreate
  */
 typedef struct CUgreenCtx_st *CUgreenCtx;
+typedef struct CUdevResourceDesc_st *CUdevResourceDesc;
 
 #ifndef CU_UUID_HAS_BEEN_DEFINED
 #define CU_UUID_HAS_BEEN_DEFINED
