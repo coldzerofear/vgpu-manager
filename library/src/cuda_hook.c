@@ -340,6 +340,7 @@ static void capture_reg_reset_after_fork(void);
 static void pool_dev_reset_after_fork(void);
 static void graph_use_reset_after_fork(void);
 static void ctx_limit_after_fork(void);
+static void primary_ctx_after_fork(void);
 
 void child_after_fork(void) {
   g_init_set = (pthread_once_t)PTHREAD_ONCE_INIT;
@@ -410,6 +411,8 @@ void child_after_fork(void) {
   graph_cond_after_fork();
   /* A parent thread may hold a per-device limit-setter mutex at fork. */
   ctx_limit_after_fork();
+  /* Nor a per-device primary-context lifecycle mutex. */
+  primary_ctx_after_fork();
   /* Library residency and learned costs are keyed by handles that do not
    * cross fork; the cache lock may also have been held at fork. */
   library_cache_after_fork();
@@ -8055,10 +8058,43 @@ CUresult cuCtxDetach(CUcontext ctx) {
   return ret;
 }
 
+/* Retain, release and reset of one device's primary context are serialized by
+ * a per-device mutex. Without it a retain can see active=1 from another
+ * thread's just-created context, skip growth admission, and keep that
+ * over-limit context alive while the creator's retain is being refused; a
+ * release or reset can likewise interleave with a retain's active check and
+ * probe handle, resetting the primary so the retain recreates it unchecked.
+ * The mutex is not the device lock: the driver call may wait and must not
+ * stall allocations on other contexts. Reset in child_after_fork because a
+ * parent thread may hold it at fork. */
+static pthread_mutex_t g_primary_ctx_lock[MAX_DEVICE_COUNT] = {
+  [0 ... MAX_DEVICE_COUNT - 1] = PTHREAD_MUTEX_INITIALIZER,
+};
+
+static void primary_ctx_after_fork(void) {
+  for (int i = 0; i < MAX_DEVICE_COUNT; i++) {
+    pthread_mutex_init(&g_primary_ctx_lock[i], NULL);
+  }
+}
+
+static int primary_ctx_lock(CUdevice dev) {
+  int host_index = get_host_device_index_by_cuda_device(dev);
+  if (host_index < 0 || host_index >= MAX_DEVICE_COUNT) return -1;
+  pthread_mutex_lock(&g_primary_ctx_lock[host_index]);
+  return host_index;
+}
+
+static void primary_ctx_unlock(int host_index) {
+  if (host_index >= 0 && host_index < MAX_DEVICE_COUNT) {
+    pthread_mutex_unlock(&g_primary_ctx_lock[host_index]);
+  }
+}
+
 /* The handle is looked up BEFORE the call: the primary context reads as
  * inactive right after a reset or the last release (RTX 3080, driver 595),
  * and an inactive one is never looked up -- retaining it would create it. */
 CUresult _cuDevicePrimaryCtxRelease(CUdevice dev) {
+  int host_index = primary_ctx_lock(dev);
   CUcontext ctx = primary_ctx_handle(dev);
   uint64_t through = ctx != NULL ? gpu_virt_memory_sequence() : 0;
   CUresult ret = CUDA_ERROR_NOT_FOUND;
@@ -8075,6 +8111,7 @@ CUresult _cuDevicePrimaryCtxRelease(CUdevice dev) {
     graph_use_forget_ctx(ctx);
     library_resident_forget_ctx(ctx);
   }
+  primary_ctx_unlock(host_index);
   return ret;
 }
 
@@ -8090,6 +8127,7 @@ CUresult cuDevicePrimaryCtxRelease(CUdevice dev) {
 }
 
 CUresult _cuDevicePrimaryCtxReset(CUdevice dev) {
+  int host_index = primary_ctx_lock(dev);
   CUcontext ctx = primary_ctx_handle(dev);
   CUresult ret = CUDA_ERROR_NOT_FOUND;
   graph_use_forget_ctx(ctx);   /* before its events go: see _cuCtxDestroy() */
@@ -8106,6 +8144,7 @@ CUresult _cuDevicePrimaryCtxReset(CUdevice dev) {
     graph_cond_forget_ctx(ctx);
     library_resident_forget_ctx(ctx);
   }
+  primary_ctx_unlock(host_index);
   return ret;
 }
 
@@ -8496,17 +8535,21 @@ CUresult cuCtxCreate_v4(CUcontext *pctx, CUctxCreateParams *ctxCreateParams,
 /* Only the retain that creates the primary context takes memory. */
 CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
   driver_growth_t g = {0};
+  int host_index = primary_ctx_lock(dev);
   if (primary_ctx_active(dev) != 1) driver_growth_begin(&g, dev);
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuDevicePrimaryCtxRetain, pctx, dev);
-  if (ret != CUDA_SUCCESS || !driver_growth_refused(&g)) return ret;
-  LOGGER(VERBOSE, "primary context refused: device %d is past its memory limit with it", dev);
-  CUresult undone = real_primary_ctx_release(dev);
-  if (unlikely(undone != CUDA_SUCCESS)) {
-    LOGGER(WARNING, "a refused primary context could not be released, return: %d", undone);
-    return ret;
+  if (ret == CUDA_SUCCESS && driver_growth_refused(&g)) {
+    LOGGER(VERBOSE, "primary context refused: device %d is past its memory limit with it", dev);
+    CUresult undone = real_primary_ctx_release(dev);
+    if (unlikely(undone != CUDA_SUCCESS)) {
+      LOGGER(WARNING, "a refused primary context could not be released, return: %d", undone);
+    } else {
+      *pctx = NULL;
+      ret = CUDA_ERROR_OUT_OF_MEMORY;
+    }
   }
-  *pctx = NULL;
-  return CUDA_ERROR_OUT_OF_MEMORY;
+  primary_ctx_unlock(host_index);
+  return ret;
 }
 
 static void driver_growth_begin_current(driver_growth_t *g) {
