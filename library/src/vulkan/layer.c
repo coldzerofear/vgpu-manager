@@ -423,14 +423,10 @@ static int sm_geometry(const vgpu_vk_instance_t *owner, VkPhysicalDevice physica
  * 2.1): a card whose slot limits cores attaches this process to the limiter,
  * which starts its watcher -- the only way a process without cuInit gets one.
  * Nothing at all, not even the extension query, without a core limit.
- * Returns the host device its submits are charged for: the first member that
- * attached (the creator comes first), or -1. A device group's submits name
- * their devices in masks the layer does not read; on the cards this was
- * measured on no two cards form a group (design 2.2). */
-static int sm_attach_members(const vgpu_vk_instance_t *owner, const vgpu_vk_device_t *entry) {
-  int charged = -1;
+ * Keep the device group's member order: Vulkan submit masks use that order. */
+static void sm_attach_members(const vgpu_vk_instance_t *owner, vgpu_vk_device_t *entry) {
   if (!core_limited()) {
-    return charged;
+    return;
   }
   for (uint32_t i = 0; i < entry->member_count; i++) {
     int host_index = vgpu_vk_physdev_host_index(entry->members[i]);
@@ -443,11 +439,11 @@ static int sm_attach_members(const vgpu_vk_instance_t *owner, const vgpu_vk_devi
                       "its Vulkan work is not SM limited", host_index);
       continue;
     }
-    if (vgpu_sm_attach_host(host_index, sm_count, threads_per_sm) && charged < 0) {
-      charged = host_index;
+    if (vgpu_sm_attach_host(host_index, sm_count, threads_per_sm)) {
+      entry->sm_hosts[i] = host_index;
+      entry->sm_member_mask |= UINT32_C(1) << i;
     }
   }
-  return charged;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(VkPhysicalDevice physical,
@@ -499,16 +495,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(VkPhysicalDevice physic
       .key = vgpu_vk_dispatch_key(*device),
       .next_submit = (PFN_vkQueueSubmit)next_gdpa(*device, "vkQueueSubmit"),
       .next_submit2 = (PFN_vkQueueSubmit2)next_gdpa(*device, "vkQueueSubmit2"),
-      .sm_host = -1,
   };
   if (entry.next_submit2 == NULL) {
     entry.next_submit2 = (PFN_vkQueueSubmit2)next_gdpa(*device, "vkQueueSubmit2KHR");
   }
   device_members(physical, info, &entry);
   /* before the registration: the loader asks for the device's functions once
-   * vkCreateDevice returns, and routes submits by sm_host */
+   * vkCreateDevice returns, and routes submits by sm_member_mask */
   if (have_owner) {
-    entry.sm_host = sm_attach_members(&owner, &entry);
+    sm_attach_members(&owner, &entry);
   }
   if (vgpu_vk_device_add(&entry) != 0) {
     LOGGER(ERROR, "vkCreateDevice: out of memory registering the device");
@@ -604,12 +599,57 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_EnumerateDeviceLayerProperties(
   return owner.next_enumerate_device_layers(physical, count, properties);
 }
 
-/* Submits of a device whose card limits cores (sm_host >= 0; the routing
+/* Submits of a device with attached SM limiters (the routing
  * below gives everything else the next layer's functions): charged to the SM
  * token bucket, then made. The registry entry is a copy, so no layer lock is
  * held while the charge waits; the application serialises submits to one
  * queue itself, so waiting holds back only this queue's caller. A queue whose
  * device is gone is the application's error: the device is reported lost. */
+static void charge_submit(const vgpu_vk_device_t *entry, uint32_t mask) {
+  mask &= entry->sm_member_mask;
+  while (mask != 0) {
+    unsigned member = (unsigned)__builtin_ctz(mask);
+    vgpu_sm_vk_submit(entry->sm_hosts[member]);
+    mask &= mask - 1;
+  }
+}
+
+static uint32_t legacy_submit_mask(uint32_t count, const VkSubmitInfo *submits) {
+  uint32_t mask = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (submits[i].commandBufferCount == 0) {
+      continue;
+    }
+    const VkBaseInStructure *p = submits[i].pNext;
+    while (p != NULL && p->sType != VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO) {
+      p = p->pNext;
+    }
+    if (p == NULL) {
+      mask |= 1; /* No group submit info means device index zero. */
+      continue;
+    }
+    const VkDeviceGroupSubmitInfo *group = (const VkDeviceGroupSubmitInfo *)p;
+    for (uint32_t j = 0; j < group->commandBufferCount; ++j) {
+      mask |= group->pCommandBufferDeviceMasks[j];
+    }
+  }
+  return mask;
+}
+
+static uint32_t submit2_mask(uint32_t count, const VkSubmitInfo2 *submits) {
+  uint32_t mask = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    for (uint32_t j = 0; j < submits[i].commandBufferInfoCount; ++j) {
+      uint32_t devices = submits[i].pCommandBufferInfos[j].deviceMask;
+      if (devices == 0) {
+        return UINT32_MAX; /* Zero selects all valid group members. */
+      }
+      mask |= devices;
+    }
+  }
+  return mask;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL vgpu_vk_QueueSubmit(VkQueue queue, uint32_t count,
                                                          const VkSubmitInfo *submits,
                                                          VkFence fence) {
@@ -618,9 +658,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vgpu_vk_QueueSubmit(VkQueue queue, uint32_
       entry.next_submit == NULL) {
     return VK_ERROR_DEVICE_LOST;
   }
-  if (entry.sm_host >= 0) {
-    vgpu_sm_vk_submit(entry.sm_host);
-  }
+  charge_submit(&entry, entry.member_count == 1 ? 1 : legacy_submit_mask(count, submits));
   return entry.next_submit(queue, count, submits, fence);
 }
 
@@ -632,9 +670,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vgpu_vk_QueueSubmit2(VkQueue queue, uint32
       entry.next_submit2 == NULL) {
     return VK_ERROR_DEVICE_LOST;
   }
-  if (entry.sm_host >= 0) {
-    vgpu_sm_vk_submit(entry.sm_host);
-  }
+  charge_submit(&entry, entry.member_count == 1 ? 1 : submit2_mask(count, submits));
   return entry.next_submit2(queue, count, submits, fence);
 }
 
@@ -725,7 +761,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL layer_GetDeviceProcAddr(VkDevice
       PFN_vkGetDeviceProcAddr next = fallback_gdpa();
       return next != NULL ? next(device, name) : NULL;
     }
-    if (entry.sm_host < 0) {
+    if (entry.sm_member_mask == 0) {
       return entry.next_gdpa(device, name);
     }
     /* each name only where the next layer has that name: an application

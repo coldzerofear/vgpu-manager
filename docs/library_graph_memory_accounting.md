@@ -2479,3 +2479,9 @@ C 侧 `library/src/cuda_hook.c:accumulate_used_memory` 在 cgroup 模式先核�
 #### R620 kernel Graph cost 表实际扩容（2026-12-27）
 
 纯 kernel 节点不受前述 alloc-node 上限约束。原生和候选的 CUDA Runtime standard/PTDS 构建均同时保留 3000 个 exec；候选另两行从校验后的同一库中只读观察 `g_graph_cost`，看到 8192 槽、3000 条记录，证明实际越过初始 4096 槽的扩容阈值。扩容后早期 exec 0 与新增 exec 2999 各同步执行 400 次，4096 个输出均为 73，销毁全部 exec，退出 0。原始源码、命令、日志、校验和在 `r620-graph-enable.npUS6d/{enable.cu,observe.cu,run.sh,observe.sh,cost-*.log,exit-codes.tsv,hash-check.log}`。
+
+#### Vulkan 多成员组提交计费（2026-12-27）
+
+`library/src/vulkan/layer.c` 的 `sm_attach_members` 按 Vulkan 成员顺序登记已附着的限流器；`vkQueueSubmit` 取 `VkDeviceGroupSubmitInfo` 中命令缓冲区 mask，缺省使用 member 0；`vkQueueSubmit2` / `vkQueueSubmit2KHR` 取命令缓冲区 mask，0 选全部成员。一次队列调用只给实际选中且已附着的成员各计费一次。单成员沿用原计价，无附着成员继续直通。提交只读已复制的 dispatch 记录及调用方参数，等待限流时不持有 registry 锁；不更改 API 参数、下层返回值和跨进程布局。
+
+同一个 `test_vk_sm` mock 在 `2301d16f` 上 226 断言、16 失败、退出 1；修改后 Release 和 ASan+UBSan 均 226 断言、零失败、退出 0。覆盖成员 0/1、两者、未限额成员、缺省、批次去重和 KHR 别名。命令脚本 `vgpu-mask-mock.sh` 在 OpenCode 临时目录；WSL 原始证据 `/var/tmp/vgpu-vulkan-mask.9kDrMO/{*.build.log,*.log,*.exit,artifacts.sha256}`。R620 仅有单成员组，真实多成员组仍待具备原生能力的设备。
