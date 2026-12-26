@@ -31,6 +31,27 @@ DRA 配额共享、跨 Pod 隔离及释放重试未通过验收。删除 Pod 后
 见 `graph-*-natural.log`、`exits.tsv`，删除回收见 `driver-after-delete.log` 和
 `cleanup-paths.log`。
 
+### DRA 稀疏索引修复与绿灯验收
+
+红灯由真实 CDI 注入产生：容器环境包含空的 `MANAGER_VISIBLE_DEVICES`、仅有
+`MANAGER_VISIBLE_DEVICE_1=GPU-87197876-39e8-4017-058c-a3b2d1d200cc` 以及
+`CUDA_MEM_LIMIT_1=3072m`、`CUDA_CORE_LIMIT_1=50`、`CUDA_MEM_RATIO_1=1.00`；修复前
+两个 claim 容器都在 `cuda_hook.c:2943` 报 `cuda device 0 cannot find the corresponding
+host device`。修复提交为 `c07d386d`，只改 C loader，不改 Go CDI/NRI 生成路径或共享
+配置布局：显式索引按原槽位保留空洞，逗号列表仍按紧凑顺序解析，缺少显式索引时仍
+回退 NVIDIA 列表。
+
+临时 Release 产物 `a7821a2d194c9e8bc454e080e36b01500941a173d9b188b82bbe8bf5e077d13a`
+在 DRA DaemonSet init-install、CDI hostPath、容器 `/proc/1/maps` 和 `sha256sum` 中
+一致。ordinal 0 和固定到第二张物理卡的 ordinal 1 均初始化成功；ordinal 1 实际记录
+`MANAGER_VISIBLE_DEVICE_1=GPU-87197876-39e8-4017-058c-a3b2d1d200cc`、
+`CUDA_MEM_LIMIT_1=3072m`、`CUDA_CORE_LIMIT_1=50`、`CUDA_MEM_RATIO_1=1.00`，CUDA
+UUID 为 `8719787639e84017058ca3b2d1d200cc`。该 Pod 的 launch、upload、
+`InstantiateWithParams+UPLOAD` 均返回紧额 OOM `2`，room/pool/output 保持，释放后
+重试输出 `73`，结果为 `PASS`。并发 app 容器共用一个 request 的 webhook 负例仍拒绝。
+证据目录为 `/var/tmp/vgpu-r620-dra-index.sI5Nlq/`；Vulkan 混合探针已由同构建生成，
+探针 SHA256 为 `3106ccf2109611c91ffec82da5abcaf5b4e78bd905b208c3e208f6c366e00cda`。
+
 ### 混合 graph 与 SM 成本复验
 
 在精确生产源 `f7997f44` 上追加的 `[AB]` 夹具把 alloc、memset、kernel 和 memcpy
