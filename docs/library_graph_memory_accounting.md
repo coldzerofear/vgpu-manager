@@ -2,6 +2,42 @@
 
 本文记录 `libvgpu-control.so` 对 CUDA Graph 相关显存的限额检查与记账：设计依据、真机实测的驱动行为、测试结果与已知边界。
 
+## 2026-12-27 Graph admission 修复复验
+
+提交 `f7997f44` 修复了 `cuGraphInstantiateWithParams` 携带
+`CUDA_GRAPH_INSTANTIATE_FLAG_UPLOAD` 时的显存-only admission 路径。该路径只需要
+alloc-node 显存模型，不提供 kernel 成本列表；因此 SM 估价完整性不能通过空的
+kernel 列表表达，也不能解引用它。修复将显存模型、设备归属以及 held/foreign side
+记录独立于 SM 成本列表保留。已知的 memcpy、memset、host/event、semaphore 和
+batch-mem-op 节点不再使有效的显存模型丢失；未知节点或无法完成 SM 估价仍使用
+历史的 1-token/GAP 保守回退。
+
+常规入口：
+
+```text
+library/test/test_graph_mem_admission.c
+library/test/test_graph_mem_admission_ptsz
+```
+
+`[D]` 现在也支持 `--instantiate-upload` 定向运行。其 R620 隔离复验使用
+CUDA 13.4、GPU 0、`CUDA_MEM_LIMIT=3072m`，候选库由当前工作树构建，库 SHA256
+为 `5693fda4afcf7f17cedcefd1244c240346022361178af28b7f8468a80dfde99d`（该库对应
+提交前的同一修复构建；提交后对已知非 kernel 节点分类又做了源码收紧，最终库
+哈希需在完整回归重建后更新）。standard
+和 PTSZ 均退出码 0，并断言：
+
+- 紧额实例化返回 `CUDA_ERROR_OUT_OF_MEMORY`，输出 exec 保持 NULL；
+- filler 释放前后余量不被改变，预填的输出字节保持不变；
+- 释放后重新实例化、上传、launch 成功，输出字节更新为预期值；
+- exec、graph、输出分配及 graph pool 均完成清理。
+
+同一夹具对照：`6254c940` 与 `a02cff79` 的 standard/PTSZ 都能返回 OOM，
+但会留下调用者预填的 exec 指针；修复版四行均通过。无 GPU 回归
+`test_driver_growth_limit` 为 1394 checks、0 failures。构建和运行日志归档在
+`/var/tmp/vgpu-r620-upload-current.8xB25i/`；不具备 host-device 映射的普通运行
+会正确以 `cuda device 0 cannot find the corresponding host device` 终止，该退出
+不作为功能结果。
+
 ## 1. 记账口径回顾
 
 显存限额检查 = NVML 报告的进程实际占用 + 本进程"尚未被 NVML 看到"的在途记账（共享账本 `/tmp/.vmem_node`）。
