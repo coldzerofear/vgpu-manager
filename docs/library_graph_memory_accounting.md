@@ -114,6 +114,10 @@ import/map、写入回读 `73`/`91`，再 unmap/release。原生和归档 Releas
 同一路径；双进程配额夹具未传入 `LD_PRELOAD`。两个 Pod 已删除，对象快照和夹具哈希
 见 `/var/tmp/vgpu-classic-quota.otu04x/`。
 
+按上述两 Pod 的 UID 对齐 Allocate 和容器登记日志，Classic 插件为各自的 `first`
+容器写入 `config/vgpu.config`（`device-plugin-by-uid.log`）；两容器加载归档库后均报告
+3072 MiB 并执行上述配额断言。这提供了 Go 写入的 Classic 配置与本次 C loader 的实机兼容对照。
+
 ### R620 CUDA 13.4 构建与单卡 GPU 测试
 
 使用 `c07d386d` 的 Git LF 归档在 R620（620.73.04）重建，`make build-tests` 成功。
