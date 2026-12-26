@@ -9,7 +9,8 @@ if [[ $# != 3 || $2 == "$3" ]]; then
 fi
 b=$(realpath "$1")
 nvcc=${CUDA_HOME:-/usr/local/cuda}/bin/nvcc
-export PATH="$(dirname "$nvcc"):$PATH"
+PATH="$(dirname "$nvcc"):$PATH"
+export PATH
 if ! "$nvcc" --version | awk '/release / {split($0,a,"release "); split(a[2],v,/[.,]/); ok=(v[1]>13 || (v[1]==13 && v[2]>=4))} END {exit !ok}'; then
   echo 'INCOMPLETE: select CUDA Toolkit 13.4 or newer with CUDA_HOME' >&2
   exit 1

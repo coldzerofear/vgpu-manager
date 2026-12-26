@@ -52,12 +52,12 @@ run() {
 podman run --rm --pod "$pod" docker.io/library/ubuntu:24.04 bash -c 'for i in {1..40}; do (echo >/dev/tcp/127.0.0.1/14833) 2>/dev/null && exit 0; sleep .25; done; exit 1' || { podman logs "$cid" > "$w/server.log" 2>&1; tail -20 "$w/server.log"; exit 1; }
 rc=0
 run small 512 hold >"$w/small.log" 2>&1 & worker=$!
-for i in {1..120}; do [[ ! -e $w/ready ]] || break; kill -0 "$worker" 2>/dev/null || break; sleep .1; done
+for _ in {1..120}; do [[ ! -e $w/ready ]] || break; kill -0 "$worker" 2>/dev/null || break; sleep .1; done
 pids=$w/manager/remote-sessions/small/pids.config
 if [[ -e $w/ready && -s $pids ]] && read -r pid <"$pids" && kill -0 "$pid"; then echo 'live session PID: PASS'; else echo 'live session PID: FAIL'; rc=1; fi
 touch "$w/go"
 wait "$worker" || { echo "small client rc=$?"; rc=1; }
-for i in {1..40}; do [[ -s $pids ]] || break; sleep .25; done
+for _ in {1..40}; do [[ -s $pids ]] || break; sleep .25; done
 if [[ -s $pids ]]; then echo 'session cleanup: FAIL'; rc=1; else echo 'session cleanup: PASS'; fi
 run large 768 >"$w/large.log" 2>&1 || { echo "large client rc=$?"; rc=1; }
 run missing 0 >"$w/missing.log" 2>&1 || { echo "missing client rc=$?"; rc=1; }
