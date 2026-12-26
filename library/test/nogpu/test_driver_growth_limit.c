@@ -23,6 +23,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <time.h>
 
 #include "include/cuda-helper.h"
 #include "include/hook.h"
@@ -83,6 +84,9 @@ static unsigned long long g_takes;  /* what the next driver call takes */
 static CUresult g_driver_ret;       /* what the next driver call returns */
 static int g_nvml_calls, g_undone, g_primary_refs, g_sets;
 static int g_lock_free_in_call;     /* the device lock, seen from inside the driver call */
+static pthread_mutex_t g_limit_test_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_limit_test_cond = PTHREAD_COND_INITIALIZER;
+static int g_limit_test_hold, g_limit_test_entered, g_limit_test_release;
 static size_t g_stack = 1024;       /* 1 KiB of device memory per byte of stack */
 static unsigned long long g_pool;   /* idle graph pool, part of g_used */
 static CUresult g_pitch_free_ret;
@@ -467,6 +471,16 @@ static CUresult drv_set_limit(CUlimit limit, size_t value) {
     if (g_limit_restore_ret != CUDA_SUCCESS) return g_limit_restore_ret;
   }
   g_lock_free_in_call = device_lock_free();
+  pthread_mutex_lock(&g_limit_test_mutex);
+  if (g_limit_test_hold) {
+    g_limit_test_entered = 1;
+    pthread_cond_broadcast(&g_limit_test_cond);
+    while (!g_limit_test_release) {
+      pthread_cond_wait(&g_limit_test_cond, &g_limit_test_mutex);
+    }
+    g_limit_test_hold = 0;
+  }
+  pthread_mutex_unlock(&g_limit_test_mutex);
   g_used = g_used - g_stack * 1024 + value * 1024 + g_takes;   /* g_takes: another process */
   g_stack = value;
   return CUDA_SUCCESS;
@@ -562,6 +576,7 @@ static void state(unsigned long long used, unsigned long long takes) {
   g_primary_release_ret = CUDA_SUCCESS;
   g_limit_restore_ret = CUDA_SUCCESS;
   g_lock_free_in_call = -1;
+  g_limit_test_hold = g_limit_test_entered = g_limit_test_release = 0;
   g_lazy_takes = 0;
   g_lazy_loaded_mask = 0;
   g_lazy_contexts = 0;
@@ -652,7 +667,7 @@ static void limits(void) {
   state(LIMIT - 64 * MIB, 0);
   CUresult r = cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 64 * 1024);
   CHECK(r == CUDA_SUCCESS && g_stack == 64 * 1024, "a raise that fits: ret %d stack %zu", r, g_stack);
-  CHECK(g_lock_free_in_call == 0, "the limit was changed without the device lock");
+  CHECK(g_lock_free_in_call == 1, "the limit driver call held the device lock");
   CHECK(device_lock_free(), "the device lock is still held");
 
   unsigned long long before = g_used;
@@ -685,8 +700,63 @@ static void limits(void) {
   g_config.devices[0].memory_limit = 0;
   g_nvml_calls = 0;
   r = cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 256 * 1024);
-  CHECK(r == CUDA_SUCCESS && g_nvml_calls == 0, "without a limit: ret %d nvml %d", r, g_nvml_calls);
+  CHECK(r == CUDA_SUCCESS && g_nvml_calls == 0 && g_lock_free_in_call == 1,
+        "without a limit: ret %d nvml %d lock_free %d", r, g_nvml_calls, g_lock_free_in_call);
   g_config.devices[0].memory_limit = 1;
+}
+
+typedef struct {
+  size_t value;
+  CUresult ret;
+} limit_call_t;
+
+static void *limit_thread(void *arg) {
+  limit_call_t *call = arg;
+  call->ret = cuCtxSetLimit(CU_LIMIT_STACK_SIZE, call->value);
+  return NULL;
+}
+
+/* Two setters are serialized by the per-device limit mutex, not the device lock:
+ * the second does not enter the driver while the first is waiting there, and the
+ * device lock stays free for allocations on other contexts. */
+static void limit_serialization(void) {
+  state(LIMIT - 64 * MIB, 0);
+  g_stack = 1024;
+  pthread_mutex_lock(&g_limit_test_mutex);
+  g_limit_test_hold = 1;
+  g_limit_test_entered = 0;
+  g_limit_test_release = 0;
+  pthread_mutex_unlock(&g_limit_test_mutex);
+
+  limit_call_t first = {.value = 128 * 1024, .ret = CUDA_ERROR_UNKNOWN};
+  limit_call_t second = {.value = 64 * 1024, .ret = CUDA_ERROR_UNKNOWN};
+  pthread_t t1, t2;
+  CHECK(pthread_create(&t1, NULL, limit_thread, &first) == 0, "create first limit thread");
+  pthread_mutex_lock(&g_limit_test_mutex);
+  while (!g_limit_test_entered) {
+    pthread_cond_wait(&g_limit_test_cond, &g_limit_test_mutex);
+  }
+  CHECK(g_lock_free_in_call == 1, "the waiting limit driver call held the device lock");
+  pthread_mutex_unlock(&g_limit_test_mutex);
+  CHECK(device_lock_free(), "the device lock is held while the limit driver call waits");
+
+  CHECK(pthread_create(&t2, NULL, limit_thread, &second) == 0, "create second limit thread");
+  struct timespec delay = {0, 100 * 1000 * 1000};
+  nanosleep(&delay, NULL);
+  pthread_mutex_lock(&g_limit_test_mutex);
+  CHECK(g_sets == 1, "the second setter entered while the first was in the driver: sets %d", g_sets);
+  g_limit_test_release = 1;
+  pthread_cond_broadcast(&g_limit_test_cond);
+  pthread_mutex_unlock(&g_limit_test_mutex);
+  pthread_join(t1, NULL);
+  pthread_join(t2, NULL);
+
+  CHECK(first.ret == CUDA_ERROR_OUT_OF_MEMORY, "the first raise was not refused: ret %d", first.ret);
+  CHECK(second.ret == CUDA_SUCCESS, "the second setter did not run after the restore: ret %d", second.ret);
+  CHECK(g_sets == 3 && g_stack == 64 * 1024 && g_used == LIMIT - MIB && g_undo_attempts == 1,
+        "limit serialization: sets %d stack %zu used %llu undo %d", g_sets, g_stack,
+        g_used / MIB, g_undo_attempts);
+  CHECK(device_lock_free(), "limit serialization left the device lock held");
 }
 
 static void rollback_failures(void) {
@@ -1876,6 +1946,7 @@ int main(void) {
   creations();
   active_primary_context();
   limits();
+  limit_serialization();
   rollback_failures();
   pitched_allocation();
   pinned_host_memory();
