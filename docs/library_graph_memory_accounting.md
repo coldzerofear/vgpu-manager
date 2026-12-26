@@ -19,21 +19,31 @@ library/test/test_graph_mem_admission.c
 library/test/test_graph_mem_admission_ptsz
 ```
 
-`[D]` 现在也支持 `--instantiate-upload` 定向运行。其 R620 隔离复验使用
-CUDA 13.4、GPU 0、`CUDA_MEM_LIMIT=3072m`，候选库由当前工作树构建，库 SHA256
-为 `e5f29d0fba652d532978e3ed00ade8aa0bac5510e50d12fc06ea23af150ec428`，由精确
-提交 `f7997f44` 的 Release 源码归档重建。standard
-和 PTSZ 均退出码 0，并断言：
+`[D]` 支持 `--instantiate-upload` 定向运行。R620 隔离复验使用 CUDA 13.4、GPU 0
+及 `CUDA_MEM_LIMIT=3072m`。两轮运行的库和证据分别为：
+
+| 库来源 | 库 SHA256 | 运行日志目录 | standard / PTSZ |
+|---|---|---|---|
+| 工作树 Release 构建 | `5693fda4afcf7f17cedcefd1244c240346022361178af28b7f8468a80dfde99d` | `/var/tmp/vgpu-r620-upload-current.8xB25i/` | 0 / 0 |
+| `f7997f44256b9be37319c0338aabe4ed56f735b4` Git 归档 Release 构建 | `e5f29d0fba652d532978e3ed00ade8aa0bac5510e50d12fc06ea23af150ec428` | `/var/tmp/vgpu-r620-f799-runtime.gPUJw6/` | 0 / 0 |
+
+精确库的构建目录为 `/var/tmp/vgpu-r620-upload-f799.Kf540B/`，CMake 选项为
+`Release`、`VGPU_RUN_HOOK_CHECKS=OFF`、`BUILD_VULKAN_LAYER=OFF`、`BUILD_TESTS=OFF`。
+复验复用工作树构建的两个夹具（测试源码 Git blob 相同，二进制哈希见 `fixtures.sha`）。
+`library.sha` 校验运行前后库文件，`loader-*.PID` 和 `loaded.log` 记录两个测试进程
+的 `LD_DEBUG=files` 初始化路径，`exits.tsv` 保存实际退出码。复现入口为节点上的
+`unshare -m --propagation private bash /var/tmp/r620-f799-runtime.sh`。
+
+两种 ABI 均断言：
 
 - 紧额实例化返回 `CUDA_ERROR_OUT_OF_MEMORY`，输出 exec 保持 NULL；
-- filler 释放前后余量不被改变，预填的输出字节保持不变；
+- 紧额拒绝调用前后余量和 graph pool 保持不变，输出仍为预填字节 `0xa5`；
 - 释放后重新实例化、上传、launch 成功，输出字节更新为预期值；
 - exec、graph、输出分配及 graph pool 均完成清理。
 
 同一夹具对照：`6254c940` 与 `a02cff79` 的 standard/PTSZ 都能返回 OOM，
-但会留下调用者预填的 exec 指针；修复版四行均通过。无 GPU 回归
-`test_driver_growth_limit` 为 1394 checks、0 failures。构建和运行日志归档在
-`/var/tmp/vgpu-r620-upload-current.8xB25i/`；不具备 host-device 映射的普通运行
+但会留下调用者预填的哨兵（未证明存在有效 exec）；两种修复库共四行通过。无 GPU
+回归 `test_driver_growth_limit` 为 1394 checks、0 failures。不具备 host-device 映射的普通运行
 会正确以 `cuda device 0 cannot find the corresponding host device` 终止，该退出
 不作为功能结果。
 
