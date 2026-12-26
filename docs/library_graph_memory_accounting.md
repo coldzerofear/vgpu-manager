@@ -2304,6 +2304,8 @@ Device malloc heap 单卡确认缺口（GTX 1050 Ti、580.196.07、CUDA 12.9）�
 
 入仓探针 `probe_device_malloc_heap` 将 `used`、`unused` 两个 kernel 放入同一个 cubin。EAGER/LAZY × 原生/3072/512 MiB 共 12 组都读回 73 并在销毁后归零。512 MiB 预加载时，调用 `malloc` 的分支再次达到 570 MiB；同 cubin 中未调用 `malloc` 的分支维持 56 MiB，剩余 473,481,216 字节。以 module 文件是否含 `malloc` 作统一预扣也会误拒该对照。现有公开入口没有可靠的 launch 前判断或 launch 后撤销，暂未改变生产准入。日志 `/var/tmp/vgpu-ctx13.BogBlG/single-matrix.TuOPo3/heap-*.log`。
 
+复跑 12 组结果一致（`single-matrix.wVLuJ8/heap-*.log`）。额外原生 EAGER/LAZY 对照（`heap-boundary.ByG94N`）中，显式 `cuFuncLoad` 后两分支均为 58,720,256 字节；使用分支 launch 后已达 597,688,320 字节并写出 73，降回 8 MiB heap 返回 `CUDA_ERROR_INVALID_VALUE` (1) 且未释放驻留。未使用分支降额成功，驻留不变。CUDA 公开函数属性描述寄存器、线程、栈上/共享资源等，不提供实际 heap 使用标志；load 状态仅表示函数是否已加载。setter/模块预扣误拒合法调用，静态符号扫描不能判断运行时路径，试跑会执行用户代码；强制同步、事后拒绝或销毁 context 也无法撤销输出并保留既有工作、capture 及并发语义。没有可验证的小改法，生产逻辑不变，提交前拒绝、无输出/残留与释放后重试仍未验收。
+
 真实 lupine RPC：配对的 `v2.2.2-cuda-12.9.1` 静态 client/server 在单卡 Podman 节点实跑。客户端没有 GPU 设备或真驱动，只链接 shim，并为两个会话各注入 `LUPINE_SESSION` 和 `LUPINE_WORKLOAD_ID`；服务端使用 host PID、预加载库及 checkpoint provider。主机构建的库要求高于 glibc 2.28，改用该基线重建；托管 CUDA/NVML 的 CDI 目录加入服务端 `LD_LIBRARY_PATH` 后，512/768 MiB 会话均初始化成功，在恰余 64 MiB 时拒绝 96 MiB 请求（OOM 2，空指针、余量不变），释放填充后重试、读回 42 并恢复余量。服务端子进程 PID 在会话中可见，正常断连后删除。无配额会话在 provider 被拒，客户端 `cuInit` 返回 46；普通退出复跑触发客户端清理超时。最终独立探针在负例记录 `cuInit` 后直接退出，有效会话仍走正常退出，整套退出 0。此结果为真实 transport 的验收，与本地 provider 对照及待测的 Kubernetes 注入分开。
 
 ### 单卡完整回归（2026-12-26）
@@ -2311,6 +2313,15 @@ Device malloc heap 单卡确认缺口（GTX 1050 Ti、580.196.07、CUDA 12.9）�
 在同一 GPU 上以 3072 MiB 显存额度、30% SM 限额并开启 vmem，使用私有挂载命名空间与 Release 库运行 `library/test/run_tests_with_env.sh`。逐项日志中 39 个 C/C++ 测试报告 PASS；`test_fork_inherit` 的子进程在 `cudaDeviceReset` 返回 3（初始化失败），以 77 跳过，仍需支持 fork+CUDA 的环境。单卡 PASS 不覆盖双设备分支。
 
 Python 两个 PyTorch 用例和 MXNet 因框架导入失败而跳过；独立导入对照分别缺 `libcudnn.so.9` 和 `libnvrtc.so.11.2`。TensorFlow 2.21.0 的 `limit_tensorflow2.py` 退出 0，但设备枚举为空，不能计为 GPU 验收；旧版 `limit_tensorflow.py` 因缺 `tf.Session` 在到达限额检查前退出 1。整套 runner 退出 1，逐项计数为 40 PASS、1 FAIL、4 SKIP（runner 的 `total=42` 未计入 3 个导入阶段跳过）。
+
+### 双卡前的单卡与模拟对照（2026-12-26）
+
+- GTX 1050 Ti 保持驱动 580.196.07 和 CUDA 12.9。原生和预加载用同一笔 4097 MiB 请求，物理总量 4096 MiB，预加载配置额度 5120 MiB。两路都返回 OOM 2、空指针、余量不变，小申请读回 42；预加载仅报一次 `oom_driver_return host_device=0 total=1`。768 MiB 配额下申请 769 MiB 的独立对照归为 `oom_total_limit`。高于物理的配置下 `cuMemGetInfo` 总量受原生 CUDA 总量限制，NVML 仍报告配置额度；双卡 runner 同时核对两种视图。日志 `oom-recheck.RcfyA9`。
+- 单卡 Vulkan-only 使用同一 GPU、同一层、同一 30% cap，各跑 10 秒。core-off 309.3 submits/s、无节流上报；core-on 94.7 submits/s、10 条 rate-limit 样本均落在 slot 0。重复使用 off 日志作为 on 或改查 slot 1 均失败（`vk-throttle.mwwHFW`）。双序模拟对照（`mock.xUgE8u`）全通过；重复/错分类/反序错 slot 的 OOM、SM 未降速/缺行/跳过/错 slot、混合 UUID 错配以及 Vulkan 零工作/速率相同/off 有节流/错 slot 均退出 1。真实双卡混合节流和反序 UUID 归属仍待硬件。
+- 四个 Python GPU smoke 的原生和预加载校验和均为 `16777216`：PyTorch 2.5.1+cu124、TensorFlow 2.21.0、CuPy 13.6.0、MXNet 1.9.1。MXNet 使用 CUDA 11.8 wheel 的 NVRTC 11.2 和本地 `np.bool` 兼容包装。两个独立 cgroup v2/PID namespace 中的进程均为本地 PID 1，各以 512 MiB 配额占用 384 MiB 并读回 42；真实 host PID 重用没有实测。
+- CUDA child-first 与 fork+exec 原生/预加载均读回 42。已初始化父进程 fork 的子进程在原生和预加载下均于 `cudaDeviceReset` 返回初始化错误 3，父进程退出 0、子进程退出 77；子进程继承后的 GPU 迭代和配额未执行。
+- 无配额 lupine shim 复跑：同一 release、无本地 GPU/驱动的客户端 `cuInit=46`，服务端明确报告无可读会话配额并拒绝；带 `strace` 和不带 `strace` 均正常退出 0。同批有效 512 MiB 会话照常 OOM、重试读回 42、恢复余量并正常退出。日志 `rpc-exit.xfa1Xf`、`rpc-exit.QSBOEV`。集群远程注入未部署；本机 CDI 结果单独见 `docs/how_to_use_cdi_device_injection.md`。
+- CUDA 13.4.2 头文件构建的查询探针在 580.196.07 上执行四次无 current 的显式 context 调用并通过（`abi134.log`）；standard/PTSZ 显式 Graph 同步在另一 context current 时也实测通过（`graph134-{standard,ptsz}-fixed.log`）。同头文件构建 locality-domain 探针，1050 Ti 原生 attribute 149 返回 1，不能作为正向证据。源码中的 `cuMemCreate` 仍只按 DEVICE 记账，类型 `0x6` 需待原生支持后确认；统一入口要求正向 placement/readback 和预加载拒绝，模拟对照中缺 OOM 指标、PTSZ 跳过、无可用 locality 或矩阵失败均退出 1（`mock-acceptance.XEgkYO`）。
 
 ### 单卡 GPU ASan/UBSan（2026-12-26）
 
