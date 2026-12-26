@@ -37,6 +37,11 @@ find "$SRC_DIR" \( -type f -o -type l \) | while read -r src_file; do
         mkdir -p "$dest_dir"
     fi
 
+    if [[ -d "$dest_file" ]]; then
+        echo "error: target file path is a directory: $dest_file" >&2
+        exit 1
+    fi
+
     do_copy=false
 
     if [[ -L "$src_file" ]]; then

@@ -64,7 +64,7 @@ vgpu-manager 的设备插件原先只支持两种把「设备列表」传递给�
 | `--cdi-annotation-prefix` | `cdi.k8s.io/` | CDI 容器注解 key 前缀（仅 `cdi-annotations` 使用） |
 
 > NVIDIA CDI hook 的路径**不暴露为参数**：二进制内置在镜像中、由 init 容器安装到宿主机
-> `$HOST_MANAGER_DIR/nvidia-cdi-hook`，插件据此自动写入 CDI 规范。
+> `$HOST_MANAGER_DIR/tools/nvidia-cdi-hook`，插件据此自动写入 CDI 规范。
 | `--driver-root` | `/` | 驱动根目录。宿主机同名路径会挂载进插件容器，因此它既是容器内读取路径、也是写入规范的宿主机路径 |
 | `--dev-root` | （同 driver-root） | 设备节点根目录，同样按相同路径挂载 |
 
@@ -85,11 +85,15 @@ vgpu-manager 的设备插件原先只支持两种把「设备列表」传递给�
 3. **CDI hook 二进制存在于宿主机**：CDI 规范里的 hook 由**宿主机容器运行时**在拉起业务容器时执行，
    因此该二进制必须在宿主机上对应路径存在（生成规范本身不需要它，插件也不会执行它）。
    - `nvidia-cdi-hook` 已内置在设备插件镜像中（`Dockerfile` 从 `TOOLKIT_CONTAINER_IMAGE`
-     拷贝到 `/installed/`），并由 `install` init 容器经 `install_files.sh` 安装到宿主机
-     `$HOST_MANAGER_DIR/nvidia-cdi-hook`（默认 `/etc/vgpu-manager/nvidia-cdi-hook`）；
+      拷贝到 `/installed/tools/`），并由 `install` init 容器经 `install_files.sh` 安装到宿主机
+      `$HOST_MANAGER_DIR/tools/nvidia-cdi-hook`（默认 `/etc/vgpu-manager/tools/nvidia-cdi-hook`）；
      插件自动按该路径写入 CDI 规范，**无需任何配置**。
    - 构建时需提供 `TOOLKIT_CONTAINER_IMAGE`（`make` 已通过 `versions.mk` 的
-     `scripts/toolkit-container-image.sh` 自动推导）。
+      `scripts/toolkit-container-image.sh` 自动推导）。
+
+如果 spec 有 hook 路径而宿主机缺文件，核对当前 `/etc/vgpu-manager` 挂载与 init 容器安装日志，恢复镜像同版本制品后重启插件生成 spec。不要用不支持 spec 所列子命令的宿主 toolkit 二进制替换。`ld.so.preload` 和版本化控制库的 hostPath 都应是文件：若目录占据目标路径，安装脚本会报告冲突，应检查并移开目录再重跑安装。真实单卡集群对照中，1.20.2 hook 与重新生成的 spec 成功启动 Pod，768 MiB 配额拒绝 769 MiB 请求并保持余量，小申请读回 42。
+
+Pod 删除后，`device-monitor` 在约两分钟后记录分配目录回收，宿主机目录消失。25 秒检查窗未等到正常回收。安装脚本的目录冲突对照中，旧版把文件复制到同名目录内并报告成功；修订版退出 1 并保留该目录，正常文件安装及再次运行均通过。
 
 ## 5. 使用示例
 
