@@ -2316,6 +2316,8 @@ Python 两个 PyTorch 用例和 MXNet 因框架导入失败而跳过；独立导
 
 ### 双卡前的单卡与模拟对照（2026-12-26）
 
+追加 locality 探针：统一入口按 UUID 串行检查显式/default/current 池及 Graph launch/upload，每项运行 standard/PTSZ。先跑原生 placement/readback，再验证紧额 OOM、未改变输出与余量、释放重试、非法域原生错误一致；Graph 分别在建节点和提交阶段检查 OOM，同一进程预期 slot 0 计数 1、2。成功重试检查 pointer domain 并读回 73；此处是 cold placement，跨域 backing 复用仍未验证。CUDA 13.4.2 两种 ABI 构建成功；GTX 1050 Ti 十个原生子项均在属性 149 返回 1、退出 77（`/var/tmp/vgpu-ctx13.BogBlG/extra-locality.tBMT89`），没有执行池或 Graph 分配。runner fixture 正例通过，拒绝非法域结果缺失/失配、缺 Graph 第二样本、错误 host slot、既有 Graph PTSZ/双序错误和无非零域证据；原生 upload 不支持时显示原返回码 801，紧额项受阻（`/var/tmp/vgpu-ctx13.BogBlG/mock-locality-pool-graph.1vMbbW`）。
+
 最终回归：无 GPU 39/39、Vulkan mock 10/10，定向驱动桩 Release 与 ASan/UBSan 各 1294/1294（含无配额 legacy NVML count）；CUDA 13.4.2 严格 ABI 检查 87 家族通过。统一 runner fixture 接受原生与预加载错误一致，拒绝无效域错误缺失/失配、缺额度指标、Graph PTSZ 跳过、双卡矩阵失败及无多域正证据（`/var/tmp/vgpu-ctx13.BogBlG/mock-locality-errors.4MyABZ`）。
 
 最终库在 GTX 1050 Ti / 580.196.07 / CUDA 12.9，以私有配置、3072 MiB 显存、30% 算力并启用 vmem，串行重跑 standard/PTSZ async 和 Graph、运行中 Graph capture、runtime capture 六个进程，均退出 0 并报告 PASS。async 跨线程结束、joined/unjoined/NULL 结束、多 context 和多线程 PTDS 已执行；Graph [W] 停驻线程与另一线程的拒绝已执行。双卡子项仍跳过；Graph 表扩容用例在 252/300 个原生 live graphs 达容量上限，未计通过。日志：`/var/tmp/vgpu-ctx13.BogBlG/predual-ptds.G63c3C`。两个独立 cgroup-v2/PID namespace 均在 local PID 1 上独立占用 384/512 MiB 并读回 42；实际 host PID 重用仍未验证。

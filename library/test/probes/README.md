@@ -174,6 +174,16 @@ The probe verifies pointer placement and readback natively, then repeats under
 preload after requiring a tight-quota OOM, unchanged handle/room, and exactly
 one total-limit metric. An out-of-range domain must return the same driver
 error and leave the handle unset both natively and with a tight quota.
+
+The same runner tries localized explicit, default and current pools, plus
+Graph launch and upload, in standard and PTSZ binaries. On native success,
+each tight pool row must preserve the output and room on OOM, then allocate
+after releasing the filler. Each tight Graph row independently checks node
+creation and launch or upload, so it requires total-limit samples 1 and 2.
+Successful retries must report the expected pointer domain and read back 73.
+The runner reports a native capability refusal and its return code separately;
+that row's tight case is blocked. These are cold placement checks; they do
+not establish backing reuse between domains.
 A single-domain device returns ordinary device memory;
 at least one tested GPU must expose multiple domains and place memory in domain
 1. Native capability rejection is retained with its return code and blocks
