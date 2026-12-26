@@ -2485,3 +2485,9 @@ C 侧 `library/src/cuda_hook.c:accumulate_used_memory` 在 cgroup 模式先核�
 `library/src/vulkan/layer.c` 的 `sm_attach_members` 按 Vulkan 成员顺序登记已附着的限流器；`vkQueueSubmit` 取 `VkDeviceGroupSubmitInfo` 中命令缓冲区 mask，缺省使用 member 0；`vkQueueSubmit2` / `vkQueueSubmit2KHR` 取命令缓冲区 mask，0 选全部成员。一次队列调用只给实际选中且已附着的成员各计费一次。单成员沿用原计价，无附着成员继续直通。提交只读已复制的 dispatch 记录及调用方参数，等待限流时不持有 registry 锁；不更改 API 参数、下层返回值和跨进程布局。
 
 同一个 `test_vk_sm` mock 在 `2301d16f` 上 226 断言、16 失败、退出 1；修改后 Release 和 ASan+UBSan 均 226 断言、零失败、退出 0。覆盖成员 0/1、两者、未限额成员、缺省、批次去重和 KHR 别名。命令脚本 `vgpu-mask-mock.sh` 在 OpenCode 临时目录；WSL 原始证据 `/var/tmp/vgpu-vulkan-mask.9kDrMO/{*.build.log,*.log,*.exit,artifacts.sha256}`。R620 仅有单成员组，真实多成员组仍待具备原生能力的设备。
+
+#### R620 数组后置准入（2026-12-27）
+
+`probe_array_residency` 用 `-DTEST_DEVICE_ID=1` 编译。原生与精确候选 `2301d16f` 的 2D、3D API 和 8 层 mipmap 共六行退出 0。`129×16384` float 数组 payload 为 8,454,144 B，2D/3D 原生驻留 10,485,760 B，mipmap 12,582,912 B。候选在填充后的 10,002,432 B 余量下均返回 OOM 2、句柄为空、余量保持；释放填充后相同创建成功并可销毁。对应 `_cuArrayCreate` / `_cuArray3DCreate` → `array_create_finish`，以及 `cuMipmappedArrayCreate` 自身的后置复查。BC 的专项边界、驱动查询/回滚失败未由这六行覆盖。
+
+证据 `/var/tmp/vgpu-final-node.KU4YJL/r620-api-followup.M6e7Jv/{nvml-run.sh,array-device1-*.log,commands.log,exit-codes.tsv,hash-check.log,idle.tsv}`；`nvml-run.sh <归档绝对路径>` 在私有 mount namespace 执行。
