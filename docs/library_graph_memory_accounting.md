@@ -182,6 +182,16 @@ GPU0 完整单卡运行入口退出 0：39 项通过，C 测试 `test_fork_inher
 复用仍待这些前置，现有同机 session 测试与 PID 归属单测单独计入。节点与拓扑探针证据
 见 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/topology.PQXxSY/`，CUDA 原生调用见双卡日志。
 
+### 双卡单侧 NVML 采样失败与恢复
+
+在 `c07d386d` 单独诊断构建的 compute-process 枚举入口，按物理 UUID 仅让 GPU1 返回
+`NVML_ERROR_UNKNOWN`，保持真实 CUDA 驱动和另一张卡的 NVML 调用。正、逆 CUDA
+ordinal 下分别执行原生、普通库、注入故障三个对照，六行退出 0。故障期间 GPU1
+的密集 mipmap 创建因后置采样不完整返回 999、清空句柄；GPU0 创建和回读正常。关闭
+故障后 GPU1 创建恢复；和基线相同，释放后该卡余量恢复。此结果覆盖 mipmap 的严格
+后置确认路径。注入命中、patch、库和夹具哈希见
+`/var/tmp/vgpu-r620-c07d386d.m7QvVM/nvml-fault.HLuB8s/`。
+
 ### 混合 graph 与 SM 成本复验
 
 在精确生产源 `f7997f44` 上追加的 `[AB]` 夹具把 alloc、memset、kernel 和 memcpy
