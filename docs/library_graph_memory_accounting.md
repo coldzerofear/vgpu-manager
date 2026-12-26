@@ -2237,3 +2237,9 @@ GTX 1050 Ti、驱动 580.196.07、CUDA 12.9。在私有挂载命名空间串行�
 - 129×8192×4 layered float array 与四级 mipmap 的实际驻留分别为 18/24 MiB，原生和预加载充足时均成功、销毁恢复。紧配额剩 16 MiB 时两路均返回 OOM 2、空句柄且余量不变；相同填充的原生对照均成功。sparse/deferred 属性均返回 1；创建对应普通 array 与四级 mipmap 原生/预加载均成功，创建时增长 0，进一步用 1024×1024 float 创建、8 MiB `cuMemCreate` tile pool、`cuMemMapArrayAsync` 映射/解映射：sparse 单 tile、deferred 全数组均成功，映射未增加驻留，清理恢复。紧配额余 4 MiB 时 array 创建仍成功且零增长，tile pool 返回 OOM 2、句柄为空、余量不变；原生同填充仍可完成映射。deferred 报告 4 MiB backing、64 KiB 对齐。
 - VMM 最小和推荐粒度均为 2 MiB；原生/预加载的粒度 ±1 字节返回 `CUDA_ERROR_INVALID_VALUE`（1）、无句柄或增长；2 MiB 合法请求增长正好 2 MiB、释放完全恢复。16 MiB 配额余量内 2 MiB 成功，20 MiB 返回 OOM 2、输出和余量不变；同填充原生两者均成功。CUDA 13.4 头文件将 localized device/domain 编码放在 `CUmemLocation` 的 union 内，location type 为 6；当前驱动对 locality-domain count（属性 149）两路均返回 1（INVALID_VALUE）。location type 6 的粒度查询两路均返回 2 MiB，但 `cuMemCreate` 两路均返回 1、空句柄；正向准入待支持驱动与设备。
 - Green context 原生和预加载充足额度均成功，`cuGreenCtxCreate` 增长 50 MiB，销毁完全恢复。预加载仅余 16 MiB 时仍成功并使余量归零，原生同填充亦成功；独立缺口待评估。验收应确认拒绝的返回码、句柄、current context 和余量，释放填充后重试成功，撤销失败时保留调用者可清理的句柄。
+
+### 单卡完整回归（2026-12-26）
+
+在同一 GPU 上以 3072 MiB 显存额度、30% SM 限额并开启 vmem，使用私有挂载命名空间与 Release 库运行 `library/test/run_tests_with_env.sh`。逐项日志中 39 个 C/C++ 测试报告 PASS；`test_fork_inherit` 的子进程在 `cudaDeviceReset` 返回 3（初始化失败），以 77 跳过，仍需支持 fork+CUDA 的环境。单卡 PASS 不覆盖双设备分支。
+
+Python 两个 PyTorch 用例和 MXNet 因框架导入失败而跳过；独立导入对照分别缺 `libcudnn.so.9` 和 `libnvrtc.so.11.2`。TensorFlow 2.21.0 的 `limit_tensorflow2.py` 退出 0，但设备枚举为空，不能计为 GPU 验收；旧版 `limit_tensorflow.py` 因缺 `tf.Session` 在到达限额检查前退出 1。整套 runner 退出 1，逐项计数为 40 PASS、1 FAIL、4 SKIP（runner 的 `total=42` 未计入 3 个导入阶段跳过）。
