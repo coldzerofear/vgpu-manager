@@ -108,7 +108,6 @@ T2 也是 6.1 节"不能把记账持有到首次 launch"的实证：持有的话
 - 捕获登记表可增长（6.9），只有内存耗尽写不进去时才退回到结束时查询，此时被作废的捕获仍会遗留记账，直到 context 拆除或进程退出，捕获内的异步分配也按当前 context 查卡。接入捕获的 stream 同样按当前 context 查卡（6.6）。
 - 导入的池、host 位置的池按当前 context 查卡（6.7）。
 - 普通分配因本进程空闲的 graph 池超限时，先 trim 再检查（6.19）。有捕获打开时不 trim（仍误拒）；trim 与另一线程"增长为 0、不拿锁"的 graph launch 并发时可能越限，上限是那个 graph 的池内存（6.19）。
-- `cuDevicePrimaryCtxRelease` 的"查状态 → retain"之间若另一线程释放了最后一个引用，retain 会重新创建 primary context，随即被撤销的 release 销毁；记账结果不受影响。
 
 ## 6. 空窗 B：研究与实现
 
@@ -2019,3 +2018,327 @@ Linux 7.0 节点的 pthread 探针确认，主线程退出后可观察到 `State
 ##### Go 测试
 
 在同一 Linux 7.0 节点上，`pkg/util`、`pkg/config/{vgpu,vmem,watcher}`、`pkg/device/{manager,registry}`、`pkg/metrics/collector` 和 `pkg/remoteagent` 的测试以 `-race` 编译后运行，共 277 项通过，0 失败，0 跳过，无数据竞争报告。`TestVMemUsageChecksLivenessAfterTakingSnapshot` 和 `TestLiveLedgerPIDNamespace` 均实际执行。
+
+### CUDA 过程查询保留不可用的结果（2026-12-25）
+
+CUDA 过程查询只在驱动成功返回可调用的入口时替换函数指针。CUDA 12.9 头文件规定，`cuGetProcAddress_v2` 可以返回 `CUDA_SUCCESS`，同时用空指针表示请求的 ABI 不可用。`symbolStatus` 可以省略。此前库的名称回退可能覆盖这个空结果。
+
+2026-12-25 在 GTX 1050 Ti、驱动 580.196.07、CUDA 12.9 工具链上对照原生驱动、基线和修复库。以 CUDA 10.0 查询 `cuGraphExecUpdate` 时，原生驱动返回成功、空指针和版本不足；基线在传入及省略 status 的两种情况下均错误返回非空指针。修复后这两项及现有分配、per-thread launch 和 context 创建的过程查询回归均通过。扩展查询矩阵的返回码、status 和指针是否为空均与原生驱动一致。
+
+### 驱动自行占用的显存：context、模块和 context 上限（2026-12-16）
+
+Context 创建、模块加载和调高 context 上限都可能在驱动内部占用显存，调用前无法知道大小，也不返回可记账的指针。NVML 会把这部分计入进程用量。为在调用点执行限额，库在调用成功后检查实际增长。
+
+#### 处理方式
+
+调用返回后重读 NVML。容器用量超过限额，并且比调用前更多时，撤销这次调用并返回 `CUDA_ERROR_OUT_OF_MEMORY`。不新增账本。没有配置显存限额的设备不读 NVML，也不加锁。
+
+| 调用 | 撤销方式 | 设备锁 |
+|---|---|---|
+| `cuCtxSetLimit`（仅调高时检查） | 恢复旧值 | 设定调用由每设备 mutex 串行；设备锁仅在调用后复查和恢复时持有 |
+| `cuCtxCreate`、`_v2`、`_v3`、`_v4` | 销毁新 context | 仅检查时持有 |
+| `cuDevicePrimaryCtxRetain`（仅 context 尚未激活时检查） | 释放这次引用 | 仅检查时持有 |
+| `cuModuleLoad`、`LoadData`、`LoadDataEx`、`LoadFatBinary` | 卸载新模块 | 仅检查时持有 |
+
+- `cuCtxSetLimit` 的读旧值、设定和恢复由每设备 mutex 串行，两个线程同时设置时不会把对方刚设好的值恢复成旧值。驱动调用本身不持设备锁：驱动可能为 `CU_LIMIT_STACK_SIZE` 等待该 context 的已有工作，持设备锁会把等待扩大到整张卡。设备锁只在调用后读取用量、判断增长和恢复时持有。
+- `cuDevicePrimaryCtxRetain`、`_cuDevicePrimaryCtxRelease` 与 `_cuDevicePrimaryCtxReset` 共用每设备 primary 生命周期 mutex，覆盖活跃状态检查、释放/重置时获取句柄的临时 retain/release、驱动调用、retain 的增长检查和撤销以及清理。没有它时，另一线程的 retain 可能在创建者刚返回、增长检查尚未拒绝时读到 `active=1`，跳过准入并让超限的 primary context 保持活跃；release/reset 也可能插入 retain 的活跃检查和探测句柄之间，把 primary 重置后由 retain 无检查地重建。该 mutex 不是设备锁：驱动调用可能等待，但不会阻塞其它 context 的分配；设备锁只在增长检查内持有。`child_after_fork` 重置所有设备的 primary 与 limit mutex。
+- 模块加载可能包含较长的 PTX 编译，设备锁的等待上限是 10 s，因此不在驱动调用期间持锁。检查在锁内进行已经足够：并发的分配与这次调用，后做检查的一方能看到双方的用量。
+- 要求"用量比调用前更多"，是因为超限可能由别的原因造成。没有新占显存的调用不应被拒绝，拒绝它也腾不出显存。
+- 检查沿用普通分配的规则：先回收失效 PID 的残账，再尝试归还本进程空闲的 graph 池，仍超限才拒绝。
+- 撤销失败（销毁 context、卸载 module、释放 primary 引用或恢复旧上限返回错误）时，保留仍然有效的句柄、引用或已提高的上限，返回驱动原本的成功结果并记录告警，让调用者可以自行清理；只有撤销成功才清空句柄/恢复上限并返回 OOM。这与 CUDA library、pitch、array/mipmap 和 pinned host 的既有处理一致。
+
+#### 行为变化
+
+限额余量不足以容纳一个 context 时，创建会返回 OOM。此前创建能成功，但后续分配会失败。限额很小的容器，或显存将满时再启动新进程的容器，会更早看到错误，与一张同样大小的物理卡一致。
+
+#### 测试
+
+`test/nogpu/test_driver_growth_limit` 在桩驱动和桩 NVML 上运行真实的 hook 代码，两者共用一个用量数值。覆盖恰好等于限额、超限撤销、已超限但无新增、驱动自身失败、空闲 graph 池先归还、无限额设备不查询、已激活的 primary context、调低上限、锁的持有范围和线程取消状态。实现前 221 项检查中 35 项失败，实现后 234 项全部通过。
+
+2026-12-26 追加回滚失败覆盖：context 销毁、primary 释放、module 卸载和上限恢复分别注入错误，检查返回驱动的成功结果、保留可清理的上下文/模块句柄或引用、保持已提高的上限并释放设备锁。修复前 9 项失败（输出被清空并返回 OOM）；修复后普通与 ASan/UBSan 运行均为 1041 项检查、0 失败，无 GPU 全套 38 项通过，hook 一致性、ABI 签名、会话路径、cppcheck 和导出/依赖检查通过。
+
+2026-12-26 追加 `cuCtxSetLimit` 锁等待修复覆盖：假驱动在首次设定中等待条件变量，检查第二个线程被每设备 mutex 串行（未进入驱动）以及驱动调用期间设备锁空闲。修复前该用例与锁断言共 3 项失败；修复后普通与 ASan/UBSan 运行均为 1060 项检查、0 失败，无 GPU 全套 38 项、hook 一致性、ABI 签名、会话路径、cppcheck 和导出/依赖检查通过。
+
+2026-12-26 追加 primary context 生命周期竞争覆盖。桩驱动改为只在引用计数降到零时执行释放撤销，新增 reset 假入口、retain/release/reset 调用计数及可阻塞的 post-retain NVML 采样和 active-state 检查。修复前 7 项断言失败：并发紧配额 retain 中第二个 retain 在第一个尚未完成增长检查时进入驱动并成功，留下 `refs=1`、`used=513 MiB`；retain 与 release 竞争时 release 在 retain 等待 active-state 时进入并重建 primary（`refs=1`、`used=448 MiB`）；retain 与 reset 竞争时 reset 先执行，随后 retain 重建 primary（`refs=1`、`used=448 MiB`）。修复后普通与 ASan/UBSan 运行均为 1087 项检查、0 失败，无 GPU 38 项和 `test-sanitize` 47 项通过（`test_vk_dlsym` 在 sanitize 下按设计 SKIP，未计入），hook 一致性 616 library/616 enum/103 hook/616 wrapper、ABI 签名 85 families、会话路径、cppcheck 2.13（27 文件）、导出符号和 DT_NEEDED 通过；struct-layout 仍只有 CUDA 12.9 头文件的 4 项既有尺寸差异。真机 GTX 1050 Ti、驱动 580.196.07、CUDA 12.9、3072 MiB 配额下，按 `filler_bytes=3147350016` 留出约 19.55 MiB 物理余量并让 2/4/8 线程反复并发 retain：修复前 8 线程 15 轮中有 5 轮异常（1–2 个 retain 成功、其余 OOM，`held=0.00 MiB`、`active=1`）；修复后 2/4/8 线程各 15 轮全部所有 retain 返回 OOM、ctx 为空、`active=0`、余量保持 19.55 MiB，释放填充后恢复 3021.5 MiB。同填充原生 4 线程对照 15 轮全部成功、`active=1`（余量 974.94→928.94 MiB）。充足额度下 4 线程各 8 次 retain/release 循环在原生和预加载两路均 0 失败、结束后 `active=0`、余量无变化；`test_ctx_module_limit` 单卡 56 项通过；启用 vmem 账本的 `test_alloc_async_accounting` 通过，包含 primary reset 和最后一次 release 清空未结束 capture 的 752 MiB 账本归零。
+
+2026-12-26 追加 NVML 采样失败、设备锁超时和 Graph stack 锁失败覆盖。桩 NVML 现在可按调用序列分别注入 compute/graphics 进程列表失败和句柄查询失败，并可把部分用量放在 graphics 列表。实测：`cuCtxCreate_v2` 在调用前采样失败、容器已超限且调用零增长（`LIMIT+2M`）时，把失败采样的 0 当成前值，拒绝并撤销驱动已成功的调用（返回 OOM 2、ctx 为空、用量回到 `LIMIT+2M`）；对照采样或 prepare 采样失败时得到 0 且不大于前值，超限调用被放行（`used=LIMIT+1M`、`undone=0`）；compute 列表失败时只保留 graphics 的 32 MiB，prepare 误判未超限并放行，后续恢复采样得到完整 `LIMIT+1M`；graphics 列表在 prepare 采样失败时少算 32 MiB，使创建后的 `LIMIT+1M` 落到 `LIMIT-31M` 而放行；句柄查询失败返回 -1 且写 0，其前后采样失败行为相同。这些均为现有生产行为，未据此修改代码。另在桩中让父线程持有 `vgpu_0.lock` 的 OFD 写锁，调用前余量 64 MiB、context 取 65 MiB 时 `cuCtxCreate_v2` 等待约 10 s（日志 `lock timeout for device 0`，断言 9.9–15 s），超时后无锁继续增长判断，拒绝并撤销，返回 OOM 2、ctx 为空、用量保持 `LIMIT-64M`，释放锁后锁文件空闲。Graph stack 锁失败覆盖以可用锁为对照：实例化扩栈到 64 KiB 超限，销毁 exec、恢复 1 KiB stack、返回 OOM 2、用量保持 `LIMIT-10M` 并采样 NVML 一次；把同一锁路径换成目录使 `lock_gpu_device` 返回 -1 后，`graph_stack_begin` 跳过 stack 准入，实例化返回 0、exec 非空、stack 升到 64 KiB、用量 `LIMIT+53M` 且未采样 NVML，解除阻塞后锁文件可获取，显式恢复 stack 回到 `LIMIT-10M`。即锁打开失败/超时时增长与分配路径无锁继续判断，而 Graph stack 准入整体跳过，日志记录 `cannot open lock file for device 0: Is a directory`；无生产改动。普通与 ASan/UBSan 运行均 1194 项检查、0 失败（新增 69 项）。
+
+变异验证，每项单独改动后用例都失败：去掉"用量比调用前更多"的条件、每次 retain 都检查、`cuCtxSetLimit` 不持设备锁（当时全程持锁；2026-12-26 改为每设备 mutex 串行设定，见上）、调低上限也检查、持锁时重复加锁。后两项最初没有被用例发现，补充了"调低上限时另一进程正在增长"和"线程仍可取消"两个断言。
+
+2026-12-25 在 GTX 1050 Ti、驱动 580.196.07、CUDA 12.9 工具链运行 `test_ctx_module_limit`。模块采用 EAGER 加载。限额 3072 MiB 时，64 KiB stack、128 MiB globals 的 module 和 context 返回后分别观察到约 802、128 和 46 MiB 增长。压低余量后均返回 OOM，旧 stack 限制、调用者的 current context 和可用显存均恢复，活跃 primary retain 通过。
+
+同一环境补测 `cuModuleLoadDataEx` 和从 PTX 文件加载的 `cuModuleLoad`。两者分别测得 128 MiB 增长，余量约 63.5 MiB 时返回 OOM、清空 module 输出且恢复余量。扩展后的单卡用例通过 25 项检查。
+
+2026-12-26 补测受支持的 context ABI 和 `cuModuleLoadFatBinary`。GTX 1050 Ti、580.196.07、CUDA 12.9、3072 MiB 下，原生和库的 `cuCtxCreate_v2`、`cuCtxCreate_v3`、`cuCtxCreate_v4`（NULL 参数和空参数结构）均返回 0、context 非空、返回时增长 48,234,496 字节、current 切到新 context，销毁后余量完全恢复；SM 亲和性为 1 的 `cuCtxCreate_v4` 两路均返回 224（`CUDA_ERROR_UNSUPPORTED_EXEC_AFFINITY`）、context 为空、无增长。库紧配额下四种受支持入口均返回 2 OOM、context 为空、current 保持、余量不变，释放填充后重试成功；原生同填充对照成功。`cuModuleLoadFatBinary` 加载 128 MiB globals 的 cubin 和有效 PTX fatbin，在 EAGER/LAZY 两路均测得 134,217,728 字节增长、`cuModuleGetFunction` 无新增、卸载归还 128 MiB，原生与库一致；库紧配额返回 2 OOM、module 为空、余量不变，重试成功，原生同填充对照成功。
+
+2026-12-26 补测重复/冷热模块加载。GTX 1050 Ti、580.196.07、CUDA 12.9、3072 MiB 下，原生与库、EAGER/LAZY 的 cubin 和有效 PTX fatbin（232 字节，128 MiB globals）均在同一 context 连续 3 次加载/取 `touch`/卸载，以及在新建 context 中连续 2 次（每个 fatbin 新建并销毁 context）。同一 context 每轮加载均增长 134,217,728 字节、取函数无新增、卸载后余量完全回到基线（recover=0）；新 context 创建增长 48,234,496 字节，两轮加载/卸载后回到该 context 基线，销毁后恢复主 context 余量，原生与库一致。库余量 63.5 MiB 时热加载 cubin 和 PTX fatbin 均返回 2 OOM、module 为空、余量变化 0，释放填充后重试成功并完全恢复；原生用相同填充（物理余量 1018.9 MiB）加载成功。另用 nvcc 12.9 `--fatbin -arch=compute_50` 生成相同内容的 PTX fatbin，库中加载测得 134,217,728 字节增长并完整卸载恢复；该 232 字节内容已嵌入 `test_ctx_module_limit`，新增 `cuModuleLoadFatBinary` 紧配额拒绝、同 context 3 轮及新 context 2 轮加载检查，单卡用例通过 56 项检查。未发现新的生产缺陷；完整 GPU 套件中的模块测试和双卡仍未重跑。
+
+同一环境对照支持的其他 limit：`PRINTF_FIFO_SIZE`、`MALLOC_HEAP_SIZE`、`DEV_RUNTIME_SYNC_DEPTH`、`DEV_RUNTIME_PENDING_LAUNCH_COUNT`、`MAX_L2_FETCH_GRANULARITY` 的设置、回读（含驱动舍入）和恢复均成功，无显存增长；`PERSISTING_L2_CACHE_SIZE` 在原生和库均返回 215（不支持的 limit）。库填充 3,159,932,928 字节（余约 8 MiB）和原生同等余量对照下，这些 limit 均返回 0、回读正确、恢复成功且余量不变。
+
+限额 4096 MiB 时，原用例三轮都因拒绝 stack 扩张后可用显存增加 22 MiB 而报失败。保留实际 stack limit 检查，显存断言只拒绝超过 16 MiB 的残留占用。用例同时检查失败的 module 与 context 调用没有产生输出句柄。更新后在两个额度分别运行三轮，每轮 11 项检查均通过。4096 MiB 贴近物理容量，驱动自身 OOM 可能先发生；3072 MiB 用于验证库的限额拒绝与撤销。这些早期待验项中，受支持 context ABI、首次 primary retain、其余 module 入口和 `cuCtxSetLimit` 等待已补测（见上）；双卡仍待单独验证。
+
+#### 已知边界
+
+2026-12-25 补测首次 primary retain。GTX 1050 Ti 上首次 retain 增加约 46 MiB。用普通 context 将 3072 MiB 配额余量压至其下后，retain 返回 OOM，primary 保持未激活，调用者的 current context 保持原样。释放填充后重新 retain 成功。
+
+2026-12-26 实测 `cuCtxSetLimit` 等待对其它 context 的影响。A context 的非阻塞 stream 上 host 回调休眠 800 ms 时，原生修改 A 的 `CU_LIMIT_STACK_SIZE`（升或降）约 800 ms，期间另一 context B 的 1 MiB 分配仅 0.2 ms。修复前库持有设备锁使 B 分配阻塞约 700 ms；回调休眠 12 s 时 B 阻塞 10,000.6 ms 直至锁超时日志后解锁继续。改为每设备 mutex 串行设定调用、设备锁仅用于调用后复查和恢复后，库中 B 分配为 0.3–0.4 ms，两路 setter 仍为 800/12000 ms，与原生一致且无锁超时。其余五个受支持 limit 的修改本身约 0.0–0.4 ms，原生及库的 B 分配均约 1 ms，无此等待。
+
+- NVML 采样失败不区分原因：调用前采样失败会把已超限的零增长调用误判为增长并拒绝撤销；调用后或 prepare 采样失败、部分进程列表失败或句柄查询失败会少算用量或按零增长放行超限调用（桩实测，见上）。设备锁打开失败或 10 s 超时按既有设计无锁继续；Graph stack 准入在拿不到锁时直接跳过。
+- 驱动推迟到之后才占用的显存不在检查范围内，例如默认的模块延迟加载（`CUDA_MODULE_LOADING=LAZY`）和首次 launch 时的分配。NVML 会计入，由后续分配的检查承担。
+- CUDA runtime 自带的模块加载可能不经过 `cuModuleLoad*`。CUDA library 的加载和首次取函数是独立入口。
+- 在 GTX 1050 Ti、580.196.07 上用两个 context 加载含 128 MiB globals 的 CUDA library。EAGER 模式的 `cuLibraryLoadData` 返回后，占用共增加 256 MiB。LAZY 模式的 load 和 get kernel 没有可见增长，两个 context 各自首次调用 `cuKernelGetFunction` 时增加 128 MiB。卸载后回到原用量。预先将虚拟余量压至约 64 MiB 时，EAGER load 与 LAZY get function 仍各自成功，表明这两条路径都能在普通分配检查前越过配额。当前实测只覆盖单卡、同设备双 context。
+- 同一环境的 `probe_library_residency file` 使用 `cuLibraryLoadFromFile`。原生驱动 EAGER 加载增长 256 MiB，LAZY 在两个 context 获取函数时各增长 128 MiB，两种模式卸载后均恢复原用量。
+
+单可见 GPU 下，`cuLibraryLoadData` 和 `cuLibraryLoadFromFile` 现在使用该卡的容器用量检查调用返回时的增长，包括同卡多个 context。超限时卸载尚未返回的 library，卸载成功后清空输出并返回 OOM。卸载失败会保留可供调用方清理的句柄并记录告警。检查不根据加载模式环境变量猜测实际增长。多可见 GPU 的加载时回滚、活动 capture 和缺少卸载入口仍需各自验证；LAZY 首次取函数的策略和范围见下。
+
+GTX 1050 Ti、580.196.07、CUDA 12.9，两个 context，3072 MiB 配额。内存及文件两路各测试直接调用和过程查询。EAGER 且余量为 66,633,728 字节时，旧库四组均加载成功并耗尽额度。修复版四组均返回 OOM、句柄为空、current context 保留且余量恢复。释放填充后重试，两个 context 均成功取函数并执行。LAZY 充足配额下的内存和文件控制组通过。
+
+在相同单卡环境用 `probe_library_residency lazy-quota` 验证首次取函数。第一个 context 已执行并读回 73 后，将第二个 context 取函数前的配额余量压到 66,633,728 字节。内存和文件两路的 `cuKernelGetFunction` 均成功并将余量耗尽，两次探针均因这个越限退出 1。第一个 context 在紧配额下仍能用原函数重新执行，释放填充后第二个 context 重新取函数并执行，两路均读回 73。该结果记录修复前的缺口；修复后结果与覆盖边界见下。
+
+#### CUDA library LAZY 首次取函数的准入（2026-12-26）
+
+驱动契约先在 GTX 1050 Ti、驱动 580.196.07、CUDA 12.9 上用内存和文件两种加载路径核实：
+
+- `CUDA_MODULE_LOADING=LAZY` 下 `cuLibraryLoadData`/`cuLibraryLoadFromFile` 和 `cuLibraryGetKernel` 不增加可见占用；每个新 context 首次调用 `cuKernelGetFunction` 时增加 134,217,728 字节（128 MiB），卸载 library 后归还。`CUDA_MODULE_DATA_LOADING` 为 `LAZY` 或 `EAGER` 不影响这一时机。
+- 在没有驻留的新 context 中，`cuKernelEnumerateKernels`、`cuKernelGetAttribute`、`cuKernelGetLibrary`、`cuKernelGetName` 不增加可见占用，也不触发该 context 的驻留；`cuLibraryGetGlobal`、`cuKernelGetParamInfo`、`cuLibraryGetModule` 直接触发整份驻留，随后 `cuKernelGetFunction` 不再增加占用。`cuLibraryGetUnifiedFunction` 在该驱动返回 `CUDA_ERROR_INVALID_VALUE` 且不增长。这些查询不能当作无分配的体积预检。
+- `cuLibraryGetGlobal` 按头文件契约只要求 `dptr` 和 `bytes` 至少一个非空，`cuKernelGetParamInfo` 允许 `paramSize` 为空，`cuLibraryGetModule` 要求 `pMod` 与 library 均非空；`cuLibraryGetGlobal(NULL, &bytes, ...)` 在真机实测可成功并触发整份驻留。通过 `cuLibraryGetModule`/`cuFuncGetModule` 取得 library 所属 module 后调用 `cuModuleUnload` 返回 `CUDA_ERROR_NOT_PERMITTED`（800），占用不减少。只有整库 `cuLibraryUnload` 能归还各 context 的占用，但会同时让其他 context 已取得的函数失效。拒绝一个 context 的首次 materialization 时不能使用整库卸载回滚，也没有按 context 卸载的公开入口。
+
+2026-12-26 审计发现 `82e5208f` 只挂接了 `cuKernelGetFunction`，另三条会触发整份驻留的入口未跟踪，导致两类混合入口缺陷：任一 context 先通过 `cuLibraryGetGlobal`/`cuKernelGetParamInfo`/`cuLibraryGetModule` 驻留后，已驻留 context 仍会进入按 learned cost 的检查并被误拒；反之若首样本取自预驻留 context，NVML 零增长会被缓存成零成本，随后真正冷的 context 可越过配额。修复将四条 materializing 入口纳入同一准入和学习路径，并且不再把零增长或缺失样本缓存为成本。
+
+因此实现采用只依赖已观测增长的正向准入：某个 `(library, device)` 第一次在任一 context 成功调用四条 materializing 入口之一时保持直通，在设备锁内读取调用前后 NVML 容器用量并记录最大正增长，作为该 library 在该设备的后续成本；零增长或样本缺失不记录，避免 NVML 迟报和未知预驻留状态被当作零成本。之后的新 context 在调用驱动前用已知正成本走普通 `prepare_memory_allocation` 检查；余量不足时返回 `CUDA_ERROR_OUT_OF_MEMORY`、按入口契约只清空非空输出、记录限额 OOM 指标，不调用驱动也不改变占用/current context/余量。未知成本的新 context 仍在设备锁内直通并尝试学习正增长；真实零成本 library 保持准入，但每个 fresh context 仍会加设备锁并采样 NVML，因此不会因迟报或不确定证据绕过后续冷检查。成功调用后的 `(library, context)` 标记为驻留，后续该 context 的四个入口不再重复检查或查询 NVML。首个 context 的首次 materialization 不拒绝，这是无法预检或按 context 回滚造成的已知覆盖边界；验收用例先在 context 0 装载并执行，再检查 context 1。
+
+缓存使用与普通 hook 相同的 `slot_table_t` 和有界容量（初始 256、最多 65536 项）。kernel 到 library 的映射在 hook 的 `cuLibraryGetKernel` 成功返回时建立；通过 `cuLibraryEnumerateKernels` 或 CUDA runtime 等其他入口取得的 kernel 在首次经 materializing 入口使用时调用一次 `cuKernelGetLibrary` 解析并缓存映射，驱动无法识别时保持直通。无 current context、null 参数、无显存限额、未知 kernel 或无法取得当前设备时直通。成功 `cuLibraryUnload` 清除该 library 的 kernel 映射、成本和驻留；context 销毁、detach、primary release/reset 清除对应驻留；`child_after_fork` 丢弃并重建缓存和互斥锁。新 context 的准入、NVML 前后采样和驱动调用在设备锁内完成，缓存互斥锁不会在持有期间获取设备锁；驻留 context 不获取设备锁，零成本 fresh context 仍获取设备锁并采样 NVML。多可见设备时使用当前 context 的设备，单元测试覆盖两可见设备；真实多卡仍未实测，capture 内的 materialization 见下。版本化入口仍按既有 wrapper/dispatch 表校验；ABI 签名脚本未覆盖的 `cuKernelGetLibrary` 以直通 wrapper 加入 loader、枚举与 `cuda_originals.c`，不加入覆盖表。
+
+`test/nogpu/test_driver_growth_limit` 的桩驱动和桩 NVML 覆盖按 context 的 LAZY 装载/释放、当前 context 和 kernel 映射：首 context 学习、驻留快速路径、余量不足拒绝且不调用驱动、已有 context 保持可用、释放填充后重试、恰好等于限额、驱动失败不标记、无限额/空参数/未知 kernel/无 current context 直通、两可见设备、context 销毁后句柄复用、卸载后清除旧成本并重新学习、fork 重置；新增三条 materializing 入口的混合路径（先驻留后取函数不误拒、先经其他入口 materialize 后学习并拒绝冷 context）、驱动失败不标记与重试、driver error 保留输出、拒绝只清非空输出、全局变量单输出/双 NULL 透传、`cuKernelGetParamInfo` 的 `paramSize` 可空与 `library_kernel_resolve` 的 `cuKernelGetLibrary` 解析、NVML 迟报零样本不缓存、真实零成本控制组每个 fresh context 仍加锁并采样，以及卸载/失败/拒绝后的清理。普通和 ASan/UBSan 运行均为 778 项检查、0 失败；无 GPU 全套 38 项、Vulkan mock 全套 10 项通过，hook 一致性（616 library/616 enum/100 hook/616 wrapper）、ABI 签名（85 families）、会话路径、导出符号和 DT_NEEDED 检查通过。远端 cppcheck 2.13 在 `cuda_hook.c:6713` 报既有 `internalAstError`（`82e5208f` HEAD 版本单独送检在 6706 行同样失败）；CUDA 12.9 头文件上 struct-layout 仍有既有 4 项尺寸差异（`CUDA_EVENT_RECORD_NODE_PARAMS`、`CUDA_EXT_SEM_SIGNAL_NODE_PARAMS_v2`、`CUDA_EXT_SEM_WAIT_NODE_PARAMS_v2`、`CUDA_HOST_NODE_PARAMS_v2`），未新增。
+
+真机验收（GTX 1050 Ti、驱动 580.196.07、CUDA 12.9、3072 MiB 配额、私有 `/etc/vgpu-manager` 挂载与 32 MiB `/tmp` tmpfs）在同一双 context 探针上运行。修复前两路均成功、非空句柄且余量归零，见上。修复后的 LAZY 内存和文件两路在 context 0 执行后把 context 1 取函数前余量压到 66,633,728 字节：`cuKernelGetFunction` 返回 `CUDA_ERROR_OUT_OF_MEMORY`（2）、函数为空、余量仍为 66,633,728 字节，切回 context 0 用原函数执行仍读回 73，释放填充后 context 1 重试取得函数并执行也读回 73，卸载 library 后占用恢复到 101,138,432 字节、空闲 3,120,087,040 字节。EAGER 的 `quota` 内存和文件控制组、LAZY/EAGER 正常加载控制组均通过。
+
+同一环境追加运行 16 组混合入口真机探针（`global`/`param`、内存/文件两路、`resident`/`materialize` 两流程、原生/预加载各一组）。修复前 `82e5208f` 的 8 组原生对照全部通过，而 8 组预加载均在 resident 流程误拒（`B get ret=2 OOM`, `fn=nil`, 余量不变）或在 materialize 流程泄漏（`A pre +134217728`, `A first-get 0`, `B cold get ret=0`, 余量从 66,633,728 归零）。修复后 16 组全部 `rc=0`：4 组 resident 的预加载用例中 `B pre` 增加 134,217,728 字节后 `B get` 返回 0、函数非空、B 与 A 均读回 73，占用和余量保持 3,154,591,744 / 66,633,728；4 组 materialize 的预加载用例中 `A pre` 增加 134,217,728 字节、`A first-get` 增量为 0，冷 context B 的 `cuKernelGetFunction` 返回 `CUDA_ERROR_OUT_OF_MEMORY`（2）、函数为空、占用和余量不变，切回 A 仍输出 73，释放填充后 B 重试成功并输出 73，卸载后占用回到 101,138,432 字节。`cuLibraryGetGlobal`、`cuKernelGetParamInfo`、`cuLibraryGetModule`、`cuLibraryEnumerateKernels`、`cuKernelGetAttribute`、`cuKernelGetLibrary`、`cuKernelGetName`、`cuLibraryGetUnifiedFunction` 的补充原生探针结果见上；`cuKernelGetFunction` 内的 capture、真实多卡、`cuLibraryGetManaged`、完整 GPU C/C++ 全套、Python 和 fork GPU 节点本轮未运行。
+
+#### LAZY materializer 失败路径与 capture/managed 可达性（2026-12-26）
+
+GTX 1050 Ti、驱动 580.196.07、CUDA 12.9、3072 MiB 配额下补测错误语义。原生驱动在冷 context B 中以下两类失败都会先触发整份驻留：`cuLibraryGetGlobal` 对不存在的 global 名字返回 `CUDA_ERROR_NOT_FOUND`（500），`cuKernelGetParamInfo` 对越界 `paramIndex` 返回 `CUDA_ERROR_INVALID_VALUE`（1）；两者调用前后 NVML 增量均为 134,217,728 字节，调用者输出哨兵保持不变，随后的有效调用不再增长并成功输出 73。原 `367c295a` 的 `library_call_finish()` 只在 `CUDA_SUCCESS` 时记录正增长，真机实测因此暴露两个后果：在 `learn` 场景中，A 的首次 materializing 调用失败但已增长 134,217,728 字节，成本未记录，冷 B 在余量 66,633,728 字节时被无检查放行并把占用推到限额 3,221,225,472 字节；在 `after` 场景中，A 已学成本后 B 的非法调用已驻留，但失败未标记 B，紧余量下后续有效调用被库保守拒绝，而原生因已驻留零增长成功。
+
+修复保持驱动错误码和输出语义不变，仅让 `library_call_finish()` 在设备锁内对失败调用也采样 NVML 并记录正增长；零增长或缺失样本仍不缓存。`(library, context)` 驻留仍只在驱动成功时标记：失败调用不能可靠证明整份状态可用，且 NVML 迟报或容器内其他增长可能被误归因到此次失败，仅凭增长推断驻留会放过后续增长；未识别成本或失败后未驻留的 context 在紧余量下可能被保守拒绝，属于已知边界，不新增名字或索引校验缓存。桩测试新增失败前增长场景，覆盖四条入口首 context 失败学习、冷 context 拒绝、原 context 未标记直至成功、已知成本失败增长仍不驻留；普通和 ASan/UBSan 运行均为 989 项检查、0 失败。无 GPU 38 项、Vulkan mock 10 项（sanitize 下 `test_vk_dlsym` 按设计 SKIP）、hook 一致性 616 library/616 enum/100 hook/616 wrapper、ABI 签名 85 families、会话路径、导出符号和 DT_NEEDED 检查通过；远端 cppcheck 2.13 仍在 `cuda_hook.c:6713` 报既有 `internalAstError`，struct-layout 的 4 项既有 CUDA 12.9 尺寸差异未新增。
+
+真机复跑结果：`native`/`ample` 的非法 global/param 与原生一致（返回 500/1、输出哨兵保持、增长 134,217,728 字节，随后有效调用成功、增量 0、输出 73）；紧余量 66,633,728 字节时预加载的非法调用和有效调用都在驱动前返回 `CUDA_ERROR_OUT_OF_MEMORY`（2），按入口只清空非空输出，增量 0 且余量不变，释放填充后有效调用增长 134,217,728 字节并输出 73，卸载回到基线。`learn` 场景修复后，A 首次非法调用返回 500/1、保留输出并记录增长 134,217,728 字节，冷 B 在余量 66,633,728 字节时返回 OOM 2、输出清空、占用和余量不变（关闭原越限），释放填充后 B 重试增长 134,217,728 字节并输出 73，卸载回基线。`after` 场景中 B 的非法调用仍返回 500/1、保留输出并增长 134,217,728 字节，但 B 不标记驻留；后续紧配额有效调用仍返回 OOM 2，原生同条件为成功且增量 0；释放填充后重试成功、增量 0、输出 73，卸载回基线。首个 context 首次 materialization 及失败后未驻留 context 的保守拒绝保留为已知边界。
+
+同一环境补测 capture 内四条 materializing 入口：原生和预加载充足配额下 `cuKernelGetFunction`/`cuLibraryGetGlobal`/`cuKernelGetParamInfo`/`cuLibraryGetModule` 均在活动 GLOBAL capture 中成功并增长 134,217,728 字节，capture 状态保持 active（1），`cuStreamEndCapture` 返回 0 和非空 graph，结束 capture 后重试增量 0 并输出 73；紧余量 66,633,728 字节下预加载调用在驱动前返回 OOM 2、按入口清空输出、增量 0、capture 状态仍为 1，`cuStreamEndCapture` 仍成功返回非空 graph，释放填充后重试增长 134,217,728 字节并输出 73，卸载回基线。capture 不改变成功准入或失败拒绝路径，未新增代码。
+
+`cuLibraryGetManaged` 用修正后的 `.visible .global .attribute(.managed)` PTX 复测：原生和预加载的基本、冷 B、非法名、有效 global 各用例均返回成功、非空指针、128 MiB 大小，NVML 增量和 get-function 增量均为 0；非法名返回 500 并保留输出，卸载回基线。预加载在余量 66,633,728 字节时仍成功且增长 0，之后 get-function 增长 0 并输出 73。此前 `CUDA_ERROR_NOT_FOUND`（218）来自无效的 `.visible .managed` 语法而非权限拒绝；未复现增长或配额影响，不安排 hook。
+
+#### 首次 launch 的局部内存增长
+
+**已知限制。** 直接 launch 触发的隐式 stack 扩张仍可能越过显存配额。该项暂缓，探针保留用于复现。恢复实施时需验证拒绝发生在 kernel 提交前，且原生参数错误、capture、跨 context 以及其他 context 的并发分配行为得到保持。
+
+入口范围实测（GTX 1050 Ti、驱动 580.196.07、CUDA 12.9）：`cuLaunchCooperativeKernel` 的普通及 `_ptsz` 入口，以及 `cuLaunch`、`cuLaunchGrid` 和 `cuLaunchGridAsync`，在 EAGER 与 LAZY 下均实际执行并验证 128 项输出，stack 从 1024 增至 65536 字节，原生余量减少 840,957,952 字节。预加载后，在 3072 MiB 配额下将余量压到 418,955,264 字节，以上入口仍成功执行、扩栈并耗尽额度。普通和 `_ptsz` 构建共运行 16 组紧配额测试，其中 legacy API 由两种构建重复调用同一符号。填充发生在获取函数和设置 launch 参数之后，因此只检查函数取出时的当前余量无法覆盖该场景。
+
+`cuLaunchKernel` 和 `cuLaunchKernelEx` 的普通及 `_ptsz` 入口另在 GLOBAL capture 中各跑 EAGER 与 LAZY。原生和预加载组均在 capture 结束时保持原 stack 和余量，在实例化时扩栈，Graph 执行后的 128 项输出正确。该对照使用充足配额。多设备 cooperative launch 在此单卡实验之外。
+
+在 GTX 1050 Ti、580.196.07 上，`probe_launch_stack_quota` 使用实际局部帧为 65536 字节的 kernel。原生 EAGER 和 LAZY 均在第一次提交时将 stack limit 从 1024 提升至 65536，余量减少 840,957,952 字节，全部 128 个输出值正确。显式调高 stack 得到相同的用量，显式恢复后用量回到原值。
+
+3072 MiB 限额下仅剩 418,955,264 字节时，当前库的 launch 成功且写入输出，stack 升至 65536、余量归零。探针的 `quota` 模式因此失败。未来修复要在提交之前拒绝，断言输出维持为零、stack 和余量恢复，并在释放填充后验证同一 kernel 写满全部预期输出。还需验证驱动原始参数错误、不同流及 context、capture 和并发修改 stack 的语义，避免把显式调高 stack 的副作用带进这些路径。
+
+同一节点上，`cuLaunchKernel` 和 `cuLaunchKernelEx` 各覆盖普通与 `_ptsz` 入口、默认与显式 nonblocking stream、EAGER 与 LAZY，共 16 组。对应原生驱动对照全部通过。预加载库在紧配额下 16 组全部提交成功并写出 128 个结果，探针均以失败退出。零线程及超过函数上限的 block 在两侧均返回 `CUDA_ERROR_INVALID_VALUE`，stack 和余量保持原状。配额探针在释放填充后重新清零输出，再提交并检查 128 个结果，避免首次提交的输出掩盖重试失败。
+
+显式 stream 的归属用同卡两个 context 验证。在 context A 建立 kernel、输出及 nonblocking stream，切到 context B 后提交。`cuLaunchKernel` 和 `cuLaunchKernelEx` 的普通及 `_ptsz` 入口在 EAGER 与 LAZY 下共 8 组都成功。调用返回后 B 仍为 current，stack 为 1024 字节。切回 A 并同步，其 stack 为 65536 字节，128 项输出全部正确。预检需要以实际执行的 context 为准，并保留调用线程的 current context。
+
+设置 `VGPU_PROBE_LAUNCH_FOREIGN=1` 可复跑上述矩阵。在 3072 MiB 限额与 418,955,264 字节余量下，当前预加载库的 8 组紧配额用例均成功提交，A 的 stack 扩至 65536 字节，余量归零，探针退出 1。B 在首次提交和重试后均保持 current 且 stack 不变。移除填充并清零后，重试的 128 项输出全部正确。
+
+临时 Graph 节点只用作诊断。在 GTX 1050 Ti、驱动 580.196.07、CUDA 12.9 上，EAGER 和 LAZY 两组中，添加节点均不改变 stack 或可用显存。零线程、block 超限、动态共享内存超限、缺少 kernel 参数和 grid 维度超限均与直接 launch 返回相同的 INVALID_VALUE。跨 context 对照显示校验语义不同：在 B 为 current 时，添加引用 A 的 kernel 节点成功，使用 A 所属显式 stream 的直接 launch 也成功，但使用 B 的默认 stream 直接 launch 返回 INVALID_HANDLE（400）。因此添加临时节点本身不足以作为通用提交前校验。
+
+同一节点的 Graph 探针在原生与预加载、EAGER 与 LAZY 四组对照中均观察到 capture 不增长，`cuGraphInstantiateWithFlags` 返回时已增加 840,957,952 字节，upload 和首次 launch 无额外增长，执行结果通过全部 128 个输出检查。`graph-quota` 在两种加载模式下均复现余量约 400 MiB 时实例化成功并耗尽配额。显式销毁 exec 后显存未归还，恢复原 stack limit 后余量恢复，释放填充后同一 Graph 可以重新实例化并执行。
+
+`graph-foreign` 使用同设备的两个 context。在第二个 context 为 current 时实例化成功，其 stack 仍是 1024 字节，捕获 kernel 的第一个 context 则升至 65536 字节。这一结果约束了准入和回滚的归属。后续实现需要识别实际受影响的 context，覆盖 child graph 和多 context 节点，并评估带 upload 的实例化入口。
+
+对驱动能从顶层 kernel 节点明确报告唯一 context 的 Graph，普通实例化和不带 upload 的 WithParams 现在检查该 context。设备锁覆盖读取旧 stack、实例化和必要的撤销。超限时先销毁尚未返回的 exec，再恢复原 stack、清空输出并返回 OOM。销毁失败保留可供应用清理的 exec，恢复失败记录告警。锁内的实例化耗时会影响同设备分配，后续需测并发和长时间实例化。
+
+GTX 1050 Ti 上，Flags 和 WithParams 的紧配额探针验证了 OOM、空 exec、stack 和余量恢复以及释放填充后能够执行。WithParams 普通与 `_ptsz` 入口各跑 EAGER/LAZY 及相同/异 current context，共八组通过。子图、多 kernel context、旧驱动无法报告 context、存在活动 capture 和带 upload 的实例化需要独立验证。
+
+带 upload 的 WithParams 先执行原有 alloc-node 准入，再检查可识别的唯一 kernel context。若预检已经持有同一卡的设备锁，stack 检查复用同一把锁；若锁属于另一张卡，保留原有 upload 路径，避免同时持有两把设备锁。
+
+GTX 1050 Ti 上，纯 kernel 图的普通/ptsz 和 EAGER/LAZY 四组对照均在旧库成功越限、修复库返回 OOM，空 exec、stack 和余量恢复，释放填充后重试的 128 个结果正确。带 8 MiB alloc/free 节点的四组均拒绝超限实例化并恢复 stack。驱动在销毁 exec 后仍报告 Graph 池保留 32 MiB，显式 trim 后池内用量归零且余量恢复。用例同时验证这一段余量差全部由池解释，避免把 stack 残留误算作池保留。
+
+嵌入式 child graph 会把同一个 kernel context 的增长带进父 Graph 实例化。单卡在旧库复现父图实例化成功并耗尽额度。修复后沿 child 节点收集 kernel context。只有所有 kernel 节点的 context 均可识别才执行该检查。父图的 EAGER/LAZY、有无 upload、同一或另一个 current context 共八组均验证拒绝、恢复和 128 个正确的重试输出。conditional 节点随后已完成单卡实现与验证（见下节），跨设备的归属、并发及撤销仍待验证。
+
+同卡多个 kernel context 的实例化现在对各 context 去重，在同一设备锁下记录每个 stack 的旧值。观察到扩栈且实际用量超限时，销毁待返回的 exec，并逐个恢复发生增长的 stack。每次调用的临时快照在退出前释放。跨设备和 conditional 节点曾需独立处理，其中 conditional 节点的单卡路径已在下一节闭环。
+
+`probe_launch_stack_quota graph-mixed-quota` 在两个 context 各建一个 kernel 节点。GTX 1050 Ti 上，两者若都扩张需要约 1.57 GiB。配额只剩约 1.17 GiB 时，原库在 EAGER 和 LAZY 均实例化成功，两条 stack 都从 1 KiB 升到 64 KiB。修复库在两种模式均返回 OOM、清空 exec、恢复两个 stack 和全部可观测余量。释放填充后同一图重试通过两个 kernel 共 256 个输出检查。 WithParams 普通及 `_ptsz` 各运行 EAGER 和 LAZY，四组均通过。
+- 两个进程同时越限时，双方的检查可能都看到对方的占用而都被拒绝。
+- primary context 的 retain/release/reset 已由每设备生命周期 mutex 串行化（见上节），检查期间并发 retain 会先等待撤销完成，不再留下活跃的超限 context。
+
+#### Conditional 节点的归属与可达性（2026-12-26）
+
+GTX 1050 Ti、驱动 580.196.07、CUDA 12.9、3072 MiB 配额下先验证可达性（探针 `probe_graph_conditional`）：原生与预加载的 `CU_GRAPH_COND_TYPE_IF`、`IFELSE`、`WHILE`、`SWITCH`、嵌套 conditional、body 内 child graph、嵌套 child graph，以及 body 在创建后通过 `cuStreamBeginCaptureToGraph` 填充，均能实例化并得到正确输出。内核在 body 内的 stack 增长只发生在实例化，upload 和 launch 不增加占用；两种 `cuGraphAddNode`/`_v2` 入口均覆盖。CUDA 12.9 禁止把含 conditional 节点的图作为 child graph、按 clone 节点加入或整体 `cuGraphClone`，三条入口均返回 801；body 与 child 组合、重复销毁均保持原生结果。
+
+旧库对带 conditional 节点的图完全跳过 stack 准入：紧配额预加载下 `IF`、`IFELSE`、`WHILE`、`SWITCH`、嵌套、child 和 `_v2` 均在实例化返回 0，余量减少 418,955,264 字节，stack 从 1024 升到 65536；跨同一设备两个 context 的 body 用例仍在当前 context 扩栈到 65536 并把 1,257,816,064 字节余量耗尽。驱动在 `cuGraphAddNode` 成功时才通过 `phGraph_out` 返回本节点所有 body graph 句柄，且数组只在该节点生命周期内有效；库没有可用的 `cuGraphConditionalNodeGetParams` 读取入口，因此必须在添加节点时记录。
+
+实现将 `cuGraphAddNode` 与 `cuGraphAddNode_v2` 挂入库：驱动成功后复制 `phGraph_out` 的 body 数组，连同 owner graph、conditional context 和 size 存入带互斥锁的 `slot_table`；节点句柄复用时覆盖旧记录，fork 子进程重置锁并丢弃继承的记录。实例化递归遍历 conditional body 与 child graph，按图去重防止环，收集 conditional context 及所有 kernel 节点 context；conditional 记录缺失、body 数组无效或任一 body 无法验证时返回显式拒绝，而不是按未知节点跳过。实例化入口在调用驱动前对拒绝返回 `CUDA_ERROR_OUT_OF_MEMORY`（2）、清空 exec，WithParams 同时写 `CUDA_GRAPH_INSTANTIATE_ERROR`；若 upload 准入已持有同卡设备锁，拒绝路径也释放锁并回收遍历快照。`cuGraphDestroyNode` 清理该节点及递归 body 自有记录，`cuGraphDestroy` 清理图自有记录和引用被销毁 body 的父记录，context destroy/detach/primary release/reset 按记录的 context 清理。
+
+修复后条件矩阵预加载紧配额均返回 OOM 2、exec 为空、余量及 stack 不变，输出保持为零；释放填充后重试实例化返回 0，launch 输出正确，stack 从 1024 升到 65536，显式恢复后余量和 1024 stack 复原。`IF`/`IFELSE`/`SWITCH`/`WHILE`、嵌套、child、嵌套 child、capture body、销毁重建和 200 轮交替销毁节点/图压力等组全部通过。跨 context 的 conditional body 紧配额下同样 OOM 2，两个 context 的 stack 均保持 1024 且余量不变；释放填充后重试使两个 context 的 stack 均升至 65536（合计新增 1,681,915,904 字节占用）并输出两个 kernel 的正确结果，仅恢复当前 context 时另一 context 保持 65536。对应的 owner 路径矩阵（`probe_graph_stack_owner`：kernel `ctx` 为空、`func` 缺 `ctx`、异 context kernel、graph move/clone、conditional 跨 context）在原生、预加载充足配额及预加载紧配额下全部与驱动语义一致：拒绝后无残留并可重试。
+
+静态回归：hook 一致性 616 library/616 enum/103 hook/616 wrapper，ABI 签名 85 families，会话路径、导出符号、DT_NEEDED 通过；拆分被 cppcheck 误解析的比较表达式后 cppcheck 2.13 也通过，不再保留旧 `internalAstError`；struct-layout 仍有 CUDA 12.9 头文件的 4 项既有尺寸差异。无 GPU 38 项测试全部通过。未覆盖：conditional 记录分配失败或驱动异常缺记录只能走代码审查的安全拒绝路径，公开 API 无法无故障注入触发；跨设备 conditional（各 context 在不同 GPU）仍等待双卡节点，当前沿用多设备跳过准入的既有边界。普通 launch 首次隐式扩栈仍是已登记的已知缺陷。
+
+### 显式 host NUMA pool 的预算归属（2026-12-25）
+
+显式异步分配的位置由 pool 决定。成功创建或取得 host NUMA pool 后，库在原有进程内 pool 表中登记其位置。该 pool 的显式分配交由驱动执行，设备显存预算和 capture 显存账本不计入其宿主内存。CUDA 12.9 的驱动契约规定导入 pool 不支持新分配，该入口的未知 pool 回退策略保持原样。
+
+GTX 1050 Ti、驱动 580.196.07、CUDA 12.9 工具链，GPU 限额 3072 MiB。原生 CUDA 支持创建及分配此类 pool。用常规设备分配把剩余额度压到约 15.5 MiB 后，再从 host NUMA pool 申请 32 MiB。原库普通及 `_ptsz` 入口均误报 OOM，修复后两路都分配成功并释放。现有普通和 `_ptsz` 的设备 pool 测试均通过单卡用例，异卡用例待双 GPU 验证。
+
+### Pitched 分配按实际行跨度检查预算（2026-12-25）
+
+设备分配以驱动返回的 `pitch` 和行数复核准入时的总预算。若装不下，从设备锁退出后释放尚未交给调用方的分配，避免在共享设备锁下等待驱动。释放成功时清空输出并返回配额 OOM。释放失败时保留调用方可清理的指针和 pitch，并记录告警。UVA 分支仍按实际申请的连续大小记账。无效参数和无法表示的 pitch 尺寸交由驱动处理，准入预算的加法保持精确到超过 `size_t` 的范围。
+
+GTX 1050 Ti、驱动 580.196.07、CUDA 12.9 工具链，GPU 限额 3072 MiB。宽 1 字节、32768 行的合法请求返回 512 字节 pitch，占 16 MiB。在只剩约 7.5 MiB 时，基线分配成功；修复版返回 OOM，余量保持不变。无 GPU 桩覆盖恰好用满、超限撤销、撤销失败、取消状态、无效 pitch 参数和预算加法越界。
+
+### NVML v2 配额视图（2026-12-25）
+
+限额生效时，NVML v1 和 v2 的 `total`、`used` 和 `free` 按配额及可归属的用量生成。v2 的 `reserved` 在该视图中为零，物理固件保留量由无限额视图和内部原生 NVML 查询提供。
+
+在 GTX 1050 Ti、驱动 580.196.07、CUDA 12.9 工具链上，3072 MiB 限额的原视图仍带着 67,239,936 字节的物理保留量，甚至超过该视图当时的 `used`。修复后 `test_nvml_memory_view` 核对 v2 的保留量、总额和余量关系并通过。同一块卡在无限额下的 v1/v2 快照与直接调用原生 NVML 的结果一致。
+
+### Pinned host 内存的设备增长检查（2026-12-25）
+
+`cuMemHostAlloc` 和 `cuMemHostRegister` 仅在驱动调用新增设备占用且超出限额时撤销。宿主内存申请沿用驱动和操作系统的资源限制。若撤销失败，库记录故障并保留成功结果，让调用者仍能显式清理。
+
+在 GTX 1050 Ti、580.196.07 上，用两个 context 的 EAGER CUDA library 初始化制造既有显存超额，然后分别申请和注册 1 MiB 的映射宿主内存。原库两者均报 OOM，修复后两者都成功并释放。无 GPU 桩覆盖无增长的既有超额、有增长的超限与撤销失败，ASan/UBSan 下共 292 项检查通过。
+
+### Graph 压力测试的驱动容量边界（2026-12-25）
+
+GTX 1050 Ti、580.196.07 上的原生 CUDA 对照在同时保留 252 个含 1 MiB alloc node 的 exec 后，下一次添加 alloc node 返回 OOM。循环销毁 context 而保留 exec 也在 252 次后到达该边界。每次显式销毁 exec 的对照完成 300 次。用例 [I] 报告硬件容量限制导致的分项跳过，用例 [J] 显式销毁 exec 后再进入下一轮。
+
+普通和 `_ptsz` 的 [J] 均完成 300 次并验证了后续 launch 的准入。其余若干 Graph 断言仍失败，保留为单卡待查项。
+
+用例 [P] 原先假设它首次在设备上提交到第二条 stream，但前序用例已使用多条 stream。现在主动向第二条 stream 提交并同步，随后检查两条 stream 的复用和准入。GTX 1050 Ti 上，独立运行 [AA] 和修订后的 [P] 时，跨 stream 的不同 exec 在前一次未完成时被拒绝，前一次完成后通过，同一 stream 的复用也通过。同一 exec 跨 stream 仍返回 OOM，该断言保留。
+
+保持 [P] 的前序调用，只把最后一次同 exec 跨 stream 提交替换成原生驱动调用，580.196.07 同样返回 OOM。相同测试二进制在 3072 MiB 配额下对照，原始库 32 通过、7 失败、1 跳过，实施库 37 通过、2 失败、1 跳过。两个剩余失败均为原始库亦失败的 Graph admission 用例，fork 跳过由子进程 CUDA 初始化失败触发。
+
+在同一实现库与 3072 MiB 配额下复查普通和 `_ptsz` 两路。原 [P] 的同一 exec 跨 stream 提交触发驱动 OOM 后，Graph 池仍保留约 1952 MiB。随后 [O]、[Q]、[V]、[W]、[Y]、[Z] 的前置条件受到影响，其中 [Y] 因余量不足停在测试准备阶段。调整 [P] 最后一段，用更小的独立 exec，并填充至配额余量只能容纳一份，同时给驱动保留分配两份的物理空间。前几段继续使用原大小。原测试两路均退出 1，调整后两路均退出 0。[V]、[W]、[Z] 的拒绝和 [Y] 的 70 次成功及第 71 次拒绝均实际执行。[H] 与 [Z] 的双卡分支仍待验证，[I] 仍受驱动同时可创建的 alloc-node 图数量限制。
+
+测试入口 `run_tests_with_env.sh` 接受显式 `CUDA_MEM_LIMIT`，默认仍为 4096 MiB。在 4 GiB 卡上做此项额度对照时使用 `CUDA_MEM_LIMIT=3072m`，为驱动物理分配保留空间。最终 C/C++ 全套 39 通过、0 失败，CUDA fork 仍因子进程初始化错误跳过，Python 框架用例未运行。4096 MiB 下该卡仍会出现 Graph 和物理分配用例失败。
+
+### 单卡同容器与远程会话的多进程显存记账（2026-12-26）
+
+GTX 1050 Ti、驱动 580.196.07、CUDA 12.9。串行运行 `library/test/probes/run_session_probes.sh`，关闭 vmem 跟踪，保留原生对照、预加载和预期 FATAL 的独立日志。首次运行的 worker rendezvous 写错 `A.extra` 标志且缺少 `both.held`，两路 worker 超时；该轮不能用于判定共享配额或隔离，四个 FATAL 负例和已注册 PID 对照仍通过。修正后使用独立临时目录，并在独立会话用例中保证两边直到各自采样和拒绝完成才释放。
+
+| 场景 | 原生对照 | 预加载结果 |
+| --- | --- | --- |
+| 同一远程会话，1024 MiB | 两个 320 MiB 块和 A 的额外 512 MiB 首次申请均成功 | A、B 同时持有 320 MiB 时各见 292 MiB 余量。A 的 512 MiB 申请返回 OOM 2，`dptr` 和余量不变；A 释放首块恢复至 612 MiB，B 仍持有首块时 A 重试成功 |
+| 两个独立远程会话，各 512 MiB | 两边各两次 320 MiB 申请均成功 | 两边同时持有 320 MiB 时各见 146 MiB 余量；第二次 320 MiB 申请均返回 OOM 2，`dptr` 和余量不变；各自释放后恢复至 466 MiB，重试成功 |
+| 同一 Podman 容器，cgroup v2，1024 MiB | 两个 320 MiB 块和 A 的额外 512 MiB 首次申请均成功 | 两个 worker 在 `cuInit` 前均与 runner 同组；提供只读 host procfs，明细日志确认 cgroup 归属，两个进程的配额结果同共享会话（292 → 292 → 612 MiB） |
+
+远程用例在 GPU 服务端的私有挂载命名空间运行；真实 provider 在 `cuInit` 前登记两个 PID，`stop()` 后列表为空。远程模式缺少 session path、缺少可读配额、缺少 `pids.config`、空 `pids.config` 四路分别在对应 FATAL 行记录原因并退出 1；在相同的 512 MiB 配额配置中登记当前活跃进程后，查询成功并报告 466/512 MiB。此轮覆盖单卡服务端 CUDA 和本地容器的配额路径；lupine RPC、集群注入和双卡隔离另行验收。结果未显示需要增加同步或账本机制。
+
+### Async pool 复用及 CUDA 物理分配补测（2026-12-26）
+
+GTX 1050 Ti、驱动 580.196.07、CUDA 12.9。在私有挂载命名空间串行运行原生/预加载对照，预加载额度 1024 MiB，SESSION 模式登记探针 PID，关闭 vmem 跟踪。以下是单卡测量，未修改库行为。
+
+- 普通 async pool（与 Graph 池分开）：默认池 `cuMemAllocAsync` 和显式设备池 `cuMemAllocFromPoolAsync` 均设 512 MiB release threshold，保留 880 MiB 普通分配；申请并异步释放 64 MiB 后同步，此时 `USED_MEM_CURRENT=0`，`RESERVED_MEM_CURRENT=RESERVED_MEM_HIGH=64 MiB`。原生再次申请 64 MiB 成功，`USED_MEM_CURRENT` 增至 64 MiB，reserved、高水位和物理 free 不变，证明复用了已有 backing。预加载余量为 34 MiB，两路重申请均返回 OOM 2，输出指针、余量及池统计不变。`cuMemPoolTrimTo(pool, 0)` 后 reserved 降至 0，高水位仍为 64 MiB，余量恢复到 98 MiB，重试成功；最终清理恢复基线。候选准入需验证 backing 不能复用时的拒绝、并发/跨 stream 依赖、capture 和 `_ptsz`，空闲计数本身不能保证任意申请能复用。
+- 129×8192×4 layered float array 与四级 mipmap 的实际驻留分别为 18/24 MiB，原生和预加载充足时均成功、销毁恢复。紧配额剩 16 MiB 时两路均返回 OOM 2、空句柄且余量不变；相同填充的原生对照均成功。sparse/deferred 属性均返回 1；创建对应普通 array 与四级 mipmap 原生/预加载均成功，创建时增长 0，进一步用 1024×1024 float 创建、8 MiB `cuMemCreate` tile pool、`cuMemMapArrayAsync` 映射/解映射：sparse 单 tile、deferred 全数组均成功，映射未增加驻留，清理恢复。紧配额余 4 MiB 时 array 创建仍成功且零增长，tile pool 返回 OOM 2、句柄为空、余量不变；原生同填充仍可完成映射。deferred 报告 4 MiB backing、64 KiB 对齐。
+- VMM 最小和推荐粒度均为 2 MiB；原生/预加载的粒度 ±1 字节返回 `CUDA_ERROR_INVALID_VALUE`（1）、无句柄或增长；2 MiB 合法请求增长正好 2 MiB、释放完全恢复。16 MiB 配额余量内 2 MiB 成功，20 MiB 返回 OOM 2、输出和余量不变；同填充原生两者均成功。CUDA 13.4 头文件将 localized device/domain 编码放在 `CUmemLocation` 的 union 内，location type 为 6；当前驱动对 locality-domain count（属性 149）两路均返回 1（INVALID_VALUE）。location type 6 的粒度查询两路均返回 2 MiB，但 `cuMemCreate` 两路均返回 1、空句柄；正向准入待支持驱动与设备。
+- Green context 原生和预加载充足额度均成功，`cuGreenCtxCreate` 增长 50 MiB，销毁完全恢复。预加载仅余 16 MiB 时仍成功并使余量归零，原生同填充亦成功；独立缺口待评估。验收应确认拒绝的返回码、句柄、current context 和余量，释放填充后重试成功，撤销失败时保留调用者可清理的句柄。
+
+### Green context 单卡准入与回滚（2026-12-26）
+
+`cuGreenCtxCreate` 在 `dev` 指定的设备上增长，创建不会切换 current context；`cuGreenCtxDestroy` 释放 green context 对该设备 primary context 的引用。复用 context/module 的驱动增长检查：按 `dev` 采样，通过设备额度锁复查增长，离开该锁后销毁。仅销毁成功才清空输出并返回 OOM；驱动原始错误原样传回，销毁失败保留原成功结果及可清理句柄。销毁转发不引入账本。桩分别覆盖驱动错误、拒绝回滚和销毁失败后调用者清理。
+
+`probe_green_ctx_quota` 在 GTX 1050 Ti / 580.196.07 / CUDA 12.9 上按直接调用、五参及四参 `cuGetProcAddress` 各跑原生、旧库和修复库，共 9 路实际执行。原生同量填充后创建增长 50 MiB；旧库 1024 MiB 配额下仅余 16 MiB 仍成功、余量归零。修复库三条入口均为 OOM 2、空句柄、current 保持、余量仍为 16 MiB；释放填充后重试成功，增长 50 MiB，销毁后恢复。跨设备归属留最终双卡窗口。
+
+### 普通 async pool 复用与回滚对照（2026-12-26）
+
+`probe_async_pool_quota{,_ptsz}` 覆盖默认/显式设备池与普通/`_ptsz` 四组；每组 8 路原生和 7 路预加载，共 60 路执行并满足对照断言。预加载使用 1024 MiB 配额，保留 64 MiB pool backing 时余量为 34 MiB。关闭 opportunistic 和 internal dependency reuse，保留显式事件依赖 reuse；host callback 阻塞生产 stream，前后均查询为未完成。
+
+| 场景 | 原生 | 当前库 |
+| --- | --- | --- |
+| 已完成 free、同 stream 排在 free 之后、跨 stream 显式等待 free 事件 | 复用，reserved/high/headroom 不变 | OOM 2，指针与 backing/余量保持：误拒 |
+| 仍持有活跃块、独立 stream 未等事件 | 另增 64 MiB backing | OOM 2，指针与 backing/余量保持：正确拒绝 |
+| 两线程从同一池同时申请 | 两个不同指针，共新增 64 MiB backing | 两路 OOM 2，均未改写指针，池未增长 |
+| Capture | 生成 alloc/free 两节点，无普通池增长 | 拒绝且 capture 可结束，图中零节点 |
+| 阻塞 stream 上 enqueue alloc → async free → trim | `used` 已回 0，但仍新增并保留 64 MiB backing；解除阻塞、同步并再次 trim 后才恢复 | 原生专用对照 |
+
+独立 stream 和显式等待用例在提交前同为 reserved 64 MiB、used 0，实际增长却不同；不能用两者的差值准入。即使串行化两个 hook 调用，普通池属性也不提供可锁定的复用承诺；先提交再异步 free/trim 的候选在阻塞 stream 上无法及时还回 backing，同步则会等待调用者的工作。保留现有生产边界，后续候选须证明每次实际增长的准入、流顺序及清理契约，再改实现。预加载各路清理和 trim 后均可重试并恢复余量。
+
+另以临时显式池副本在创建时设 `CUmemPoolProps.maxSize=64 MiB`。两版 ABI 的池计数均显示：空闲/同流/显式事件等待可复用，活跃和独立流由驱动拒绝，两线程恰一成功，失败输出被驱动置零；capture 仍生成两个节点。首轮按预加载语义断言失败指针保持，并要求原生全卡余量逐字节恢复，因驱动输出和设备余量波动未通过。按原生输出重跑的 14 路中，13 路通过，普通入口竞争组仅全卡余量快照相差 2 MiB，池计数与竞争结果符合预期；单独再跑竞争组，每个 ABI 3 轮均通过。这个上限只能在创建显式池时设定，不能对既有池或默认池临时设定，不能作为通用修复。
+
+### 显式 setter 等待与 Graph stack 恢复（2026-12-26）
+
+在增长桩中分别阻塞首次 `cuCtxSetLimit` 和超限恢复调用。旧库首次调用时另一 context 可分配，恢复调用则占着设备额度锁；桩模拟同时释放无关显存后，即使额度足够，另一 context 的分配仍等恢复退出。同 context 竞争另有可重复反例：Graph 读取原 stack 32 KiB，显式 setter 成功设为 16 KiB，Graph 扩栈超限回滚时把成功的设置覆盖成 32 KiB。修复前 1245 项检查有 4 项失败。
+
+显式 setter 与已识别的同设备 Graph stack 检查共用进程内每设备 mutex，覆盖读取、驱动调用和回滚；两者均先取该 mutex，再取设备额度锁（包括 WithParams upload 准入）。显式 setter 仅在增长复查期间持设备额度锁，初次调用和恢复均在锁外；恢复失败仍保留驱动原成功结果。桩中两次等待期间另一 context 均能分配；Graph 回滚完成后 setter 生效，最终为 16 KiB。Graph 驱动调用期间仍沿用既有设备额度锁。此轮不处理普通 launch 首次隐式扩栈，也不改变跨设备 Graph 待验范围。
+
+真机以 3072 MiB、30% SM、vmem 开启重跑：同 context 的 blocker 让首次 setter 等约 800 ms，另一 context 的 1 MiB 分配约 0.4 ms。`test_ctx_module_limit` 56 检查、Graph admission 普通/`_ptsz`（含 WithParams+UPLOAD 拒绝与重试）、capture running、conditional `ifelse` 紧配额和同卡双 context `cond-cross` 均通过。两条 conditional 探针确认 OOM、exec 空、输出为零、拒绝时 stack/余量不变和重试输出正确；`ifelse` 恢复原 stack/余量，`cond-cross` 探针在重试后只显式恢复调用方 stack，另一 context 保留成功实例化后的 stack，随清理销毁。Graph admission 双设备和驱动容量受限的 300 活图分项跳过（实际 252）；首轮漏设 SM 限额的 GAP 分项跳过，补设后执行。超限恢复等待和同 context setter/Graph 的受控交错由桩验证。
+
+修复后 `test_driver_growth_limit` 在 Release 和 ASan/UBSan 下各 1247 项通过；日志中的锁超时及不可用为故障注入。WSL 未安装 CUDA SDK，ABI 分类在 GPU 节点使用 CUDA 头文件验证；CUDA hook 一致性、会话路径及导出检查通过。
+
+WSL 无 GPU 全量测试在 Release 和 ASan/UBSan 下各通过 39 项，无跳过。首轮脚本在进入 ASan/UBSan 后触发 220 秒外层超时，延长时限后两套完整重跑通过。
+
+### 单卡收尾回归与双卡入口
+
+从 `344c7272` 的 Git 归档在单卡节点重建，私有挂载命名空间内串行运行 Release、GPU ASan/UBSan。首次构建因 CUDA 12.9 头文件上既有四项 struct-layout 尺寸差异停止；按仓库规则用 `VGPU_RUN_HOOK_CHECKS=OFF` 重建。配额 3072 MiB，SM 30%，vmem 开启。Release runner 退出 1：39 个 C/C++ 进程通过、CUDA fork 跳过；三个 Python 脚本因框架导入失败跳过，TensorFlow 2 脚本退出 0 但没有 GPU 执行证据，legacy TensorFlow 入口失败。GPU sanitizer 按匹配的 `CC=cc` 装入 ASan runtime，7 个 Driver API 进程通过，含 Graph admission 两种 ABI、async accounting 两种 ABI、VMM、pool trim 和 capture running。此处 GPU 结果与 WSL 无 GPU 39/39 和定向桩 1247/1247 分开计数。
+
+双卡入口和必查标记见 [探针矩阵](../library/test/probes/README.md#dual-gpu-acceptance)。报告分列 UUID/配额逆序、跨进程设备锁、显式池/VMM、Graph launch/upload、conditional、CUDA library split、green context、SM 与账本；退出 77 或缺少实际双设备分支标记仍属于未验收。普通首次 launch 隐式扩栈、async pool 误拒继续保留原复现。locality-domain 正向验证等待能成功查询属性 149 并支持位置类型 `0x6` 的驱动及设备。
+
+独立 Python GPU 校验：用缓存 CUDA 镜像的 cuDNN 9 库补齐依赖后，PyTorch 2.5.1+cu124 与 TensorFlow 2.21.0 在原生和预加载两路均在 GPU 0 上计算并回读 `16777216`。此结果与 Release runner 的 Python 导入或 legacy TF 结果分开。CuPy wheel 下载未完成；MXNet cu112 原生导入缺 `libnvrtc.so.11.2`，两者没有预加载通过记录。
+
+CUDA fork：原生与预加载的已初始化父进程对照均为子进程 `cudaDeviceReset` 返回 3、退出 77，父进程前后均可执行 CUDA、读回 42。未初始化父进程的 child-first 和已初始化父进程的 fork+exec 对照均在两种模式读回 42、退出 0。原 `test_fork_inherit` 仍因该驱动的初始化前置条件跳过。
+
+双卡探针在单卡节点只执行跳过守卫：UUID/锁、green context、conditional、CUDA library split、显式池/VMM、SM 均退出 77。
+
+双卡入口 SM 解析回归（无 GPU）：按 `probe_launch_device` 的实际输出格式读取第 10 列（第 9 列为 current ordinal 0），分别记录两份日志的样本数与速率。正序和逆序均通过 100.5 → 12.4 launches/s 样例；100.5 → 100.5、缺 control 行（空文件）及缺 limited 行均判为未通过。`bash -n` 通过，真机速率待双卡节点。
+
+CUDA library 双卡验收：`split` 保留 EAGER/LAZY × 内存/文件 × 原生/预加载执行对照，两卡均须读回 73、卸载后恢复各自余量。原生对照需在 peer 实测超过 64 MiB 增长才可解释 `split-tight`：EAGER 对应 ordinal 0 current 时的 load；LAZY 对应已在 peer 学习增长后，在该卡的新 context 取函数。紧配额预期 OOM、空句柄、两卡余量和 caller 不变，释放后重试并复查卸载。源码审查发现 EAGER load 的增长准入只在单可见卡启用；这是一条待原生+预加载对照的独立候选路径，尚无双卡实测缺陷结论。LAZY 的新 context 对照与首个 materialization 的已知边界分别记录。
+
+双进程配额争用另设探针：同 cgroup v2 的父进程在 ordinal 0 留 64 MiB，独立 exec 的 worker 在同卡申请 96 MiB 必须 OOM 且指针/余量不变。父进程在 filler 仍有效时于 ordinal 1 分配并读回 42，释放后 worker 重试成功，两卡余量须恢复。此用例和跨进程 OFD 锁、跨设备 async 账本分别验收。
+
+入口审核和实测：每个进程清理旧缓存配置，避免 100/100 对照把 10/100 覆盖掉。入口先保存物理卡 UUID、驱动和显存，再按正序/逆序保存每项日志和汇总。Graph 和 async ledger 的 `--dual` 只执行目标双设备分项；退出 77 或缺少实际分支标记时不计通过。用模拟进程验证双序正确通过时退出 0，逆序等速、缺速率行或退出 77 时均退出 1。
+
+CUDA 12.9 构建、`bash -n` 和 `git diff --check` 通过。单卡 GTX 1050 Ti（580.196.07）串行复测：矩阵的不存在第二 UUID 对照退出 1；映射/锁、双进程争用、pool/VMM、library split 及 EAGER/LAZY 紧配额、green、conditional、SM、Graph/ledger 两种 ABI 的 `--dual` 均退出 77。单卡 EAGER `quota`、LAZY `lazy-quota`、Graph/ledger 两种 ABI 的常规入口均退出 0，无双卡通过标记。首次手工运行缺被测 `.so`，不计入回归结果；重建 preload 后重跑。真实双卡仍未执行。
+
+CUDA 13 显式 context ABI（GTX 1050 Ti，580.196.07，CUDA 13.0 头文件）：`test_getproc_routing --context-abi` 使用真实驱动作为两个 resolver 的对照。旧版在 `cuCtxSynchronize` 基础名请求 13000 时把驱动的 `_v2` 指针替换成旧 wrapper，两个查询入口均失败。修订后按驱动指针匹配显式 ABI，未知指针保留驱动结果；无 current context 时，显式查询及同步成功，旧 ABI 保持驱动返回 201。请求 `_v2` 字符串和不可用版本时保留驱动的状态与空指针。`cuCtxCreate` 3020、`cuMemAdvise` 8000 的两个旧 ABI 查询和实际调用通过。`test_graph_mem_admission{,_ptsz} --explicit-sync` 先令目标 Graph 有事件记录，再在另一 context current 时同步目标；旧版后续发射误拒为 OOM 2，修订版两种 ABI 均成功，调用者的 current 不变。
+
+显式 context 驱动桩覆盖缺少符号、参数透传、无 current context 及驱动错误，`test_driver_growth_limit` 1252/1252。CUDA hook 一致性与全部 20 对 ABI 导出检查通过。日志目录 `/var/tmp/vgpu-ctx13.BogBlG`。
+
+VMM import 单卡对照（GTX 1050 Ti、580.196.07、CUDA 12.9、768 MiB、cgroup v2）：同一 4 MiB backing 用原 handle 和导入 handle 各映射一次；释放原 handle、关闭 fd 并只解映射第一半后，第二半仍读回 73。解映射第二半后，单独存活的 import handle 仍精确占 4 MiB。紧配额 `cuMemCreate` 返回 OOM 2、余量不变，释放 import 后恢复到基线，同请求重试成功。原有 orphan 对照均通过，无需调整生产记账。日志 `/var/tmp/vgpu-ctx13.BogBlG/vmm-import.log`。
+
+Device malloc heap 单卡确认缺口（GTX 1050 Ti、580.196.07、CUDA 12.9）：设置 512 MiB heap 后 NVML 进程驻留仍为 48 MiB；加载带 device `malloc` 的 cubin 后为 56 MiB，取函数不再增长。首次 kernel 实际分配并释放 4 MiB，NVML 驻留增加 514 MiB 到 570 MiB；同步后读回 73，卸载 module 不释放 heap，销毁 context 后归零。原生和 3072 MiB preload、512 MiB preload 三组在 EAGER/LAZY 下均执行成功；512 MiB preload 组报告余量 0 且实际驻留越限 58 MiB。CUDA 13.0 公开函数属性没有指示 kernel 会执行 device malloc 的属性。需另行设计只在真正需要 heap 时生效的准入；不能用 setter 预扣代替。对照源码及六组日志在 `/var/tmp/vgpu-ctx13.BogBlG/heap-*`。
+
+入仓探针 `probe_device_malloc_heap` 将 `used`、`unused` 两个 kernel 放入同一个 cubin。EAGER/LAZY × 原生/3072/512 MiB 共 12 组都读回 73 并在销毁后归零。512 MiB 预加载时，调用 `malloc` 的分支再次达到 570 MiB；同 cubin 中未调用 `malloc` 的分支维持 56 MiB，剩余 473,481,216 字节。以 module 文件是否含 `malloc` 作统一预扣也会误拒该对照。现有公开入口没有可靠的 launch 前判断或 launch 后撤销，暂未改变生产准入。日志 `/var/tmp/vgpu-ctx13.BogBlG/single-matrix.TuOPo3/heap-*.log`。
+
+复跑 12 组结果一致（`single-matrix.wVLuJ8/heap-*.log`）。额外原生 EAGER/LAZY 对照（`heap-boundary.ByG94N`）中，显式 `cuFuncLoad` 后两分支均为 58,720,256 字节；使用分支 launch 后已达 597,688,320 字节并写出 73，降回 8 MiB heap 返回 `CUDA_ERROR_INVALID_VALUE` (1) 且未释放驻留。未使用分支降额成功，驻留不变。CUDA 公开函数属性描述寄存器、线程、栈上/共享资源等，不提供实际 heap 使用标志；load 状态仅表示函数是否已加载。setter/模块预扣误拒合法调用，静态符号扫描不能判断运行时路径，试跑会执行用户代码；强制同步、事后拒绝或销毁 context 也无法撤销输出并保留既有工作、capture 及并发语义。没有可验证的小改法，生产逻辑不变，提交前拒绝、无输出/残留与释放后重试仍未验收。
+
+真实 lupine RPC：配对的 `v2.2.2-cuda-12.9.1` 静态 client/server 在单卡 Podman 节点实跑。客户端没有 GPU 设备或真驱动，只链接 shim，并为两个会话各注入 `LUPINE_SESSION` 和 `LUPINE_WORKLOAD_ID`；服务端使用 host PID、预加载库及 checkpoint provider。主机构建的库要求高于 glibc 2.28，改用该基线重建；托管 CUDA/NVML 的 CDI 目录加入服务端 `LD_LIBRARY_PATH` 后，512/768 MiB 会话均初始化成功，在恰余 64 MiB 时拒绝 96 MiB 请求（OOM 2，空指针、余量不变），释放填充后重试、读回 42 并恢复余量。服务端子进程 PID 在会话中可见，正常断连后删除。无配额会话在 provider 被拒，客户端 `cuInit` 返回 46；普通退出复跑触发客户端清理超时。最终独立探针在负例记录 `cuInit` 后直接退出，有效会话仍走正常退出，整套退出 0。此结果为真实 transport 的验收，与本地 provider 对照及待测的 Kubernetes 注入分开。
+
+### 单卡完整回归（2026-12-26）
+
+在同一 GPU 上以 3072 MiB 显存额度、30% SM 限额并开启 vmem，使用私有挂载命名空间与 Release 库运行 `library/test/run_tests_with_env.sh`。逐项日志中 39 个 C/C++ 测试报告 PASS；`test_fork_inherit` 的子进程在 `cudaDeviceReset` 返回 3（初始化失败），以 77 跳过，仍需支持 fork+CUDA 的环境。单卡 PASS 不覆盖双设备分支。
+
+Python 两个 PyTorch 用例和 MXNet 因框架导入失败而跳过；独立导入对照分别缺 `libcudnn.so.9` 和 `libnvrtc.so.11.2`。TensorFlow 2.21.0 的 `limit_tensorflow2.py` 退出 0，但设备枚举为空，不能计为 GPU 验收；旧版 `limit_tensorflow.py` 因缺 `tf.Session` 在到达限额检查前退出 1。整套 runner 退出 1，逐项计数为 40 PASS、1 FAIL、4 SKIP（runner 的 `total=42` 未计入 3 个导入阶段跳过）。
+
+### 双卡前的单卡与模拟对照（2026-12-26）
+
+追加单卡全套回归使用当前生产源码（`e121d63a` 至探针提交无生产差异），GTX 1050 Ti / 580.196.07 / CUDA 12.9，私有配置与 `/tmp`、3072 MiB、30% 算力、vmem 开启。预加载 Release 库的测试程序 39 通过，1 跳过（`test_fork_inherit`：reset 3、父 0、子 77）；Python 不在本轮范围。GPU ASan/UBSan 的七个 driver API 进程全部通过，没有 sanitizer 报告。首轮用系统 `gcc` 11 预加载 `libasan.so.6`，而库由 `cc` 13 构建、依赖 `libasan.so.8`，两套 runtime 同时加载在 ASan 初始化时报 shadow 地址冲突。复跑指定 `CC=/usr/bin/cc`，只对被测进程预加载，与库依赖匹配。两套运行的双卡子项和 252/300 live graphs 的容量受限子项均跳过。日志根目录 `/var/tmp/vgpu-ctx13.BogBlG/extra-release.ynhSm2`，摘要 `release-summary.log`、`san-summary.log`、`san-direct-summary.log`、`san-matched-summary.log`，逐项日志在 `logs/`。
+
+普通 `cuLaunchKernel` 首发扩栈只验证了一个候选：同 context 非 capture 路径读取 kernel local bytes 和现有 stack limit，检查空维度和 block 线程总数后复用 `cuCtxSetLimit`。GTX 1050 Ti / 580.196.07 / CUDA 12.9，EAGER/LAZY × standard/PTSZ 四组结果一致。原生、当前库和候选的正常 launch 均写入 1…128；3072 MiB 配额下剩 418955264 字节时，当前库 launch 成功且输出被写入、余量归零，候选返回 OOM 2、全部输出为零、余量与 1024 字节 stack 保持，释放填充后重试写入 1…128。零线程和超大 block 保持原生错误。
+
+同一 PTX kernel 另用合法网格和 block 请求 1 GiB 动态共享内存。原生与当前库返回 `CUDA_ERROR_INVALID_VALUE`（1），stack 和余量均不变；候选在宽配额虽返回 1，却把 stack 从 1024 提至 65536 字节且减少余量 840957952 字节，在紧配额还把返回码改成 OOM 2。候选因此拒绝合入；未继续验证 capture、跨 context 或并发。临时构建与逐项日志：`/var/tmp/vgpu-ctx13.BogBlG/extra-stack.sxtFay`。
+
+追加 locality 探针：统一入口按 UUID 串行检查显式/default/current 池及 Graph launch/upload，每项运行 standard/PTSZ。先跑原生 placement/readback，再验证紧额 OOM、未改变输出与余量、释放重试、非法域原生错误一致；Graph 分别在建节点和提交阶段检查 OOM，同一进程预期 slot 0 计数 1、2。成功重试检查 pointer domain 并读回 73；此处是 cold placement，跨域 backing 复用仍未验证。CUDA 13.4.2 两种 ABI 构建成功；GTX 1050 Ti 十个原生子项均在属性 149 返回 1、退出 77（`/var/tmp/vgpu-ctx13.BogBlG/extra-locality.tBMT89`），没有执行池或 Graph 分配。runner fixture 正例通过，拒绝非法域结果缺失/失配、缺 Graph 第二样本、错误 host slot、既有 Graph PTSZ/双序错误和无非零域证据；原生 upload 不支持时显示原返回码 801，紧额项受阻（`/var/tmp/vgpu-ctx13.BogBlG/mock-locality-pool-graph.1vMbbW`）。
+
+最终回归：无 GPU 39/39、Vulkan mock 10/10，定向驱动桩 Release 与 ASan/UBSan 各 1294/1294（含无配额 legacy NVML count）；CUDA 13.4.2 严格 ABI 检查 87 家族通过。统一 runner fixture 接受原生与预加载错误一致，拒绝无效域错误缺失/失配、缺额度指标、Graph PTSZ 跳过、双卡矩阵失败及无多域正证据（`/var/tmp/vgpu-ctx13.BogBlG/mock-locality-errors.4MyABZ`）。
+
+最终库在 GTX 1050 Ti / 580.196.07 / CUDA 12.9，以私有配置、3072 MiB 显存、30% 算力并启用 vmem，串行重跑 standard/PTSZ async 和 Graph、运行中 Graph capture、runtime capture 六个进程，均退出 0 并报告 PASS。async 跨线程结束、joined/unjoined/NULL 结束、多 context 和多线程 PTDS 已执行；Graph [W] 停驻线程与另一线程的拒绝已执行。双卡子项仍跳过；Graph 表扩容用例在 252/300 个原生 live graphs 达容量上限，未计通过。日志：`/var/tmp/vgpu-ctx13.BogBlG/predual-ptds.G63c3C`。两个独立 cgroup-v2/PID namespace 均在 local PID 1 上独立占用 384/512 MiB 并读回 42；实际 host PID 重用仍未验证。
+
+后续 disposition：device malloc heap 首用越限列为已知缺陷暂缓；恢复时须证明提交前拒绝、输出与余量不变、释放后重试以及未用 heap、capture、并发语义。初始化后 CUDA fork 与远程 Kubernetes 注入为独立未验项，均不阻塞双卡。前者需要原生子进程能继续，再验证预加载读回、迭代、配额与清理；后者需要真实远程消费 Pod 在本地无 GPU/真驱动且经集群注入的条件下验证会话注册、配额拒绝、读回、断开/删除回收及缺配额拒连。本地 CDI、有效及缺配额 shim RPC、child-first 和 fork+exec 的实测结果仍有效。普通首发隐式扩栈和 async pool 复用误拒维持暂缓；GPU 迁移单独跟踪。
+
+CUDA 13.4.2 布局检查匹配 62 个类型及 12 个类型的字段偏移；`CUmemLocation` 保持旧 `id` 的布局，localized 的设备和域分别位于独立字节。桩在当前设备与目标设备不同、域号为 1 时复现了 VMM、显式 pool standard/PTSZ、Graph alloc node 和 upload 共五处超限调用。修订后统一按 `localized.deviceId` 查设备配额；域能力查询不支持或域无效时，VMM 和 Graph node 仍由驱动返回错误；池仅在创建或查询成功后记录归属。Graph 仍沿用设备级 pool 统计；不同域间 pool 复用能力及实际 Graph 放置须靠支持硬件确认。真机统一入口比较原生与紧额度下的无效域返回码，并要求非零域放置和读回，GTX 1050 Ti 原生能力仍受阻。
+
+- GTX 1050 Ti 保持驱动 580.196.07 和 CUDA 12.9。原生和预加载用同一笔 4097 MiB 请求，物理总量 4096 MiB，预加载配置额度 5120 MiB。两路都返回 OOM 2、空指针、余量不变，小申请读回 42；预加载仅报一次 `oom_driver_return host_device=0 total=1`。768 MiB 配额下申请 769 MiB 的独立对照归为 `oom_total_limit`。高于物理的配置下 `cuMemGetInfo` 总量受原生 CUDA 总量限制，NVML 仍报告配置额度；双卡 runner 同时核对两种视图。日志 `oom-recheck.RcfyA9`。
+- 单卡 Vulkan-only 使用同一 GPU、同一层、同一 30% cap，各跑 10 秒。core-off 309.3 submits/s、无节流上报；core-on 94.7 submits/s、10 条 rate-limit 样本均落在 slot 0。重复使用 off 日志作为 on 或改查 slot 1 均失败（`vk-throttle.mwwHFW`）。双序模拟对照（`mock.xUgE8u`）全通过；重复/错分类/反序错 slot 的 OOM、SM 未降速/缺行/跳过/错 slot、混合 UUID 错配以及 Vulkan 零工作/速率相同/off 有节流/错 slot 均退出 1。真实双卡混合节流和反序 UUID 归属仍待硬件。
+- 四个 Python GPU smoke 的原生和预加载校验和均为 `16777216`：PyTorch 2.5.1+cu124、TensorFlow 2.21.0、CuPy 13.6.0、MXNet 1.9.1。MXNet 使用 CUDA 11.8 wheel 的 NVRTC 11.2 和本地 `np.bool` 兼容包装。两个独立 cgroup v2/PID namespace 中的进程均为本地 PID 1，各以 512 MiB 配额占用 384 MiB 并读回 42；真实 host PID 重用没有实测。
+- CUDA child-first 与 fork+exec 原生/预加载均读回 42。已初始化父进程 fork 的子进程在原生和预加载下均于 `cudaDeviceReset` 返回初始化错误 3，父进程退出 0、子进程退出 77；子进程继承后的 GPU 迭代和配额未执行。
+- 无配额 lupine shim 复跑：同一 release、无本地 GPU/驱动的客户端 `cuInit=46`，服务端明确报告无可读会话配额并拒绝；带 `strace` 和不带 `strace` 均正常退出 0。同批有效 512 MiB 会话照常 OOM、重试读回 42、恢复余量并正常退出。日志 `rpc-exit.xfa1Xf`、`rpc-exit.QSBOEV`。集群远程注入未部署；本机 CDI 结果单独见 `docs/how_to_use_cdi_device_injection.md`。
+- CUDA 13.4.2 头文件构建的查询探针在 580.196.07 上执行四次无 current 的显式 context 调用并通过（`abi134.log`）；standard/PTSZ 显式 Graph 同步在另一 context current 时也实测通过（`graph134-{standard,ptsz}-fixed.log`）。同头文件构建 locality-domain 探针，1050 Ti 原生 attribute 149 返回 1，不能作为正向证据。源码中的 `cuMemCreate` 仍只按 DEVICE 记账，类型 `0x6` 需待原生支持后确认；统一入口要求正向 placement/readback 和预加载拒绝，模拟对照中缺 OOM 指标、PTSZ 跳过、无可用 locality 或矩阵失败均退出 1（`mock-acceptance.XEgkYO`）。
+
+### 单卡 GPU ASan/UBSan（2026-12-26）
+
+使用 `-DVGPU_SANITIZE=ON` 构建库，按 `library/test/run_gpu_sanitize.sh` 的直接 Driver API 矩阵验证。首次手动命令漏装被测库，断言因 preload 前置条件不满足而跳过；随后默认 `gcc` 预加载 ASan 6，而 CMake 的 `cc` 构建依赖 ASan 8，诊断对照确认两个运行时同时加载并触发 shadow mapping 冲突，7 路均在启动时报错。重跑指定 `CC=cc`，仍用 3072 MiB、30% SM、开启 vmem，将 preload 放在 `timeout` 启动的测试进程上。`test_graph_mem_admission{,_ptsz}`、`test_alloc_async_accounting{,_ptsz}`、`test_vmm_accounting`、`test_graph_pool_trim`、`test_graph_capture_running` 均报告 PASS，runner 退出 0、无 ASan/UBSan 报告。此矩阵不覆盖双设备分支或 Python、CUDA runtime 的符号拦截。

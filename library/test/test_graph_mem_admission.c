@@ -19,7 +19,7 @@
  *   [G] after a trim returns the pool's pages, a launched exec is checked again
  *   [H] a graph allocating on two devices is checked on each (needs 2 GPUs)
  *   [I] graphs past what a fixed table of 256 held are still checked
- *   [J] graphs stay checked in a process cycling contexts
+ *   [J] graphs stay checked in a process cycling contexts and execs
  *   [K] a cuGraphExecUpdate under another context leaves the exec's record with its own
  *   [L] an idle pool counts for what is captured next, and only as far as it goes
  *   [M] temporaries reused inside a graph are not checked as their sum
@@ -372,7 +372,7 @@ static int trim_rechecks(void) {
 }
 
 /* --------------------------------------------------------------------- [H] */
-/* A graph allocating on two devices is checked on each of them: its launch is
+/* A graph allocating on two devices is checked on each of them: submission is
  * refused while either device's headroom is taken -- including the device
  * that is not the current context's -- and accepted once freed. Never more
  * than one device lock is held, so it cannot deadlock. Needs two devices. */
@@ -382,7 +382,12 @@ static CUresult launch_and_wait(CUgraphExec ex) {
   return r;
 }
 
-static int multi_device_checked(void) {
+static CUresult submit_two_device_graph(CUgraphExec ex, int upload) {
+  CUresult r = upload ? cuGraphUpload(ex, g_stream) : cuGraphLaunch(ex, g_stream);
+  return r == CUDA_SUCCESS ? cuStreamSynchronize(g_stream) : r;
+}
+
+static int multi_device_operation(int upload) {
   int count = 0;
   cuDeviceGetCount(&count);
   if (count < 2) { printf("  SKIP (needs 2 devices, have %d)\n", count); return -1; }
@@ -416,26 +421,30 @@ static int multi_device_checked(void) {
   int failed = 0;
   /* Current device full. */
   CUdeviceptr filler = fill_leaving(need / 2);
-  CUresult r = launch_and_wait(ex);
-  describe("cuGraphLaunch (current device's headroom taken)", r);
+  failed |= !filler || headroom() >= need;
+  CUresult r = submit_two_device_graph(ex, upload);
+  describe(upload ? "cuGraphUpload (current device's headroom taken)" :
+                    "cuGraphLaunch (current device's headroom taken)", r);
   if (r != CUDA_ERROR_OUT_OF_MEMORY) failed = 1;
   if (filler) cuMemFree(filler);
   /* The other device full: checked by the allocations' location, not by the
    * current context. */
   CHECK_DRV_API(cuCtxPushCurrent(octx));
   filler = fill_leaving(need / 2);
+  failed |= !filler || headroom() >= need;
   CUcontext popped = NULL;
   CHECK_DRV_API(cuCtxPopCurrent(&popped));
-  r = launch_and_wait(ex);
-  describe("cuGraphLaunch (other device's headroom taken)", r);
+  r = submit_two_device_graph(ex, upload);
+  describe(upload ? "cuGraphUpload (other device's headroom taken)" :
+                    "cuGraphLaunch (other device's headroom taken)", r);
   if (r != CUDA_ERROR_OUT_OF_MEMORY) failed = 1;
   if (filler) {
     CHECK_DRV_API(cuCtxPushCurrent(octx));
     cuMemFree(filler);
     CHECK_DRV_API(cuCtxPopCurrent(&popped));
   }
-  r = launch_and_wait(ex);
-  describe("cuGraphLaunch (both freed)", r);
+  r = submit_two_device_graph(ex, upload);
+  describe(upload ? "cuGraphUpload (both freed)" : "cuGraphLaunch (both freed)", r);
   if (r != CUDA_SUCCESS) failed = 1;
   cuGraphExecDestroy(ex);
   cuCtxSynchronize();
@@ -444,8 +453,17 @@ static int multi_device_checked(void) {
   return failed;
 }
 
+static int multi_device_checked(void) {
+  int launch = multi_device_operation(0);
+  if (launch < 0) return launch;
+  int upload = multi_device_operation(1);
+  if (launch == 0 && upload == 0) puts("dual graph launch and upload: PASS");
+  return launch || upload;
+}
+
 /* A hand-built alloc-node graph's exec, with its graph gone. */
-static CUgraphExec hand_exec(size_t bytes) {
+static CUgraphExec hand_exec_with_alloc_result(size_t bytes, CUresult *alloc_result) {
+  if (alloc_result != NULL) *alloc_result = CUDA_SUCCESS;
   CUgraph g = NULL;
   if (cuGraphCreate(&g, 0) != CUDA_SUCCESS) return NULL;
   CUDA_MEM_ALLOC_NODE_PARAMS ap;
@@ -456,13 +474,19 @@ static CUgraphExec hand_exec(size_t bytes) {
   ap.bytesize = bytes;
   CUgraphNode an = NULL, fn = NULL;
   CUgraphExec ex = NULL;
-  if (cuGraphAddMemAllocNode(&an, g, NULL, 0, &ap) != CUDA_SUCCESS ||
+  CUresult alloc = cuGraphAddMemAllocNode(&an, g, NULL, 0, &ap);
+  if (alloc_result != NULL) *alloc_result = alloc;
+  if (alloc != CUDA_SUCCESS ||
       cuGraphAddMemFreeNode(&fn, g, &an, 1, ap.dptr) != CUDA_SUCCESS ||
       cuGraphInstantiateWithFlags(&ex, g, 0) != CUDA_SUCCESS) {
     ex = NULL;
   }
   cuGraphDestroy(g);
   return ex;
+}
+
+static CUgraphExec hand_exec(size_t bytes) {
+  return hand_exec_with_alloc_result(bytes, NULL);
 }
 
 /* The big graph must be refused with the headroom taken, however many graphs
@@ -493,28 +517,35 @@ static int many_live_graphs(void) {
   trim_pool();
   static CUgraphExec ex[LIVE];
   int made = 0;
+  CUresult alloc = CUDA_SUCCESS;
   for (int i = 0; i < LIVE; i++) {
-    ex[i] = hand_exec(1 << 20);
+    ex[i] = hand_exec_with_alloc_result(1 << 20, &alloc);
     if (ex[i] == NULL) break;
     made++;
   }
   printf("  %d live graphs\n", made);
-  int failed = made != LIVE;
-  failed += big_graph_is_refused("cuGraphLaunch (after them, headroom taken)");
-  /* An early one still has its record. */
-  CUresult r = cuGraphLaunch(ex[0], g_stream);
-  cuStreamSynchronize(g_stream);
-  describe("cuGraphLaunch (the first of them)", r);
-  if (r != CUDA_SUCCESS) failed++;
+  int failed = 0;
+  if (made == LIVE) {
+    failed += big_graph_is_refused("cuGraphLaunch (after them, headroom taken)");
+    /* An early one still has its record. */
+    CUresult r = cuGraphLaunch(ex[0], g_stream);
+    cuStreamSynchronize(g_stream);
+    describe("cuGraphLaunch (the first of them)", r);
+    if (r != CUDA_SUCCESS) failed++;
+  } else if (made > 0 && alloc == CUDA_ERROR_OUT_OF_MEMORY && headroom() >= (1U << 20)) {
+    printf("  SKIP table growth: alloc-node capacity stopped at %d of %d live graphs\n", made, LIVE);
+  } else {
+    printf("  FAIL: graph setup stopped with allocation result %d\n", alloc);
+    failed = 1;
+  }
   for (int i = 0; i < made; i++) cuGraphExecDestroy(ex[i]);
   trim_pool();
   return failed;
 }
 
 /* --------------------------------------------------------------------- [J] */
-/* Graphs stay checked in a process cycling contexts, whose execs go with them and
- * are never destroyed. With a growable table this cannot see a leak of records, only
- * what one would break: probe_churn's table stats are what catch that. */
+/* Cycle contexts while keeping graph exec and context teardown explicit.
+ * Releasing only the context can exhaust the driver's alloc-node capacity. */
 static int context_teardown_frees_records(CUcontext main_ctx) {
   for (int i = 0; i < 300; i++) {
     CUcontext c = NULL;
@@ -522,6 +553,8 @@ static int context_teardown_frees_records(CUcontext main_ctx) {
     CUgraphExec ex = hand_exec(1 << 20);
     if (ex == NULL) { printf("  FAIL: could not build a graph\n"); return 1; }
     CHECK_DRV_API(cuCtxDestroy(c));
+    CHECK_DRV_API(cuCtxSetCurrent(main_ctx));
+    CHECK_DRV_API(cuGraphExecDestroy(ex));
   }
   CHECK_DRV_API(cuCtxSetCurrent(main_ctx));
   trim_pool();
@@ -1108,8 +1141,8 @@ static void *release_soon(void *arg) {
 
 /* A graph on another stream that has not run yet keeps its pool memory: the next one
  * there needs its own. On the same stream, once the first is done, or for the same exec,
- * it is reused. Run before any case launches on a second stream: the first part is the
- * moment a second stream appears, when what ran before counts as finished. */
+ * it is reused. Register both streams explicitly so the assertions also hold
+ * when earlier cases have already used multiple streams on this device. */
 static int running_graph_counts(void) {
   trim_pool();
   size_t x = headroom() * 2 / 3;
@@ -1120,25 +1153,15 @@ static int running_graph_counts(void) {
   CHECK_DRV_API(cuStreamCreate(&other, CU_STREAM_NON_BLOCKING));
   CUgraphExec a = sized_graph(one, 1, 1), b = sized_graph(one, 1, 1);
   if (a == NULL || b == NULL) { printf("  FAIL: could not build the graphs\n"); return 1; }
-  failed += expect_launch("cuGraphLaunch (first, to have the pool)", a, CUDA_SUCCESS);
-
-  keep_busy_on(g_stream);
-  hold(g_stream);
-  CUresult r = cuGraphLaunch(a, g_stream);
-  CUresult rb = cuGraphLaunch(b, other);
-  release();
-  describe("cuGraphLaunch (a second stream, first seen now)", rb);
-  if (r != CUDA_SUCCESS || rb != CUDA_SUCCESS) {
-    printf("  FAIL: expected both through: until a second stream, no event is kept\n");
-    failed++;
-  }
+  CHECK_DRV_API(cuGraphLaunch(b, other));
+  CHECK_DRV_API(cuStreamSynchronize(other));
   trim_pool();
   failed += expect_launch("cuGraphLaunch (first again, the pool back)", a, CUDA_SUCCESS);
 
   keep_busy_on(g_stream);
   hold(g_stream);
-  r = cuGraphLaunch(a, g_stream);
-  rb = cuGraphLaunch(b, other);
+  CUresult r = cuGraphLaunch(a, g_stream);
+  CUresult rb = cuGraphLaunch(b, other);
   release();
   describe("cuGraphLaunch (another stream, the first not run)", rb);
   if (r != CUDA_SUCCESS || rb != CUDA_ERROR_OUT_OF_MEMORY) { printf("  FAIL: expected it refused\n"); failed++; }
@@ -1155,21 +1178,33 @@ static int running_graph_counts(void) {
   describe("cuGraphLaunch (same stream, the first not run)", rb);
   if (r != CUDA_SUCCESS || rb != CUDA_SUCCESS) failed++;
 
-  /* Admitted (the exec's own memory), but with no free block in the pool the driver
-   * holds this call until the exec's launch on g_stream is done -- natively too
-   * (probe: the same launches without the library, 8.5 s for an 8 s hold). Released
-   * soon, rather than at hold_stream's 30 s. */
+  /* The driver can back two copies when the same exec is submitted on different
+   * streams. Use a smaller graph and leave quota for one copy, with enough physical
+   * memory for the driver to back both. Release the parked stream while the second
+   * call is in progress. */
+  trim_pool();
+  size_t small[1] = {x / 2};
+  CUgraphExec serial = sized_graph(small, 1, 1);
+  CUdeviceptr filler = serial != NULL ? fill_leaving(small[0] * 3 / 2) : 0;
+  if (filler == 0) {
+    printf("  FAIL: could not set up the same-exec submission\n");
+    failed++;
+    goto cleanup;
+  }
   keep_busy_on(g_stream);
   hold(g_stream);
-  r = cuGraphLaunch(a, g_stream);
+  r = cuGraphLaunch(serial, g_stream);
   pthread_t releaser;
   pthread_create(&releaser, NULL, release_soon, NULL);
-  rb = cuGraphLaunch(a, other);
+  rb = cuGraphLaunch(serial, other);
   pthread_join(releaser, NULL);
   release();
   describe("cuGraphLaunch (same exec on another stream, not run)", rb);
   if (r != CUDA_SUCCESS || rb != CUDA_SUCCESS) failed++;
 
+cleanup:
+  if (filler != 0) cuMemFree(filler);
+  if (serial != NULL) cuGraphExecDestroy(serial);
   cuGraphExecDestroy(a);
   cuGraphExecDestroy(b);
   cuStreamDestroy(other);
@@ -1743,7 +1778,15 @@ static int per_thread_stream_counts(CUcontext ctx) {
  * counting the largest graph it ran while busy (the driver reuses its blocks only on that
  * stream), until something shows it finished: the synchronize does. So a graph on S2 can
  * reuse all but the small one, and goes through with the headroom taken. */
-static int sync_settles(int whole_ctx) {
+typedef CUresult (CUDAAPI *ctx_sync_explicit_t)(CUcontext);
+
+static int sync_settles(int whole_ctx, ctx_sync_explicit_t explicit_sync) {
+  CUcontext target = NULL, caller = NULL;
+  if (explicit_sync) {
+    CHECK_DRV_API(cuCtxGetCurrent(&target));
+    CHECK_DRV_API(CUCTX_CREATE(&caller, 0, g_dev));
+    CHECK_DRV_API(cuCtxSetCurrent(target));
+  }
   trim_pool();
   size_t room = headroom(), big[1] = {room / 2}, small[1] = {room / 8}, mid[1] = {room / 4};
   int failed = 0;
@@ -1752,11 +1795,27 @@ static int sync_settles(int whole_ctx) {
   CHECK_DRV_API(cuStreamCreate(&s2, CU_STREAM_NON_BLOCKING));
   CUgraphExec gb = sized_graph(big, 1, 1), gs = sized_graph(small, 1, 1), gm = sized_graph(mid, 1, 1);
   if (gb == NULL || gs == NULL || gm == NULL) { printf("  FAIL: could not build the graphs\n"); return 1; }
+  if (explicit_sync) {
+    /* Allocation graphs on two streams make the target launch event-backed. */
+    CHECK_DRV_API(cuGraphLaunch(gs, s2));
+    CHECK_DRV_API(cuStreamSynchronize(s2));
+    CHECK_DRV_API(cuDeviceGraphMemTrim(g_dev));
+  }
   keep_busy();
   hold(s1);
   CUresult r1 = cuGraphLaunch(gb, s1);
   g_release = 1;
-  CUresult rs = whole_ctx ? cuCtxSynchronize() : cuStreamSynchronize(s1);
+  CUresult rs;
+  if (explicit_sync) {
+    CHECK_DRV_API(cuCtxSetCurrent(caller));
+    rs = explicit_sync(target);
+    CUcontext current;
+    CHECK_DRV_API(cuCtxGetCurrent(&current));
+    failed |= current != caller;
+    CHECK_DRV_API(cuCtxSetCurrent(target));
+  } else {
+    rs = whole_ctx ? cuCtxSynchronize() : cuStreamSynchronize(s1);
+  }
   hold(s1);
   CUresult r2 = cuGraphLaunch(gs, s1);
   CUdeviceptr filler = fill_leaving(mid[0] / 2);
@@ -1776,6 +1835,7 @@ static int sync_settles(int whole_ctx) {
   cuGraphExecDestroy(gm);
   cuStreamDestroy(s1);
   cuStreamDestroy(s2);
+  if (caller) CHECK_DRV_API(cuCtxDestroy(caller));
   trim_pool();
   return failed;
 }
@@ -1783,9 +1843,9 @@ static int sync_settles(int whole_ctx) {
 static int synchronize_settles(void) {
   int failed = 0;
   printf("  (stream)\n");
-  failed += sync_settles(0);
+  failed += sync_settles(0, NULL);
   printf("  (context)\n");
-  failed += sync_settles(1);
+  failed += sync_settles(1, NULL);
   return failed;
 }
 
@@ -1874,13 +1934,10 @@ static CUgraphExec devices_graph(const CUdevice *devs, const size_t *sizes, int 
  * stream, with that device's headroom taken: refused. Only the first device was counted.
  * Contexts are made and headroom taken before parking: either takes long enough to make
  * the next launch one after an idle gap (see keep_busy). */
-static int other_context_and_device_count(CUcontext ctx) {
+static int other_context_count(CUcontext ctx, CUstream s1, CUstream s2) {
   int failed = 0;
   trim_pool();
   size_t x = headroom() / 4, one[1] = {x};
-  CUstream s1 = NULL, s2 = NULL;
-  CHECK_DRV_API(cuStreamCreate(&s1, CU_STREAM_NON_BLOCKING));
-  CHECK_DRV_API(cuStreamCreate(&s2, CU_STREAM_NON_BLOCKING));
   CUgraphExec a = sized_graph(one, 1, 1), b = sized_graph(one, 1, 1);
   if (a == NULL || b == NULL) { printf("  FAIL: could not build the graphs\n"); return 1; }
   CUcontext other = NULL;
@@ -1914,7 +1971,14 @@ static int other_context_and_device_count(CUcontext ctx) {
   cuGraphExecDestroy(a);
   cuGraphExecDestroy(b);
   trim_pool();
+  return failed;
+}
 
+static int other_context_and_device_count(CUcontext ctx, int dual_only) {
+  CUstream s1 = NULL, s2 = NULL;
+  CHECK_DRV_API(cuStreamCreate(&s1, CU_STREAM_NON_BLOCKING));
+  CHECK_DRV_API(cuStreamCreate(&s2, CU_STREAM_NON_BLOCKING));
+  int failed = dual_only ? 0 : other_context_count(ctx, s1, s2);
   int count = 0;
   cuDeviceGetCount(&count);
   if (count < 2) {
@@ -1932,26 +1996,28 @@ static int other_context_and_device_count(CUcontext ctx) {
     CUdevice both[2] = {g_dev, dev1}, second[1] = {dev1};
     size_t both_sizes[2] = {32u << 20, y}, second_sizes[1] = {y};
     CUgraphExec g2 = devices_graph(both, both_sizes, 2), g3 = devices_graph(second, second_sizes, 1);
-    if (g2 == NULL || g3 == NULL) {
-      printf("  FAIL: could not build the two-device graphs\n");
+    if (!filler1 || g2 == NULL || g3 == NULL) {
+      printf("  FAIL: could not squeeze the peer or build the two-device graphs\n");
       failed++;
     } else {
       keep_busy();
       hold(s1);
-      t0 = now_s();
+      double t0 = now_s();
       CUresult r2 = cuGraphLaunch(g2, s1);
-      took = now_s() - t0;
+      double took = now_s() - t0;
       CUresult r3 = cuGraphLaunch(g3, s2);
       g_release = 1;
-      cuCtxSynchronize();
+      CUresult sync = cuCtxSynchronize();
       describe("cuGraphLaunch (S1: a little on this device, much on the other)", r2);
       describe("cuGraphLaunch (S2: as much on the other, its headroom taken)", r3);
       if (took > 2.0) {
         printf("  FAIL: the launch on the parked stream waited %.1f s: not set up as meant\n", took);
         failed++;
-      } else if (r2 != CUDA_SUCCESS || r3 != CUDA_ERROR_OUT_OF_MEMORY) {
+      } else if (r2 != CUDA_SUCCESS || r3 != CUDA_ERROR_OUT_OF_MEMORY || sync != CUDA_SUCCESS) {
         printf("  FAIL: expected the first through and the second refused\n");
         failed++;
+      } else {
+        puts("dual graph peer reservation: PASS");
       }
     }
     CHECK_DRV_API(cuCtxPushCurrent(octx));
@@ -1970,8 +2036,10 @@ static int other_context_and_device_count(CUcontext ctx) {
 
 int main(int argc, char **argv) {
   int context_free_only = argc == 2 && strcmp(argv[1], "--context-free") == 0;
-  if (argc != 1 && !context_free_only) {
-    fprintf(stderr, "Usage: %s [--context-free]\n", argv[0]);
+  int dual_only = argc == 2 && strcmp(argv[1], "--dual") == 0;
+  int explicit_sync_only = argc == 2 && strcmp(argv[1], "--explicit-sync") == 0;
+  if (argc != 1 && !context_free_only && !dual_only && !explicit_sync_only) {
+    fprintf(stderr, "Usage: %s [--context-free|--dual|--explicit-sync]\n", argv[0]);
     return 1;
   }
   if (!preloaded()) {
@@ -1979,10 +2047,40 @@ int main(int argc, char **argv) {
     return VGPU_TEST_RC_SKIP;
   }
   CHECK_DRV_API(cuInit(0));
+  if (dual_only) {
+    int count;
+    CHECK_DRV_API(cuDeviceGetCount(&count));
+    if (count != 2) {
+      puts("SKIP (requires exactly two visible GPUs)");
+      return VGPU_TEST_RC_SKIP;
+    }
+  }
   CHECK_DRV_API(cuDeviceGet(&g_dev, TEST_DEVICE_ID));
   CUcontext ctx;
   CHECK_DRV_API(CUCTX_CREATE(&ctx, 0, g_dev));
   CHECK_DRV_API(cuStreamCreate(&g_stream, CU_STREAM_NON_BLOCKING));
+  if (explicit_sync_only) {
+    void *driver = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!driver || !dlsym(driver, "cuCtxSynchronize_v2")) {
+      puts("SKIP (driver does not export cuCtxSynchronize_v2)");
+      return VGPU_TEST_RC_SKIP;
+    }
+    ctx_sync_explicit_t sync = dlsym(RTLD_DEFAULT, "cuCtxSynchronize_v2");
+    if (!sync) sync = dlsym(driver, "cuCtxSynchronize_v2");
+    printf("[X] explicit synchronize with another context current\n");
+    int failed = sync_settles(1, sync);
+    CHECK_DRV_API(cuStreamDestroy(g_stream));
+    CHECK_DRV_API(cuCtxDestroy(ctx));
+    return vgpu_test_verdict(failed, 0);
+  }
+  if (dual_only) {
+    int failures = multi_device_checked();
+    failures += other_context_and_device_count(ctx, 1);
+    trim_pool();
+    CHECK_DRV_API(cuStreamDestroy(g_stream));
+    CHECK_DRV_API(cuCtxDestroy(ctx));
+    return vgpu_test_verdict(failures != 0, 0);
+  }
 
   printf("[AA] a graph free survives destruction of the freeing context\n");
   int context_free_result = external_graph_free_after_context_destroy(ctx);
@@ -2000,7 +2098,7 @@ int main(int argc, char **argv) {
   RUN_CASE("[G] a trim makes the next launch checked again", trim_rechecks());
   RUN_CASE("[H] a graph allocating on two devices is checked on each", multi_device_checked());
   RUN_CASE("[I] graphs past what a fixed table of 256 held are still checked", many_live_graphs());
-  RUN_CASE("[J] graphs stay checked in a process cycling contexts", context_teardown_frees_records(ctx));
+  RUN_CASE("[J] graphs stay checked in a process cycling contexts and execs", context_teardown_frees_records(ctx));
   RUN_CASE("[K] an update under another context leaves the exec's record", update_keeps_owner());
   static const struct { CUstreamCaptureMode mode; const char *name; } modes[] = {
     {CU_STREAM_CAPTURE_MODE_GLOBAL, "global"},
@@ -2015,7 +2113,6 @@ int main(int argc, char **argv) {
   }
   g_mode = CU_STREAM_CAPTURE_MODE_RELAXED;
   RUN_CASE("[M] temporaries reused inside a graph are not checked as their sum", temporaries_are_reused());
-  /* [P] first of the cases using a second stream: it starts with the device's first. */
   RUN_CASE("[P] the pool memory of a graph running on another stream is not lent out", running_graph_counts());
   RUN_CASE("[O] blocks a graph leaves allocated are not lent out again", held_blocks_count());
   RUN_CASE("[Q] parallel branches do not reuse each other's blocks", parallel_branches_count());
@@ -2027,7 +2124,7 @@ int main(int argc, char **argv) {
   RUN_CASE("[W] the per-thread default stream is a stream of its own per thread", per_thread_stream_counts(ctx));
   RUN_CASE("[X] a synchronize settles what it waited for", synchronize_settles());
   RUN_CASE("[Y] graphs running on more than 32 streams are all counted", many_streams_count());
-  RUN_CASE("[Z] another context's stream, and a graph's second device, are counted", other_context_and_device_count(ctx));
+  RUN_CASE("[Z] another context's stream, and a graph's second device, are counted", other_context_and_device_count(ctx, 0));
 #undef RUN_CASE
 done:
   trim_pool();

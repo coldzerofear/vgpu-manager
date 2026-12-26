@@ -17,6 +17,7 @@
 /* The CUDA half of vk_mixed_probe.c: ~ms ms spin kernels back to back until
  * *stop is set, *counter counting the finished ones. */
 #include <cuda_runtime.h>
+#include <stdio.h>
 
 __global__ void spin(long long cycles) {
   long long start = clock64();
@@ -27,11 +28,15 @@ __global__ void spin(long long cycles) {
 extern "C" void mixed_cuda_loop(unsigned long ms, int device, volatile int *stop,
                                 unsigned long *counter) {
   int sms = 0, khz = 0;
-  cudaSetDevice(device);
-  cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
-  cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, device);
+  cudaDeviceProp props;
+  if (cudaSetDevice(device) != cudaSuccess || cudaGetDeviceProperties(&props, device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, device) != cudaSuccess) return;
+  const unsigned char *u = reinterpret_cast<const unsigned char *>(props.uuid.bytes);
+  printf("ENV cuda_ordinal=%d cuda_uuid=GPU-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x\n",
+         device, u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
   long long cycles = (long long)khz * (long long)ms;
-  while (!*stop) {
+  while (!__atomic_load_n(stop, __ATOMIC_RELAXED)) {
     spin<<<sms * 4, 128>>>(cycles);
     if (cudaDeviceSynchronize() != cudaSuccess) return;
     __atomic_add_fetch(counter, 1, __ATOMIC_RELAXED);

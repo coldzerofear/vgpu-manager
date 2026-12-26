@@ -74,6 +74,8 @@ set_root(ROOT)
 # Verified against a real <cuda.h> by hack/check_abi_signatures.py.
 ABI_CONFLICT_FAMILIES = {
     "cuCtxCreate":                   ("cuCtxCreate_v2",                  "cuCtxCreate_v4"),
+    "cuCtxGetDevice":                ("cuCtxGetDevice",                  "cuCtxGetDevice_v2"),
+    "cuCtxSynchronize":              ("cuCtxSynchronize",                "cuCtxSynchronize_v2"),
     "cuMemAdvise":                   ("cuMemAdvise",                     "cuMemAdvise_v2"),
     "cuMemPrefetchAsync":            ("cuMemPrefetchAsync",              "cuMemPrefetchAsync_v2"),
     "cuGraphGetEdges":               ("cuGraphGetEdges",                 "cuGraphGetEdges_v2"),
@@ -117,6 +119,10 @@ ABI_CONFLICT_FAMILIES = {
 # them by the pointer the driver returned (lookup_cuda_hook_ptr) rather than by
 # name. An entry here is a claim that both hold.
 R5_ALLOWLIST: set = {
+    # The old ELF names are unversioned. Both ABIs use exact pointer routing;
+    # the base names are blocked from the unknown-pointer fallback.
+    "cuCtxGetDevice",
+    "cuCtxSynchronize",
     # cuGraphExecUpdate and _v2 are both hooked, both needed: each refreshes
     # the cached graph cost after an update, and a CUDA 11 caller reaching only
     # the four-argument form still has to be seen. The two wrappers take four
@@ -136,6 +142,12 @@ R5_ALLOWLIST: set = {
     # its charges would have no key to be retired by. The one-argument and
     # two-argument wrappers each call the entry of their own name.
     "cuStreamBeginCapture",
+    # cuGraphAddNode and _v2 are both hooked because a conditional node's body
+    # graphs are only handed back through phGraph_out when the node is added;
+    # stack admission has to follow those bodies at instantiation. Each
+    # wrapper binds its own entry (the base takes no CUgraphEdgeData, _v2 does)
+    # and substitution picks between them by the driver pointer.
+    "cuGraphAddNode",
 }
 
 # Families upstream gave two ABIs where this library deliberately implements

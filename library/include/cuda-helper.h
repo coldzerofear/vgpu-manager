@@ -188,6 +188,7 @@ typedef enum {
   CUDA_ENTRY_ENUM(cuCtxGetApiVersion),
   /** cuCtxGetDevice */
   CUDA_ENTRY_ENUM(cuCtxGetDevice),
+  CUDA_ENTRY_ENUM(cuCtxGetDevice_v2),
   /** cuCtxGetLimit */
   CUDA_ENTRY_ENUM(cuCtxGetLimit),
   /** cuCtxSetLimit */
@@ -204,6 +205,7 @@ typedef enum {
   CUDA_ENTRY_ENUM(cuCtxSetSharedMemConfig),
   /** cuCtxSynchronize */
   CUDA_ENTRY_ENUM(cuCtxSynchronize),
+  CUDA_ENTRY_ENUM(cuCtxSynchronize_v2),
   /** cuModuleLoad */
   CUDA_ENTRY_ENUM(cuModuleLoad),
   /** cuModuleLoadData */
@@ -1007,6 +1009,8 @@ typedef enum {
   CUDA_ENTRY_ENUM(cuMemGetDefaultMemPool),
   /** cuMemGetMemPool */
   CUDA_ENTRY_ENUM(cuMemGetMemPool),
+  CUDA_ENTRY_ENUM(cuGreenCtxCreate),
+  CUDA_ENTRY_ENUM(cuGreenCtxDestroy),
   CUDA_ENTRY_ENUM(cuGreenCtxStreamCreate),
   /** cuStreamIsCapturing */
   CUDA_ENTRY_ENUM(cuStreamIsCapturing),
@@ -1273,16 +1277,18 @@ typedef enum {
   CUDA_ENTRY_ENUM(cuCtxSetFlags),
   CUDA_ENTRY_ENUM(cuKernelGetAttribute),
   CUDA_ENTRY_ENUM(cuKernelGetFunction),
+  CUDA_ENTRY_ENUM(cuKernelGetLibrary),
+  CUDA_ENTRY_ENUM(cuKernelGetParamInfo),
   CUDA_ENTRY_ENUM(cuKernelSetAttribute),
   CUDA_ENTRY_ENUM(cuKernelSetCacheConfig),
-//  CUDA_ENTRY_ENUM(cuLibraryGetGlobal),
-//  CUDA_ENTRY_ENUM(cuLibraryGetKernel),
+  CUDA_ENTRY_ENUM(cuLibraryGetGlobal),
+  CUDA_ENTRY_ENUM(cuLibraryGetKernel),
 //  CUDA_ENTRY_ENUM(cuLibraryGetManaged),
-//  CUDA_ENTRY_ENUM(cuLibraryGetModule),
+  CUDA_ENTRY_ENUM(cuLibraryGetModule),
 //  CUDA_ENTRY_ENUM(cuLibraryGetUnifiedFunction),
-//  CUDA_ENTRY_ENUM(cuLibraryLoadData),
-//  CUDA_ENTRY_ENUM(cuLibraryLoadFromFile),
-//  CUDA_ENTRY_ENUM(cuLibraryUnload),
+  CUDA_ENTRY_ENUM(cuLibraryLoadData),
+  CUDA_ENTRY_ENUM(cuLibraryLoadFromFile),
+  CUDA_ENTRY_ENUM(cuLibraryUnload),
   CUDA_ENTRY_ENUM(cuMulticastAddDevice),
   CUDA_ENTRY_ENUM(cuMulticastBindAddr),
   CUDA_ENTRY_ENUM(cuMulticastBindMem),
@@ -1329,17 +1335,16 @@ typedef CUDBGResult (*cuda_debug_result_sym_t)();
  *      separate function with the exact signature for that version.
  *   2. A wrapper for a newer ABI must NEVER fall back to an older ABI
  *      implementation. Use CUDA_ENTRY_CHECK_STRICT.
- *   3. The unversioned BASE NAME of a conflict family must NEVER be
- *      registered in cuda_hooks_entry[] for cuGetProcAddress substitution.
- *      If hooking is needed, register versioned names (cuCtxCreate_v2 AND
- *      cuCtxCreate_v4) separately, each with a hook whose signature matches
- *      that ABI.
+ *   3. Register exact ELF names for hooks, even when one ABI uses the base
+ *      name. Never substitute that base solely by name for an unknown pointer.
  *
  * is_abi_conflict_base() enforces rule 3 at runtime.
  */
 static inline int is_abi_conflict_base(const char *sym) {
   static const char *const g_abi_conflict_bases[] = {
     "cuCtxCreate",                 /* v2 (3 args) -> v4 (CUctxCreateParams*)   */
+    "cuCtxGetDevice",              /* _v2 adds a context argument             */
+    "cuCtxSynchronize",            /* _v2 adds a context argument             */
     "cuMemAdvise",                 /* (CUdevice)  -> _v2 (CUmemLocation)       */
     "cuMemPrefetchAsync",          /* 4 args      -> _v2 (+CUmemLocation,flags)*/
     "cuGraphGetEdges",             /* +CUgraphEdgeData* in _v2                 */

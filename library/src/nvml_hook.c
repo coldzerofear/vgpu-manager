@@ -142,8 +142,10 @@ nvmlReturn_t nvmlDeviceGetMemoryInfo_v2(nvmlDevice_t device, nvmlMemory_v2_t *me
     size_t total_used = used + vmem_used;
     memory->total = total;
     memory->used = total_used >= total ? total : total_used;
-    //memory->free = (memory->used + memory->reserved) >= memory->total ? 0 : memory->total - (memory->used + memory->reserved);
     memory->free = memory->total - memory->used;
+    /* The quota describes workload memory; firmware reservations belong to
+     * the physical device view returned outside this branch. */
+    memory->reserved = 0;
 
     unlock_gpu_device(&lock);
   }

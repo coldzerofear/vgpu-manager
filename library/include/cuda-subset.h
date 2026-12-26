@@ -124,6 +124,7 @@ typedef struct CUasyncCallbackEntry_st *CUasyncCallbackHandle;            /**< C
  * Created via ::cuGreenCtxCreate
  */
 typedef struct CUgreenCtx_st *CUgreenCtx;
+typedef struct CUdevResourceDesc_st *CUdevResourceDesc;
 
 #ifndef CU_UUID_HAS_BEEN_DEFINED
 #define CU_UUID_HAS_BEEN_DEFINED
@@ -602,6 +603,7 @@ typedef enum CUdevice_attribute_enum {
     CU_DEVICE_ATTRIBUTE_GPU_PCI_DEVICE_ID    = 139, /**< The combined 16-bit PCI device ID and 16-bit PCI vendor ID. */
     CU_DEVICE_ATTRIBUTE_GPU_PCI_SUBSYSTEM_ID = 140, /**< The combined 16-bit PCI subsystem ID and 16-bit PCI subsystem vendor ID. */
     CU_DEVICE_ATTRIBUTE_HOST_NUMA_MULTINODE_IPC_SUPPORTED = 143,             /**< Device supports HOST_NUMA location IPC between nodes in a multi-node system. */
+    CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT = 149,
     CU_DEVICE_ATTRIBUTE_MAX
 } CUdevice_attribute;
 
@@ -3258,6 +3260,7 @@ typedef enum CUmemLocationType_enum {
     CU_MEM_LOCATION_TYPE_HOST       = 0x2,   /**< Location is host, id is ignored */
     CU_MEM_LOCATION_TYPE_HOST_NUMA  = 0x3,  /**< Location is a host NUMA node, thus id is a host NUMA node id */
     CU_MEM_LOCATION_TYPE_HOST_NUMA_CURRENT = 0x4,  /**< Location is a host NUMA node of the current thread, id is ignored */
+    CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN = 0x6,
     CU_MEM_LOCATION_TYPE_MAX     = 0x7FFFFFFF
 } CUmemLocationType;
 
@@ -3366,7 +3369,13 @@ typedef CUarrayMapInfo_v1 CUarrayMapInfo;
  */
 typedef struct CUmemLocation_st {
     CUmemLocationType type; /**< Specifies the location type, which modifies the meaning of id. */
-    int id;                 /**< identifier for a given this location's ::CUmemLocationType. */
+    union {
+        int id;
+        struct {
+            unsigned char deviceId;
+            unsigned char localityDomainId;
+        } localized;
+    };
 } CUmemLocation_v1;
 typedef CUmemLocation_v1 CUmemLocation;
 

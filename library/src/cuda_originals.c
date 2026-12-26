@@ -53,11 +53,6 @@ CUresult cuDeviceGetPCIBusId(char *pciBusId, int len, CUdevice dev) {
                          dev);
 }
 
-CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuDevicePrimaryCtxRetain, pctx,
-                         dev);
-}
-
 CUresult _cuDevicePrimaryCtxSetFlags(CUdevice dev, unsigned int flags) {
   CUresult ret;
   if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuDevicePrimaryCtxSetFlags_v2))) {
@@ -86,41 +81,6 @@ CUresult cuDevicePrimaryCtxGetState(CUdevice dev, unsigned int *flags,
                          flags, active);
 }
 
-CUresult cuCtxCreate_v3(CUcontext *pctx, CUexecAffinityParam *paramsArray,
-                        int numParams, unsigned int flags, CUdevice dev) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxCreate_v3, pctx, paramsArray,
-                         numParams, flags, dev);
-}
-
-CUresult cuCtxCreate_v4(CUcontext *pctx, CUctxCreateParams *ctxCreateParams,
-                        unsigned int flags, CUdevice dev) {
-  /* ABI-conflict new-ABI wrapper: must NOT fall back to cuCtxCreate_v2.
-   * If host libcuda.so is too old for _v4, return CUDA_ERROR_NOT_SUPPORTED
-   * rather than dereferencing NULL or calling a differently-shaped ABI. */
-  return CUDA_ENTRY_CHECK_STRICT(cuda_library_entry, cuCtxCreate_v4, pctx,
-                                 ctxCreateParams, flags, dev);
-}
-
-CUresult _cuCtxCreate(CUcontext *pctx, unsigned int flags, CUdevice dev) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuCtxCreate_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxCreate_v2, pctx, flags, dev);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuCtxCreate))){
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxCreate, pctx, flags, dev);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
-
-CUresult cuCtxCreate_v2(CUcontext *pctx, unsigned int flags, CUdevice dev) {
-  return _cuCtxCreate(pctx, flags, dev);
-}
-
-CUresult cuCtxCreate(CUcontext *pctx, unsigned int flags, CUdevice dev) {
-  return _cuCtxCreate(pctx, flags, dev);
-}
-
 CUresult cuCtxGetFlags(unsigned int *flags) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxGetFlags, flags);
 }
@@ -139,6 +99,10 @@ CUresult cuCtxGetApiVersion(CUcontext ctx, unsigned int *version) {
 
 CUresult cuCtxGetDevice(CUdevice *device) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxGetDevice, device);
+}
+
+CUresult cuCtxGetDevice_v2(CUdevice *device, CUcontext ctx) {
+  return CUDA_ENTRY_CHECK_STRICT(cuda_library_entry, cuCtxGetDevice_v2, device, ctx);
 }
 
 CUresult cuCtxGetLimit(size_t *pvalue, CUlimit limit) {
@@ -1733,23 +1697,6 @@ CUresult cuMemRangeGetAttributes(void **data, size_t *dataSizes,
                          dataSizes, attributes, numAttributes, devPtr, count);
 }
 
-CUresult cuCtxSetLimit(CUlimit limit, size_t value) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxSetLimit, limit, value);
-}
-
-CUresult cuModuleLoad(CUmodule *module, const char *fname) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleLoad, module, fname);
-}
-
-CUresult cuModuleLoadData(CUmodule *module, const void *image) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleLoadData, module, image);
-}
-
-CUresult cuModuleLoadFatBinary(CUmodule *module, const void *fatCubin) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleLoadFatBinary, module,
-                         fatCubin);
-}
-
 CUresult cuGetErrorString(CUresult error, const char **pStr) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuGetErrorString, error, pStr);
 }
@@ -2395,13 +2342,6 @@ CUresult cuMemsetD32Async(CUdeviceptr dstDevice, unsigned int ui, size_t N,
                          hStream);
 }
 
-CUresult cuModuleLoadDataEx(CUmodule *module, const void *image,
-                            unsigned int numOptions, CUjit_option *options,
-                            void **optionValues) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleLoadDataEx, module, image,
-                         numOptions, options, optionValues);
-}
-
 CUresult cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
                             int *numBlocks, CUfunction func, int blockSize, 
                             size_t dynamicSMemSize, unsigned int flags) {
@@ -2790,12 +2730,9 @@ CUresult cuGraphCreate(CUgraph *phGraph, unsigned int flags) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphCreate, phGraph, flags);
 }
 
-/* cuGraphDestroy is hooked in cuda_hook.c: destroying the graph is the second
- * point at which a capture charge has to come off. */
-
-CUresult cuGraphDestroyNode(CUgraphNode hNode) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphDestroyNode, hNode);
-}
+/* cuGraphDestroy and cuGraphDestroyNode are hooked in cuda_hook.c: destroying
+ * the graph is the second point at which a capture charge has to come off,
+ * and both drop conditional node body graph tracking records. */
 
 /* cuGraphExecDestroy: public symbol now provided by the cache-cleanup hook
  * in cuda_hook.c (P2 CUDA Graph throttling). */
@@ -3083,6 +3020,10 @@ CUresult cuStreamGetCtx_v2(CUstream hStream, CUcontext *pCtx, CUgreenCtx *pGreen
 CUresult cuStreamGetCtx_v2_ptsz(CUstream hStream, CUcontext *pCtx, CUgreenCtx *pGreenCtx) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamGetCtx_v2_ptsz, hStream,
                          pCtx, pGreenCtx);
+}
+
+CUresult cuGreenCtxDestroy(CUgreenCtx greenCtx) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuGreenCtxDestroy, greenCtx);
 }
 
 CUresult cuGreenCtxStreamCreate(CUstream* phStream, CUgreenCtx greenCtx,
@@ -3700,19 +3641,8 @@ CUresult cuMemGetHandleForAddressRange(void *handle, CUdeviceptr dptr, size_t si
                           dptr, size, handleType, flags);
 }
 
-CUresult cuGraphAddNode_v2(CUgraphNode* phGraphNode, CUgraph hGraph,
-                           const CUgraphNode* dependencies, const CUgraphEdgeData* dependencyData,
-                           size_t numDependencies, CUgraphNodeParams* nodeParams) {
-  /* ABI-conflict new-ABI: adds CUgraphEdgeData*. No fallback to _v1. */
-  return CUDA_ENTRY_CHECK_STRICT(cuda_library_entry, cuGraphAddNode_v2, phGraphNode, hGraph,
-                                 dependencies, dependencyData, numDependencies, nodeParams);
-}
-
-CUresult cuGraphAddNode(CUgraphNode* phGraphNode, CUgraph hGraph, const CUgraphNode* dependencies,
-                        size_t numDependencies, CUgraphNodeParams* nodeParams){
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphAddNode, phGraphNode, hGraph,
-                          dependencies, numDependencies, nodeParams);
-}
+/* cuGraphAddNode and cuGraphAddNode_v2 are hooked in cuda_hook.c to record
+ * conditional node body graphs, each wrapper binding its own ABI's entry. */
 
 CUresult cuGraphExecGetFlags(CUgraphExec hGraphExec, cuuint64_t* flags){
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphExecGetFlags, hGraphExec, flags);
@@ -3762,9 +3692,13 @@ CUresult cuKernelGetAttribute(int *pi, CUfunction_attribute attrib, CUkernel ker
     return CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelGetAttribute, pi, attrib, kernel, dev);
 }
 
-CUresult cuKernelGetFunction(CUfunction *pFunc, CUkernel kernel) {
-    return CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelGetFunction, pFunc, kernel);
+CUresult cuKernelGetLibrary(CUlibrary *pLib, CUkernel kernel) {
+    return CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelGetLibrary, pLib, kernel);
 }
+
+/* cuKernelGetFunction, cuLibraryGetGlobal, cuKernelGetParamInfo and
+ * cuLibraryGetModule: public symbols now provided by the hooks in cuda_hook.c,
+ * which admit fresh-context library residency from a learned cost. */
 
 CUresult cuKernelSetAttribute(CUfunction_attribute attrib, int val, CUkernel kernel, CUdevice dev) {
     return CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelSetAttribute, attrib, val, kernel, dev);
@@ -3773,48 +3707,15 @@ CUresult cuKernelSetAttribute(CUfunction_attribute attrib, int val, CUkernel ker
 CUresult cuKernelSetCacheConfig(CUkernel kernel, CUfunc_cache config, CUdevice dev) {
     return CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelSetCacheConfig, kernel, config, dev);
 }
-//
-//CUresult cuLibraryGetGlobal(CUdeviceptr *dptr, size_t *bytes, CUlibrary library, const char *name) {
-//    return CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetGlobal, dptr, bytes, library, name);
-//}
-//
-//CUresult cuLibraryGetKernel(CUkernel *pKernel, CUlibrary library, const char *name) {
-//    return CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetKernel, pKernel, library, name);
-//}
-//
 //CUresult cuLibraryGetManaged(CUdeviceptr *dptr, size_t *bytes, CUlibrary library, const char *name) {
 //    return CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetManaged, dptr, bytes, library, name);
-//}
-//
-//CUresult cuLibraryGetModule(CUmodule *pMod, CUlibrary library) {
-//    return CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetModule, pMod, library);
 //}
 //
 //CUresult cuLibraryGetUnifiedFunction(void **fptr, CUlibrary library, const char *symbol) {
 //    return CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetUnifiedFunction, fptr, library, symbol);
 //}
-//
-//CUresult cuLibraryLoadData(CUlibrary *library, const void *code, CUjit_option *jitOptions,
-//                            void **jitOptionsValues, unsigned int numJitOptions,
-//                            CUlibraryOption *libraryOptions, void **libraryOptionValues,
-//                            unsigned int numLibraryOptions) {
-//    return CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryLoadData, library, code,
-//                            jitOptions, jitOptionsValues, numJitOptions, libraryOptions,
-//                            libraryOptionValues, numLibraryOptions);
-//}
-//
-//CUresult cuLibraryLoadFromFile(CUlibrary *library, const char *fileName, CUjit_option *jitOptions,
-//                               void **jitOptionsValues, unsigned int numJitOptions,
-//                               CUlibraryOption *libraryOptions, void **libraryOptionValues,
-//                               unsigned int numLibraryOptions) {
-//    return CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryLoadFromFile, library, fileName,
-//                            jitOptions, jitOptionsValues, numJitOptions, libraryOptions,
-//                            libraryOptionValues, numLibraryOptions);
-//}
-//
-//CUresult cuLibraryUnload(CUlibrary library) {
-//    return CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryUnload, library);
-//}
+/* cuLibraryUnload: public symbol now provided by the hook in cuda_hook.c,
+ * which drops cached library residency on success. */
 
 CUresult cuMulticastAddDevice(CUmemGenericAllocationHandle mcHandle, CUdevice dev) {
     return CUDA_ENTRY_CHECK(cuda_library_entry, cuMulticastAddDevice, mcHandle, dev);
