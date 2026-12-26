@@ -2568,3 +2568,5 @@ R620 两个 ordinal × standard/PTSZ：旧 `3da7e660` 四行均在禁用后仍�
 使用同一探针修正原生行的空 offset 环境变量后，两卡 × 两 ABI 原生四行均退出 0；首次未到达断言的退出 5 保留。池切换在同一最终生产库上以 2048 轮重试：standard 原生/预加载实测重叠 16/59 轮，PTSZ 原生/预加载 9/201 轮，四行全退出 0，读回 73、分配归属正确，两池均 trim 至零。证据 `/var/tmp/vgpu-r620-followup.jo3EL3/`。
 
 最终生产库 `4ba42c291f56cc2485deaa170346e02060ebfc94`，R620 产物 SHA256 `dba22b949fdb57f20f1bbae2aa4f0b95ead7de55ad8f9cb38a2e310a88103e9b`。双卡正逆序矩阵 **158 PASS、0 FAIL、0 普通 SKIP**，138 个进程行全部退出 0；总退出 1 唯一原因是正非零 locality 缺原生能力。汇总、逐行命令和退出、物理卡以及归档校验见 `/var/tmp/vgpu-r620-graph-final.gifNpt/{matrix.log,matrix-exit.tsv,rows/,acceptance-index.tsv}`。R620 的 classic/DRA Pod 注入及隔离仍缺 kubelet/CRI（同目录 `prerequisites/r620-kubelet-cri.tsv`）；远程 CPU-only Pod 与真实 host PID 复用分别缺合适 worker 与隔离主机。原生 Vulkan 仍为两个单成员组。
+
+同一源码的无 GPU sanitizer 套件 39/39；Vulkan mock 9 PASS、1 预期 SKIP（sanitized 库不导出 `dlsym`）；`/var/tmp/vgpu-graph-clean.PmOQBA/make-sanitize.log`。R620 的 hook 一致性、CUDA 13.4 布局、87 组版本化 ABI、导出及动态依赖检查通过（`abi-exports.log`），检查后重新校验库哈希与矩阵产物一致。
