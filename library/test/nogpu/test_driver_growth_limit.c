@@ -41,6 +41,8 @@ void init_devices_mapping(void);
 CUresult cuCtxCreate_v2(CUcontext *pctx, unsigned int flags, CUdevice dev);
 CUresult cuCtxCreate_v3(CUcontext *pctx, CUexecAffinityParam *params, int n, unsigned int flags, CUdevice dev);
 CUresult cuCtxCreate_v4(CUcontext *pctx, CUctxCreateParams *params, unsigned int flags, CUdevice dev);
+CUresult cuCtxGetDevice_v2(CUdevice *device, CUcontext ctx);
+CUresult cuCtxSynchronize_v2(CUcontext ctx);
 CUresult cuGreenCtxCreate(CUgreenCtx *pctx, CUdevResourceDesc desc, CUdevice dev, unsigned int flags);
 CUresult cuGreenCtxDestroy(CUgreenCtx ctx);
 CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev);
@@ -2688,6 +2690,36 @@ static void library_materializer_nullable(void) {
         g_lazy_loaded_mask == 0, "module null unload failed");
 }
 
+static CUresult drv_ctx_device_explicit(CUdevice *device, CUcontext ctx) {
+  if (ctx != CTX_B || g_current_ctx != NULL) return CUDA_ERROR_INVALID_CONTEXT;
+  *device = 1;
+  return CUDA_SUCCESS;
+}
+
+static CUresult drv_ctx_sync_explicit(CUcontext ctx) {
+  return ctx == CTX_B && g_current_ctx == NULL ? CUDA_SUCCESS : CUDA_ERROR_INVALID_CONTEXT;
+}
+
+static void explicit_context_abi(void) {
+  g_current_ctx = NULL;
+  CUdevice device = -1;
+  CHECK(cuCtxGetDevice_v2(&device, CTX_B) == CUDA_ERROR_NOT_SUPPORTED && device == -1,
+        "missing explicit device lookup changed output or fell back to old ABI");
+  CHECK(cuCtxSynchronize_v2(CTX_B) == CUDA_ERROR_NOT_SUPPORTED,
+        "missing explicit synchronize fell back to old ABI");
+  CUDA_FAKE(cuCtxGetDevice_v2, drv_ctx_device_explicit);
+  CUDA_FAKE(cuCtxSynchronize_v2, drv_ctx_sync_explicit);
+  CHECK(cuCtxGetDevice_v2(&device, CTX_B) == CUDA_SUCCESS && device == 1,
+        "explicit device lookup lost the context argument");
+  CHECK(cuCtxSynchronize_v2(CTX_B) == CUDA_SUCCESS && g_current_ctx == NULL,
+        "explicit synchronize lost the context argument or changed current context");
+  CHECK(cuCtxSynchronize_v2(CTX_C) == CUDA_ERROR_INVALID_CONTEXT,
+        "explicit synchronize lost the driver error");
+  CUDA_FAKE(cuCtxGetDevice_v2, NULL);
+  CUDA_FAKE(cuCtxSynchronize_v2, NULL);
+  g_current_ctx = CTX;
+}
+
 int main(void) {
   test_session();
   install();
@@ -2695,6 +2727,7 @@ int main(void) {
   size_t used = 0;
   state(123 * MIB, 0);
   REQUIRE(get_used_gpu_memory_by_host_index(0, &used) == 0 && used == 123 * MIB, "fake NVML not in use: %zu", used);
+  explicit_context_abi();
 
   creations();
   active_primary_context();

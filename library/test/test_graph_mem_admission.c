@@ -1778,7 +1778,15 @@ static int per_thread_stream_counts(CUcontext ctx) {
  * counting the largest graph it ran while busy (the driver reuses its blocks only on that
  * stream), until something shows it finished: the synchronize does. So a graph on S2 can
  * reuse all but the small one, and goes through with the headroom taken. */
-static int sync_settles(int whole_ctx) {
+typedef CUresult (CUDAAPI *ctx_sync_explicit_t)(CUcontext);
+
+static int sync_settles(int whole_ctx, ctx_sync_explicit_t explicit_sync) {
+  CUcontext target = NULL, caller = NULL;
+  if (explicit_sync) {
+    CHECK_DRV_API(cuCtxGetCurrent(&target));
+    CHECK_DRV_API(CUCTX_CREATE(&caller, 0, g_dev));
+    CHECK_DRV_API(cuCtxSetCurrent(target));
+  }
   trim_pool();
   size_t room = headroom(), big[1] = {room / 2}, small[1] = {room / 8}, mid[1] = {room / 4};
   int failed = 0;
@@ -1787,11 +1795,27 @@ static int sync_settles(int whole_ctx) {
   CHECK_DRV_API(cuStreamCreate(&s2, CU_STREAM_NON_BLOCKING));
   CUgraphExec gb = sized_graph(big, 1, 1), gs = sized_graph(small, 1, 1), gm = sized_graph(mid, 1, 1);
   if (gb == NULL || gs == NULL || gm == NULL) { printf("  FAIL: could not build the graphs\n"); return 1; }
+  if (explicit_sync) {
+    /* Allocation graphs on two streams make the target launch event-backed. */
+    CHECK_DRV_API(cuGraphLaunch(gs, s2));
+    CHECK_DRV_API(cuStreamSynchronize(s2));
+    CHECK_DRV_API(cuDeviceGraphMemTrim(g_dev));
+  }
   keep_busy();
   hold(s1);
   CUresult r1 = cuGraphLaunch(gb, s1);
   g_release = 1;
-  CUresult rs = whole_ctx ? cuCtxSynchronize() : cuStreamSynchronize(s1);
+  CUresult rs;
+  if (explicit_sync) {
+    CHECK_DRV_API(cuCtxSetCurrent(caller));
+    rs = explicit_sync(target);
+    CUcontext current;
+    CHECK_DRV_API(cuCtxGetCurrent(&current));
+    failed |= current != caller;
+    CHECK_DRV_API(cuCtxSetCurrent(target));
+  } else {
+    rs = whole_ctx ? cuCtxSynchronize() : cuStreamSynchronize(s1);
+  }
   hold(s1);
   CUresult r2 = cuGraphLaunch(gs, s1);
   CUdeviceptr filler = fill_leaving(mid[0] / 2);
@@ -1811,6 +1835,7 @@ static int sync_settles(int whole_ctx) {
   cuGraphExecDestroy(gm);
   cuStreamDestroy(s1);
   cuStreamDestroy(s2);
+  if (caller) CHECK_DRV_API(cuCtxDestroy(caller));
   trim_pool();
   return failed;
 }
@@ -1818,9 +1843,9 @@ static int sync_settles(int whole_ctx) {
 static int synchronize_settles(void) {
   int failed = 0;
   printf("  (stream)\n");
-  failed += sync_settles(0);
+  failed += sync_settles(0, NULL);
   printf("  (context)\n");
-  failed += sync_settles(1);
+  failed += sync_settles(1, NULL);
   return failed;
 }
 
@@ -2012,8 +2037,9 @@ static int other_context_and_device_count(CUcontext ctx, int dual_only) {
 int main(int argc, char **argv) {
   int context_free_only = argc == 2 && strcmp(argv[1], "--context-free") == 0;
   int dual_only = argc == 2 && strcmp(argv[1], "--dual") == 0;
-  if (argc != 1 && !context_free_only && !dual_only) {
-    fprintf(stderr, "Usage: %s [--context-free|--dual]\n", argv[0]);
+  int explicit_sync_only = argc == 2 && strcmp(argv[1], "--explicit-sync") == 0;
+  if (argc != 1 && !context_free_only && !dual_only && !explicit_sync_only) {
+    fprintf(stderr, "Usage: %s [--context-free|--dual|--explicit-sync]\n", argv[0]);
     return 1;
   }
   if (!preloaded()) {
@@ -2033,6 +2059,20 @@ int main(int argc, char **argv) {
   CUcontext ctx;
   CHECK_DRV_API(CUCTX_CREATE(&ctx, 0, g_dev));
   CHECK_DRV_API(cuStreamCreate(&g_stream, CU_STREAM_NON_BLOCKING));
+  if (explicit_sync_only) {
+    void *driver = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!driver || !dlsym(driver, "cuCtxSynchronize_v2")) {
+      puts("SKIP (driver does not export cuCtxSynchronize_v2)");
+      return VGPU_TEST_RC_SKIP;
+    }
+    ctx_sync_explicit_t sync = dlsym(RTLD_DEFAULT, "cuCtxSynchronize_v2");
+    if (!sync) sync = dlsym(driver, "cuCtxSynchronize_v2");
+    printf("[X] explicit synchronize with another context current\n");
+    int failed = sync_settles(1, sync);
+    CHECK_DRV_API(cuStreamDestroy(g_stream));
+    CHECK_DRV_API(cuCtxDestroy(ctx));
+    return vgpu_test_verdict(failed, 0);
+  }
   if (dual_only) {
     int failures = multi_device_checked();
     failures += other_context_and_device_count(ctx, 1);

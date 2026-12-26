@@ -46,6 +46,8 @@ fi
 # and ABI_CONFLICT_FAMILIES in check_cuda_hook_consistency.py.
 FAMILIES=(
   "cuCtxCreate                   cuCtxCreate_v2                 cuCtxCreate_v4"
+  "cuCtxGetDevice                cuCtxGetDevice                 cuCtxGetDevice_v2"
+  "cuCtxSynchronize              cuCtxSynchronize               cuCtxSynchronize_v2"
   "cuMemAdvise                   cuMemAdvise                    cuMemAdvise_v2"
   "cuMemPrefetchAsync            cuMemPrefetchAsync             cuMemPrefetchAsync_v2"
   "cuGraphGetEdges               cuGraphGetEdges                cuGraphGetEdges_v2"

@@ -2294,6 +2294,10 @@ CUDA library 双卡验收：`split` 保留 EAGER/LAZY × 内存/文件 × 原生
 
 CUDA 12.9 构建、`bash -n` 和 `git diff --check` 通过。单卡 GTX 1050 Ti（580.196.07）串行复测：矩阵的不存在第二 UUID 对照退出 1；映射/锁、双进程争用、pool/VMM、library split 及 EAGER/LAZY 紧配额、green、conditional、SM、Graph/ledger 两种 ABI 的 `--dual` 均退出 77。单卡 EAGER `quota`、LAZY `lazy-quota`、Graph/ledger 两种 ABI 的常规入口均退出 0，无双卡通过标记。首次手工运行缺被测 `.so`，不计入回归结果；重建 preload 后重跑。真实双卡仍未执行。
 
+CUDA 13 显式 context ABI（GTX 1050 Ti，580.196.07，CUDA 13.0 头文件）：`test_getproc_routing --context-abi` 使用真实驱动作为两个 resolver 的对照。旧版在 `cuCtxSynchronize` 基础名请求 13000 时把驱动的 `_v2` 指针替换成旧 wrapper，两个查询入口均失败。修订后按驱动指针匹配显式 ABI，未知指针保留驱动结果；无 current context 时，显式查询及同步成功，旧 ABI 保持驱动返回 201。请求 `_v2` 字符串和不可用版本时保留驱动的状态与空指针。`cuCtxCreate` 3020、`cuMemAdvise` 8000 的两个旧 ABI 查询和实际调用通过。`test_graph_mem_admission{,_ptsz} --explicit-sync` 先令目标 Graph 有事件记录，再在另一 context current 时同步目标；旧版后续发射误拒为 OOM 2，修订版两种 ABI 均成功，调用者的 current 不变。
+
+显式 context 驱动桩覆盖缺少符号、参数透传、无 current context 及驱动错误，`test_driver_growth_limit` 1252/1252。CUDA hook 一致性与全部 20 对 ABI 导出检查通过。日志目录 `/var/tmp/vgpu-ctx13.BogBlG`。
+
 真实 lupine RPC：配对的 `v2.2.2-cuda-12.9.1` 静态 client/server 在单卡 Podman 节点实跑。客户端没有 GPU 设备或真驱动，只链接 shim，并为两个会话各注入 `LUPINE_SESSION` 和 `LUPINE_WORKLOAD_ID`；服务端使用 host PID、预加载库及 checkpoint provider。主机构建的库要求高于 glibc 2.28，改用该基线重建；托管 CUDA/NVML 的 CDI 目录加入服务端 `LD_LIBRARY_PATH` 后，512/768 MiB 会话均初始化成功，在恰余 64 MiB 时拒绝 96 MiB 请求（OOM 2，空指针、余量不变），释放填充后重试、读回 42 并恢复余量。服务端子进程 PID 在会话中可见，正常断连后删除。无配额会话在 provider 被拒，客户端 `cuInit` 返回 46；普通退出复跑触发客户端清理超时。最终独立探针在负例记录 `cuInit` 后直接退出，有效会话仍走正常退出，整套退出 0。此结果为真实 transport 的验收，与本地 provider 对照及待测的 Kubernetes 注入分开。
 
 ### 单卡完整回归（2026-12-26）
