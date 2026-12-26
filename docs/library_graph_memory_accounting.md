@@ -2065,11 +2065,13 @@ Context 创建、模块加载和调高 context 上限都可能在驱动内部占
 
 同一环境补测 `cuModuleLoadDataEx` 和从 PTX 文件加载的 `cuModuleLoad`。两者分别测得 128 MiB 增长，余量约 63.5 MiB 时返回 OOM、清空 module 输出且恢复余量。扩展后的单卡用例通过 25 项检查。
 
-2026-12-26 补测受支持的 context ABI 和 `cuModuleLoadFatBinary`。GTX 1050 Ti、580.196.07、CUDA 12.9、3072 MiB 下，原生和库的 `cuCtxCreate_v2`、`cuCtxCreate_v3`、`cuCtxCreate_v4`（NULL 参数和空参数结构）均返回 0、context 非空、返回时增长 48,234,496 字节、current 切到新 context，销毁后余量完全恢复；SM 亲和性为 1 的 `cuCtxCreate_v4` 两路均返回 224（`CUDA_ERROR_UNSUPPORTED_EXEC_AFFINITY`）、context 为空、无增长。库紧配额下四种受支持入口均返回 2 OOM、context 为空、current 保持、余量不变，释放填充后重试成功；原生同填充对照成功。`cuModuleLoadFatBinary` 加载 128 MiB globals 的 cubin 和有效 PTX fatbin，在 EAGER/LAZY 两路均测得 134,217,728 字节增长、`cuModuleGetFunction` 无新增、卸载归还 128 MiB，原生与库一致；库紧配额返回 2 OOM、module 为空、余量不变，重试成功，原生同填充对照成功。重复/冷热加载仍待补测。
+2026-12-26 补测受支持的 context ABI 和 `cuModuleLoadFatBinary`。GTX 1050 Ti、580.196.07、CUDA 12.9、3072 MiB 下，原生和库的 `cuCtxCreate_v2`、`cuCtxCreate_v3`、`cuCtxCreate_v4`（NULL 参数和空参数结构）均返回 0、context 非空、返回时增长 48,234,496 字节、current 切到新 context，销毁后余量完全恢复；SM 亲和性为 1 的 `cuCtxCreate_v4` 两路均返回 224（`CUDA_ERROR_UNSUPPORTED_EXEC_AFFINITY`）、context 为空、无增长。库紧配额下四种受支持入口均返回 2 OOM、context 为空、current 保持、余量不变，释放填充后重试成功；原生同填充对照成功。`cuModuleLoadFatBinary` 加载 128 MiB globals 的 cubin 和有效 PTX fatbin，在 EAGER/LAZY 两路均测得 134,217,728 字节增长、`cuModuleGetFunction` 无新增、卸载归还 128 MiB，原生与库一致；库紧配额返回 2 OOM、module 为空、余量不变，重试成功，原生同填充对照成功。
+
+2026-12-26 补测重复/冷热模块加载。GTX 1050 Ti、580.196.07、CUDA 12.9、3072 MiB 下，原生与库、EAGER/LAZY 的 cubin 和有效 PTX fatbin（232 字节，128 MiB globals）均在同一 context 连续 3 次加载/取 `touch`/卸载，以及在新建 context 中连续 2 次（每个 fatbin 新建并销毁 context）。同一 context 每轮加载均增长 134,217,728 字节、取函数无新增、卸载后余量完全回到基线（recover=0）；新 context 创建增长 48,234,496 字节，两轮加载/卸载后回到该 context 基线，销毁后恢复主 context 余量，原生与库一致。库余量 63.5 MiB 时热加载 cubin 和 PTX fatbin 均返回 2 OOM、module 为空、余量变化 0，释放填充后重试成功并完全恢复；原生用相同填充（物理余量 1018.9 MiB）加载成功。另用 nvcc 12.9 `--fatbin -arch=compute_50` 生成相同内容的 PTX fatbin，库中加载测得 134,217,728 字节增长并完整卸载恢复；该 232 字节内容已嵌入 `test_ctx_module_limit`，新增 `cuModuleLoadFatBinary` 紧配额拒绝、同 context 3 轮及新 context 2 轮加载检查，单卡用例通过 56 项检查。未发现新的生产缺陷；完整 GPU 套件中的模块测试和双卡仍未重跑。
 
 同一环境对照支持的其他 limit：`PRINTF_FIFO_SIZE`、`MALLOC_HEAP_SIZE`、`DEV_RUNTIME_SYNC_DEPTH`、`DEV_RUNTIME_PENDING_LAUNCH_COUNT`、`MAX_L2_FETCH_GRANULARITY` 的设置、回读（含驱动舍入）和恢复均成功，无显存增长；`PERSISTING_L2_CACHE_SIZE` 在原生和库均返回 215（不支持的 limit）。库填充 3,159,932,928 字节（余约 8 MiB）和原生同等余量对照下，这些 limit 均返回 0、回读正确、恢复成功且余量不变。
 
-限额 4096 MiB 时，原用例三轮都因拒绝 stack 扩张后可用显存增加 22 MiB 而报失败。保留实际 stack limit 检查，显存断言只拒绝超过 16 MiB 的残留占用。用例同时检查失败的 module 与 context 调用没有产生输出句柄。更新后在两个额度分别运行三轮，每轮 11 项检查均通过。4096 MiB 贴近物理容量，驱动自身 OOM 可能先发生；3072 MiB 用于验证库的限额拒绝与撤销。其他 context ABI、首次 primary retain、其余 module 入口、长 kernel 并发时的锁等待与双卡仍待单独验证。
+限额 4096 MiB 时，原用例三轮都因拒绝 stack 扩张后可用显存增加 22 MiB 而报失败。保留实际 stack limit 检查，显存断言只拒绝超过 16 MiB 的残留占用。用例同时检查失败的 module 与 context 调用没有产生输出句柄。更新后在两个额度分别运行三轮，每轮 11 项检查均通过。4096 MiB 贴近物理容量，驱动自身 OOM 可能先发生；3072 MiB 用于验证库的限额拒绝与撤销。这些早期待验项中，受支持 context ABI、首次 primary retain、其余 module 入口和 `cuCtxSetLimit` 等待已补测（见上）；双卡仍待单独验证。
 
 #### 已知边界
 
