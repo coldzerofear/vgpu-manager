@@ -430,13 +430,19 @@ typedef enum {
   MEMORY_PATH_GPU = 0,
   MEMORY_PATH_UVA = 1,
   MEMORY_PATH_OOM = 2,
+  MEMORY_PATH_UNVERIFIED,
 } memory_path_t;
 
-static void get_used_gpu_memory(void *, CUdevice);
+typedef enum {
+  MEMORY_SAMPLE_COMPLETE = 0,
+  MEMORY_SAMPLE_INCOMPLETE,
+} memory_sample_t;
+
+static memory_sample_t get_used_gpu_memory(void *, CUdevice);
 static void note_unsized_array(const char *api, int format, int sized);
 static int load_limited_memory_view(CUdevice device, int *host_index,
                                     gpu_device_lock_t *lock, size_t *used,
-                                    size_t *vmem_used);
+                                    size_t *vmem_used, int verify);
 
 /* What of a graph allocation the device's idle graph pool would hold. NVML reports the
  * pool, and a captured or hand-built allocation takes its memory from it when the graph
@@ -516,11 +522,13 @@ static memory_path_t prepare_allocation(CUdevice device,
                                         int ptsz,
                                         int *host_index,
                                         gpu_device_lock_t *lock,
-                                        size_t *plain_headroom) {
+                                        size_t *plain_headroom,
+                                        int verify) {
   size_t used = 0;
   size_t vmem_used = 0;
 
-  if (!load_limited_memory_view(device, host_index, lock, &used, &vmem_used)) {
+  int view = load_limited_memory_view(device, host_index, lock, &used, &vmem_used, verify);
+  if (view == 0) {
     return MEMORY_PATH_GPU;
   }
 
@@ -559,6 +567,8 @@ static memory_path_t prepare_allocation(CUdevice device,
     }
   }
 
+  if (view < 0) return MEMORY_PATH_UNVERIFIED;
+
   /* Pitched allocations reconcile the driver's actual output against the
    * same view used for admission. Only the plain path requests this value. */
   if (plain_headroom != NULL) *plain_headroom = d.total_memory - used - vmem_used;
@@ -581,14 +591,14 @@ static memory_path_t prepare_memory_allocation(CUdevice device,
                                                int allow_uva,
                                                int *host_index,
                                                gpu_device_lock_t *lock) {
-  return prepare_allocation(device, request_size, allow_uva, 0, NULL, 0, host_index, lock, NULL);
+  return prepare_allocation(device, request_size, allow_uva, 0, NULL, 0, host_index, lock, NULL, 0);
 }
 
 static int load_limited_memory_view(CUdevice device,
                                     int *host_index,
                                     gpu_device_lock_t *lock,
                                     size_t *used,
-                                    size_t *vmem_used) {
+                                    size_t *vmem_used, int verify) {
   *host_index = get_host_device_index_by_cuda_device(device);
   if (*host_index < 0) {
     return 0;
@@ -598,9 +608,19 @@ static int load_limited_memory_view(CUdevice device,
   }
 
   if (lock->fd < 0) lock_gpu_device(lock, *host_index);   /* cuCtxSetLimit holds it already */
-  get_used_gpu_memory((void *)used, device);
+  memory_sample_t sample = get_used_gpu_memory(used, device);
+  /* Only mipmap's post-create check verifies the sample. A second snapshot
+   * can recover a transient error, but two partial snapshots must not be
+   * added together: the same process may appear in both. */
+  if (verify && sample == MEMORY_SAMPLE_INCOMPLETE) {
+    size_t retry_used;
+    sample = get_used_gpu_memory(&retry_used, device);
+    if (sample == MEMORY_SAMPLE_COMPLETE || retry_used > *used) {
+      *used = retry_used;
+    }
+  }
   get_used_gpu_virt_memory((void *)vmem_used, *host_index);
-  return 1;
+  return verify && sample == MEMORY_SAMPLE_INCOMPLETE ? -1 : 1;
 }
 
 /* Sizing the array hooks' budget request lives in include/array_size.h, which
@@ -2664,7 +2684,7 @@ static CUresult async_alloc_device(CUstream stream, int ptsz, CUdevice *device) 
 /* An allocation on a stream in capture comes out of the graph pool: graph_pool_absorbs(). */
 static memory_path_t prepare_async_allocation(CUdevice device, size_t request_size, int allow_uva,
                                               CUstream stream, int ptsz, int *host_index, gpu_device_lock_t *lock) {
-  return prepare_allocation(device, request_size, allow_uva, 2, stream, ptsz, host_index, lock, NULL);
+  return prepare_allocation(device, request_size, allow_uva, 2, stream, ptsz, host_index, lock, NULL, 0);
 }
 
 static void capture_reg_reset_after_fork(void) {
@@ -3637,7 +3657,7 @@ static void charge_orphaned_exports(size_t *used_memory, nvmlDevice_t device,
 
 /* The container's usage of the device, and this process's own entry of the
  * same enumeration in *self_used when that is not NULL. */
-static void used_memory_of_device(nvmlDevice_t device, size_t *used_memory, size_t *self_used) {
+static memory_sample_t used_memory_of_device(nvmlDevice_t device, size_t *used_memory, size_t *self_used) {
   nvmlProcessInfo_t compute_pids[MAX_PIDS];
   nvmlProcessInfo_t graphic_pids[MAX_PIDS];
   unsigned int compute_count = MAX_PIDS;
@@ -3654,6 +3674,7 @@ static void used_memory_of_device(nvmlDevice_t device, size_t *used_memory, size
   }
 
   nvmlReturn_t ret = _nvmlDeviceGetComputeRunningProcesses(device, &compute_count, compute_pids);
+  int compute_ok = ret == NVML_SUCCESS && compute_count <= MAX_PIDS;
   if (unlikely(ret)) {
     /* Only this list is lost. Reporting zero for the whole device because the
      * compute enumeration failed would hide however much the graphics
@@ -3668,6 +3689,8 @@ static void used_memory_of_device(nvmlDevice_t device, size_t *used_memory, size
   compute_count = clamp_process_count(compute_count, "compute");
 
   ret = _nvmlDeviceGetGraphicsRunningProcesses(device, &graphic_count, graphic_pids);
+  int graphics_ok = (ret == NVML_SUCCESS && graphic_count <= MAX_PIDS) ||
+                    ret == NVML_ERROR_NOT_SUPPORTED || ret == NVML_ERROR_FUNCTION_NOT_FOUND;
   if (unlikely(ret)) {
     LOGGER(ERROR, "nvmlDeviceGetGraphicsRunningProcesses call failed, return: %d, str: %s",
                    ret, NVML_ERROR(nvml_library_entry, ret));
@@ -3692,15 +3715,17 @@ static void used_memory_of_device(nvmlDevice_t device, size_t *used_memory, size
                           graphic_count);
 
   LOGGER(VERBOSE, "total used memory: %zu", *used_memory);
+  return compute_ok && graphics_ok ? MEMORY_SAMPLE_COMPLETE : MEMORY_SAMPLE_INCOMPLETE;
 }
 
 void get_used_gpu_memory_by_device(void *arg, nvmlDevice_t device) {
-  used_memory_of_device(device, (size_t *)arg, NULL);
+  (void)used_memory_of_device(device, (size_t *)arg, NULL);
 }
 
 /* The container's usage of the device NVML numbers nvml_index: 0, or -1 with
  * *used_memory 0 when NVML has no handle for it. */
-static int get_used_gpu_memory_by_nvml_index(int nvml_index, size_t *used_memory, size_t *self_used) {
+static int get_used_gpu_memory_by_nvml_index(int nvml_index, size_t *used_memory, size_t *self_used,
+                                           memory_sample_t *sample) {
   nvmlDevice_t dev;
   if (self_used != NULL) {
     *self_used = 0;
@@ -3713,20 +3738,23 @@ static int get_used_gpu_memory_by_nvml_index(int nvml_index, size_t *used_memory
     return -1;
   }
 
-  used_memory_of_device(dev, used_memory, self_used);
+  memory_sample_t status = used_memory_of_device(dev, used_memory, self_used);
+  if (sample != NULL) *sample = status;
   return 0;
 }
 
-void get_used_gpu_memory(void *arg, CUdevice device) {
+static memory_sample_t get_used_gpu_memory(void *arg, CUdevice device) {
   size_t *used_memory = arg;
 
   int nvml_index = get_nvml_device_index_by_cuda_device(device);
   if (nvml_index < 0) {
     *used_memory = 0;
     LOGGER(ERROR, "cuda device %d cannot find the corresponding nvml devices", device);
-    return;
+    return MEMORY_SAMPLE_INCOMPLETE;
   }
-  (void)get_used_gpu_memory_by_nvml_index(nvml_index, used_memory, NULL);
+  memory_sample_t sample = MEMORY_SAMPLE_INCOMPLETE;
+  get_used_gpu_memory_by_nvml_index(nvml_index, used_memory, NULL, &sample);
+  return sample;
 }
 
 /* For the Vulkan layer, which knows a device by its slot only. */
@@ -3740,7 +3768,7 @@ int get_used_gpu_memory_and_self_by_host_index(int host_index, size_t *used, siz
     LOGGER(ERROR, "host device %d cannot find the corresponding nvml device", host_index);
     return -1;
   }
-  return get_used_gpu_memory_by_nvml_index(nvml_index, used, self_used);
+  return get_used_gpu_memory_by_nvml_index(nvml_index, used, self_used, NULL);
 }
 
 int get_used_gpu_memory_by_host_index(int host_index, size_t *used) {
@@ -4567,7 +4595,7 @@ CUresult _cuMemAllocPitch(CUdeviceptr *dptr, size_t *pPitch, size_t WidthInBytes
   if (unlikely(ret != CUDA_SUCCESS)) {
     goto DONE;
   }
-  path = prepare_allocation(device, request_size, 1, 0, NULL, 0, &host_index, &lock, &headroom);
+  path = prepare_allocation(device, request_size, 1, 0, NULL, 0, &host_index, &lock, &headroom, 0);
   if (path == MEMORY_PATH_OOM) {
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     ret = CUDA_ERROR_OUT_OF_MEMORY;
@@ -4982,8 +5010,9 @@ CALL:
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMipmappedArrayCreate, pHandle,
                          pMipmappedArrayDesc, numMipmapLevels);
   if (ret == CUDA_SUCCESS && pHandle != NULL && lock.fd >= 0 &&
-      !(pMipmappedArrayDesc->Flags & (CUDA_ARRAY3D_SPARSE | CUDA_ARRAY3D_DEFERRED_MAPPING)) &&
-      prepare_memory_allocation(device, 0, 0, &host_index, &lock) == MEMORY_PATH_OOM) {
+      !(pMipmappedArrayDesc->Flags & (CUDA_ARRAY3D_SPARSE | CUDA_ARRAY3D_DEFERRED_MAPPING))) {
+    path = prepare_allocation(device, 0, 0, 0, NULL, 0, &host_index, &lock, NULL, 1);
+    if (path == MEMORY_PATH_GPU) goto DONE;
     /* The precheck only sized the base level. Compare the committed chain
      * before returning it, with the same rollback rules as a dense array. */
     int cancel_state = lock.cancel_state;
@@ -4992,10 +5021,14 @@ CALL:
     CUresult undo = CUDA_INTERNAL_CHECK(cuda_library_entry, cuMipmappedArrayDestroy, *pHandle);
     if (undo == CUDA_SUCCESS) {
       *pHandle = NULL;
-      metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
-      ret = CUDA_ERROR_OUT_OF_MEMORY;
+      if (path == MEMORY_PATH_OOM) {
+        metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
+        ret = CUDA_ERROR_OUT_OF_MEMORY;
+      } else {
+        ret = CUDA_ERROR_UNKNOWN;
+      }
     } else {
-      LOGGER(WARNING, "could not destroy an over-limit CUDA mipmapped array, return: %d", undo);
+      LOGGER(WARNING, "could not roll back CUDA mipmapped array admission, return: %d", undo);
     }
     pthread_setcancelstate(cancel_state, NULL);
   } else if (ret == CUDA_ERROR_OUT_OF_MEMORY) {
@@ -5163,7 +5196,7 @@ CUresult _cuMemGetInfo(size_t *free, size_t *total) {
   load_necessary_data();
   int host_index = -1;
   size_t used = 0, vmem_used = 0;
-  if (load_limited_memory_view(device, &host_index, &lock, &used, &vmem_used)) {
+  if (load_limited_memory_view(device, &host_index, &lock, &used, &vmem_used, 0)) {
     device_t dsnap = get_device_snapshot(host_index);
     size_t configured = dsnap.total_memory;
     size_t actual_total = 0, actual_free = 0;
@@ -6637,7 +6670,7 @@ static CUresult graph_mem_admit_dev(const graph_mem_dev_t *d, const graph_mem_t 
   size_t available = graph_pool_available(d->dev, (size_t)reserved, k, exec, d->own_held, t, mem);
   size_t growth = d->need > available ? d->need - available : 0;
   if (growth == 0) return CUDA_SUCCESS;
-  if (prepare_allocation((CUdevice)d->dev, growth, 0, 3, NULL, 0, &host_index, lock, NULL) == MEMORY_PATH_OOM) {
+  if (prepare_allocation((CUdevice)d->dev, growth, 0, 3, NULL, 0, &host_index, lock, NULL, 0) == MEMORY_PATH_OOM) {
     graph_running_cancel(t);
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     LOGGER(VERBOSE, "graph upload/launch refused: device %d pool would grow by %zu bytes",
@@ -7642,7 +7675,7 @@ CUresult cuGraphAddMemAllocNode(CUgraphNode *phGraphNode, CUgraph hGraph,
   const CUmemLocation *location = &nodeParams->poolProps.location;
   if (location->type == CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN &&
       (phGraphNode == NULL || hGraph == NULL || !locality_domain_valid(location, device))) goto CALL;
-  path = prepare_allocation(device, nodeParams->bytesize, 0, 1, NULL, 0, &host_index, &lock, NULL);
+  path = prepare_allocation(device, nodeParams->bytesize, 0, 1, NULL, 0, &host_index, &lock, NULL, 0);
   if (path == MEMORY_PATH_OOM) {
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     ret = CUDA_ERROR_OUT_OF_MEMORY;

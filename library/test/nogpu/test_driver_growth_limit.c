@@ -1418,6 +1418,79 @@ static void array_residency(void) {
         "failed rollback hid a live mip chain");
 }
 
+static void mipmap_sample_failure(void) {
+  const CUDA_ARRAY3D_DESCRIPTOR desc = {
+    .Width = 4097, .Height = 4096, .Format = CU_AD_FORMAT_BC1_UNORM, .NumChannels = 4,
+  };
+  const struct {
+    const char *name;
+    unsigned int compute, graphics, handle;
+    unsigned long long headroom;
+    CUresult expected;
+  } cases[] = {
+    {"healthy over", 0, 0, 0, 10 * MIB, CUDA_ERROR_OUT_OF_MEMORY},
+    {"compute recovered", 2, 0, 0, 10 * MIB, CUDA_ERROR_OUT_OF_MEMORY},
+    {"handle recovered", 0, 0, 2, 10 * MIB, CUDA_ERROR_OUT_OF_MEMORY},
+    {"graphics lower bound", 0, 6, 0, 10 * MIB, CUDA_ERROR_OUT_OF_MEMORY},
+    {"compute unresolved", 6, 0, 0, 10 * MIB, CUDA_ERROR_UNKNOWN},
+    {"handle unresolved", 0, 0, 6, 10 * MIB, CUDA_ERROR_UNKNOWN},
+    {"compute recovered under", 2, 0, 0, 16 * MIB, CUDA_SUCCESS},
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    CUmipmappedArray chain = NULL;
+    const unsigned long long before = LIMIT - cases[i].headroom;
+    state(before, 12 * MIB);
+    g_array_undo_ret = CUDA_SUCCESS;
+    g_nvml_compute_fail_mask = cases[i].compute;
+    g_nvml_graphics_fail_mask = cases[i].graphics;
+    g_nvml_handle_fail_mask = cases[i].handle;
+    CUresult ret = cuMipmappedArrayCreate(&chain, &desc, 8);
+    printf("mipmap %s: ret=%d live=%d used=%llu rollback=%d faults=%d\n",
+           cases[i].name, ret, chain != NULL, g_used, g_undone, g_nvml_failures);
+    CHECK(ret == cases[i].expected && device_lock_free(), "mipmap %s", cases[i].name);
+    CHECK(g_nvml_failures == ((cases[i].compute | cases[i].graphics | cases[i].handle) == 6 ? 2 :
+                             (cases[i].compute | cases[i].graphics | cases[i].handle) != 0),
+          "mipmap %s did not reach the intended faults", cases[i].name);
+    if (cases[i].expected != CUDA_SUCCESS) {
+      CHECK(chain == NULL && g_used == before && g_undone == 1,
+            "mipmap %s did not restore headroom", cases[i].name);
+    }
+    if (chain != NULL) CHECK(drv_mipmap_destroy(chain) == CUDA_SUCCESS, "mipmap cleanup");
+  }
+
+  CUmipmappedArray chain = (CUmipmappedArray)0x123;
+  state(LIMIT - 10 * MIB, 12 * MIB);
+  g_driver_ret = CUDA_ERROR_INVALID_VALUE;
+  g_nvml_handle_fail_mask = 6;
+  CHECK(cuMipmappedArrayCreate(&chain, &desc, 8) == CUDA_ERROR_INVALID_VALUE &&
+        chain == (CUmipmappedArray)0x123 && g_nvml_handle_seq == 1 && g_undone == 0,
+        "mipmap driver error was changed");
+
+  state(LIMIT - 10 * MIB, 12 * MIB);
+  g_config.devices[0].memory_limit = 0;
+  g_nvml_handle_fail_mask = 7;
+  CHECK(cuMipmappedArrayCreate(&chain, &desc, 8) == CUDA_SUCCESS &&
+        g_nvml_handle_seq == 0 && g_undone == 0 && g_used == LIMIT + 2 * MIB,
+        "unlimited mipmap queried NVML or changed the driver result");
+  g_config.devices[0].memory_limit = 1;
+  CHECK(drv_mipmap_destroy(chain) == CUDA_SUCCESS, "unlimited mipmap cleanup");
+
+  state(LIMIT - 10 * MIB, 12 * MIB);
+  g_nvml_handle_fail_mask = 6;
+  g_array_undo_ret = CUDA_ERROR_UNKNOWN;
+  CHECK(cuMipmappedArrayCreate(&chain, &desc, 8) == CUDA_SUCCESS &&
+        chain == (CUmipmappedArray)0x600 && g_used == LIMIT + 2 * MIB,
+        "mipmap failed rollback hid the live handle");
+  g_array_undo_ret = CUDA_SUCCESS;
+  CHECK(drv_mipmap_destroy(chain) == CUDA_SUCCESS && g_used == LIMIT - 10 * MIB,
+        "mipmap caller cleanup after failed rollback");
+  g_used -= 6 * MIB;
+  CHECK(cuMipmappedArrayCreate(&chain, &desc, 8) == CUDA_SUCCESS &&
+        g_used == LIMIT - 4 * MIB, "mipmap retry after releasing filler");
+  CHECK(drv_mipmap_destroy(chain) == CUDA_SUCCESS && g_used == LIMIT - 16 * MIB,
+        "mipmap retry cleanup");
+}
+
 static void library_residency(void) {
   const char code[] = "driver fixture";
   CUlibrary library = NULL;
@@ -3025,6 +3098,7 @@ int main(void) {
   pitched_allocation();
   pinned_host_memory();
   array_residency();
+  mipmap_sample_failure();
   library_residency();
   library_lazy_admission();
   library_mixed_entries();
