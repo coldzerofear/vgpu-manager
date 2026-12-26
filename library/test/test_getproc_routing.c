@@ -143,7 +143,7 @@ static int test_context_abi(void) {
         }
       }
       failed |= call != native_call;
-      if (i >= 8 && !actual) failed = 1;
+      if ((i == 2 || i == 3 || i >= 8) && !actual) failed = 1;
       printf("q%d %s %d native=%d/%d/%s observed=%d/%d/%s pointer-match=%d call=%d/%d %s\n", abi, cases[i].name,
              cases[i].version, nr, ns, native ? "present" : "null", ar, as,
              actual ? "present" : "null", pointer_matches, call, native_call, failed ? "FAIL" : "PASS");
