@@ -2951,7 +2951,7 @@ R620 两个 ordinal × standard/PTSZ：旧 `3da7e660` 四行均在禁用后仍�
 
 #### R620 紧额 CUDA JIT 复验与外部前置（2026-12-27）
 
-最终 Release `134cdd1a3550272cd285f0c13b1cb439b58612b421f6c440b5a402eae0eae538`、冻结 main 和原生驱动各执行 idle 4/20/64 MiB、同卡 peer 增长 20/32 MiB、同卡释放 4 MiB，以及异卡增长 20 MiB。20 行均退出 0；成功加载行 `read_status=0`、回读值 73，Release 在 4 MiB idle 与同卡 20 MiB growth 紧额行返回空句柄和预期错误，卸载后 NVML 余量恢复。peer 增长发生在 load 前并保存了分配返回值；成功行的加载耗时约 5.6–6.1 秒，和原生对照同量级，没有发现候选独有的准入等待或整段 JIT 停顿。归档及逐行 SHA256：`/var/tmp/vgpu-r620-c07d386d.m7QvVM/jit-tight-final.I9Im6A/`。
+最终 Release `134cdd1a3550272cd285f0c13b1cb439b58612b421f6c440b5a402eae0eae538`、冻结 main 和原生驱动各执行 7 行：空闲目标余量 4/20/64 MiB、同卡增长（目标余量 20/32 MiB）、同卡释放（目标余量 4 MiB）及异卡增长（目标余量 20 MiB）。21 行探针均退出 0；19 次成功加载均 `read_status=0`、读回 73，Release 的空闲 4 MiB 和同卡增长 20 MiB 两行按预期返回 OOM（2）与空句柄。卸载后 NVML 余量恢复。peer 实际增长或释放 16 MiB；工作线程收到加载开始信号后等待约 0.5 秒，三方的 `peer-before`/`peer-after` 时间戳均落在 `load` 返回时间减去加载耗时确定的区间内，并在返回前完成。加载约 5.5–6.2 秒，与原生对照同量级，未发现候选独有的准入等待或整段 JIT 停顿。归档及产物 SHA256：`/var/tmp/vgpu-r620-c07d386d.m7QvVM/jit-tight-final.I9Im6A/`。
 
 本轮拓扑复验仍受设备能力限制：两张 RTX 3080 的 locality 属性均为默认域（`domain=-1`），两个 locality 探针均退出 2；NVIDIA ICD 枚举两个单成员 Vulkan group，`multi_member_groups=0`，探针退出 77。非零 locality 和真实多成员 group 没有可提交的正向环境，保留为阻塞证据，不据此推断库侧路径；本轮 `artifacts.sha256` 校验通过。归档：`/var/tmp/vgpu-r620-c07d386d.m7QvVM/topology-current.1p7Aca/`。
 
