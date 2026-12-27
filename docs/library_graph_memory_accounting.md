@@ -2961,4 +2961,4 @@ CPU-only worker 已完成真实端到端验收：隔离 guest 通过 `GPU_ABSENT
 
 隔离 host PID 复用已完成真实 guest 验收：在同一 guest PID namespace 中两次取得 PID `29000`，`/proc/<pid>/stat` 的 starttime 分别为 `35913` 和 `35929`。旧进程退出并回绕同一 PID 后，库的 vmem 账本保留新进程对应槽位和 `641728512` 字节；新进程退出后再次回收为零。夹具输出 `PID_LEDGER_EXIT=0`，证据 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/pid-ledger-vm.ySbJr9/`。guest 使用 TCG 启动较慢，但没有改变该进程身份复用结论。
 
-四框架安装前置也未齐：CuPy CUDA 12.1 变体安装退出 0；PyTorch 安装超时退出 124，TensorFlow/MXNet wheel 仍在续传，尚未执行四框架的最终原生/预加载 GPU 回读矩阵。因此本轮不把部分 wheel 下载或单个安装成功记作 framework smoke 通过。
+四框架安装前置仍未齐：CuPy CUDA 12.1 变体已使用最终 Release 完成 native 与 `LD_PRELOAD` 两行 GPU smoke，均退出 0，GPU checksum 均为 `16777216`，预加载行确认映射 `libvgpu-control.so`，归档 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/framework-smoke.JSzgJR/` 且 `artifacts.sha256` 全部通过。PyTorch 安装超时退出 124，TensorFlow/MXNet wheel 仍在续传，尚未执行四框架完整原生/预加载 GPU 回读矩阵；整体 framework smoke 仍不记为通过。
