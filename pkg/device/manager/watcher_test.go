@@ -34,7 +34,10 @@ type watcherTestGPU struct{ device.Device }
 
 func (watcherTestGPU) IsMigEnabled() (bool, error) { return false, nil }
 
-type watcherTestSamples struct{ watcher.DeviceUtilInterface }
+type watcherTestSamples struct {
+	watcher.DeviceUtilInterface
+	result nvml.Return
+}
 
 func (watcherTestSamples) DeviceGetComputeRunningProcessesByCount(nvml.Device, uint32) ([]nvml.ProcessInfo, nvml.Return) {
 	return nil, nvml.SUCCESS
@@ -44,8 +47,47 @@ func (watcherTestSamples) DeviceGetGraphicsRunningProcessesByCount(nvml.Device, 
 	return nil, nvml.SUCCESS
 }
 
-func (watcherTestSamples) DeviceGetEnhanceCompatibilityProcessUtilSamplesByCount(nvml.Device, uint32) ([]nvml.ProcessUtilizationSample, uint64, nvml.Return) {
-	return nil, 12345, nvml.SUCCESS
+func (s watcherTestSamples) DeviceGetEnhanceCompatibilityProcessUtilSamplesByCount(nvml.Device, uint32) ([]nvml.ProcessUtilizationSample, uint64, nvml.Return) {
+	return nil, 12345, s.result
+}
+
+func TestWatcherSampleFailureExpiresOnlyAffectedCard(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "util")
+	if err := watcher.CreateDeviceUtilFile(path); err != nil {
+		t.Fatal(err)
+	}
+	m, err := watcher.NewMmapDeviceUtil(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	for _, tc := range []struct {
+		card int
+		ret  nvml.Return
+		want uint64
+	}{
+		{0, nvml.SUCCESS, 12345},
+		{1, nvml.SUCCESS, 12345},
+		{0, nvml.ERROR_UNKNOWN, 0},
+		{0, nvml.ERROR_NOT_FOUND, 12345},
+		{0, nvml.ERROR_UNKNOWN, 0},
+		{0, nvml.SUCCESS, 12345},
+	} {
+		info := &GPUDevice{GpuInfo: &nvidia.GpuInfo{Index: tc.card}, Healthy: true}
+		if err := smWatcherSingleDevice(context.Background(), watcherTestSamples{result: tc.ret}, m, info, watcherTestGPU{}); err != nil {
+			t.Fatal(err)
+		}
+		updated, err := m.GetDeviceUtil(tc.card)
+		if err != nil || updated.LastSeenTimeStamp != tc.want {
+			t.Fatalf("card %d, result %v: wanted timestamp %d, got %v (%v)", tc.card, tc.ret, tc.want, updated, err)
+		}
+		if tc.ret == nvml.ERROR_UNKNOWN {
+			healthy, err := m.GetDeviceUtil(1)
+			if err != nil || healthy.LastSeenTimeStamp != 12345 {
+				t.Fatalf("healthy card sample was lost: %v (%v)", healthy, err)
+			}
+		}
+	}
 }
 
 func TestContendedWatcherCardDoesNotRestartBatch(t *testing.T) {

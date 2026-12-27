@@ -679,7 +679,7 @@ static nvmlReturn_t get_gpu_process_from_external_watcher(utilization_t *, nvmlP
 
 static nvmlReturn_t get_gpu_process_from_local_nvml_driver(utilization_t *, nvmlProcessUtilizationSample_t *, unsigned int *, int, int, nvmlDevice_t);
 
-static void get_used_gpu_utilization(void *, int, int, nvmlDevice_t);
+static nvmlReturn_t get_used_gpu_utilization(utilization_t *, int, int, nvmlDevice_t);
 
 static void init_device_cuda_cores(int *device_count);
 
@@ -1439,6 +1439,36 @@ static int64_t refill_ceiling(int host_index, int64_t *floor) {
   }
   return ceiling;
 }
+
+static int64_t sm_startup_share(int host_index, int hard_core) {
+  int64_t total = g_total_cuda_cores[host_index];
+  if (total <= 0) return 0;
+  int64_t step = sm_delta_step_cap(total, total, hard_core, 0, 0, 0, 1,
+                                  g_dynamic_config.delta_increment_divisor,
+                                  g_dynamic_config.delta_ramp_floor_divisor);
+  return step > 0 ? step : 1;
+}
+
+/* Preserve the last refill on a failed query. With no learned share, let
+ * waiting launches progress without accumulating credit or training delta
+ * on an invented idle sample. */
+static int64_t refill_without_sample(int host_index, int hard_core) {
+  if (shares[host_index] > 0) {
+    int64_t floor;
+    int64_t ceiling = refill_ceiling(host_index, &floor);
+    return change_token(shares[host_index], ceiling, floor, host_index);
+  }
+  int64_t step = sm_startup_share(host_index, hard_core);
+  volatile int64_t *bucket = sm_bucket_of(host_index);
+  int64_t before, after;
+  do {
+    before = __atomic_load_n(bucket, __ATOMIC_RELAXED);
+    if (before >= 0) return 0;
+    after = before + step;
+    if (after > 0) after = 0;
+  } while (!CAS(bucket, before, after));
+  return after - before;
+}
 static int sys_frees[MAX_DEVICE_COUNT]      = {0};
 static int avg_sys_frees[MAX_DEVICE_COUNT]  = {0};
 static int is[MAX_DEVICE_COUNT]             = {0};
@@ -2028,21 +2058,43 @@ static void *utilization_watcher(void *arg) {
        * non-blocking fcntl plus one shared read here, and no NVML call at all
        * -- which is the point: N processes polling nvmlDeviceGetProcessUtilization
        * every ~100ms is exactly the call pattern the driver handles worst. */
+      nvmlReturn_t sample = NVML_SUCCESS;
       if (sm_sampling_claim(host_index)) {
-        get_used_gpu_utilization((void *)&top_results[host_index], log_cuda_index, host_index, nvml_devices[host_index]);
-        if (unlikely(!top_results[host_index].valid)) {
-          if (!sm_waiting_for_tokens(host_index)) continue;
-        } else {
+        sample = get_used_gpu_utilization(&top_results[host_index], log_cuda_index, host_index, nvml_devices[host_index]);
+        if (sample == NVML_SUCCESS) {
           sm_publish_sample(host_index);
+        } else if (sample != NVML_ERROR_NOT_FOUND && g_sm_node != NULL) {
+          __atomic_store_n(&g_sm_node->devices[host_index].sample_published_ns, 0, __ATOMIC_RELEASE);
+          g_sm_last_publish_ns[host_index] = 0;
         }
       } else if (!sm_load_published_sample(host_index)) {
         /* Owner holds the lock but has stopped publishing -- alive and stuck,
          * which the lock cannot express. Sample for ourselves so the bucket
          * keeps being replenished. Refill stays gated by the CAS below, so
          * this cannot double-supply even if several standbys do it at once. */
-        get_used_gpu_utilization((void *)&top_results[host_index], log_cuda_index, host_index, nvml_devices[host_index]);
-        if (unlikely(!top_results[host_index].valid) && !sm_waiting_for_tokens(host_index)) continue;
+        sample = get_used_gpu_utilization(&top_results[host_index], log_cuda_index, host_index, nvml_devices[host_index]);
       }
+
+      if (sample != NVML_SUCCESS && sample != NVML_ERROR_NOT_FOUND) {
+        /* An outage is not idle time for the no-sample deadlock breaker. */
+        g_sample_seen_ns[host_index] = 0;
+        if (__atomic_load_n(&g_vk_active[host_index], __ATOMIC_RELAXED) &&
+            __atomic_load_n(&g_vk_tokens[host_index], __ATOMIC_RELAXED) == 0 &&
+            dcfg.hard_core < 100) {
+          /* A cold Vulkan process has no measured submit cost yet. Charge
+           * one startup refill per submit until sampling can price it. */
+          __atomic_store_n(&g_vk_tokens[host_index], sm_startup_share(host_index, dcfg.hard_core),
+                           __ATOMIC_RELAXED);
+        }
+        if (sm_try_claim_refill(host_index)) {
+          sm_ctl_load(host_index);
+          int64_t applied = refill_without_sample(host_index, dcfg.hard_core);
+          if (g_delta_mark_valid[host_index]) delta_mark_refill(host_index, applied);
+          sm_ctl_publish(host_index);
+        }
+        continue;
+      }
+      if (!top_results[host_index].valid && !sm_waiting_for_tokens(host_index)) continue;
 
       /* Invalidate per-cycle exclusivity memo so the FIRST debounced
        * predicate call this iteration recomputes from fresh sampling
@@ -3932,7 +3984,7 @@ static nvmlReturn_t get_gpu_process_from_external_watcher(
   if (expired) {
      metrics_record_watcher_miss(host_index, METRICS_WATCHER_EXPIRED);
      // Print tags for reuse utilization logs to prevent external SM Watcher from flashing logs after stopping.
-     if ((g_util_log_tick[host_index] % WATCHER_UTIL_LOG_STRIDE) == 0) {
+     if ((g_util_log_tick[host_index]++ % WATCHER_UTIL_LOG_STRIDE) == 0) {
        LOGGER(WARNING, "host device %d process utilization time window timeout detected, fallback to nvml driver", host_index);
      }
      return get_gpu_process_from_local_nvml_driver(top_result, processes_sample, processes_size, cuda_index, host_index, dev);
@@ -3940,8 +3992,9 @@ static nvmlReturn_t get_gpu_process_from_external_watcher(
   return NVML_SUCCESS;
 }
 
-static void get_used_gpu_utilization(void *arg, int cuda_index, int host_index, nvmlDevice_t dev) {
-  utilization_t *top_result = (utilization_t *)arg;
+static nvmlReturn_t get_used_gpu_utilization(utilization_t *result, int cuda_index, int host_index, nvmlDevice_t dev) {
+  utilization_t reading = {0};
+  utilization_t *top_result = &reading;
   nvmlProcessUtilizationSample_t processes_sample[MAX_PIDS];
   unsigned int processes_num = MAX_PIDS;
 
@@ -3951,7 +4004,7 @@ static void get_used_gpu_utilization(void *arg, int cuda_index, int host_index, 
   } else {
     ret = get_gpu_process_from_local_nvml_driver(top_result, processes_sample, &processes_num, cuda_index, host_index, dev);
   }
-  if (unlikely(ret)) return;
+  if (unlikely(ret != NVML_SUCCESS)) return ret;
 
   top_result->sample_ts = 0;
   for (unsigned int k = 0; k < processes_num; k++) {
@@ -4081,13 +4134,16 @@ static void get_used_gpu_utilization(void *arg, int cuda_index, int host_index, 
     LOGGER(FATAL, "unknown environment compatibility mode: %d", g_vgpu_config->compatibility_mode);
   }
 
+  if (!top_result->valid) return NVML_ERROR_NOT_FOUND;
   top_result->external_process_num = current_processes_num >= top_result->sys_process_num ? 0 : top_result->sys_process_num - current_processes_num;
+  *result = reading;
   if ((g_util_log_tick[host_index]++ % WATCHER_UTIL_LOG_STRIDE) == 0) {
     g_util_log_tick[host_index] = 1;
     LOGGER(VERBOSE, "cuda device: %d, host device: %d, sys util: %d, user util: %d (1/%d sampled)",
            cuda_index, host_index, top_result->sys_current, top_result->user_current,
            WATCHER_UTIL_LOG_STRIDE);
   }
+  return NVML_SUCCESS;
 }
 
 /** hook entrypoint */
