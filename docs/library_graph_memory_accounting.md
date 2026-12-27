@@ -3122,3 +3122,9 @@ rollout 窗口超时，runc 曾报告递归绑定 cgroup 的 ENOSPC。延长部�
 各自等待窗口进入 Ready。当前分支的 Pod 预算、隔离和释放证据仍引用
 较早的 c07d386d 实测。此次重新验证的范围为运行库、采样桥接、Vulkan
 读回及四框架。CPU-only 远程 GPU 维持本轮范围外。
+
+回收前从已就绪的 DRA large Pod 单独验证自然注入。库哈希为
+4605bced1065475a949f3afb8deeba696ca22573e79a59ec1b944db27a5a7217，
+稀疏槽 1 的 CUDA UUID、3 GiB 额度匹配，混合 Graph 紧额拒绝、释放
+重试读回 73、销毁与 trim 归零均通过。该单 Pod 结果不包含同卡跨
+claim 安全隔离或 Pod 删除回收。见 `dra-large-partial-check.log`。
