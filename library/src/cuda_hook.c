@@ -5300,19 +5300,78 @@ typedef struct {
   size_t old_limit;
 } launch_stack_t;
 
+typedef struct {
+  slot_header_t h;
+  size_t old_limit;
+} launch_stack_debt_t;
+
+/* Reserve the record before growing the stack. A refused raise must remain
+ * visible even if capture or a driver error prevents immediate restoration.
+ * The table lock never covers a CUDA call. The context-limit mutex serializes
+ * consumers with the transaction that reserved the record. */
+static slot_table_t g_launch_stack_debts = SLOT_TABLE_INIT(launch_stack_debt_t, 16, 1u << 16);
+static pthread_mutex_t g_launch_stack_debt_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned int g_launch_stack_debt_count;
+
+static int launch_stack_debt_get(CUcontext ctx, size_t *old_limit) {
+  if (!__atomic_load_n(&g_launch_stack_debt_count, __ATOMIC_ACQUIRE)) return 0;
+  pthread_mutex_lock(&g_launch_stack_debt_lock);
+  const launch_stack_debt_t *entry = slot_table_find(&g_launch_stack_debts, (uintptr_t)ctx, 0);
+  int found = entry != NULL;
+  if (found) *old_limit = entry->old_limit;
+  pthread_mutex_unlock(&g_launch_stack_debt_lock);
+  return found;
+}
+
+static int launch_stack_debt_reserve(CUcontext ctx, size_t old_limit) {
+  int created = 0;
+  pthread_mutex_lock(&g_launch_stack_debt_lock);
+  launch_stack_debt_t *entry = slot_table_insert(&g_launch_stack_debts, (uintptr_t)ctx, 0, &created);
+  if (entry != NULL && created) {
+    entry->old_limit = old_limit;
+    __atomic_add_fetch(&g_launch_stack_debt_count, 1, __ATOMIC_RELEASE);
+  }
+  pthread_mutex_unlock(&g_launch_stack_debt_lock);
+  return created;
+}
+
+static void launch_stack_debt_forget(CUcontext ctx) {
+  if (!__atomic_load_n(&g_launch_stack_debt_count, __ATOMIC_ACQUIRE)) return;
+  pthread_mutex_lock(&g_launch_stack_debt_lock);
+  void *entry = slot_table_find(&g_launch_stack_debts, (uintptr_t)ctx, 0);
+  if (entry != NULL) {
+    slot_table_remove(&g_launch_stack_debts, entry);
+    __atomic_sub_fetch(&g_launch_stack_debt_count, 1, __ATOMIC_RELEASE);
+  }
+  pthread_mutex_unlock(&g_launch_stack_debt_lock);
+}
+
 /* Caller owns the context-limit lock and has the target context current. */
-static void launch_stack_restore(size_t old_limit) {
+static int launch_stack_restore(size_t old_limit) {
   if (pthread_rwlock_tryrdlock(&g_capture_gate) != 0) {
     LOGGER(WARNING, "could not acquire capture gate to restore launch context stack");
-    return;
+    return 0;
   }
+  CUresult restore = CUDA_ERROR_UNKNOWN;
   if (capture_maybe_open()) {
     LOGGER(WARNING, "could not restore launch context stack during stream capture");
   } else {
-    CUresult restore = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxSetLimit, CU_LIMIT_STACK_SIZE, old_limit);
+    restore = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxSetLimit, CU_LIMIT_STACK_SIZE, old_limit);
     if (restore != CUDA_SUCCESS) LOGGER(WARNING, "could not restore launch context stack: %d", restore);
   }
   pthread_rwlock_unlock(&g_capture_gate);
+  return restore == CUDA_SUCCESS;
+}
+
+/* Called with the context-limit mutex held and ctx current. A verified lower
+ * limit also resolves the record, for example after an explicit stack decrease. */
+static int launch_stack_debt_recover(CUcontext ctx, size_t old_limit) {
+  size_t current_limit;
+  if ((CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetLimit, &current_limit,
+                           CU_LIMIT_STACK_SIZE) != CUDA_SUCCESS || current_limit > old_limit) &&
+      !launch_stack_restore(old_limit)) return 0;
+  launch_stack_debt_forget(ctx);
+  return 1;
 }
 
 static CUresult launch_stack_begin(launch_stack_t *stack, CUfunction function,
@@ -8451,6 +8510,7 @@ CUresult _cuCtxDestroy(CUcontext ctx) {
   }
   if (ret == CUDA_SUCCESS) {
     free_gpu_virt_memory_by_ctx(ctx, through, 1);
+    launch_stack_debt_forget(ctx);
     capture_reg_forget(NULL, ctx);
     graph_cost_forget_ctx(ctx);
     graph_cond_forget_ctx(ctx);
@@ -8472,14 +8532,18 @@ CUresult cuCtxDetach(CUcontext ctx) {
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxDetach, ctx);
   /* A successful detach can leave the context live. Only retire charges if
    * the driver confirms that this was the final detach. */
-  if (ret == CUDA_SUCCESS && through != 0) {
+  if (ret == CUDA_SUCCESS && ctx != NULL &&
+      (through != 0 || __atomic_load_n(&g_launch_stack_debt_count, __ATOMIC_ACQUIRE))) {
     unsigned long long id;
     if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetId, ctx, &id) == CUDA_ERROR_CONTEXT_IS_DESTROYED) {
       /* Graph teardown state has its own lifecycle. The legacy wrapper
        * only reconciles actual managed allocations. */
-      free_gpu_virt_memory_by_ctx(ctx, through, 0);
-      graph_cond_forget_ctx(ctx);
-      library_resident_forget_ctx(ctx);
+      launch_stack_debt_forget(ctx);
+      if (through != 0) {
+        free_gpu_virt_memory_by_ctx(ctx, through, 0);
+        graph_cond_forget_ctx(ctx);
+        library_resident_forget_ctx(ctx);
+      }
     }
   }
   return ret;
@@ -8532,6 +8596,7 @@ CUresult _cuDevicePrimaryCtxRelease(CUdevice dev) {
   }
   if (ret == CUDA_SUCCESS && ctx != NULL && primary_ctx_active(dev) == 0) {
     free_gpu_virt_memory_by_ctx(ctx, through, 1);
+    launch_stack_debt_forget(ctx);
     capture_reg_forget(NULL, ctx);
     graph_cost_forget_ctx(ctx);
     graph_cond_forget_ctx(ctx);
@@ -8566,6 +8631,7 @@ CUresult _cuDevicePrimaryCtxReset(CUdevice dev) {
   }
   if (ret == CUDA_SUCCESS && ctx != NULL) {
     free_gpu_virt_memory_by_ctx(ctx, through, 1);
+    launch_stack_debt_forget(ctx);
     capture_reg_forget(NULL, ctx);
     graph_cost_forget_ctx(ctx);
     graph_cond_forget_ctx(ctx);
@@ -9228,6 +9294,9 @@ CUresult cuLibraryGetModule(CUmodule *pMod, CUlibrary library) {
  * Reset in child_after_fork because a parent thread may hold it at fork. Lowering a
  * limit is never refused. */
 static void ctx_limit_after_fork(void) {
+  pthread_mutex_init(&g_launch_stack_debt_lock, NULL);
+  slot_table_abandon(&g_launch_stack_debts);
+  g_launch_stack_debt_count = 0;
   for (int i = 0; i < MAX_DEVICE_COUNT; i++) {
     pthread_mutex_init(&g_ctx_limit_lock[i], NULL);
   }
@@ -9248,6 +9317,17 @@ CUresult cuCtxSetLimit(CUlimit limit, size_t value) {
   pthread_mutex_lock(&g_ctx_limit_lock[host_index]);
   int cancel_state;
   pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+  CUcontext ctx = NULL;
+  size_t refused_limit;
+  if (limit == CU_LIMIT_STACK_SIZE &&
+      __atomic_load_n(&g_launch_stack_debt_count, __ATOMIC_ACQUIRE) &&
+      CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetCurrent, &ctx) == CUDA_SUCCESS &&
+      launch_stack_debt_get(ctx, &refused_limit) && value > refused_limit &&
+      !launch_stack_debt_recover(ctx, refused_limit)) {
+    pthread_mutex_unlock(&g_ctx_limit_lock[host_index]);
+    pthread_setcancelstate(cancel_state, NULL);
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
   CUresult known = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetLimit, &old, limit);
   raised = known == CUDA_SUCCESS && value > old;
   if (raised) driver_growth_begin(&g, device);
@@ -9270,8 +9350,10 @@ static CUresult launch_stack_begin(launch_stack_t *stack, CUfunction function,
                                    const CUlaunchConfig *config, int ptsz, int cooperative,
                                    void **params, void **extra) {
   memset(stack, 0, sizeof(*stack));
-  if (function == NULL || config == NULL || capture_maybe_open() ||
-      config->numAttrs != 0 || (params != NULL && extra != NULL)) return CUDA_SUCCESS;
+  if (function == NULL || config == NULL) return CUDA_SUCCESS;
+  int supported = config->numAttrs == 0 && (params == NULL || extra == NULL);
+  int preflight = supported && !capture_maybe_open();
+  if (!preflight && !__atomic_load_n(&g_launch_stack_debt_count, __ATOMIC_ACQUIRE)) return CUDA_SUCCESS;
 
   CUcontext current = NULL;
   if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetCurrent, &current) != CUDA_SUCCESS) {
@@ -9294,12 +9376,29 @@ static CUresult launch_stack_begin(launch_stack_t *stack, CUfunction function,
   if (host_index < 0 || host_index >= MAX_DEVICE_COUNT || !get_device_flag(host_index, memory_limit)) goto done;
 
   int local = 0;
-  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuFuncGetAttribute, &local,
-                          CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, function) != CUDA_SUCCESS || local <= 0) goto done;
+  if (preflight && CUDA_INTERNAL_CHECK(cuda_library_entry, cuFuncGetAttribute, &local,
+                                      CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, function) != CUDA_SUCCESS) {
+    local = 0;
+  }
+  if (local <= 0 && !launch_stack_debt_get(target, &stack->old_limit)) goto done;
 
   pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &stack->cancel_state);
   cancel_disabled = 1;
   pthread_mutex_lock(&g_ctx_limit_lock[host_index]);
+  size_t refused_limit;
+  int recovering = launch_stack_debt_get(target, &refused_limit);
+  if (recovering) {
+    if (!launch_stack_debt_recover(target, refused_limit)) {
+      ret = CUDA_ERROR_OUT_OF_MEMORY;
+      goto unlock;
+    }
+    if (!preflight && supported && !capture_maybe_open() &&
+        CUDA_INTERNAL_CHECK(cuda_library_entry, cuFuncGetAttribute, &local,
+                            CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, function) != CUDA_SUCCESS) {
+      local = 0;
+    }
+  }
+  if (local <= 0) goto unlock;
   if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetLimit, &stack->old_limit,
                           CU_LIMIT_STACK_SIZE) != CUDA_SUCCESS) {
     goto unlock;
@@ -9350,10 +9449,14 @@ static CUresult launch_stack_begin(launch_stack_t *stack, CUfunction function,
 
   driver_growth_t growth;
   driver_growth_begin(&growth, device);
-  if (pthread_rwlock_tryrdlock(&g_capture_gate) != 0) goto unlock;
+  if (!launch_stack_debt_reserve(target, stack->old_limit)) {
+    ret = CUDA_ERROR_OUT_OF_MEMORY;
+    goto unlock;
+  }
+  if (pthread_rwlock_tryrdlock(&g_capture_gate) != 0) goto skip_raise;
   if (capture_maybe_open() || stream_is_capturing(config->hStream, ptsz)) {
     pthread_rwlock_unlock(&g_capture_gate);
-    goto unlock;
+    goto skip_raise;
   }
   ret = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxSetLimit, CU_LIMIT_STACK_SIZE, (size_t)local);
   pthread_rwlock_unlock(&g_capture_gate);
@@ -9361,15 +9464,21 @@ static CUresult launch_stack_begin(launch_stack_t *stack, CUfunction function,
     /* Admission can take the quota lock and trim a Graph pool. The trim can
      * take the capture gate itself, so run admission outside that gate. */
     if (driver_growth_refused(&growth)) {
-      launch_stack_restore(stack->old_limit);
+      if (launch_stack_restore(stack->old_limit)) launch_stack_debt_forget(target);
       ret = CUDA_ERROR_OUT_OF_MEMORY;
       goto unlock;
     }
+    launch_stack_debt_forget(target);
     stack->raised = 1;
     goto submit;
   }
+  launch_stack_debt_forget(target);
   if (ret != CUDA_ERROR_OUT_OF_MEMORY) ret = CUDA_SUCCESS;
+  goto unlock;
 
+skip_raise:
+  launch_stack_debt_forget(target);
+  if (recovering) ret = CUDA_ERROR_OUT_OF_MEMORY;
 unlock:
   pthread_mutex_unlock(&g_ctx_limit_lock[host_index]);
   goto done;

@@ -1553,6 +1553,10 @@ static void launch_preflight_restore_failure(void) {
           restore_fails, ret, g_limit_test_entered, g_sets, g_undo_attempts, g_stack, g_used / MIB);
     printf("launch preflight restore_fails=%d: ret=%d submitted=%d stack=%zu used=%llu MiB\n",
            restore_fails, ret, g_limit_test_entered, g_stack, g_used / MIB);
+    if (restore_fails) {
+      CHECK(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 1024) == CUDA_SUCCESS && g_stack == 1024,
+            "explicit decrease must recover stack after native rollback failure");
+    }
   }
 
   CUDA_FAKE(cuFuncGetAttribute, NULL);
@@ -1638,6 +1642,113 @@ static void launch_growth_with_capture_announcement(void) {
   CUDA_FAKE(cuLaunchKernel, NULL);
   CUDA_FAKE(cuDeviceGetGraphMemAttribute, drv_graph_attr);
   CUDA_FAKE(cuStreamBeginCapture, NULL);
+}
+
+CUresult cuStreamBeginCaptureToGraph(CUstream stream, CUgraph graph,
+                                     const CUgraphNode *dependencies,
+                                     const CUgraphEdgeData *edges,
+                                     size_t count, CUstreamCaptureMode mode);
+CUresult cuStreamEndCapture(CUstream stream, CUgraph *graph);
+
+static int g_launch_capture_started;
+static const CUstream launch_capture_stream = (CUstream)0x910;
+
+static CUresult drv_launch_capture_begin(CUstream stream, CUgraph graph,
+                                        const CUgraphNode *dependencies,
+                                        const CUgraphEdgeData *edges,
+                                        size_t count, CUstreamCaptureMode mode) {
+  (void)dependencies; (void)edges; (void)count; (void)mode;
+  CHECK(stream == launch_capture_stream && graph == GRAPH, "unexpected capture origin");
+  return CUDA_SUCCESS;
+}
+
+static CUresult drv_launch_capture_end(CUstream stream, CUgraph *graph) {
+  CHECK(stream == launch_capture_stream, "unexpected capture end stream");
+  *graph = GRAPH;
+  return CUDA_SUCCESS;
+}
+
+static void *start_launch_capture(void *arg) {
+  CUresult *ret = arg;
+  *ret = cuStreamBeginCaptureToGraph(launch_capture_stream, GRAPH, NULL, NULL, 0,
+                                    CU_STREAM_CAPTURE_MODE_RELAXED);
+  return NULL;
+}
+
+static CUresult drv_launch_pool_start_capture(CUdevice dev, CUgraphMem_attribute attr, void *value) {
+  if (!g_launch_capture_started) {
+    g_launch_capture_started = 1;
+    CUresult ret = CUDA_ERROR_UNKNOWN;
+    pthread_t thread;
+    REQUIRE(pthread_create(&thread, NULL, start_launch_capture, &ret) == 0, "start capture thread");
+    REQUIRE(pthread_join(thread, NULL) == 0 && ret == CUDA_SUCCESS, "capture did not begin: %d", ret);
+  }
+  return drv_graph_attr(dev, attr, value);
+}
+
+static CUresult launch_with_stack(void) {
+  return cuLaunchKernel(FUNCTION, 1, 1, 1, 32, 1, 1, 0, NULL, NULL, NULL);
+}
+
+static CUresult drv_launch_success(CUfunction fn, unsigned int gx, unsigned int gy, unsigned int gz,
+                                   unsigned int bx, unsigned int by, unsigned int bz, unsigned int shared,
+                                   CUstream stream, void **params, void **extra) {
+  CUresult ret = drv_launch_failure(fn, gx, gy, gz, bx, by, bz, shared, stream, params, extra);
+  return ret == CUDA_ERROR_INVALID_VALUE ? CUDA_SUCCESS : ret;
+}
+
+static void launch_growth_with_open_capture(void) {
+  const unsigned long long used = LIMIT - 32 * MIB;
+  state(used, 0);
+  g_stack = 1024;
+  g_pool = MIB;
+  g_launch_capture_started = 0;
+  g_limit_test_release = 1;
+  CUDA_FAKE(cuFuncGetAttribute, drv_launch_function_attr);
+  CUDA_FAKE(cuDeviceGetAttribute, drv_launch_device_attr);
+  CUDA_FAKE(cuLaunchKernel, drv_launch_success);
+  CUDA_FAKE(cuDeviceGetGraphMemAttribute, drv_launch_pool_start_capture);
+  CUDA_FAKE(cuStreamBeginCaptureToGraph, drv_launch_capture_begin);
+  CUDA_FAKE(cuStreamEndCapture, drv_launch_capture_end);
+
+  alarm(5);
+  CUresult ret = launch_with_stack();
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && g_launch_capture_started && !g_limit_test_entered &&
+        g_stack == 64 * 1024 && g_used == LIMIT + 31 * MIB && device_lock_free(),
+        "open capture must defer rollback: ret %d submitted %d stack %zu used %llu MiB",
+        ret, g_limit_test_entered, g_stack, g_used / MIB);
+  ret = launch_with_stack();
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && !g_limit_test_entered && g_sets == 1,
+        "retry during capture used a refused stack: ret %d submitted %d sets %d",
+        ret, g_limit_test_entered, g_sets);
+  g_current_ctx = CTX_B;
+  ret = launch_with_stack();
+  CHECK(ret == CUDA_SUCCESS && g_limit_test_entered && g_sets == 1,
+        "unrelated context blocked during capture: ret %d sets %d", ret, g_sets);
+  g_current_ctx = CTX;
+  g_limit_test_entered = 0;
+  CUgraph graph = NULL;
+  CHECK(cuStreamEndCapture(launch_capture_stream, &graph) == CUDA_SUCCESS && graph == GRAPH,
+        "capture must end normally");
+  CUDA_FAKE(cuDeviceGetGraphMemAttribute, drv_graph_attr);
+  ret = launch_with_stack();
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && !g_limit_test_entered && g_stack == 1024 &&
+        g_used <= used && device_lock_free(),
+        "tight retry after capture must recover and recheck: ret %d submitted %d stack %zu used %llu MiB",
+        ret, g_limit_test_entered, g_stack, g_used / MIB);
+  g_used -= 64 * MIB;
+  ret = launch_with_stack();
+  CHECK(ret == CUDA_SUCCESS && g_limit_test_entered && g_stack == 64 * 1024 &&
+        g_used <= used - MIB && device_lock_free(),
+        "retry after releasing filler must reach native launch: ret %d submitted %d stack %zu used %llu MiB",
+        ret, g_limit_test_entered, g_stack, g_used / MIB);
+  alarm(0);
+
+  CUDA_FAKE(cuFuncGetAttribute, NULL);
+  CUDA_FAKE(cuDeviceGetAttribute, NULL);
+  CUDA_FAKE(cuLaunchKernel, NULL);
+  CUDA_FAKE(cuStreamBeginCaptureToGraph, NULL);
+  CUDA_FAKE(cuStreamEndCapture, NULL);
 }
 
 static void library_residency(void) {
@@ -3244,6 +3355,7 @@ int main(void) {
   launch_limit_serialization(0);
   launch_limit_serialization(1);
   launch_growth_with_capture_announcement();
+  launch_growth_with_open_capture();
   limit_waits_do_not_block_allocation();
   graph_and_setter_do_not_overwrite_stack();
   rollback_failures();

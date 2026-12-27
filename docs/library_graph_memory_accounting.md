@@ -3128,3 +3128,22 @@ rollout 窗口超时，runc 曾报告递归绑定 cgroup 的 ENOSPC。延长部�
 稀疏槽 1 的 CUDA UUID、3 GiB 额度匹配，混合 Graph 紧额拒绝、释放
 重试读回 73、销毁与 trim 归零均通过。该单 Pod 结果不包含同卡跨
 claim 安全隔离或 Pod 删除回收。见 `dra-large-partial-check.log`。
+
+### 普通 launch 扩栈拒绝后的延迟恢复
+
+扩栈后的显存检查在 capture 门外执行。若另一线程已成功开始 capture，
+紧额度拒绝仍返回 OOM，但 stack setter 无法在这时恢复旧栈。库在尝试
+扩栈前预留进程内 context 记录。未完成恢复时，受影响 context 的普通
+launch 继续拒绝，其他 context 可照常执行。capture 结束后的重试在原有
+设备限额 mutex 下恢复旧栈，再按常规增长路径检查预算。显式降低到原
+上限或更低仍可执行，后续 launch 确认已恢复后清理记录。销毁 context、
+回收 primary context 和 fork 子进程初始化也会清除对应状态。
+
+`test_driver_growth_limit` 让另一线程在 Graph pool 检查期间成功打开
+capture，分别验证首次 OOM、打开期间重试、同卡不同 context、结束后
+紧额重试和释放填充后的成功提交。同一测试用旧源码得到 2 个预期失败，
+两次紧额重试都进入驱动。修复后 Release 和 ASan/UBSan 各通过 1,528 个断言。
+
+前述 R620 真机证据属于此次追加修复前的生产源码；本次交错由驱动桩
+定向验证。本地 Classic/DRA 的精确制品双 Pod 复跑已由发布范围决策豁免，
+前文保留各制品对应的部署证据。
