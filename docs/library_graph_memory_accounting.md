@@ -2971,6 +2971,8 @@ CPU-only worker 的 Kubernetes 前置已通过：隔离 guest 输出 `GPU_ABSENT
 
 从上述 server manifest 的已校验 layer 提取 `lupine_driver_server`、Rocky 8.10 release 文件、glibc 2.28 加载器和 libc。服务端可执行文件 SHA256 为 `1fd26def995ef1b40688d0cd4173ad47d384b09e7df829619c612e52dec6cd51`。用镜像自身的加载器及 libc 对精确 Release 解析依赖，明确报告缺少 `GLIBC_2.33`、`GLIBC_2.34`、`GLIBC_2.38`；此加载器的 `--list` 虽退出 0，诊断已表明依赖不满足。这一结果证明默认镜像的 ABI 不适配该 R620 精确库，发生在 CUDA 或 Kubernetes 注入前。归档 `remote-k8s-preflight.oGYxG4/provider-layer-preflight.dXb8GI/` 包含 layer 与提取文件校验和及加载器输出。用同一文件在 Ubuntu 24.04 运行的 Kubernetes 试验按实验部署单独记录。
 
+server 的常规 `linux/amd64` 重试退出 `124`，仅余 `sha256:744b4585033e33073763cb0e180cb508e7e4f1bb28b849f519dc2350f6e911ac` layer 未提交。按 manifest 的大小与 SHA256 验证从原 registry 取得的 layer 后导入内容缓存，同 tag 再拉取及解包退出 `0`。完整 Rocky OCI 镜像内复现上述三条 glibc 诊断；Ubuntu 24.04 容器内，glibc 2.39 可解析相同服务端二进制与精确库，`dlopen` 成功取到 provider 符号。归档同上，见 `server.retry.exit`、`server-layer-recovery.sha256.log`、`server.cache-retry.exit`、`provider-full-image.*/provider-vendor-image.log` 和 `provider-layer-preflight.dXb8GI/ubuntu-container-abi.log`。这项容器加载对照不包含 CUDA RPC。
+
 #### 第 5 项发布合并依据（2026-12-27）
 
 目标分支 `integration/library-main-acceptance`。冻结 main 为 `fb762424981929ff46da63c62b970ff5e66a103e`，与 `origin` 上的 main 和集成合并点 `fadff095` 的第一亲本一致。生产基线 `c07d386dfb96e4ba73449d7ff3bb98b4a3ef806a`。后续 CMake 差异只登记 `test_device_config_env`，Release 代码未变。以下结果以实际入口及制品范围为准。
