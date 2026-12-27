@@ -8,9 +8,9 @@
 
 **CUDA watcher 启动失败（2026-12-26）**：同一 GTX 1050 Ti / 580.196.07 / CUDA 12.9、30% 限额和私有配置下，仅对库发起的 `pthread_create` 注入 `EAGAIN`。旧版记录线程创建错误后仍提交 kernel，随后令牌桶未补充，15 秒超时（退出 124）；修订版在 CUDA 初始化时报告失败并退出 1，正常线程创建的对照继续完成正向工作。日志：`/var/tmp/vgpu-ctx13.BogBlG/predual-sm.VPNw9k/watcher.log`、`predual-sm.myeVZ9/watcher.log`。
 
-**R620 单侧 SM watcher 故障（2026-12-27，诊断夹具）**：最终 Release 库 `134cdd1a3550272cd285f0c13b1cb439b58612b421f6c440b5a402eae0eae538` 与按同一源构建的诊断库分别用于正序和逆序可见设备。初始化句柄注入命中 GPU1 UUID，正序/逆序均记录 `SM_INIT_INJECT` 并以退出码 1 结束；运行中临时和持续失样均命中目标 UUID 的 `SM_SAMPLE_INJECT`，两张卡在每个窗口继续输出，注入恢复后后续窗口继续输出。每行 UUID 与 `expected` 一致，未观察到指标跨物理卡串接；限额路径同时记录两个 `host_device` 的 `kernel_rate_limit_hit`。清洁归档为 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/sm-clean.KCr750/`，退出表中两种运行中故障均为 0，初始化故障均为 1。
+**R620 单侧 SM watcher 故障（2026-12-27，诊断夹具）**：使用 Release `134cdd1a3550272cd285f0c13b1cb439b58612b421f6c440b5a402eae0eae538` 和 `c07d386d` 同源诊断库。正、逆序的初始化句柄注入均命中 GPU1 UUID 并退出 1；运行中临时、持续失样只命中 GPU1 UUID，四行退出 0，双卡每窗均有经校验的 GPU 回读。临时失样窗目标卡约 1414–1471 kernels/s，撤除注入后末窗约 707–717 kernels/s。持续失样时目标卡末两窗约 7106–7573 kernels/s，接近逆序不限额对照的 7519–7560 kernels/s；健康卡仍约 688–730 kernels/s。**健康卡进度、故障卡进度和撤除注入后的限流恢复均已观察到；持续失样期间故障卡维持限额的断言未通过。** 临时失样行出现两个 `host_device` 的 `kernel_rate_limit_hit`，但累计计数和正确回读本身不能证明各窗口的限流状态或逐卡指标归属。
 
-该夹具的 `unlimited`/`limit` 基线被长时间 fixture 清理以 137 结束，不能把这两行当作基线退出码；其已写出的限额窗口仍显示两卡真实工作和明显降速。随后尝试用同一物理 GPU 的两个 Kubernetes Pod 做不限额/10% 对照时，调度器持续报告 `Insufficient nvidia.com/vgpu-cores` 与 `Insufficient nvidia.com/vgpu-memory`，Pod 未进入 Running，未形成真实 Pod 对照结论。诊断快照为 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/sm-pods-debug.tgXKXV/`。
+`sm-clean.KCr750/exits.tsv` 中正序 `unlimited`/`limit` 均以 137 结束（未完成），逆序两条均正常退出 0。首次同卡 Pod 对照走了 `default-scheduler`，节点只发布 `nvidia.com/vgpu-number`，因此出现 cores/memory 不足事件；这次没有形成真实 GPU 对照。Classic webhook 在此环境只匹配 `graph-classic`，而原诊断 Pod 不在该命名空间。原始归档：`/var/tmp/vgpu-r620-c07d386d.m7QvVM/{sm-clean.KCr750,sm-pods-debug.tgXKXV}/`。
 
 **每设备环境变量回退（2026-12-26）**：`CUDA_CORE_LIMIT_<index>` 和 `CUDA_CORE_SOFT_LIMIT_<index>` 的非空值若无法解析为非负整数，回退到对应的全局值。设备插件用空覆盖表示不限额，显式 `0` 也仍禁用对应限制。GTX 1050 Ti / 580.196.07 / CUDA 12.9 上以同一 CUDA spin workload、每组 6 秒做对照：全局 30%、`bogus` 覆盖、显式 `0` 的旧版速率分别为 53.5、208.7、208.4 kernels/s，修订版为 68.7、62.4、209.1；修订版 `bogus` 记录了回退警告和 slot 0 节流指标。硬/软限额解析桩也覆盖尾随垃圾、负数、溢出、空串和显式零。日志：`/var/tmp/vgpu-ctx13.BogBlG/predual-sm.VPNw9k`、`predual-sm.myeVZ9`。
 
