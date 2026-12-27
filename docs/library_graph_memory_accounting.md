@@ -2951,9 +2951,9 @@ R620 两个 ordinal × standard/PTSZ：旧 `3da7e660` 四行均在禁用后仍�
 
 #### R620 紧额 CUDA JIT 复验与外部前置（2026-12-27）
 
-最终 Release `134cdd1a3550272cd285f0c13b1cb439b58612b421f6c440b5a402eae0eae538`、冻结 main 和原生驱动各执行 idle 4/20/64 MiB、同卡 peer 增长 20/32 MiB、同卡释放 4 MiB，以及异卡增长 20 MiB。18 行均退出 0；成功加载行 `read_status=0`、回读值 73，紧额拒绝行返回空句柄和预期错误，卸载后 NVML 余量恢复。peer 增长发生在 load 前并保存了分配返回值；成功行的加载耗时约 5.6–6.1 秒，和原生对照同量级，没有发现候选独有的准入等待或整段 JIT 停顿。归档及逐行 SHA256：`/var/tmp/vgpu-r620-c07d386d.m7QvVM/jit-tight-final.I9Im6A/`。
+最终 Release `134cdd1a3550272cd285f0c13b1cb439b58612b421f6c440b5a402eae0eae538`、冻结 main 和原生驱动各执行 idle 4/20/64 MiB、同卡 peer 增长 20/32 MiB、同卡释放 4 MiB，以及异卡增长 20 MiB。20 行均退出 0；成功加载行 `read_status=0`、回读值 73，Release 在 4 MiB idle 与同卡 20 MiB growth 紧额行返回空句柄和预期错误，卸载后 NVML 余量恢复。peer 增长发生在 load 前并保存了分配返回值；成功行的加载耗时约 5.6–6.1 秒，和原生对照同量级，没有发现候选独有的准入等待或整段 JIT 停顿。归档及逐行 SHA256：`/var/tmp/vgpu-r620-c07d386d.m7QvVM/jit-tight-final.I9Im6A/`。
 
-本轮拓扑复验仍受设备能力限制：两张 RTX 3080 的 locality 属性均为默认域（`domain=-1`），NVIDIA ICD 枚举两个单成员 Vulkan group，`multi_member_groups=0`，探针汇总为 `locality-0=2`、`locality-1=2`、`vulkan=77`。非零 locality 和真实多成员 group 没有可提交的正向环境，保留为阻塞证据，不据此推断库侧路径。归档：`/var/tmp/vgpu-r620-c07d386d.m7QvVM/topology-current.1p7Aca/`。
+本轮拓扑复验仍受设备能力限制：两张 RTX 3080 的 locality 属性均为默认域（`domain=-1`），两个 locality 探针均退出 2；NVIDIA ICD 枚举两个单成员 Vulkan group，`multi_member_groups=0`，探针退出 77。非零 locality 和真实多成员 group 没有可提交的正向环境，保留为阻塞证据，不据此推断库侧路径；本轮 `artifacts.sha256` 校验通过。归档：`/var/tmp/vgpu-r620-c07d386d.m7QvVM/topology-current.1p7Aca/`。
 
 Classic 同卡 Pod 已实际使用 `graph-classic` 的 webhook、`vgpu-scheduler` 和 extender：两个 Pod 同时绑定 `r620-acceptance`，均分配 UUID `GPU-b2956256-4bc1-195b-5b68-eb11cacd6042`；limited 的真实分配注解为 `cores=10,memory=3072`，unlimited 为 `cores=0,memory=3072`，调度日志同时保留 filter、allocate 和 bind。自然注入环境在 limited 容器中包含 `CUDA_CORE_LIMIT_0=10`、目标 UUID 和 `NVIDIA_VISIBLE_DEVICES=void`。夹具随后在容器内以 exec 方式启动 workload，但在 Pod 删除前未取得完整的独立进程退出/逐窗回读归档，因此本项只核销调度、分配和自然注入合同，不把同卡并发 SM 性能记为通过。原始归档：`/var/tmp/vgpu-r620-c07d386d.m7QvVM/sm-classic-final.WxBUdH/`。
 
@@ -2961,4 +2961,4 @@ CPU-only worker 已完成真实端到端验收：隔离 guest 通过 `GPU_ABSENT
 
 隔离 host PID 复用已完成真实 guest 验收：在同一 guest PID namespace 中两次取得 PID `29000`，`/proc/<pid>/stat` 的 starttime 分别为 `35913` 和 `35929`。旧进程退出并回绕同一 PID 后，库的 vmem 账本保留新进程对应槽位和 `641728512` 字节；新进程退出后再次回收为零。夹具输出 `PID_LEDGER_EXIT=0`，证据 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/pid-ledger-vm.ySbJr9/`。guest 使用 TCG 启动较慢，但没有改变该进程身份复用结论。
 
-四框架安装前置仍未齐：CuPy CUDA 12.1 变体已使用最终 Release 完成 native 与 `LD_PRELOAD` 两行 GPU smoke，均退出 0，GPU checksum 均为 `16777216`，预加载行确认映射 `libvgpu-control.so`，归档 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/framework-smoke.JSzgJR/` 且 `artifacts.sha256` 全部通过。PyTorch 安装超时退出 124，TensorFlow/MXNet wheel 仍在续传，尚未执行四框架完整原生/预加载 GPU 回读矩阵；整体 framework smoke 仍不记为通过。
+四框架安装前置仍未齐：CuPy CUDA 12.1 变体已使用最终 Release 完成 native 与 `LD_PRELOAD` 两行 GPU smoke，均退出 0，GPU checksum 均为 `16777216`，预加载行确认映射 `libvgpu-control.so`，归档 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/framework-smoke.JSzgJR/` 且 `artifacts.sha256` 全部通过。PyTorch 安装超时退出 124；TensorFlow 和 MXNet wheel 虽分别从 pip 文件描述符恢复到约 316/319 MB，但续传在 900 秒后仍超时，未通过 SHA256，尚未执行三者及四框架完整原生/预加载 GPU 回读矩阵；整体 framework smoke 仍不记为通过。
