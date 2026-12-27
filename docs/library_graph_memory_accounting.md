@@ -2948,3 +2948,17 @@ R620 两个 ordinal × standard/PTSZ：旧 `3da7e660` 四行均在禁用后仍�
 最终 Graph 插桩对照（两卡 × standard/PTSZ）四行退出 0。CAS 扣减次数为启用 400、禁用 **0**、重启用 400；第三段之后的新工作量追加一次 524,288 token 扣减。日志中第三段合计含该次额外回放，为 401 次、419,954,688 token。生产库的回放计时保留在 `*-fixed.log`，含 GPU 同步及限流等待；不作为独立 CPU 开销基准。两个线程各自使用独立的双 kernel graph/exec，clone update、启停和分段读回在原生与生产库、两卡及两 ABI 共八行退出 0。证据 `/var/tmp/vgpu-r620-graph-final.gifNpt/{trace/,concurrency/}`。
 
 最终库单卡补测：分别只暴露两张卡之一，Graph admission standard/PTSZ、capture-running、runtime replay、Graph pool trim、async accounting standard/PTSZ、2D/3D array 共 18 个进程退出 0；需要双卡的子项由正逆序矩阵覆盖。独立 `VMEMORY_NODE` 拆除用最终库重跑 `test_alloc_pool_async{,_ptsz}` 普通及 `--dual`，四行退出 0 并报告 PASS。证据 `/var/tmp/vgpu-r620-single-final.3JH7Pq/`、`/var/tmp/vgpu-r620-vmem-final.F0H4T9/`。
+
+#### R620 紧额 CUDA JIT 复验与外部前置（2026-12-27）
+
+最终 Release `134cdd1a3550272cd285f0c13b1cb439b58612b421f6c440b5a402eae0eae538`、冻结 main 和原生驱动各执行 idle 4/20/64 MiB、同卡 peer 增长 20/32 MiB、同卡释放 4 MiB，以及异卡增长 20 MiB。18 行均退出 0；成功加载行 `read_status=0`、回读值 73，紧额拒绝行返回空句柄和预期错误，卸载后 NVML 余量恢复。peer 增长发生在 load 前并保存了分配返回值；成功行的加载耗时约 5.6–6.1 秒，和原生对照同量级，没有发现候选独有的准入等待或整段 JIT 停顿。归档及逐行 SHA256：`/var/tmp/vgpu-r620-c07d386d.m7QvVM/jit-tight-final.I9Im6A/`。
+
+本轮拓扑复验仍受设备能力限制：两张 RTX 3080 的 locality 属性均为默认域（`domain=-1`），NVIDIA ICD 枚举两个单成员 Vulkan group，`multi_member_groups=0`，探针汇总为 `locality-0=2`、`locality-1=2`、`vulkan=77`。非零 locality 和真实多成员 group 没有可提交的正向环境，保留为阻塞证据，不据此推断库侧路径。归档：`/var/tmp/vgpu-r620-c07d386d.m7QvVM/topology-current.1p7Aca/`。
+
+Classic 同卡 Pod 已实际使用 `graph-classic` 的 webhook、`vgpu-scheduler` 和 extender：两个 Pod 同时绑定 `r620-acceptance`，均分配 UUID `GPU-b2956256-4bc1-195b-5b68-eb11cacd6042`；limited 的真实分配注解为 `cores=10,memory=3072`，unlimited 为 `cores=0,memory=3072`，调度日志同时保留 filter、allocate 和 bind。自然注入环境在 limited 容器中包含 `CUDA_CORE_LIMIT_0=10`、目标 UUID 和 `NVIDIA_VISIBLE_DEVICES=void`。夹具随后在容器内以 exec 方式启动 workload，但在 Pod 删除前未取得完整的独立进程退出/逐窗回读归档，因此本项只核销调度、分配和自然注入合同，不把同卡并发 SM 性能记为通过。原始归档：`/var/tmp/vgpu-r620-c07d386d.m7QvVM/sm-classic-final.WxBUdH/`。
+
+CPU-only worker 已完成真实端到端验收：隔离 guest 通过 `GPU_ABSENT_PASS`，以 `containerd://2.3.8-k3s1` 注册 `vgpu-cpu-acceptance`，节点 Ready、无 NVIDIA PCI 设备和 `nvidia.com/*` allocatable；在该节点实际创建的 smoke Pod 输出 `CPU_WORKER_POD_PASS` 并退出 0。首次 Pod 尝试因 flannel 尚未写出 `/run/flannel/subnet.env` 失败，随后 guest 内 flannel 完成初始化并重跑成功；首次失败日志仍保留为启动时序证据。归档：`/var/tmp/vgpu-r620-c07d386d.m7QvVM/cpu-worker.PJEZRj/`。
+
+隔离 host PID 复用仍未完成：PID guest 在无 `/dev/kvm` 的 TCG 启动中卡在 `systemd-networkd-wait-online`，未产生同号 PID 的库归属证据；`pid-ledger-vm.*` 仅作为阻塞归档。
+
+四框架安装前置也未齐：CuPy CUDA 12.1 变体安装退出 0；PyTorch 安装超时退出 124，TensorFlow/MXNet wheel 仍在续传，尚未执行四框架的最终原生/预加载 GPU 回读矩阵。因此本轮不把部分 wheel 下载或单个安装成功记作 framework smoke 通过。
