@@ -2967,6 +2967,20 @@ CPU-only worker 的 Kubernetes 前置已通过：隔离 guest 输出 `GPU_ABSENT
 
 从 `c07d386d` 归档构建的 `remote-agent`、`device-plugin`、`device-monitor`、`kubelet-plugin`、`device-scheduler`、`device-webhook` 在 R620 节点按构建端清单校验 SHA256，六项均通过。节点的精确 Release 库重新计算为 `134cdd1a3550272cd285f0c13b1cb439b58612b421f6c440b5a402eae0eae538`，ELF 符号版本要求至 `GLIBC_2.38`；server config 的构建底座为 Rocky Linux 8，仍须在容器内验证动态加载和实际进程映射。镜像 config、校验清单及拉取日志见 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/remote-k8s-preflight.oGYxG4/`。
 
+#### 第 5 项发布合并依据（2026-12-27）
+
+目标分支 `integration/library-main-acceptance`。冻结 main 为 `fb762424981929ff46da63c62b970ff5e66a103e`，与 `origin` 上的 main 和集成合并点 `fadff095` 的第一亲本一致。生产基线 `c07d386dfb96e4ba73449d7ff3bb98b4a3ef806a`。后续 CMake 差异只登记 `test_device_config_env`，Release 代码未变。以下结果以实际入口及制品范围为准。
+
+| 专项及入口 | 结果与归档 |
+| --- | --- |
+| R620 双卡正逆序独占矩阵 | 精确 Release，158 PASS、0 FAIL、1 INCOMPLETE；88/88 和 50/50 个进程退出 0。总入口退出 1 来自非零 locality。汇总、退出表及命令在 `/var/tmp/vgpu-r620-release-fe5e8108.apkD6L/`。 |
+| R620 本地 Classic：webhook、`vgpu-scheduler`、extender | 精确 Release；同卡配额、释放重试和账本回收见 `/var/tmp/vgpu-classic-quota.otu04x/` 与 `classic-cleanup.zRYBgQ/`；10%/不限额单跑和并发四 Pod 均退出 0，24 窗读回通过，见 `sm-classic-workloads.PsmWhQ/`。 |
+| R620 本地 DRA：ResourceClaim、CDI、Prepare/Unprepare | 精确 Release；两个同卡异额 claim 和 slot 0 对照的三 Pod 均通过 mixed Graph 紧额拒绝、哨兵和余量不变、释放重试；删除后回收见 `/var/tmp/vgpu-dra-quota.lZxAN1/` 与 `/var/tmp/vgpu-dra-slot0-final.zR2oH1/`。 |
+| 紧额 JIT 探针与四框架 smoke | JIT 三方 21 行均退出 0，19 行成功读回 `73`、两行预期 OOM，见 `jit-tight-final.I9Im6A/`。框架 8 行均退出 0，设备回读 `16777216`；R620 精确 Release 仅 CuPy，另三框架为 GTX 1050 Ti 同生产源码重建，见 `framework-smoke.JSzgJR/` 与 `/var/tmp/vgpu-c07d386d-pascal-frameworks.2e3B7g/`。 |
+| 原生硬件能力探针 | `probe_locality_domain native` 的两张卡各 `domains=1`，域 0 回读 `73`，域 1 返回 `801` 且无句柄；真实非零域放置需要原生多 locality domain。NVIDIA ICD 枚举为两个单成员组（退出 `77`），组内多成员提交需要原生多成员组。见 `topology-native.wuuZg4/` 与 `topology-current.1p7Aca/`。 |
+
+表中相对归档名位于 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/`。冻结 main 与候选仍有四项共有缺口：普通首发隐式扩栈在紧额下仍提交；首次使用 device malloc heap 仍可能越限；默认 async pool 的 idle 复用和 capture 分配误拒；持续 NVML SM 失样时故障卡会降级至接近不限额。前三项同机三方对照见 Pascal 节点 `/var/tmp/vgpu-pascal-release-fe5e8108.Rl2oCN/`，SM 失样对照见 `sm-compare.odElrC/` 与 `sm_delta_validation.md`。这些已知行为不计为通过，也无证据表明是相对冻结 main 的新增回归。
+
 隔离 host PID 复用已完成真实 guest 验收：在同一 guest PID namespace 中两次取得 PID `29000`，`/proc/<pid>/stat` 的 starttime 分别为 `35913` 和 `35929`。旧进程退出并回绕同一 PID 后，库的 vmem 账本保留新进程对应槽位和 `641728512` 字节；新进程退出后再次回收为零。夹具输出 `PID_LEDGER_EXIT=0`，证据 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/pid-ledger-vm.ySbJr9/`。guest 使用 TCG 启动较慢，但没有改变该进程身份复用结论。
 
 四框架按生产源码 `c07d386d` 分两套环境完成 GPU smoke。CuPy 13.6.0 CUDA 12.1 变体在 R620 使用精确 Release `134cdd1a…`，原生和预加载均退出 0、读回 `16777216`，预加载进程确认映射该库。归档 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/framework-smoke.JSzgJR/`，产物哈希已校验。
