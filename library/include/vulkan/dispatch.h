@@ -74,9 +74,9 @@ typedef struct {
   PFN_vkQueueSubmit next_submit;
   /* vkQueueSubmit2 or its KHR alias, whichever the next layer has; NULL for neither */
   PFN_vkQueueSubmit2 next_submit2;
-  /* The host device its submits are charged to the SM limiter for, or -1:
-   * not limited, and the application gets the next layer's submit functions. */
-  int sm_host;
+  /* Bit i identifies an attached SM limiter for members[i]. */
+  uint32_t sm_member_mask;
+  int sm_hosts[VGPU_VK_MAX_MEMBERS];
 } vgpu_vk_device_t;
 
 /* The first word of a dispatchable handle. */

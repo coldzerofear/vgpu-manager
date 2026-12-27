@@ -67,7 +67,7 @@ COPY --from=builder /vgpu-controller/build/mem_view_tool       /installed/tools/
 COPY --from=builder /vgpu-controller/build/vgpu-session-config /installed/tools/vgpu-session-config
 COPY --from=builder /go/src/vgpu-manager/bin/device-client     /installed/registry/device-client
 
-# Bundled NVIDIA CDI hook; installed to the host (/etc/vgpu-manager/nvidia-cdi-hook)
+# Bundled NVIDIA CDI hook; installed to the host (/etc/vgpu-manager/tools/nvidia-cdi-hook)
 # by the install init container and referenced from the generated CDI spec.
 COPY --from=toolkit /artifacts/rpm/usr/bin/nvidia-cdi-hook     /installed/tools/nvidia-cdi-hook
 

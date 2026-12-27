@@ -56,7 +56,113 @@ static int is_ours(void *p) {
   return o && strstr(o, "libvgpu-control") != NULL;
 }
 
-int main(void) {
+#if CUDA_VERSION >= 12000
+typedef CUresult (CUDAAPI *resolver_v1_t)(const char *, void **, int, cuuint64_t);
+typedef CUresult (CUDAAPI *resolver_v2_t)(const char *, void **, int, cuuint64_t,
+                                         CUdriverProcAddressQueryResult *);
+
+static int test_context_abi(void) {
+  void *driver = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+  if (!driver) return VGPU_TEST_RC_SKIP;
+  resolver_v1_t native1 = dlsym(driver, "cuGetProcAddress");
+  resolver_v2_t native2 = dlsym(driver, "cuGetProcAddress_v2");
+  resolver_v1_t query1 = dlsym(RTLD_DEFAULT, "cuGetProcAddress");
+  resolver_v2_t query2 = dlsym(RTLD_DEFAULT, "cuGetProcAddress_v2");
+  if (!native1 || !native2 || !query1 || !query2) return VGPU_TEST_RC_SKIP;
+  CHECK_DRV_API(cuInit(0));
+  CUdevice device;
+  CHECK_DRV_API(cuDeviceGet(&device, TEST_DEVICE_ID));
+  CUcontext ctx;
+  CHECK_DRV_API(CUCTX_CREATE(&ctx, 0, device));
+  CUdeviceptr managed;
+  CHECK_DRV_API(cuMemAllocManaged(&managed, 4096, CU_MEM_ATTACH_GLOBAL));
+  CHECK_DRV_API(cuCtxSetCurrent(NULL));
+
+  const struct { const char *name; const char *elf; int version; } cases[] = {
+    {"cuCtxGetDevice", "cuCtxGetDevice", 12090},
+    {"cuCtxSynchronize", "cuCtxSynchronize", 12090},
+    {"cuCtxGetDevice", "cuCtxGetDevice_v2", 13000},
+    {"cuCtxSynchronize", "cuCtxSynchronize_v2", 13000},
+    {"cuCtxGetDevice_v2", "cuCtxGetDevice_v2", 13000},
+    {"cuCtxSynchronize_v2", "cuCtxSynchronize_v2", 13000},
+    {"cuCtxGetDevice", NULL, 99999},
+    {"cuCtxSynchronize", NULL, 99999},
+    {"cuCtxCreate", "cuCtxCreate_v2", 3020},
+    {"cuMemAdvise", "cuMemAdvise", 8000},
+  };
+  int failures = 0, explicit_calls = 0;
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    for (int abi = 1; abi <= 2; ++abi) {
+      void *native = NULL, *actual = NULL;
+      CUdriverProcAddressQueryResult ns = CU_GET_PROC_ADDRESS_SUCCESS, as = ns;
+      CUresult nr = abi == 1 ? native1(cases[i].name, &native, cases[i].version, 0)
+                             : native2(cases[i].name, &native, cases[i].version, 0, &ns);
+      CUresult ar = abi == 1 ? query1(cases[i].name, &actual, cases[i].version, 0)
+                             : query2(cases[i].name, &actual, cases[i].version, 0, &as);
+      void *expected = native && cases[i].elf ? dlsym(RTLD_DEFAULT, cases[i].elf) : NULL;
+      /* The old device query and memory advice do not change accounting;
+       * their corresponding native pointers also preserve the ABI. */
+      int pointer_matches = actual == expected || ((i == 0 || i == 9) && actual == native);
+      int failed = nr != ar || ns != as || !pointer_matches;
+      CUresult call = CUDA_SUCCESS, native_call = CUDA_SUCCESS;
+      CUdevice got = -1;
+      CUcontext created = NULL;
+      if (!failed && actual) {
+        switch (i) {
+          case 0:
+            native_call = ((CUresult (CUDAAPI *)(CUdevice *))native)(&got);
+            call = ((CUresult (CUDAAPI *)(CUdevice *))actual)(&got);
+            break;
+          case 1:
+            native_call = ((CUresult (CUDAAPI *)(void))native)();
+            call = ((CUresult (CUDAAPI *)(void))actual)();
+            break;
+          case 2:
+          case 4:
+            ++explicit_calls;
+            call = ((CUresult (CUDAAPI *)(CUdevice *, CUcontext))actual)(&got, ctx);
+            failed = got != device;
+            break;
+          case 3:
+          case 5:
+            ++explicit_calls;
+            call = ((CUresult (CUDAAPI *)(CUcontext))actual)(ctx);
+            break;
+          case 8:
+            call = ((CUresult (CUDAAPI *)(CUcontext *, unsigned, CUdevice))actual)(&created, 0, device);
+            if (created) CHECK_DRV_API(cuCtxDestroy(created));
+            break;
+          case 9:
+            CHECK_DRV_API(cuCtxSetCurrent(ctx));
+            native_call = ((CUresult (CUDAAPI *)(CUdeviceptr, size_t, CUmem_advise, CUdevice))native)(
+                managed, 4096, CU_MEM_ADVISE_SET_PREFERRED_LOCATION, device);
+            call = ((CUresult (CUDAAPI *)(CUdeviceptr, size_t, CUmem_advise, CUdevice))actual)(
+                managed, 4096, CU_MEM_ADVISE_SET_PREFERRED_LOCATION, device);
+            CHECK_DRV_API(cuCtxSetCurrent(NULL));
+            break;
+        }
+      }
+      failed |= call != native_call;
+      if ((i == 2 || i == 3 || i >= 8) && !actual) failed = 1;
+      printf("q%d %s %d native=%d/%d/%s observed=%d/%d/%s pointer-match=%d call=%d/%d %s\n", abi, cases[i].name,
+             cases[i].version, nr, ns, native ? "present" : "null", ar, as,
+             actual ? "present" : "null", pointer_matches, call, native_call, failed ? "FAIL" : "PASS");
+      failures += failed;
+    }
+  }
+  CHECK_DRV_API(cuCtxSetCurrent(ctx));
+  CHECK_DRV_API(cuMemFree(managed));
+  CHECK_DRV_API(cuCtxDestroy(ctx));
+  printf("Explicit context calls executed: %d\n", explicit_calls);
+  return vgpu_test_verdict(failures, explicit_calls == 0);
+}
+#endif
+
+int main(int argc, char **argv) {
+#if CUDA_VERSION >= 12000
+  if (argc == 2 && strcmp(argv[1], "--context-abi") == 0) return test_context_abi();
+#endif
+  if (argc != 1) return 1;
   int failures = 0;
 
   /* Every assertion here checks that a resolved pointer lives inside
@@ -140,6 +246,24 @@ int main(void) {
     printf("      -> %p in %s (%s)\n", p_ctx, owner_of(p_ctx),
            is_ours(p_ctx) ? "our versioned wrapper" : "driver pointer kept");
   }
+
+#if CUDA_VERSION >= 12000
+  printf("\n[D] An unavailable ABI remains unavailable with or without a status output\n");
+  CUdriverProcAddressQueryResult status = CU_GET_PROC_ADDRESS_SUCCESS;
+  void *p_old = NULL;
+  CUresult old = cuGetProcAddress("cuGraphExecUpdate", &p_old, 10000, 0, &status);
+  if (old != CUDA_SUCCESS || p_old != NULL ||
+      status != CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT) {
+    printf("  FAIL: unavailable ABI: ret=%d status=%d pointer=%p\n", old, status, p_old);
+    failures++;
+  }
+  p_old = NULL;
+  old = cuGetProcAddress("cuGraphExecUpdate", &p_old, 10000, 0, NULL);
+  if (old != CUDA_SUCCESS || p_old != NULL) {
+    printf("  FAIL: unavailable ABI without status: ret=%d pointer=%p\n", old, p_old);
+    failures++;
+  }
+#endif
 
   printf("\nResult: %s\n", failures ? "FAIL" : "PASS");
   return failures ? 1 : 0;

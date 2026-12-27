@@ -262,14 +262,20 @@ func smWatcherSingleDevice(
 		devUtil.GraphicsProcesses[index] = process
 	}
 
-	// Refreshed on every tick, including the NOT_FOUND ones. Readers take this as
+	// Refreshed on successful queries, including NOT_FOUND. Readers take this as
 	// the cutoff to filter the cached samples against, so advancing it is what
 	// ages stale samples out (~1s, the sample window); it also proves the watcher
 	// is alive, which is what their 5s expiry check is really looking for. The
 	// samples themselves are only replaced when the driver actually produced a
 	// fresh batch -- clearing them on NOT_FOUND would collapse utilization to zero
 	// on the majority of ticks.
-	devUtil.LastSeenTimeStamp = lastTs
+	if rt == nvml.SUCCESS || rt == nvml.ERROR_NOT_FOUND {
+		devUtil.LastSeenTimeStamp = lastTs
+	} else {
+		// Zero is already treated as expired by readers. Let them try local
+		// NVML rather than treating a failed poll as a fresh empty window.
+		devUtil.LastSeenTimeStamp = 0
+	}
 	if rt == nvml.SUCCESS {
 		processUtilSamplesSize := min(len(procUtilSamples), watcher.MaxPids)
 		devUtil.ProcessUtilSamplesSize = uint32(processUtilSamplesSize)

@@ -109,23 +109,29 @@ static inline void probe_vk_instance(probe_vk_t *v) {
   if (r != VK_SUCCESS && r != VK_INCOMPLETE) DIE("vkEnumeratePhysicalDevices = %d", r);
   /* VK_PROBE_DEVICE=k: the k-th NVIDIA device (default the first) */
   const char *want_env = getenv("VK_PROBE_DEVICE");
+  const char *want_uuid = getenv("VK_PROBE_UUID");
   int want = want_env != NULL ? atoi(want_env) : 0, seen = 0;
   for (uint32_t i = 0; i < n; i++) {
     VkPhysicalDeviceProperties p;
     v->vkGetPhysicalDeviceProperties(devs[i], &p);
     if (p.vendorID != NVIDIA_VENDOR) continue;
-    if (seen++ != want) continue;
-    v->phys = devs[i];
+    if (want_uuid == NULL && seen++ != want) continue;
     VkPhysicalDeviceIDProperties id = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
     VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
                                       .pNext = &id};
-    v->vkGetPhysicalDeviceProperties2(v->phys, &p2);
+    v->vkGetPhysicalDeviceProperties2(devs[i], &p2);
     probe_format_uuid(id.deviceUUID, v->gpu_uuid, sizeof(v->gpu_uuid));
+    if (want_uuid != NULL && strcmp(want_uuid, v->gpu_uuid)) continue;
+    v->phys = devs[i];
     printf("ENV vk_loader=%u.%u.%u vk_device=\"%s\" vk_api=%u.%u.%u vk_driver=0x%x vk_uuid=%s\n",
            VK_API_VERSION_MAJOR(loader), VK_API_VERSION_MINOR(loader), VK_API_VERSION_PATCH(loader),
            p.deviceName, VK_API_VERSION_MAJOR(p.apiVersion), VK_API_VERSION_MINOR(p.apiVersion),
            VK_API_VERSION_PATCH(p.apiVersion), p.driverVersion, v->gpu_uuid);
     break;
+  }
+  if (v->phys == NULL && want_uuid != NULL) {
+    fprintf(stderr, "SKIP: requested NVIDIA Vulkan device %s not found\n", want_uuid);
+    exit(77);
   }
   if (v->phys == NULL) DIE("no NVIDIA Vulkan physical device");
   v->vkGetPhysicalDeviceMemoryProperties(v->phys, &v->mem);

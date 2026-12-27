@@ -94,13 +94,13 @@ endforeach()
 # the _ptsz half. Defining CUDA_API_PER_THREAD_DEFAULT_STREAM makes cuda.h
 # redirect the unversioned names to the _ptsz entry points, giving that copy the
 # same coverage from one source file.
-set(_POOL_ASYNC_SRC ${TEST_SRC_DIR}/test_alloc_pool_async.c)
-if(EXISTS ${_POOL_ASYNC_SRC})
-    add_executable(test_alloc_pool_async_ptsz ${_POOL_ASYNC_SRC})
-    target_compile_definitions(test_alloc_pool_async_ptsz
-                               PRIVATE CUDA_API_PER_THREAD_DEFAULT_STREAM)
-    vgpu_configure_c_test(test_alloc_pool_async_ptsz)
-endif()
+foreach(name test_alloc_pool_async test_host_pool_limit)
+    if(TARGET ${name})
+        add_executable(${name}_ptsz ${TEST_SRC_DIR}/${name}.c)
+        target_compile_definitions(${name}_ptsz PRIVATE CUDA_API_PER_THREAD_DEFAULT_STREAM)
+        vgpu_configure_c_test(${name}_ptsz)
+    endif()
+endforeach()
 
 # Same reason: without this variant the _ptsz copies of the async allocation
 # hooks are never executed, so a defect introduced in one of them passes every
@@ -148,6 +148,13 @@ foreach(src ${C_PROBES})
     add_executable(${name} ${src})
     vgpu_configure_c_test(${name})
     set_target_properties(${name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${_PROBE_BIN_DIR})
+    if(name STREQUAL "probe_launch_stack_quota" OR name STREQUAL "probe_async_pool_quota"
+       OR name STREQUAL "probe_locality_domain")
+        add_executable(${name}_ptsz ${src})
+        target_compile_definitions(${name}_ptsz PRIVATE CUDA_API_PER_THREAD_DEFAULT_STREAM)
+        vgpu_configure_c_test(${name}_ptsz)
+        set_target_properties(${name}_ptsz PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${_PROBE_BIN_DIR})
+    endif()
 endforeach()
 file(GLOB CU_PROBES "${TEST_SRC_DIR}/probes/probe_*.cu")
 if(CU_PROBES AND CUDA_FOUND)
@@ -157,6 +164,14 @@ if(CU_PROBES AND CUDA_FOUND)
         target_link_libraries(${name} pthread)
         set_target_properties(${name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${_PROBE_BIN_DIR})
     endforeach()
+    if(BUILD_VULKAN_LAYER)
+        set(vulkan_probes ${TEST_SRC_DIR}/vulkan/probes)
+        cuda_add_executable(vk_mixed_probe ${vulkan_probes}/vk_mixed_probe.c ${vulkan_probes}/mixed_cuda.cu)
+        target_include_directories(vk_mixed_probe PRIVATE
+            ${TEST_SRC_DIR}/../include ${TEST_SRC_DIR}/../third_party/vulkan-headers)
+        target_link_libraries(vk_mixed_probe dl pthread)
+        set_target_properties(vk_mixed_probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${_PROBE_BIN_DIR})
+    endif()
 endif()
 
 # ---- copy python smoke tests + runner into build dir ----------------------
@@ -172,6 +187,14 @@ add_custom_target(vgpu_copy_test_scripts ALL
     COMMAND ${CMAKE_COMMAND} -E make_directory ${TEST_BIN_DIR}/probes
     COMMAND ${CMAKE_COMMAND} -E copy
             ${TEST_SRC_DIR}/probes/run_probes.sh ${TEST_BIN_DIR}/probes/run_probes.sh
+    COMMAND ${CMAKE_COMMAND} -E copy
+            ${TEST_SRC_DIR}/probes/run_session_probes.sh ${TEST_BIN_DIR}/probes/run_session_probes.sh
+    COMMAND ${CMAKE_COMMAND} -E copy
+            ${TEST_SRC_DIR}/probes/run_dual_gpu_matrix.sh ${TEST_BIN_DIR}/probes/run_dual_gpu_matrix.sh
+    COMMAND ${CMAKE_COMMAND} -E copy
+            ${TEST_SRC_DIR}/probes/run_dual_gpu_acceptance.sh ${TEST_BIN_DIR}/probes/run_dual_gpu_acceptance.sh
+    COMMAND ${CMAKE_COMMAND} -E copy
+            ${TEST_SRC_DIR}/probes/probe_python_gpu.py ${TEST_BIN_DIR}/probes/probe_python_gpu.py
     COMMAND ${CMAKE_COMMAND} -E copy
             ${TEST_SRC_DIR}/probes/torch_many_graphs.py ${TEST_BIN_DIR}/probes/torch_many_graphs.py
     COMMENT "[vgpu] stage python/ + run_all_tests.sh into test build dir"

@@ -87,6 +87,10 @@ extern int get_sm_shared_bucket(int *out);
 extern void loader_child_after_fork(void);
 
 static void graph_cost_after_fork(void);
+static void graph_cond_after_fork(void);
+
+static void library_cache_after_fork(void);
+static void library_resident_forget_ctx(CUcontext ctx);
 
 static pthread_once_t g_init_set = PTHREAD_ONCE_INIT;
 
@@ -335,6 +339,8 @@ static unsigned int g_share_log_tick[MAX_DEVICE_COUNT] = {0};
 static void capture_reg_reset_after_fork(void);
 static void pool_dev_reset_after_fork(void);
 static void graph_use_reset_after_fork(void);
+static void ctx_limit_after_fork(void);
+static void primary_ctx_after_fork(void);
 
 void child_after_fork(void) {
   g_init_set = (pthread_once_t)PTHREAD_ONCE_INIT;
@@ -401,6 +407,15 @@ void child_after_fork(void) {
    * handles are also invalid in the child, so this also wipes the cache to
    * avoid stale-pointer collisions with newly allocated execs. */
   graph_cost_after_fork();
+  /* Conditional node/body graph handles do not cross fork either. */
+  graph_cond_after_fork();
+  /* A parent thread may hold a per-device limit-setter mutex at fork. */
+  ctx_limit_after_fork();
+  /* Nor a per-device primary-context lifecycle mutex. */
+  primary_ctx_after_fork();
+  /* Library residency and learned costs are keyed by handles that do not
+   * cross fork; the cache lock may also have been held at fork. */
+  library_cache_after_fork();
   /* Loader-level mutexes and once-guards have the exact same held/in-progress
    * -at-fork hazard -- delegated since they are file-scope static in loader.c.
    * The highest-probability path is the driver/nvml-library-load once-guards
@@ -415,13 +430,19 @@ typedef enum {
   MEMORY_PATH_GPU = 0,
   MEMORY_PATH_UVA = 1,
   MEMORY_PATH_OOM = 2,
+  MEMORY_PATH_UNVERIFIED,
 } memory_path_t;
 
-static void get_used_gpu_memory(void *, CUdevice);
+typedef enum {
+  MEMORY_SAMPLE_COMPLETE = 0,
+  MEMORY_SAMPLE_INCOMPLETE,
+} memory_sample_t;
+
+static memory_sample_t get_used_gpu_memory(void *, CUdevice);
 static void note_unsized_array(const char *api, int format, int sized);
 static int load_limited_memory_view(CUdevice device, int *host_index,
                                     gpu_device_lock_t *lock, size_t *used,
-                                    size_t *vmem_used);
+                                    size_t *vmem_used, int verify);
 
 /* What of a graph allocation the device's idle graph pool would hold. NVML reports the
  * pool, and a captured or hand-built allocation takes its memory from it when the graph
@@ -500,11 +521,14 @@ static memory_path_t prepare_allocation(CUdevice device,
                                         CUstream stream,
                                         int ptsz,
                                         int *host_index,
-                                        gpu_device_lock_t *lock) {
+                                        gpu_device_lock_t *lock,
+                                        size_t *plain_headroom,
+                                        int verify) {
   size_t used = 0;
   size_t vmem_used = 0;
 
-  if (!load_limited_memory_view(device, host_index, lock, &used, &vmem_used)) {
+  int view = load_limited_memory_view(device, host_index, lock, &used, &vmem_used, verify);
+  if (view == 0) {
     return MEMORY_PATH_GPU;
   }
 
@@ -513,7 +537,7 @@ static memory_path_t prepare_allocation(CUdevice device,
    * OOM/UVA routing could mix a new total with an old oversold flag. */
   device_t d = get_device_snapshot(*host_index);
   size_t absorbed = 0;
-  size_t wanted = used + vmem_used + request_size;
+  __uint128_t wanted = (__uint128_t)used + vmem_used + request_size;
   int graph_alloc = in_graph == 3;
   if (wanted > d.total_memory && (in_graph == 1 || in_graph == 2) &&
       (in_graph == 1 || stream_is_capturing(stream, ptsz))) {
@@ -527,14 +551,15 @@ static memory_path_t prepare_allocation(CUdevice device,
     if (vmem_used > 0) {
       check_cleanup_vmem_nodes_by_device(*host_index);
       get_used_gpu_virt_memory((void *)&vmem_used, *host_index);
-      wanted = used + vmem_used + request_size;
+      wanted = (__uint128_t)used + vmem_used + request_size;
       wanted = wanted > absorbed ? wanted - absorbed : 0;
     }
     if (wanted > d.total_memory && !graph_alloc) {
-      size_t freed = graph_pool_trim(device, wanted - d.total_memory);
+      __uint128_t shortfall = wanted - d.total_memory;
+      size_t freed = shortfall <= SIZE_MAX ? graph_pool_trim(device, (size_t)shortfall) : 0;
       if (freed > 0) {
         used = used > freed ? used - freed : 0;
-        wanted = used + vmem_used + request_size;   /* absorbed is 0 outside a graph */
+        wanted = (__uint128_t)used + vmem_used + request_size;   /* absorbed is 0 outside a graph */
       }
     }
     if (wanted > d.total_memory) {
@@ -542,7 +567,13 @@ static memory_path_t prepare_allocation(CUdevice device,
     }
   }
 
-  if (allow_uva && d.memory_oversold && (used + request_size) > d.real_memory) {
+  if (view < 0) return MEMORY_PATH_UNVERIFIED;
+
+  /* Pitched allocations reconcile the driver's actual output against the
+   * same view used for admission. Only the plain path requests this value. */
+  if (plain_headroom != NULL) *plain_headroom = d.total_memory - used - vmem_used;
+
+  if (allow_uva && d.memory_oversold && (__uint128_t)used + request_size > d.real_memory) {
     /* Recorded here rather than at the call sites because this is the only
      * place that holds the numbers describing the decision: what was asked
      * for, what the device already holds, and the physical ceiling being
@@ -560,14 +591,14 @@ static memory_path_t prepare_memory_allocation(CUdevice device,
                                                int allow_uva,
                                                int *host_index,
                                                gpu_device_lock_t *lock) {
-  return prepare_allocation(device, request_size, allow_uva, 0, NULL, 0, host_index, lock);
+  return prepare_allocation(device, request_size, allow_uva, 0, NULL, 0, host_index, lock, NULL, 0);
 }
 
 static int load_limited_memory_view(CUdevice device,
                                     int *host_index,
                                     gpu_device_lock_t *lock,
                                     size_t *used,
-                                    size_t *vmem_used) {
+                                    size_t *vmem_used, int verify) {
   *host_index = get_host_device_index_by_cuda_device(device);
   if (*host_index < 0) {
     return 0;
@@ -576,10 +607,20 @@ static int load_limited_memory_view(CUdevice device,
     return 0;
   }
 
-  lock_gpu_device(lock, *host_index);
-  get_used_gpu_memory((void *)used, device);
+  if (lock->fd < 0) lock_gpu_device(lock, *host_index);   /* cuCtxSetLimit holds it already */
+  memory_sample_t sample = get_used_gpu_memory(used, device);
+  /* Only mipmap's post-create check verifies the sample. A second snapshot
+   * can recover a transient error, but two partial snapshots must not be
+   * added together: the same process may appear in both. */
+  if (verify && sample == MEMORY_SAMPLE_INCOMPLETE) {
+    size_t retry_used;
+    sample = get_used_gpu_memory(&retry_used, device);
+    if (sample == MEMORY_SAMPLE_COMPLETE || retry_used > *used) {
+      *used = retry_used;
+    }
+  }
   get_used_gpu_virt_memory((void *)vmem_used, *host_index);
-  return 1;
+  return verify && sample == MEMORY_SAMPLE_INCOMPLETE ? -1 : 1;
 }
 
 /* Sizing the array hooks' budget request lives in include/array_size.h, which
@@ -638,7 +679,7 @@ static nvmlReturn_t get_gpu_process_from_external_watcher(utilization_t *, nvmlP
 
 static nvmlReturn_t get_gpu_process_from_local_nvml_driver(utilization_t *, nvmlProcessUtilizationSample_t *, unsigned int *, int, int, nvmlDevice_t);
 
-static void get_used_gpu_utilization(void *, int, int, nvmlDevice_t);
+static nvmlReturn_t get_used_gpu_utilization(utilization_t *, int, int, nvmlDevice_t);
 
 static void init_device_cuda_cores(int *device_count);
 
@@ -748,11 +789,34 @@ CUresult cuGraphExecDestroy(CUgraphExec hGraphExec);
 CUresult cuGraphExecUpdate(CUgraphExec hGraphExec, CUgraph hGraph,
                            CUgraphNode *hErrorNode_out,
                            CUgraphExecUpdateResult *updateResult_out);
+CUresult cuGraphNodeSetEnabled(CUgraphExec exec, CUgraphNode node, unsigned int enabled);
 CUresult cuGraphExecUpdate_v2(CUgraphExec hGraphExec, CUgraph hGraph,
                               CUgraphExecUpdateResultInfo *resultInfo);
 CUresult cuFuncSetBlockShape(CUfunction hfunc, int x, int y, int z);
 CUresult cuMemAllocAsync(CUdeviceptr *dptr, size_t bytesize, CUstream hStream);
 CUresult cuMemAllocAsync_ptsz(CUdeviceptr *dptr, size_t bytesize, CUstream hStream);
+/* Memory location selects the quota owner independently of the current context. */
+static int memory_location_device(const CUmemLocation *location, CUdevice *device) {
+  if (location->type == CU_MEM_LOCATION_TYPE_DEVICE) {
+    *device = location->id;
+    return 1;
+  }
+  if (location->type == CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN) {
+    *device = location->localized.deviceId;
+    return 1;
+  }
+  return 0;
+}
+
+/* The attribute is absent on old drivers. An invalid or unverified domain
+ * goes straight to the allocation API for its canonical error. */
+static int locality_domain_valid(const CUmemLocation *location, CUdevice device) {
+  int count = 0;
+  return CUDA_INTERNAL_CHECK(cuda_library_entry, cuDeviceGetAttribute, &count,
+                             CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT, device) == CUDA_SUCCESS &&
+         location->localized.localityDomainId < count;
+}
+
 CUresult cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
                      const CUmemAllocationProp *prop, unsigned long long flags);
 CUresult cuMemExportToShareableHandle(void *shareableHandle, CUmemGenericAllocationHandle handle,
@@ -769,6 +833,9 @@ CUresult cuStreamDestroy(CUstream hStream);
 CUresult cuStreamSynchronize(CUstream hStream);
 CUresult cuStreamSynchronize_ptsz(CUstream hStream);
 CUresult cuCtxSynchronize(void);
+CUresult cuCtxSynchronize_v2(CUcontext ctx);
+CUresult cuCtxGetDevice(CUdevice *device);
+CUresult cuCtxGetDevice_v2(CUdevice *device, CUcontext ctx);
 CUresult cuMemAllocFromPoolAsync(CUdeviceptr *dptr, size_t bytesize,
                                  CUmemoryPool pool, CUstream hStream);
 CUresult cuMemAllocFromPoolAsync_ptsz(CUdeviceptr *dptr, size_t bytesize,
@@ -783,6 +850,13 @@ CUresult cuMemFreeAsync_ptsz(CUdeviceptr dptr, CUstream hStream);
 CUresult cuStreamEndCapture(CUstream hStream, CUgraph *phGraph);
 CUresult cuStreamEndCapture_ptsz(CUstream hStream, CUgraph *phGraph);
 CUresult cuGraphDestroy(CUgraph hGraph);
+CUresult cuGraphDestroyNode(CUgraphNode hNode);
+CUresult cuGraphAddNode(CUgraphNode *phGraphNode, CUgraph hGraph,
+                        const CUgraphNode *dependencies, size_t numDependencies,
+                        CUgraphNodeParams *nodeParams);
+CUresult cuGraphAddNode_v2(CUgraphNode *phGraphNode, CUgraph hGraph,
+                           const CUgraphNode *dependencies, const CUgraphEdgeData *dependencyData,
+                           size_t numDependencies, CUgraphNodeParams *nodeParams);
 CUresult cuStreamBeginCapture(CUstream hStream);
 CUresult cuStreamBeginCapture_v2(CUstream hStream, CUstreamCaptureMode mode);
 CUresult cuStreamBeginCapture_ptsz(CUstream hStream);
@@ -798,6 +872,34 @@ CUresult cuStreamBeginCaptureToGraph_ptsz(CUstream hStream, CUgraph hGraph,
 CUresult cuCtxDestroy_v2(CUcontext ctx);
 CUresult cuCtxDestroy(CUcontext ctx);
 CUresult cuCtxDetach(CUcontext ctx);
+CUresult cuCtxCreate_v2(CUcontext *pctx, unsigned int flags, CUdevice dev);
+CUresult cuCtxCreate_v3(CUcontext *pctx, CUexecAffinityParam *paramsArray,
+                        int numParams, unsigned int flags, CUdevice dev);
+CUresult cuCtxCreate_v4(CUcontext *pctx, CUctxCreateParams *ctxCreateParams,
+                        unsigned int flags, CUdevice dev);
+CUresult cuGreenCtxCreate(CUgreenCtx *pctx, CUdevResourceDesc desc,
+                          CUdevice dev, unsigned int flags);
+CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev);
+CUresult cuModuleLoad(CUmodule *module, const char *fname);
+CUresult cuModuleLoadData(CUmodule *module, const void *image);
+CUresult cuModuleLoadDataEx(CUmodule *module, const void *image,
+                            unsigned int numOptions, CUjit_option *options,
+                            void **optionValues);
+CUresult cuModuleLoadFatBinary(CUmodule *module, const void *fatCubin);
+CUresult cuCtxSetLimit(CUlimit limit, size_t value);
+CUresult cuLibraryLoadData(CUlibrary *library, const void *code,
+                           CUjit_option *jitOptions, void **jitOptionsValues, unsigned int numJitOptions,
+                           CUlibraryOption *libraryOptions, void **libraryOptionValues, unsigned int numLibraryOptions);
+CUresult cuLibraryLoadFromFile(CUlibrary *library, const char *fileName,
+                               CUjit_option *jitOptions, void **jitOptionsValues, unsigned int numJitOptions,
+                               CUlibraryOption *libraryOptions, void **libraryOptionValues, unsigned int numLibraryOptions);
+CUresult cuLibraryGetKernel(CUkernel *pKernel, CUlibrary library, const char *name);
+CUresult cuLibraryUnload(CUlibrary library);
+CUresult cuKernelGetFunction(CUfunction *pFunc, CUkernel kernel);
+CUresult cuLibraryGetGlobal(CUdeviceptr *dptr, size_t *bytes, CUlibrary library, const char *name);
+CUresult cuKernelGetParamInfo(CUkernel kernel, size_t paramIndex,
+                              size_t *paramOffset, size_t *paramSize);
+CUresult cuLibraryGetModule(CUmodule *pMod, CUlibrary library);
 CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev);
 CUresult cuDevicePrimaryCtxRelease(CUdevice dev);
 CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev);
@@ -846,6 +948,7 @@ entry_t cuda_hooks_entry[] = {
     {.name = "cuGraphUpload_ptsz", .fn_ptr = cuGraphUpload_ptsz},
     {.name = "cuGraphExecDestroy", .fn_ptr = cuGraphExecDestroy},
     {.name = "cuGraphExecUpdate", .fn_ptr = cuGraphExecUpdate},
+    {.name = "cuGraphNodeSetEnabled", .fn_ptr = cuGraphNodeSetEnabled},
     {.name = "cuGraphExecUpdate_v2", .fn_ptr = cuGraphExecUpdate_v2},
     {.name = "cuFuncSetBlockShape", .fn_ptr = cuFuncSetBlockShape},
     {.name = "cuMemAllocAsync", .fn_ptr = cuMemAllocAsync},
@@ -864,6 +967,9 @@ entry_t cuda_hooks_entry[] = {
     {.name = "cuStreamSynchronize", .fn_ptr = cuStreamSynchronize},
     {.name = "cuStreamSynchronize_ptsz", .fn_ptr = cuStreamSynchronize_ptsz},
     {.name = "cuCtxSynchronize", .fn_ptr = cuCtxSynchronize},
+    {.name = "cuCtxSynchronize_v2", .fn_ptr = cuCtxSynchronize_v2},
+    {.name = "cuCtxGetDevice", .fn_ptr = cuCtxGetDevice},
+    {.name = "cuCtxGetDevice_v2", .fn_ptr = cuCtxGetDevice_v2},
     {.name = "cuMemAllocFromPoolAsync", .fn_ptr = cuMemAllocFromPoolAsync},
     {.name = "cuMemAllocFromPoolAsync_ptsz", .fn_ptr = cuMemAllocFromPoolAsync_ptsz},
     {.name = "cuGraphAddMemAllocNode", .fn_ptr = cuGraphAddMemAllocNode},
@@ -874,6 +980,9 @@ entry_t cuda_hooks_entry[] = {
     {.name = "cuStreamEndCapture", .fn_ptr = cuStreamEndCapture},
     {.name = "cuStreamEndCapture_ptsz", .fn_ptr = cuStreamEndCapture_ptsz},
     {.name = "cuGraphDestroy", .fn_ptr = cuGraphDestroy},
+    {.name = "cuGraphDestroyNode", .fn_ptr = cuGraphDestroyNode},
+    {.name = "cuGraphAddNode", .fn_ptr = cuGraphAddNode},
+    {.name = "cuGraphAddNode_v2", .fn_ptr = cuGraphAddNode_v2},
     {.name = "cuStreamBeginCapture", .fn_ptr = cuStreamBeginCapture},
     {.name = "cuStreamBeginCapture_v2", .fn_ptr = cuStreamBeginCapture_v2},
     {.name = "cuStreamBeginCapture_ptsz", .fn_ptr = cuStreamBeginCapture_ptsz},
@@ -887,6 +996,24 @@ entry_t cuda_hooks_entry[] = {
     {.name = "cuDevicePrimaryCtxRelease", .fn_ptr = cuDevicePrimaryCtxRelease},
     {.name = "cuDevicePrimaryCtxReset_v2", .fn_ptr = cuDevicePrimaryCtxReset_v2},
     {.name = "cuDevicePrimaryCtxReset", .fn_ptr = cuDevicePrimaryCtxReset},
+    {.name = "cuCtxCreate_v2", .fn_ptr = cuCtxCreate_v2},
+    {.name = "cuCtxCreate_v3", .fn_ptr = cuCtxCreate_v3},
+    {.name = "cuCtxCreate_v4", .fn_ptr = cuCtxCreate_v4},
+    {.name = "cuGreenCtxCreate", .fn_ptr = cuGreenCtxCreate},
+    {.name = "cuDevicePrimaryCtxRetain", .fn_ptr = cuDevicePrimaryCtxRetain},
+    {.name = "cuModuleLoad", .fn_ptr = cuModuleLoad},
+    {.name = "cuModuleLoadData", .fn_ptr = cuModuleLoadData},
+    {.name = "cuModuleLoadDataEx", .fn_ptr = cuModuleLoadDataEx},
+    {.name = "cuModuleLoadFatBinary", .fn_ptr = cuModuleLoadFatBinary},
+    {.name = "cuLibraryGetKernel", .fn_ptr = cuLibraryGetKernel},
+    {.name = "cuLibraryLoadData", .fn_ptr = cuLibraryLoadData},
+    {.name = "cuLibraryLoadFromFile", .fn_ptr = cuLibraryLoadFromFile},
+    {.name = "cuLibraryUnload", .fn_ptr = cuLibraryUnload},
+    {.name = "cuKernelGetFunction", .fn_ptr = cuKernelGetFunction},
+    {.name = "cuLibraryGetGlobal", .fn_ptr = cuLibraryGetGlobal},
+    {.name = "cuKernelGetParamInfo", .fn_ptr = cuKernelGetParamInfo},
+    {.name = "cuLibraryGetModule", .fn_ptr = cuLibraryGetModule},
+    {.name = "cuCtxSetLimit", .fn_ptr = cuCtxSetLimit},
     {.name = "cuMemHostRegister", .fn_ptr = cuMemHostRegister},
     {.name = "cuMemHostRegister_v2", .fn_ptr = cuMemHostRegister_v2},
     {.name = "cuMemHostAlloc", .fn_ptr = cuMemHostAlloc},
@@ -1312,6 +1439,36 @@ static int64_t refill_ceiling(int host_index, int64_t *floor) {
   }
   return ceiling;
 }
+
+static int64_t sm_startup_share(int host_index, int hard_core) {
+  int64_t total = g_total_cuda_cores[host_index];
+  if (total <= 0) return 0;
+  int64_t step = sm_delta_step_cap(total, total, hard_core, 0, 0, 0, 1,
+                                  g_dynamic_config.delta_increment_divisor,
+                                  g_dynamic_config.delta_ramp_floor_divisor);
+  return step > 0 ? step : 1;
+}
+
+/* Preserve the last refill on a failed query. With no learned share, let
+ * waiting launches progress without accumulating credit or training delta
+ * on an invented idle sample. */
+static int64_t refill_without_sample(int host_index, int hard_core) {
+  if (shares[host_index] > 0) {
+    int64_t floor;
+    int64_t ceiling = refill_ceiling(host_index, &floor);
+    return change_token(shares[host_index], ceiling, floor, host_index);
+  }
+  int64_t step = sm_startup_share(host_index, hard_core);
+  volatile int64_t *bucket = sm_bucket_of(host_index);
+  int64_t before, after;
+  do {
+    before = __atomic_load_n(bucket, __ATOMIC_RELAXED);
+    if (before >= 0) return 0;
+    after = before + step;
+    if (after > 0) after = 0;
+  } while (!CAS(bucket, before, after));
+  return after - before;
+}
 static int sys_frees[MAX_DEVICE_COUNT]      = {0};
 static int avg_sys_frees[MAX_DEVICE_COUNT]  = {0};
 static int is[MAX_DEVICE_COUNT]             = {0};
@@ -1516,8 +1673,16 @@ static int sm_try_claim_refill(int host_index) {
  * Doing it this way -- snapshot in, publish out, around the winner's block --
  * rather than rewriting every access site keeps the control algorithm textually
  * identical, which matters: the algorithm is not changing, only where its state
- * lives. It is also safe by construction, because only the winner runs between
- * the load and the publish.
+ * lives. It is safe as long as only the winner runs between the load and the
+ * publish. That holds unless the winner stalls there for longer than the
+ * claim period (SM_REFILL_PERIOD_NS for the sampling owner, more for a
+ * standby): the next winner then loads the same state, and the later publish
+ * overwrites the earlier one. The bucket itself stays right (every change is a
+ * CAS, and the claim still bounds the refill rate); what is lost is one
+ * cycle's controller state, the mark included, so the next consumption
+ * measure is off and the share is skewed for a few cycles. Closing it would
+ * take a lock that a stuck winner could hold, which costs more than the skew.
+ * See docs/sm_delta_validation.md section 8.3.
  *
  * `share` carries the acquire/release pairing for the whole block: it is loaded
  * first with ACQUIRE and stored last with RELEASE, so every plain field written
@@ -1893,21 +2058,43 @@ static void *utilization_watcher(void *arg) {
        * non-blocking fcntl plus one shared read here, and no NVML call at all
        * -- which is the point: N processes polling nvmlDeviceGetProcessUtilization
        * every ~100ms is exactly the call pattern the driver handles worst. */
+      nvmlReturn_t sample = NVML_SUCCESS;
       if (sm_sampling_claim(host_index)) {
-        get_used_gpu_utilization((void *)&top_results[host_index], log_cuda_index, host_index, nvml_devices[host_index]);
-        if (unlikely(!top_results[host_index].valid)) {
-          if (!sm_waiting_for_tokens(host_index)) continue;
-        } else {
+        sample = get_used_gpu_utilization(&top_results[host_index], log_cuda_index, host_index, nvml_devices[host_index]);
+        if (sample == NVML_SUCCESS) {
           sm_publish_sample(host_index);
+        } else if (sample != NVML_ERROR_NOT_FOUND && g_sm_node != NULL) {
+          __atomic_store_n(&g_sm_node->devices[host_index].sample_published_ns, 0, __ATOMIC_RELEASE);
+          g_sm_last_publish_ns[host_index] = 0;
         }
       } else if (!sm_load_published_sample(host_index)) {
         /* Owner holds the lock but has stopped publishing -- alive and stuck,
          * which the lock cannot express. Sample for ourselves so the bucket
          * keeps being replenished. Refill stays gated by the CAS below, so
          * this cannot double-supply even if several standbys do it at once. */
-        get_used_gpu_utilization((void *)&top_results[host_index], log_cuda_index, host_index, nvml_devices[host_index]);
-        if (unlikely(!top_results[host_index].valid) && !sm_waiting_for_tokens(host_index)) continue;
+        sample = get_used_gpu_utilization(&top_results[host_index], log_cuda_index, host_index, nvml_devices[host_index]);
       }
+
+      if (sample != NVML_SUCCESS && sample != NVML_ERROR_NOT_FOUND) {
+        /* An outage is not idle time for the no-sample deadlock breaker. */
+        g_sample_seen_ns[host_index] = 0;
+        if (__atomic_load_n(&g_vk_active[host_index], __ATOMIC_RELAXED) &&
+            __atomic_load_n(&g_vk_tokens[host_index], __ATOMIC_RELAXED) == 0 &&
+            dcfg.hard_core < 100) {
+          /* A cold Vulkan process has no measured submit cost yet. Charge
+           * one startup refill per submit until sampling can price it. */
+          __atomic_store_n(&g_vk_tokens[host_index], sm_startup_share(host_index, dcfg.hard_core),
+                           __ATOMIC_RELAXED);
+        }
+        if (sm_try_claim_refill(host_index)) {
+          sm_ctl_load(host_index);
+          int64_t applied = refill_without_sample(host_index, dcfg.hard_core);
+          if (g_delta_mark_valid[host_index]) delta_mark_refill(host_index, applied);
+          sm_ctl_publish(host_index);
+        }
+        continue;
+      }
+      if (!top_results[host_index].valid && !sm_waiting_for_tokens(host_index)) continue;
 
       /* Invalidate per-cycle exclusivity memo so the FIRST debounced
        * predicate call this iteration recomputes from fresh sampling
@@ -2516,16 +2703,19 @@ static capture_origin_t stream_origin_before_capture(CUstream stream, int ptsz) 
   return origin;
 }
 
-/* The device stream's capture began on, -1 if the registry has no answer. */
-static int capture_reg_stream_device(CUstream stream, int ptsz) {
-  int dev = -1;
+/* Stream ownership recorded before capture, when the driver can be queried. */
+static capture_origin_t capture_reg_stream_origin(CUstream stream, int ptsz) {
+  capture_origin_t origin = {-1, NULL};
   uintptr_t key, key2;
   capture_reg_key(stream, ptsz, &key, &key2);
   pthread_mutex_lock(&g_capture_reg_lock);
   const capture_reg_t *e = (const capture_reg_t *)slot_table_find(&g_capture_reg, key, key2);
-  if (e != NULL) dev = e->stream_dev;
+  if (e != NULL) {
+    origin.dev = e->stream_dev;
+    origin.ctx = e->stream_ctx;
+  }
   pthread_mutex_unlock(&g_capture_reg_lock);
-  return dev;
+  return origin;
 }
 
 /* The device cuMemAllocAsync lands on: the stream's, which
@@ -2538,8 +2728,8 @@ static int capture_reg_stream_device(CUstream stream, int ptsz) {
 static CUresult async_alloc_device(CUstream stream, int ptsz, CUdevice *device) {
   int dev = -1;
   if (stream != NULL && stream != CU_STREAM_PER_THREAD) {
-    dev = stream_is_capturing(stream, ptsz) ? capture_reg_stream_device(stream, ptsz)
-                                            : stream_device(stream, ptsz);
+    dev = stream_is_capturing(stream, ptsz) ? capture_reg_stream_origin(stream, ptsz).dev
+                                           : stream_device(stream, ptsz);
   }
   if (dev >= 0) {
     *device = (CUdevice)dev;
@@ -2551,7 +2741,7 @@ static CUresult async_alloc_device(CUstream stream, int ptsz, CUdevice *device) 
 /* An allocation on a stream in capture comes out of the graph pool: graph_pool_absorbs(). */
 static memory_path_t prepare_async_allocation(CUdevice device, size_t request_size, int allow_uva,
                                               CUstream stream, int ptsz, int *host_index, gpu_device_lock_t *lock) {
-  return prepare_allocation(device, request_size, allow_uva, 2, stream, ptsz, host_index, lock);
+  return prepare_allocation(device, request_size, allow_uva, 2, stream, ptsz, host_index, lock, NULL, 0);
 }
 
 static void capture_reg_reset_after_fork(void) {
@@ -2859,7 +3049,9 @@ static void balance_batches(int device_count) {
     batches[i].batch_code = i;
     batches[i].vk_host = -1;
     current_index += current_size;
-    (void)active_utilization_notifier(&batches[i]);
+    if (active_utilization_notifier(&batches[i]) != 0) {
+      LOGGER(FATAL, "cannot initialize CUDA without the SM watcher for batch %d", i);
+    }
   }
 }
 
@@ -3522,7 +3714,7 @@ static void charge_orphaned_exports(size_t *used_memory, nvmlDevice_t device,
 
 /* The container's usage of the device, and this process's own entry of the
  * same enumeration in *self_used when that is not NULL. */
-static void used_memory_of_device(nvmlDevice_t device, size_t *used_memory, size_t *self_used) {
+static memory_sample_t used_memory_of_device(nvmlDevice_t device, size_t *used_memory, size_t *self_used) {
   nvmlProcessInfo_t compute_pids[MAX_PIDS];
   nvmlProcessInfo_t graphic_pids[MAX_PIDS];
   unsigned int compute_count = MAX_PIDS;
@@ -3539,6 +3731,7 @@ static void used_memory_of_device(nvmlDevice_t device, size_t *used_memory, size
   }
 
   nvmlReturn_t ret = _nvmlDeviceGetComputeRunningProcesses(device, &compute_count, compute_pids);
+  int compute_ok = ret == NVML_SUCCESS && compute_count <= MAX_PIDS;
   if (unlikely(ret)) {
     /* Only this list is lost. Reporting zero for the whole device because the
      * compute enumeration failed would hide however much the graphics
@@ -3553,6 +3746,8 @@ static void used_memory_of_device(nvmlDevice_t device, size_t *used_memory, size
   compute_count = clamp_process_count(compute_count, "compute");
 
   ret = _nvmlDeviceGetGraphicsRunningProcesses(device, &graphic_count, graphic_pids);
+  int graphics_ok = (ret == NVML_SUCCESS && graphic_count <= MAX_PIDS) ||
+                    ret == NVML_ERROR_NOT_SUPPORTED || ret == NVML_ERROR_FUNCTION_NOT_FOUND;
   if (unlikely(ret)) {
     LOGGER(ERROR, "nvmlDeviceGetGraphicsRunningProcesses call failed, return: %d, str: %s",
                    ret, NVML_ERROR(nvml_library_entry, ret));
@@ -3577,15 +3772,17 @@ static void used_memory_of_device(nvmlDevice_t device, size_t *used_memory, size
                           graphic_count);
 
   LOGGER(VERBOSE, "total used memory: %zu", *used_memory);
+  return compute_ok && graphics_ok ? MEMORY_SAMPLE_COMPLETE : MEMORY_SAMPLE_INCOMPLETE;
 }
 
 void get_used_gpu_memory_by_device(void *arg, nvmlDevice_t device) {
-  used_memory_of_device(device, (size_t *)arg, NULL);
+  (void)used_memory_of_device(device, (size_t *)arg, NULL);
 }
 
 /* The container's usage of the device NVML numbers nvml_index: 0, or -1 with
  * *used_memory 0 when NVML has no handle for it. */
-static int get_used_gpu_memory_by_nvml_index(int nvml_index, size_t *used_memory, size_t *self_used) {
+static int get_used_gpu_memory_by_nvml_index(int nvml_index, size_t *used_memory, size_t *self_used,
+                                           memory_sample_t *sample) {
   nvmlDevice_t dev;
   if (self_used != NULL) {
     *self_used = 0;
@@ -3598,20 +3795,23 @@ static int get_used_gpu_memory_by_nvml_index(int nvml_index, size_t *used_memory
     return -1;
   }
 
-  used_memory_of_device(dev, used_memory, self_used);
+  memory_sample_t status = used_memory_of_device(dev, used_memory, self_used);
+  if (sample != NULL) *sample = status;
   return 0;
 }
 
-void get_used_gpu_memory(void *arg, CUdevice device) {
+static memory_sample_t get_used_gpu_memory(void *arg, CUdevice device) {
   size_t *used_memory = arg;
 
   int nvml_index = get_nvml_device_index_by_cuda_device(device);
   if (nvml_index < 0) {
     *used_memory = 0;
     LOGGER(ERROR, "cuda device %d cannot find the corresponding nvml devices", device);
-    return;
+    return MEMORY_SAMPLE_INCOMPLETE;
   }
-  (void)get_used_gpu_memory_by_nvml_index(nvml_index, used_memory, NULL);
+  memory_sample_t sample = MEMORY_SAMPLE_INCOMPLETE;
+  get_used_gpu_memory_by_nvml_index(nvml_index, used_memory, NULL, &sample);
+  return sample;
 }
 
 /* For the Vulkan layer, which knows a device by its slot only. */
@@ -3625,7 +3825,7 @@ int get_used_gpu_memory_and_self_by_host_index(int host_index, size_t *used, siz
     LOGGER(ERROR, "host device %d cannot find the corresponding nvml device", host_index);
     return -1;
   }
-  return get_used_gpu_memory_by_nvml_index(nvml_index, used, self_used);
+  return get_used_gpu_memory_by_nvml_index(nvml_index, used, self_used, NULL);
 }
 
 int get_used_gpu_memory_by_host_index(int host_index, size_t *used) {
@@ -3787,7 +3987,7 @@ static nvmlReturn_t get_gpu_process_from_external_watcher(
   if (expired) {
      metrics_record_watcher_miss(host_index, METRICS_WATCHER_EXPIRED);
      // Print tags for reuse utilization logs to prevent external SM Watcher from flashing logs after stopping.
-     if ((g_util_log_tick[host_index] % WATCHER_UTIL_LOG_STRIDE) == 0) {
+     if ((g_util_log_tick[host_index]++ % WATCHER_UTIL_LOG_STRIDE) == 0) {
        LOGGER(WARNING, "host device %d process utilization time window timeout detected, fallback to nvml driver", host_index);
      }
      return get_gpu_process_from_local_nvml_driver(top_result, processes_sample, processes_size, cuda_index, host_index, dev);
@@ -3795,8 +3995,9 @@ static nvmlReturn_t get_gpu_process_from_external_watcher(
   return NVML_SUCCESS;
 }
 
-static void get_used_gpu_utilization(void *arg, int cuda_index, int host_index, nvmlDevice_t dev) {
-  utilization_t *top_result = (utilization_t *)arg;
+static nvmlReturn_t get_used_gpu_utilization(utilization_t *result, int cuda_index, int host_index, nvmlDevice_t dev) {
+  utilization_t reading = {0};
+  utilization_t *top_result = &reading;
   nvmlProcessUtilizationSample_t processes_sample[MAX_PIDS];
   unsigned int processes_num = MAX_PIDS;
 
@@ -3806,7 +4007,7 @@ static void get_used_gpu_utilization(void *arg, int cuda_index, int host_index, 
   } else {
     ret = get_gpu_process_from_local_nvml_driver(top_result, processes_sample, &processes_num, cuda_index, host_index, dev);
   }
-  if (unlikely(ret)) return;
+  if (unlikely(ret != NVML_SUCCESS)) return ret;
 
   top_result->sample_ts = 0;
   for (unsigned int k = 0; k < processes_num; k++) {
@@ -3936,13 +4137,16 @@ static void get_used_gpu_utilization(void *arg, int cuda_index, int host_index, 
     LOGGER(FATAL, "unknown environment compatibility mode: %d", g_vgpu_config->compatibility_mode);
   }
 
+  if (!top_result->valid) return NVML_ERROR_NOT_FOUND;
   top_result->external_process_num = current_processes_num >= top_result->sys_process_num ? 0 : top_result->sys_process_num - current_processes_num;
+  *result = reading;
   if ((g_util_log_tick[host_index]++ % WATCHER_UTIL_LOG_STRIDE) == 0) {
     g_util_log_tick[host_index] = 1;
     LOGGER(VERBOSE, "cuda device: %d, host device: %d, sys util: %d, user util: %d (1/%d sampled)",
            cuda_index, host_index, top_result->sys_current, top_result->user_current,
            WATCHER_UTIL_LOG_STRIDE);
   }
+  return NVML_SUCCESS;
 }
 
 /** hook entrypoint */
@@ -3981,7 +4185,7 @@ CUresult cuGetProcAddress(const char *symbol, void **pfn, int cudaVersion,
   LOGGER(DETAIL, "cuGetProcAddress symbol: %s, version: %d", symbol, cudaVersion);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGetProcAddress, symbol, pfn,
                          cudaVersion, flags);
-  if (likely(ret == CUDA_SUCCESS)) {
+  if (likely(ret == CUDA_SUCCESS && pfn != NULL && *pfn != NULL)) {
     init_devices_mapping();
     pthread_once(&g_init_set, initialization);
 
@@ -4029,8 +4233,8 @@ CUresult cuGetProcAddress(const char *symbol, void **pfn, int cudaVersion,
      * pointer to *pfn based on cudaVersion (e.g. cuCtxCreate_v4 vs _v2).
      * Overwriting it with whatever we export under the unversioned base name
      * would bind a CUDA 13 caller to our 3-arg v2 wrapper (or vice versa),
-     * misaligning the parameter frame on the next call. Safe to skip: we
-     * don't hook these families, so keeping the real pointer loses nothing. */
+     * misaligning the parameter frame on the next call. Keep the real pointer
+     * if exact routing could not identify its ABI. */
     if (is_abi_conflict_base(symbol)) {
       LOGGER(VERBOSE, "cuGetProcAddress: keep libcuda pointer for ABI-conflict "
                       "family %s (cudaVersion=%d)", symbol, cudaVersion);
@@ -4087,7 +4291,9 @@ CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion,
   LOGGER(DETAIL, "cuGetProcAddress_v2 symbol: %s, version: %d", symbol, cudaVersion);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGetProcAddress_v2, symbol, pfn,
                          cudaVersion, flags, symbolStatus);
-  if (likely(ret == CUDA_SUCCESS)) {
+  /* A successful lookup can report an unavailable ABI via a NULL pointer.
+   * That pointer remains authoritative even when symbolStatus was omitted. */
+  if (likely(ret == CUDA_SUCCESS && pfn != NULL && *pfn != NULL)) {
     init_devices_mapping();
     pthread_once(&g_init_set, initialization);
 
@@ -4416,6 +4622,16 @@ CUresult cuMemAlloc(CUdeviceptr *dptr, size_t bytesize) {
   return _cuMemAlloc(dptr, bytesize);
 }
 
+static CUresult real_mem_free(CUdeviceptr dptr) {
+  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemFree_v2))) {
+    return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemFree_v2, dptr);
+  }
+  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemFree))) {
+    return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemFree, dptr);
+  }
+  return CUDA_ERROR_NOT_FOUND;
+}
+
 CUresult _cuMemAllocPitch(CUdeviceptr *dptr, size_t *pPitch, size_t WidthInBytes,
                           size_t Height, unsigned int ElementSizeBytes) {
   size_t hint_bytes = 0;   /* non-zero => advise after unlocking */
@@ -4423,22 +4639,24 @@ CUresult _cuMemAllocPitch(CUdeviceptr *dptr, size_t *pPitch, size_t WidthInBytes
   CUdevice device;
   gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   int host_index = -1;
-  // size_t request_size = ROUND_UP(WidthInBytes * Height, ElementSizeBytes);
-  size_t guess_pitch = (ElementSizeBytes == 0 || WidthInBytes == 0) ? 0 :
-                       (((WidthInBytes - 1) / ElementSizeBytes) + 1) * ElementSizeBytes;
-  size_t request_size = guess_pitch * Height;
+  size_t headroom = SIZE_MAX;
+  size_t guess_pitch = 0, request_size = 0;
   memory_path_t path;
   /* NULL-arg fast path. The UVA fallback below dereferences *pPitch
    * unconditionally; *dptr deref is guarded by ret==SUCCESS but cheap
    * to short-circuit anyway. Forward to driver for INVALID_VALUE. */
-  if (unlikely(dptr == NULL || pPitch == NULL)) {
+  if (unlikely(dptr == NULL || pPitch == NULL || WidthInBytes == 0 || Height == 0 ||
+               (ElementSizeBytes != 4 && ElementSizeBytes != 8 && ElementSizeBytes != 16) ||
+               __builtin_mul_overflow((WidthInBytes - 1) / ElementSizeBytes + 1,
+                                      ElementSizeBytes, &guess_pitch) ||
+               __builtin_mul_overflow(guess_pitch, Height, &request_size))) {
     goto ALLOCATED_TO_GPU;
   }
   ret = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device);
   if (unlikely(ret != CUDA_SUCCESS)) {
     goto DONE;
   }
-  path = prepare_memory_allocation(device, request_size, 1, &host_index, &lock);
+  path = prepare_allocation(device, request_size, 1, 0, NULL, 0, &host_index, &lock, &headroom, 0);
   if (path == MEMORY_PATH_OOM) {
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     ret = CUDA_ERROR_OUT_OF_MEMORY;
@@ -4454,6 +4672,28 @@ ALLOCATED_TO_GPU:
     ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemAllocPitch, dptr, pPitch, WidthInBytes, Height, ElementSizeBytes);
   } else {
     ret = CUDA_ERROR_NOT_FOUND;
+  }
+  if (ret == CUDA_SUCCESS && headroom != SIZE_MAX && *pPitch > headroom / Height) {
+    /* The driver's free can wait on device work. Drop the device lock before
+     * rolling back, keeping cancellation deferred until the rollback ends. */
+    int cancel_state;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+    if (lock.defer_cancel) {
+      cancel_state = lock.cancel_state;
+      lock.cancel_state = PTHREAD_CANCEL_DISABLE;
+    }
+    unlock_gpu_device(&lock);
+    CUresult undone = real_mem_free(*dptr);
+    if (undone == CUDA_SUCCESS) {
+      *dptr = 0;
+      *pPitch = 0;
+      metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
+      ret = CUDA_ERROR_OUT_OF_MEMORY;
+    } else {
+      LOGGER(WARNING, "could not free an over-limit pitched allocation, return: %d", undone);
+    }
+    pthread_setcancelstate(cancel_state, NULL);
+    goto DONE;
   }
   if (unlikely(ret == CUDA_ERROR_OUT_OF_MEMORY)) {
     metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
@@ -4650,9 +4890,33 @@ DONE:
 }
 
 
+/* Reconcile the driver backing for dense arrays after the layout precheck. */
+static CUresult array_create_finish(CUresult ret, CUarray *handle, CUdevice device,
+                                   int host_index, gpu_device_lock_t *lock) {
+  if (ret == CUDA_ERROR_OUT_OF_MEMORY) {
+    metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
+  } else if (ret == CUDA_SUCCESS && handle != NULL && lock->fd >= 0 &&
+             prepare_memory_allocation(device, 0, 0, &host_index, lock) == MEMORY_PATH_OOM) {
+    /* Keep cancellation deferred until the new array is destroyed or returned. */
+    int cancel_state = lock->cancel_state;
+    lock->cancel_state = PTHREAD_CANCEL_DISABLE;
+    unlock_gpu_device(lock);
+    CUresult undo = CUDA_INTERNAL_CHECK(cuda_library_entry, cuArrayDestroy, *handle);
+    if (undo == CUDA_SUCCESS) {
+      *handle = NULL;
+      metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
+      ret = CUDA_ERROR_OUT_OF_MEMORY;
+    } else {
+      LOGGER(WARNING, "could not destroy an over-limit CUDA array, return: %d", undo);
+    }
+    pthread_setcancelstate(cancel_state, NULL);
+  }
+  return ret;
+}
+
 CUresult _cuArrayCreate(CUarray *pHandle, const CUDA_ARRAY_DESCRIPTOR *pAllocateArray) {
   CUresult ret;
-  CUdevice device;
+  CUdevice device = -1;
   gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   memory_path_t path;
   /* Declared before the NULL-arg `goto CALL` below: that jump skips any
@@ -4699,9 +4963,7 @@ CALL:
   } else {
     ret = CUDA_ERROR_NOT_FOUND;
   }
-  if (ret == CUDA_ERROR_OUT_OF_MEMORY) {
-    metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
-  }
+  ret = array_create_finish(ret, pHandle, device, host_index, &lock);
 DONE:
   unlock_gpu_device(&lock);
   return ret;
@@ -4717,7 +4979,7 @@ CUresult cuArrayCreate(CUarray *pHandle, const CUDA_ARRAY_DESCRIPTOR *pAllocateA
 
 CUresult _cuArray3DCreate(CUarray *pHandle, const CUDA_ARRAY3D_DESCRIPTOR *pAllocateArray) {
   CUresult ret;
-  CUdevice device;
+  CUdevice device = -1;
   gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   memory_path_t path;
   /* Declared before `goto CALL`; see _cuArrayCreate. */
@@ -4753,7 +5015,10 @@ CALL:
   } else {
     ret = CUDA_ERROR_NOT_FOUND;
   }
-  if (ret == CUDA_ERROR_OUT_OF_MEMORY) {
+  if (pAllocateArray != NULL &&
+      !(pAllocateArray->Flags & (CUDA_ARRAY3D_SPARSE | CUDA_ARRAY3D_DEFERRED_MAPPING))) {
+    ret = array_create_finish(ret, pHandle, device, host_index, &lock);
+  } else if (ret == CUDA_ERROR_OUT_OF_MEMORY) {
     metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
   }
 DONE:
@@ -4773,7 +5038,7 @@ CUresult cuMipmappedArrayCreate(CUmipmappedArray *pHandle,
                                 const CUDA_ARRAY3D_DESCRIPTOR *pMipmappedArrayDesc,
                                 unsigned int numMipmapLevels) {
   CUresult ret;
-  CUdevice device;
+  CUdevice device = -1;
   gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   memory_path_t path;
   /* Declared before `goto CALL`; see _cuArrayCreate. */
@@ -4805,7 +5070,29 @@ CUresult cuMipmappedArrayCreate(CUmipmappedArray *pHandle,
 CALL:
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMipmappedArrayCreate, pHandle,
                          pMipmappedArrayDesc, numMipmapLevels);
-  if (ret == CUDA_ERROR_OUT_OF_MEMORY) {
+  if (ret == CUDA_SUCCESS && pHandle != NULL && lock.fd >= 0 &&
+      !(pMipmappedArrayDesc->Flags & (CUDA_ARRAY3D_SPARSE | CUDA_ARRAY3D_DEFERRED_MAPPING))) {
+    path = prepare_allocation(device, 0, 0, 0, NULL, 0, &host_index, &lock, NULL, 1);
+    if (path == MEMORY_PATH_GPU) goto DONE;
+    /* The precheck only sized the base level. Compare the committed chain
+     * before returning it, with the same rollback rules as a dense array. */
+    int cancel_state = lock.cancel_state;
+    lock.cancel_state = PTHREAD_CANCEL_DISABLE;
+    unlock_gpu_device(&lock);
+    CUresult undo = CUDA_INTERNAL_CHECK(cuda_library_entry, cuMipmappedArrayDestroy, *pHandle);
+    if (undo == CUDA_SUCCESS) {
+      *pHandle = NULL;
+      if (path == MEMORY_PATH_OOM) {
+        metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
+        ret = CUDA_ERROR_OUT_OF_MEMORY;
+      } else {
+        ret = CUDA_ERROR_UNKNOWN;
+      }
+    } else {
+      LOGGER(WARNING, "could not roll back CUDA mipmapped array admission, return: %d", undo);
+    }
+    pthread_setcancelstate(cancel_state, NULL);
+  } else if (ret == CUDA_ERROR_OUT_OF_MEMORY) {
     metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
   }
 DONE:
@@ -4831,34 +5118,14 @@ CUresult cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
     goto CALL;
   }
 
-  /* Skip budget bookkeeping entirely for non-DEVICE allocations.
-   *
-   * cuMemCreate's prop->location.type can be:
-   *   - CU_MEM_LOCATION_TYPE_DEVICE          -> GPU VRAM, count toward budget
-   *   - CU_MEM_LOCATION_TYPE_HOST            -> pinned host RAM
-   *   - CU_MEM_LOCATION_TYPE_HOST_NUMA       -> NUMA-pinned host RAM
-   *   - CU_MEM_LOCATION_TYPE_HOST_NUMA_CURRENT -> ditto, current NUMA node
-   *
-   * Host-typed allocations live in pinned host RAM and are governed by the
-   * K8s pod memory cgroup, not our GPU-VRAM budget. Running
-   * prepare_memory_allocation for these would over-charge the device
-   * budget and risk falsely OOM'ing later true-VRAM allocations.
-   *
-   * NULL prop is also forwarded straight to the driver so the caller sees
-   * the canonical INVALID_VALUE error instead of us silently treating it
-   * as DEVICE. */
-  if (prop == NULL || prop->location.type != CU_MEM_LOCATION_TYPE_DEVICE) {
+  /* Host locations belong to the pod's memory cgroup. */
+  CUdevice device;
+  if (prop == NULL || !memory_location_device(&prop->location, &device)) {
     goto CALL;
   }
-
-  /* Use prop->location.id (the VMM target device) rather than the current
-   * context's device -- they differ in cross-device VMM on multi-GPU pods,
-   * where the app may hold a context on device A while explicitly creating
-   * VMM allocations on device B. CUDA defines location.id as the device
-   * ordinal for DEVICE-typed allocations, identical to a CUdevice value, so
-   * the cast is safe, and skipping cuCtxGetDevice here also sidesteps its
-   * failure path entirely. */
-  CUdevice device = (CUdevice)prop->location.id;
+  if (prop->location.type == CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN &&
+      (size == 0 || flags != 0 || prop->type != CU_MEM_ALLOCATION_TYPE_PINNED ||
+       !locality_domain_valid(&prop->location, device))) goto CALL;
 
   size_t request_size = size;
   path = prepare_memory_allocation(device, request_size, 0, &host_index, &lock);
@@ -4990,7 +5257,7 @@ CUresult _cuMemGetInfo(size_t *free, size_t *total) {
   load_necessary_data();
   int host_index = -1;
   size_t used = 0, vmem_used = 0;
-  if (load_limited_memory_view(device, &host_index, &lock, &used, &vmem_used)) {
+  if (load_limited_memory_view(device, &host_index, &lock, &used, &vmem_used, 0)) {
     device_t dsnap = get_device_snapshot(host_index);
     size_t configured = dsnap.total_memory;
     size_t actual_total = 0, actual_free = 0;
@@ -5028,6 +5295,100 @@ CUresult cuMemGetInfo(size_t *free, size_t *total) {
   return _cuMemGetInfo(free, total);
 }
 
+typedef struct {
+  CUcontext context;
+  int host_index;
+  int cancel_state;
+  int raised;
+  size_t old_limit;
+} launch_stack_t;
+
+typedef struct {
+  slot_header_t h;
+  size_t old_limit;
+} launch_stack_debt_t;
+
+/* Reserve the record before growing the stack. A refused raise must remain
+ * visible even if capture or a driver error prevents immediate restoration.
+ * The table lock never covers a CUDA call. The context-limit mutex serializes
+ * consumers with the transaction that reserved the record. */
+static slot_table_t g_launch_stack_debts = SLOT_TABLE_INIT(launch_stack_debt_t, 16, 1u << 16);
+static pthread_mutex_t g_launch_stack_debt_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned int g_launch_stack_debt_count;
+
+static int launch_stack_debt_get(CUcontext ctx, size_t *old_limit) {
+  if (!__atomic_load_n(&g_launch_stack_debt_count, __ATOMIC_ACQUIRE)) return 0;
+  pthread_mutex_lock(&g_launch_stack_debt_lock);
+  const launch_stack_debt_t *entry = slot_table_find(&g_launch_stack_debts, (uintptr_t)ctx, 0);
+  int found = entry != NULL;
+  if (found) *old_limit = entry->old_limit;
+  pthread_mutex_unlock(&g_launch_stack_debt_lock);
+  return found;
+}
+
+static int launch_stack_debt_reserve(CUcontext ctx, size_t old_limit) {
+  int created = 0;
+  pthread_mutex_lock(&g_launch_stack_debt_lock);
+  launch_stack_debt_t *entry = slot_table_insert(&g_launch_stack_debts, (uintptr_t)ctx, 0, &created);
+  if (entry != NULL && created) {
+    entry->old_limit = old_limit;
+    __atomic_add_fetch(&g_launch_stack_debt_count, 1, __ATOMIC_RELEASE);
+  }
+  pthread_mutex_unlock(&g_launch_stack_debt_lock);
+  return created;
+}
+
+static void launch_stack_debt_forget(CUcontext ctx) {
+  if (!__atomic_load_n(&g_launch_stack_debt_count, __ATOMIC_ACQUIRE)) return;
+  pthread_mutex_lock(&g_launch_stack_debt_lock);
+  void *entry = slot_table_find(&g_launch_stack_debts, (uintptr_t)ctx, 0);
+  if (entry != NULL) {
+    slot_table_remove(&g_launch_stack_debts, entry);
+    __atomic_sub_fetch(&g_launch_stack_debt_count, 1, __ATOMIC_RELEASE);
+  }
+  pthread_mutex_unlock(&g_launch_stack_debt_lock);
+}
+
+/* Caller owns the context-limit lock and has the target context current. */
+static int launch_stack_restore(size_t old_limit) {
+  if (pthread_rwlock_tryrdlock(&g_capture_gate) != 0) {
+    LOGGER(WARNING, "could not acquire capture gate to restore launch context stack");
+    return 0;
+  }
+  CUresult restore = CUDA_ERROR_UNKNOWN;
+  if (capture_maybe_open()) {
+    LOGGER(WARNING, "could not restore launch context stack during stream capture");
+  } else {
+    restore = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxSetLimit, CU_LIMIT_STACK_SIZE, old_limit);
+    if (restore != CUDA_SUCCESS) LOGGER(WARNING, "could not restore launch context stack: %d", restore);
+  }
+  pthread_rwlock_unlock(&g_capture_gate);
+  return restore == CUDA_SUCCESS;
+}
+
+/* Called with the context-limit mutex held and ctx current. A verified lower
+ * limit also resolves the record, for example after an explicit stack decrease. */
+static int launch_stack_debt_recover(CUcontext ctx, size_t old_limit) {
+  size_t current_limit;
+  if ((CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetLimit, &current_limit,
+                           CU_LIMIT_STACK_SIZE) != CUDA_SUCCESS || current_limit > old_limit) &&
+      !launch_stack_restore(old_limit)) return 0;
+  launch_stack_debt_forget(ctx);
+  return 1;
+}
+
+static CUresult launch_stack_begin(launch_stack_t *stack, CUfunction function,
+                                   const CUlaunchConfig *config, int ptsz, int cooperative,
+                                   void **params, void **extra);
+static void launch_stack_end(launch_stack_t *stack, CUresult result);
+
+static void launch_stack_restore_cancel(const launch_stack_t *stack) {
+  if (stack->context != NULL) pthread_setcancelstate(stack->cancel_state, NULL);
+}
+
+#define LAUNCH_CONFIG(stream) {gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, \
+                               blockDimZ, sharedMemBytes, stream, NULL, 0}
+
 CUresult cuLaunchKernel_ptsz(CUfunction f, unsigned int gridDimX,
                              unsigned int gridDimY, unsigned int gridDimZ,
                              unsigned int blockDimX, unsigned int blockDimY,
@@ -5043,11 +5404,17 @@ CUresult cuLaunchKernel_ptsz(CUfunction f, unsigned int gridDimX,
   int host_index = get_host_device_index_by_cuda_device(device);
   launch_rate_limiter(sm_launch_tokens(gridDimX, gridDimY, gridDimZ,
                                 blockDimX, blockDimY, blockDimZ), host_index, hStream, 1);
+  const CUlaunchConfig config = LAUNCH_CONFIG(hStream);
+  launch_stack_t stack;
+  ret = launch_stack_begin(&stack, f, &config, 1, 0, kernelParams, extra);
+  if (ret != CUDA_SUCCESS) return ret;
   int gap = gap_begin(host_index, hStream, 1);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLaunchKernel_ptsz, f, gridDimX,
                          gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ,
                          sharedMemBytes, hStream, kernelParams, extra);
+  launch_stack_end(&stack, ret);
   if (gap) gap_end(host_index, hStream, 1, ret);
+  launch_stack_restore_cancel(&stack);
 DONE:
   return ret;
 }
@@ -5066,19 +5433,26 @@ CUresult cuLaunchKernel(CUfunction f, unsigned int gridDimX,
   int host_index = get_host_device_index_by_cuda_device(device);
   launch_rate_limiter(sm_launch_tokens(gridDimX, gridDimY, gridDimZ,
                                 blockDimX, blockDimY, blockDimZ), host_index, hStream, __CUDA_API_IS_PTSZ);
+  const CUlaunchConfig config = LAUNCH_CONFIG(hStream);
+  launch_stack_t stack;
+  ret = launch_stack_begin(&stack, f, &config, __CUDA_API_IS_PTSZ, 0, kernelParams, extra);
+  if (ret != CUDA_SUCCESS) return ret;
   int gap = gap_begin(host_index, hStream, __CUDA_API_IS_PTSZ);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuLaunchKernel), f, gridDimX,
                          gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ,
                          sharedMemBytes, hStream, kernelParams, extra);
+  launch_stack_end(&stack, ret);
   if (gap) gap_end(host_index, hStream, __CUDA_API_IS_PTSZ, ret);
+  launch_stack_restore_cancel(&stack);
 DONE:
   return ret;
 }
 
 CUresult cuLaunchKernelEx(CUlaunchConfig *config, CUfunction f, 
-                          void **kernelParams, void **extra) {
+                           void **kernelParams, void **extra) {
   CUresult ret;
   CUdevice device;
+  launch_stack_t stack = {0};
   int gap = 0;
   int host_index = -1;
   if (unlikely(config == NULL)) {
@@ -5092,11 +5466,15 @@ CUresult cuLaunchKernelEx(CUlaunchConfig *config, CUfunction f,
   launch_rate_limiter(sm_launch_tokens(config->gridDimX, config->gridDimY, config->gridDimZ,
                                 config->blockDimX, config->blockDimY, config->blockDimZ),
                host_index, config->hStream, __CUDA_API_IS_PTSZ);
+  ret = launch_stack_begin(&stack, f, config, __CUDA_API_IS_PTSZ, 0, kernelParams, extra);
+  if (ret != CUDA_SUCCESS) return ret;
   gap = gap_begin(host_index, config->hStream, __CUDA_API_IS_PTSZ);
 CALL:
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuLaunchKernelEx),
                          config, f, kernelParams, extra);
+  launch_stack_end(&stack, ret);
   if (gap) gap_end(host_index, config->hStream, __CUDA_API_IS_PTSZ, ret);
+  launch_stack_restore_cancel(&stack);
 DONE:
   return ret;
 }
@@ -5105,6 +5483,7 @@ CUresult cuLaunchKernelEx_ptsz(CUlaunchConfig *config, CUfunction f,
                                void **kernelParams, void **extra) {
   CUresult ret; 
   CUdevice device;
+  launch_stack_t stack = {0};
   int gap = 0;
   int host_index = -1;
   if (unlikely(config == NULL)) {
@@ -5118,11 +5497,15 @@ CUresult cuLaunchKernelEx_ptsz(CUlaunchConfig *config, CUfunction f,
   launch_rate_limiter(sm_launch_tokens(config->gridDimX, config->gridDimY, config->gridDimZ,
                                 config->blockDimX, config->blockDimY, config->blockDimZ),
                host_index, config->hStream, 1);
+  ret = launch_stack_begin(&stack, f, config, 1, 0, kernelParams, extra);
+  if (ret != CUDA_SUCCESS) return ret;
   gap = gap_begin(host_index, config->hStream, 1);
 CALL:
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLaunchKernelEx_ptsz,
                          config, f, kernelParams, extra);
+  launch_stack_end(&stack, ret);
   if (gap) gap_end(host_index, config->hStream, 1, ret);
+  launch_stack_restore_cancel(&stack);
 DONE:
   return ret;
 }
@@ -5160,11 +5543,17 @@ CUresult cuLaunchCooperativeKernel_ptsz(
   int host_index = get_host_device_index_by_cuda_device(device);
   launch_rate_limiter(sm_launch_tokens(gridDimX, gridDimY, gridDimZ,
                                 blockDimX, blockDimY, blockDimZ), host_index, hStream, 1);
+  const CUlaunchConfig config = LAUNCH_CONFIG(hStream);
+  launch_stack_t stack;
+  ret = launch_stack_begin(&stack, f, &config, 1, 1, kernelParams, NULL);
+  if (ret != CUDA_SUCCESS) return ret;
   int gap = gap_begin(host_index, hStream, 1);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLaunchCooperativeKernel_ptsz, f,
                          gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY,
                          blockDimZ, sharedMemBytes, hStream, kernelParams);
+  launch_stack_end(&stack, ret);
   if (gap) gap_end(host_index, hStream, 1, ret);
+  launch_stack_restore_cancel(&stack);
 DONE:
   return ret;
 }
@@ -5182,14 +5571,22 @@ CUresult cuLaunchCooperativeKernel(CUfunction f,
   int host_index = get_host_device_index_by_cuda_device(device);
   launch_rate_limiter(sm_launch_tokens(gridDimX, gridDimY, gridDimZ,
                                 blockDimX, blockDimY, blockDimZ), host_index, hStream, __CUDA_API_IS_PTSZ);
+  const CUlaunchConfig config = LAUNCH_CONFIG(hStream);
+  launch_stack_t stack;
+  ret = launch_stack_begin(&stack, f, &config, __CUDA_API_IS_PTSZ, 1, kernelParams, NULL);
+  if (ret != CUDA_SUCCESS) return ret;
   int gap = gap_begin(host_index, hStream, __CUDA_API_IS_PTSZ);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuLaunchCooperativeKernel), f,
                          gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY,
                          blockDimZ, sharedMemBytes, hStream, kernelParams);
+  launch_stack_end(&stack, ret);
   if (gap) gap_end(host_index, hStream, __CUDA_API_IS_PTSZ, ret);
+  launch_stack_restore_cancel(&stack);
 DONE:
   return ret;
 }
+
+#undef LAUNCH_CONFIG
 
 CUresult cuLaunchGrid(CUfunction f, int grid_width, int grid_height) {
   CUresult ret;  
@@ -5290,12 +5687,10 @@ CUresult cuLaunchCooperativeKernelMultiDevice(CUDA_LAUNCH_PARAMS *launchParamsLi
  * graph on every launch would defeat graphs' whole latency win (PyTorch 2.x
  * replays them hundreds of times per second).
  *
- * Strategy: walk the source graph once at cuGraphInstantiate, sum gridDim
- * products across every kernel node (recursing into child graphs), cache it
- * keyed by the resulting CUgraphExec. cuGraphLaunch then consults the cache
- * in O(1); cuGraphExecDestroy frees the slot. Both cuGraphExecUpdate and
- * _v2 are hooked (rewalk + replace) since CUDA 12+ headers redirect callers
- * between them at compile time, so both ABIs surface in practice.
+ * Walk the source graph at instantiation and update, and cache the kernel
+ * costs and their enabled total by CUgraphExec. Recompute that total after
+ * a successful node enable/disable. Launch reads the total without walking
+ * nodes or calling the driver for their state. Destroy frees the slot.
  *
  * Known limitations, accepted as imprecision: cuGraphExecKernelNodeSetParams
  * (and _v2) can replace a node's grid/block after instantiation without us
@@ -5309,8 +5704,7 @@ CUresult cuLaunchCooperativeKernelMultiDevice(CUDA_LAUNCH_PARAMS *launchParamsLi
  * pool of the device they reside on at upload or launch: see graph_mem_admit().
  * Only the devices the graph actually allocates on are listed, so a graph
  * without alloc nodes has n == 0 and the usual single-device graph n == 1.
- * dev is the CUDA ordinal of poolProps.location.id, the same ordinal
- * cuMemAlloc's device is. */
+ * dev is the CUDA ordinal selected by the allocation node's pool location. */
 typedef struct {
   int dev;          /* CUDA ordinal, 0 <= dev < MAX_DEVICE_COUNT */
   size_t need;      /* what they take from the pool: include/graph_pool_sim.h */
@@ -5520,6 +5914,7 @@ typedef struct {
   graph_pool_sim_t sims[MAX_DEVICE_COUNT];   /* with mem->d[] */
   graph_deps_t deps;
   int have_deps;
+  int complete;
   CUdeviceptr *foreign;
   size_t nforeign, cap_foreign;
 } graph_walk_t;
@@ -5560,6 +5955,19 @@ static void graph_mem_free(const graph_mem_t *mem, graph_walk_t *w, CUdeviceptr 
   w->foreign[w->nforeign++] = dptr;
 }
 
+typedef struct {
+  CUgraphNode node;         /* handle accepted by the driver for this exec */
+  int64_t tokens;
+  unsigned int disabled;
+} graph_kernel_cost_t;
+
+typedef struct {
+  graph_kernel_cost_t *nodes;
+  size_t count;
+  size_t capacity;
+  int incomplete;
+} graph_kernels_t;
+
 /* One live exec. Growable (include/slot_table.h), because vLLM's default piecewise
  * mode alone captures a graph per submodule per batch size, into the thousands, and
  * an exec that does not fit goes unthrottled and unchecked. Consulted on every
@@ -5567,7 +5975,10 @@ static void graph_mem_free(const graph_mem_t *mem, graph_walk_t *w, CUdeviceptr 
  * allocating on several devices keeps its list on the heap. */
 typedef struct {
   slot_header_t h;        /* the exec */
-  int64_t tokens;         /* sum of sm_launch_tokens() over all kernel nodes */
+  int64_t tokens;         /* enabled kernel cost, ready for replay */
+  graph_kernels_t kernels;
+  int64_t full_tokens;    /* conservative charge if update-node pairing is unknown */
+  int uncertain_pairing;
   CUcontext ctx;          /* current at instantiation: its teardown takes the exec along */
   int launch_dev;         /* that context's device, what the tokens are charged to; -1 unknown */
   int mem_n;              /* devices allocated on, as graph_mem_t.n */
@@ -5590,36 +6001,64 @@ static void graph_cost_after_fork(void) {
 
 extern CUresult _cuGraphKernelNodeGetParams(CUgraphNode hNode, CUDA_KERNEL_NODE_PARAMS *nodeParams);
 
-static void walk_graph_nodes(CUgraph graph, int64_t *tokens, graph_mem_t *mem, graph_walk_t *w, int as_node) {
-  if (unlikely(!graph)) return;
-  /* Driver-availability guard: CUDA_INTERNAL_CHECK calls fn_ptr directly
-   * without a NULL check, and cuGraphInstantiate succeeding doesn't
-   * guarantee these graph APIs are loaded on an old driver. Bail if
-   * cuGraphGetNodes/cuGraphNodeGetType is absent, or if BOTH
-   * KernelNodeGetParams variants are absent (only one needs to exist,
-   * since _cuGraphKernelNodeGetParams dispatches v2-preferred-v1 itself). */
+static void graph_kernel_append(graph_kernels_t *kernels, CUgraphNode node, int64_t tokens) {
+  if (kernels == NULL || kernels->incomplete) return;
+  if (kernels->count == kernels->capacity) {
+    if (kernels->capacity > SIZE_MAX / sizeof(*kernels->nodes) / 2) {
+      kernels->incomplete = 1;
+      return;
+    }
+    size_t cap = kernels->capacity ? kernels->capacity * 2 : 4;
+    graph_kernel_cost_t *nodes = realloc(kernels->nodes, cap * sizeof(*nodes));
+    if (nodes == NULL) {
+      kernels->incomplete = 1;
+      return;
+    }
+    kernels->nodes = nodes;
+    kernels->capacity = cap;
+  }
+  kernels->nodes[kernels->count++] = (graph_kernel_cost_t){.node = node, .tokens = tokens};
+}
+
+/* Copy the driver-owned body list for a conditional node. The tracking table is
+ * declared with the conditional admission code below; this helper keeps the
+ * graph cost walker independent of that declaration order. */
+static int graph_cond_copy_bodies(CUgraphNode node, CUgraph **bodies, unsigned int *count);
+
+static int walk_graph_nodes(CUgraph graph, int64_t *tokens, graph_mem_t *mem,
+                            graph_walk_t *w, int as_node, graph_kernels_t *kernels) {
+  if (unlikely(!graph)) return 0;
+  /* Enumeration is needed for both models. Kernel metadata is optional and
+   * is queried only when estimating replay cost. */
   if (unlikely(!CUDA_FIND_ENTRY(cuda_library_entry, cuGraphGetNodes) ||
                !CUDA_FIND_ENTRY(cuda_library_entry, cuGraphNodeGetType))) {
-    return;
+    return 0;
   }
   int kernel_api = CUDA_FIND_ENTRY(cuda_library_entry, cuGraphKernelNodeGetParams) ||
                    CUDA_FIND_ENTRY(cuda_library_entry, cuGraphKernelNodeGetParams_v2);
   size_t num_nodes = 0;
   CUresult r = CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphGetNodes,
                                    graph, NULL, &num_nodes);
-  if (r != CUDA_SUCCESS || num_nodes == 0) return;
+  if (r != CUDA_SUCCESS) return 0;
+  if (num_nodes == 0) return 1;
   CUgraphNode *nodes = (CUgraphNode*)malloc(num_nodes * sizeof(CUgraphNode));
   /* cppcheck-suppress memleak ; false positive: nodes is NULL on this path */
-  if (unlikely(!nodes)) return;
+  if (unlikely(!nodes)) return 0;
   r = CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphGetNodes,
                           graph, nodes, &num_nodes);
   /* Types first: whether the dependencies are worth working out depends on them. */
-  CUgraphNodeType *types = r == CUDA_SUCCESS ? (CUgraphNodeType *)malloc(num_nodes * sizeof(*types)) : NULL;
+  if (r != CUDA_SUCCESS) {
+    free(nodes);
+    return 0;
+  }
+  CUgraphNodeType *types = (CUgraphNodeType *)malloc(num_nodes * sizeof(*types));
+  int complete = types != NULL;
   if (types != NULL) {
     int allocs = 0, frees = 0;
     for (size_t i = 0; i < num_nodes; i++) {
       if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphNodeGetType, nodes[i], &types[i]) != CUDA_SUCCESS) {
         types[i] = CU_GRAPH_NODE_TYPE_EMPTY;
+        complete = 0;
       }
       allocs |= types[i] == CU_GRAPH_NODE_TYPE_MEM_ALLOC;
       frees |= types[i] == CU_GRAPH_NODE_TYPE_MEM_FREE;
@@ -5631,54 +6070,109 @@ static void walk_graph_nodes(CUgraph graph, int64_t *tokens, graph_mem_t *mem, g
       CUgraphNodeType type = types[i];
       /* A child graph's nodes count as the child node itself, in the parent's order. */
       int node = as_node >= 0 ? as_node : (int)(i > INT32_MAX ? INT32_MAX : i);
-      if (type == CU_GRAPH_NODE_TYPE_KERNEL && kernel_api) {
+      if (type == CU_GRAPH_NODE_TYPE_KERNEL) {
+        if (kernels == NULL) continue;
         CUDA_KERNEL_NODE_PARAMS params = {0};
-        if (_cuGraphKernelNodeGetParams(nodes[i], &params) != CUDA_SUCCESS) continue;
+        if (!kernel_api || _cuGraphKernelNodeGetParams(nodes[i], &params) != CUDA_SUCCESS) {
+          complete = 0;
+          continue;
+        }
         int64_t t = sm_launch_tokens(params.gridDimX, params.gridDimY, params.gridDimZ,
                                      params.blockDimX, params.blockDimY, params.blockDimZ);
+        graph_kernel_append(kernels, nodes[i], t);
         *tokens = *tokens > SM_LAUNCH_TOKENS_MAX - t ? SM_LAUNCH_TOKENS_MAX : *tokens + t;
       } else if (type == CU_GRAPH_NODE_TYPE_GRAPH) {
         if (unlikely(!CUDA_FIND_ENTRY(cuda_library_entry, cuGraphChildGraphNodeGetGraph))) {
+          complete = 0;
           continue;
         }
         CUgraph child = NULL;
         if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphChildGraphNodeGetGraph,
                                 nodes[i], &child) == CUDA_SUCCESS) {
-          walk_graph_nodes(child, tokens, mem, w, node);
+          if (!walk_graph_nodes(child, tokens, mem, w, node, kernels)) complete = 0;
+        } else {
+          complete = 0;
         }
       } else if (type == CU_GRAPH_NODE_TYPE_MEM_ALLOC &&
-                 CUDA_FIND_ENTRY(cuda_library_entry, cuGraphMemAllocNodeGetParams)) {
+                  CUDA_FIND_ENTRY(cuda_library_entry, cuGraphMemAllocNodeGetParams)) {
         CUDA_MEM_ALLOC_NODE_PARAMS params;
         memset(&params, 0, sizeof(params));
         if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphMemAllocNodeGetParams,
                                 nodes[i], &params) != CUDA_SUCCESS) {
+          complete = 0;
           continue;
         }
-        if (params.poolProps.location.type == CU_MEM_LOCATION_TYPE_DEVICE) {
-          graph_mem_alloc(mem, w, params.poolProps.location.id, params.dptr, params.bytesize, node);
+        CUdevice device;
+        if (memory_location_device(&params.poolProps.location, &device)) {
+          graph_mem_alloc(mem, w, device, params.dptr, params.bytesize, node);
         }
-      } else if (type == CU_GRAPH_NODE_TYPE_MEM_FREE &&
-                 CUDA_FIND_ENTRY(cuda_library_entry, cuGraphMemFreeNodeGetParams)) {
+      } else if (type == CU_GRAPH_NODE_TYPE_MEM_ALLOC) {
+        complete = 0;
+      } else if (type == CU_GRAPH_NODE_TYPE_MEM_FREE) {
         CUdeviceptr dptr = 0;
-        if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphMemFreeNodeGetParams,
-                                nodes[i], &dptr) == CUDA_SUCCESS) {
+        if (CUDA_FIND_ENTRY(cuda_library_entry, cuGraphMemFreeNodeGetParams) &&
+            CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphMemFreeNodeGetParams,
+                                 nodes[i], &dptr) == CUDA_SUCCESS) {
           graph_mem_free(mem, w, dptr, node);
+        } else {
+          complete = 0;
         }
+      } else if (type == CU_GRAPH_NODE_TYPE_CONDITIONAL) {
+        /* Conditional bodies are driver-created graphs and are recorded by
+         * graph_cond_store when the node is added. Walk every possible body:
+         * the condition value is runtime state, so admission must account for
+         * a body that may execute even when its current value is zero. */
+        CUgraph *bodies = NULL;
+        unsigned int body_count = 0;
+        int copied = graph_cond_copy_bodies(nodes[i], &bodies, &body_count);
+        if (!copied) {
+          complete = 0;
+        } else {
+          for (unsigned int b = 0; b < body_count; b++) {
+            if (!walk_graph_nodes(bodies[b], tokens, mem, w, node, kernels))
+              complete = 0;
+          }
+          free(bodies);
+        }
+      } else if (type == CU_GRAPH_NODE_TYPE_MEMCPY ||
+                 type == CU_GRAPH_NODE_TYPE_MEMSET ||
+                 type == CU_GRAPH_NODE_TYPE_HOST ||
+                 type == CU_GRAPH_NODE_TYPE_WAIT_EVENT ||
+                 type == CU_GRAPH_NODE_TYPE_EVENT_RECORD ||
+                 type == CU_GRAPH_NODE_TYPE_EXT_SEMAS_SIGNAL ||
+                 type == CU_GRAPH_NODE_TYPE_EXT_SEMAS_WAIT ||
+                 type == CU_GRAPH_NODE_TYPE_BATCH_MEM_OP ||
+                 type == CU_GRAPH_NODE_TYPE_EMPTY) {
+        /* These nodes may do work, but they do not have an SM kernel estimate
+         * in this model. They are known graph node types, so do not discard a
+         * valid alloc/side model merely because they are present. */
+      } else {
+        /* Do not call an unrecognised executable node a known zero-cost graph.
+         * The conservative fallback still applies to newer node types. */
+        complete = 0;
       }
     }
   }
   free(types);
   free(nodes);
+  return complete;
 }
 
 /* Node by node in the order cuGraphGetNodes gives, the creation order, which is the
  * driver's: see include/graph_pool_sim.h. *side, if asked for, gets what a launch
  * changes in what the process holds, or NULL. */
-static void walk_graph_cost(CUgraph graph, int64_t *tokens, graph_mem_t *mem, graph_side_t **side) {
+static void walk_graph_cost(CUgraph graph, int64_t *tokens, graph_mem_t *mem,
+                           graph_side_t **side, graph_kernels_t *kernels) {
   graph_walk_t *w = (graph_walk_t *)calloc(1, sizeof(*w));
   if (side != NULL) *side = NULL;
-  if (w == NULL) return;   /* nothing is learnt: tokens stay, the graph goes unchecked */
-  walk_graph_nodes(graph, tokens, mem, w, -1);
+  if (w == NULL) {
+    if (kernels != NULL) kernels->incomplete = 1;
+    return;
+  }
+  w->complete = walk_graph_nodes(graph, tokens, mem, w, -1, kernels);
+  if (!w->complete && kernels != NULL) {
+    kernels->incomplete = 1;
+  }
   size_t nkept = 0;
   for (int i = 0; i < mem->n; i++) {
     mem->d[i].kept = w->sims[i].live_bytes;
@@ -5709,7 +6203,9 @@ static void walk_graph_cost(CUgraph graph, int64_t *tokens, graph_mem_t *mem, gr
   free(w->deps.free_index);
   free(w->deps.bits);
   free(w->foreign);
+  int complete = w->complete;
   free(w);
+  if (kernels != NULL && !complete) kernels->incomplete = 1;
 }
 
 static void graph_cost_store_mem(graph_cost_entry_t *e, const graph_mem_t *mem) {
@@ -5729,15 +6225,59 @@ static void graph_cost_store_mem(graph_cost_entry_t *e, const graph_mem_t *mem) 
   memcpy(e->mem_more, mem->d, (size_t)mem->n * sizeof(*e->mem_more));
 }
 
-/* tokens <= 0 (no kernel work, but alloc nodes) is stored as 1, the cost an
- * exec not in the cache is launched at, so caching it changes nothing there.
- * An update changes what the exec does, not whose it is: its context and device stay
+static void graph_kernel_recount(graph_cost_entry_t *e) {
+  int64_t total = 0;
+  for (size_t i = 0; i < e->kernels.count; i++) {
+    graph_kernel_cost_t *node = &e->kernels.nodes[i];
+    if (!node->disabled) {
+      int64_t cost = node->tokens;
+      total = total > SM_LAUNCH_TOKENS_MAX - cost ? SM_LAUNCH_TOKENS_MAX : total + cost;
+    }
+  }
+  e->tokens = e->uncertain_pairing && total > 0 ? e->full_tokens : total;
+}
+
+/* Updates keep the enable bits and the original node handles. For a replacement
+ * graph with one kernel, its corresponding original kernel is unambiguous.
+ * Match original or cloned handles when available. Never infer correspondence
+ * from enumeration order: CUDA pairs by topology and dependency order. If we cannot pair all
+ * nodes, retain the original handles, and charge the full new cost if any
+ * kernel is still enabled. */
+static void graph_kernel_update(graph_cost_entry_t *e, const graph_kernels_t *next, CUgraph graph) {
+  graph_kernels_t *old = &e->kernels;
+  if (next->incomplete || next->count != old->count || old->incomplete) {
+    old->incomplete = 1;
+    return;
+  }
+  if (next->count == 1) {
+    old->nodes[0].tokens = next->nodes[0].tokens;
+    e->uncertain_pairing = 0;
+    return;
+  }
+  e->uncertain_pairing = 0;
+  for (size_t i = 0; i < old->count; i++) {
+    CUgraphNode node = old->nodes[i].node;
+    size_t j = 0;
+    while (j < next->count && next->nodes[j].node != node) j++;
+    if (j == next->count && CUDA_FIND_ENTRY(cuda_library_entry, cuGraphNodeFindInClone) &&
+        CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphNodeFindInClone, &node,
+                            old->nodes[i].node, graph) == CUDA_SUCCESS) {
+      j = 0;
+      while (j < next->count && next->nodes[j].node != node) j++;
+    }
+    if (j == next->count) {
+      e->uncertain_pairing = 1;
+    } else {
+      old->nodes[i].tokens = next->nodes[j].tokens;
+    }
+  }
+}
+
+/* An update changes what the exec does, not whose it is: its context and device stay
  * as they were, whatever is current now. A new exec overwrites all of a record: one
  * at that address belongs to an exec long gone. */
 static void graph_cost_remember(CUgraphExec exec, int64_t tokens, const graph_mem_t *mem,
-                                graph_side_t *side, int update) {
-  if (unlikely(!exec)) return;
-  if (tokens <= 0) tokens = 1;
+                                graph_side_t *side, graph_kernels_t *kernels, CUgraph graph, int update) {
   CUcontext ctx = NULL;
   if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetCurrent, &ctx) != CUDA_SUCCESS) {
     ctx = NULL;   /* never swept by context: cuGraphExecDestroy still clears it */
@@ -5752,7 +6292,17 @@ static void graph_cost_remember(CUgraphExec exec, int64_t tokens, const graph_me
   pthread_mutex_lock(&g_graph_cost_lock);
   graph_cost_entry_t *e = (graph_cost_entry_t *)slot_table_insert(&g_graph_cost, (uintptr_t)exec, 0, &created);
   if (e != NULL) {
+    if (!created && update) {
+      graph_kernel_update(e, kernels, graph);
+    } else {
+      if (!created) free(e->kernels.nodes);
+      e->kernels = *kernels;
+      kernels->nodes = NULL;
+      e->uncertain_pairing = 0;
+    }
+    e->full_tokens = tokens;
     e->tokens = tokens;
+    if (!e->kernels.incomplete) graph_kernel_recount(e);
     if (created || !update) {
       e->ctx = ctx;
       e->launch_dev = launch_dev;
@@ -5770,6 +6320,7 @@ static void graph_cost_remember(CUgraphExec exec, int64_t tokens, const graph_me
   }
   pthread_mutex_unlock(&g_graph_cost_lock);
   graph_side_free(side);
+  free(kernels->nodes);
 }
 
 static void graph_own_held(const graph_side_t *side, graph_mem_t *mem);
@@ -5804,6 +6355,7 @@ static void graph_cost_forget(CUgraphExec exec) {
   graph_cost_entry_t *e = (graph_cost_entry_t *)slot_table_find(&g_graph_cost, (uintptr_t)exec, 0);
   if (e != NULL) {
     free(e->mem_more);
+    free(e->kernels.nodes);
     graph_side_free(e->side);
     slot_table_remove(&g_graph_cost, e);
   }
@@ -5813,6 +6365,7 @@ static void graph_cost_forget(CUgraphExec exec) {
 static int graph_cost_of_ctx(void *cell, void *arg) {
   graph_cost_entry_t *e = (graph_cost_entry_t *)cell;
   if (e->ctx != (CUcontext)arg) return 0;
+  free(e->kernels.nodes);
   free(e->mem_more);
   graph_side_free(e->side);
   return 1;
@@ -5834,21 +6387,35 @@ static void capture_graph_cost(CUgraphExec exec, CUgraph src_graph, int update) 
   mem.n = 0;
   mem.side = 0;
   graph_side_t *side = NULL;
-  walk_graph_cost(src_graph, &total, &mem, &side);
-  if (total > 0 || mem.n > 0 || side != NULL) {
-    graph_cost_remember(exec, total, &mem, side, update);
-    return;
+  graph_kernels_t kernels = {0};
+  walk_graph_cost(src_graph, &total, &mem, &side, &kernels);
+  /* An incomplete SM estimate keeps the historical one-token/GAP fallback only
+   * when no kernel cost was established. Preserve any positive cost already
+   * read before the estimate failed; replacing it with one token would make a
+   * graph containing a known large kernel cheaper than the evidence supports.
+   * The memory and side models are independent and remain usable either way. */
+  if (kernels.incomplete && total == 0) total = 1;
+  graph_cost_remember(exec, total, &mem, side, &kernels, src_graph, update);
+}
+
+CUresult cuGraphNodeSetEnabled(CUgraphExec exec, CUgraphNode node, unsigned int enabled) {
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphNodeSetEnabled, exec, node, enabled);
+  if (ret != CUDA_SUCCESS || node == NULL) return ret;
+
+  pthread_mutex_lock(&g_graph_cost_lock);
+  graph_cost_entry_t *e = slot_table_find(&g_graph_cost, (uintptr_t)exec, 0);
+  if (e != NULL && !e->kernels.incomplete) {
+    for (size_t i = 0; i < e->kernels.count; i++) {
+      graph_kernel_cost_t *kernel = &e->kernels.nodes[i];
+      if (kernel->node == node) {
+        kernel->disabled = !enabled;
+        graph_kernel_recount(e);
+        break;
+      }
+    }
   }
-  /* Walk found no kernel work in this graph. For cuGraphInstantiate this
-   * is a no-op (no prior entry to clear). For cuGraphExecUpdate / _v2,
-   * leaving any prior entry in place would lock the exec to the OLD
-   * graph's cost forever -- a strict regression vs the previous
-   * forget-then-remember design when the update degenerates the graph
-   * to zero kernel work. Explicit forget keeps graph_cost_remember's
-   * in-place overwrite contract complete: every successful instantiate /
-   * update path settles the cache to a state that reflects the current
-   * graph. */
-  graph_cost_forget(exec);
+  pthread_mutex_unlock(&g_graph_cost_lock);
+  return ret;
 }
 
 /* What of the graph pools this process cannot reuse, though they have it reserved
@@ -6464,7 +7031,7 @@ static CUresult graph_mem_admit_dev(const graph_mem_dev_t *d, const graph_mem_t 
   size_t available = graph_pool_available(d->dev, (size_t)reserved, k, exec, d->own_held, t, mem);
   size_t growth = d->need > available ? d->need - available : 0;
   if (growth == 0) return CUDA_SUCCESS;
-  if (prepare_allocation((CUdevice)d->dev, growth, 0, 3, NULL, 0, &host_index, lock) == MEMORY_PATH_OOM) {
+  if (prepare_allocation((CUdevice)d->dev, growth, 0, 3, NULL, 0, &host_index, lock, NULL, 0) == MEMORY_PATH_OOM) {
     graph_running_cancel(t);
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     LOGGER(VERBOSE, "graph upload/launch refused: device %d pool would grow by %zu bytes",
@@ -6529,11 +7096,458 @@ extern CUresult _cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph,
                                     CUgraphNode *phErrorNode, char *logBuffer,
                                     size_t bufferSize);
 
+/* A conditional node's body graphs are created by the driver inside
+ * cuGraphAddNode and returned through nodeParams->conditional.phGraph_out.
+ * Stack growth from kernels inside those bodies happens at instantiation, so
+ * admission has to follow the body graphs. The handle array is driver-owned
+ * and valid only for the node's lifetime: copy it on creation and drop the
+ * record whenever the node, its graph/context, or the fork ends it. A
+ * conditional node whose record is missing is refused at instantiate, never
+ * admitted without checking. */
+typedef struct {
+  slot_header_t h;        /* conditional node handle */
+  CUgraph owner;          /* graph that owns the node */
+  CUcontext ctx;          /* context the conditional node runs on */
+  CUgraph *bodies;        /* copy of phGraph_out, size entries */
+  unsigned int size;
+} graph_cond_entry_t;
+
+static slot_table_t g_graph_cond = SLOT_TABLE_INIT(graph_cond_entry_t, 1024, 1u << 20);
+static pthread_mutex_t g_graph_cond_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int graph_cond_copy_bodies(CUgraphNode node, CUgraph **bodies, unsigned int *count) {
+  if (bodies == NULL || count == NULL) return 0;
+  *bodies = NULL;
+  *count = 0;
+  pthread_mutex_lock(&g_graph_cond_lock);
+  const graph_cond_entry_t *entry =
+      (const graph_cond_entry_t *)slot_table_find(&g_graph_cond, (uintptr_t)node, 0);
+  if (entry != NULL && entry->bodies != NULL && entry->size > 0 &&
+      (size_t)entry->size <= SIZE_MAX / sizeof(**bodies)) {
+    CUgraph *copy = malloc((size_t)entry->size * sizeof(*copy));
+    if (copy != NULL) {
+      memcpy(copy, entry->bodies, (size_t)entry->size * sizeof(*copy));
+      *bodies = copy;
+      *count = entry->size;
+    }
+  }
+  pthread_mutex_unlock(&g_graph_cond_lock);
+  return *bodies != NULL;
+}
+
+/* Called from child_after_fork, like graph_cost_after_fork(). */
+static void graph_cond_after_fork(void) {
+  pthread_mutex_init(&g_graph_cond_lock, NULL);
+  slot_table_abandon(&g_graph_cond);
+}
+
+static void graph_cond_store(CUgraph owner, CUgraphNode node, CUgraphNodeParams *params,
+                             unsigned int size) {
+  if (owner == NULL || node == NULL || params == NULL) return;
+  CUgraph *bodies = params->conditional.phGraph_out;
+  if (bodies == NULL || size == 0 || (size_t)size > SIZE_MAX / sizeof(*bodies)) {
+    LOGGER(WARNING, "conditional node has no usable body graph list; instantiate will refuse it");
+    return;
+  }
+  CUgraph *copy = malloc((size_t)size * sizeof(*copy));
+  if (copy == NULL) {
+    LOGGER(WARNING, "out of memory: conditional body graphs are not tracked; "
+                    "instantiate will refuse the node");
+    return;
+  }
+  memcpy(copy, bodies, (size_t)size * sizeof(*copy));
+  CUcontext ctx = params->conditional.ctx;
+  if (ctx == NULL &&
+      CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetCurrent, &ctx) != CUDA_SUCCESS) {
+    ctx = NULL;
+  }
+  pthread_mutex_lock(&g_graph_cond_lock);
+  int created = 0;
+  graph_cond_entry_t *e = (graph_cond_entry_t *)slot_table_insert(&g_graph_cond, (uintptr_t)node, 0, &created);
+  if (e == NULL) {
+    pthread_mutex_unlock(&g_graph_cond_lock);
+    free(copy);
+    LOGGER(WARNING, "conditional node tracking table full; instantiate will refuse the node");
+    return;
+  }
+  if (!created) free(e->bodies);   /* the node handle was reused without our seeing its end */
+  e->owner = owner;
+  e->ctx = ctx;
+  e->bodies = copy;
+  e->size = size;
+  pthread_mutex_unlock(&g_graph_cond_lock);
+}
+
+/* Retire records owned by graph and, recursively, by the bodies of its
+ * conditional nodes. Caller holds g_graph_cond_lock. */
+static void graph_cond_purge_owned_locked(CUgraph graph) {
+  for (;;) {
+    graph_cond_entry_t *found = NULL;
+    for (size_t i = 0; i < g_graph_cond.capacity; i++) {
+      slot_header_t *h = slot_table_cell(&g_graph_cond, i);
+      if (h->key == 0) continue;
+      graph_cond_entry_t *e = (graph_cond_entry_t *)h;
+      if (e->owner == graph) { found = e; break; }
+    }
+    if (found == NULL) return;
+    CUgraph *bodies = found->bodies;
+    unsigned int size = found->size;
+    slot_table_remove(&g_graph_cond, found);
+    for (unsigned int i = 0; i < size; i++) graph_cond_purge_owned_locked(bodies[i]);
+    free(bodies);
+  }
+}
+
+/* Destroying graph invalidates records it owns and, if graph was itself a
+ * conditional body, any record still pointing at it: that node stays alive
+ * but can no longer be checked, so its record must go too. */
+static void graph_cond_forget_graph(CUgraph graph) {
+  if (graph == NULL) return;
+  pthread_mutex_lock(&g_graph_cond_lock);
+  graph_cond_purge_owned_locked(graph);
+  for (;;) {
+    graph_cond_entry_t *found = NULL;
+    for (size_t i = 0; i < g_graph_cond.capacity; i++) {
+      slot_header_t *h = slot_table_cell(&g_graph_cond, i);
+      if (h->key == 0) continue;
+      graph_cond_entry_t *e = (graph_cond_entry_t *)h;
+      for (unsigned int b = 0; b < e->size; b++) {
+        if (e->bodies[b] == graph) { found = e; break; }
+      }
+      if (found != NULL) break;
+    }
+    if (found == NULL) break;
+    CUgraph *bodies = found->bodies;
+    unsigned int size = found->size;
+    slot_table_remove(&g_graph_cond, found);
+    for (unsigned int i = 0; i < size; i++) {
+      if (bodies[i] != graph) graph_cond_purge_owned_locked(bodies[i]);
+    }
+    free(bodies);
+  }
+  pthread_mutex_unlock(&g_graph_cond_lock);
+}
+
+static void graph_cond_forget_node(CUgraphNode node) {
+  if (node == NULL) return;
+  pthread_mutex_lock(&g_graph_cond_lock);
+  graph_cond_entry_t *e = (graph_cond_entry_t *)slot_table_find(&g_graph_cond, (uintptr_t)node, 0);
+  if (e != NULL) {
+    CUgraph *bodies = e->bodies;
+    unsigned int size = e->size;
+    slot_table_remove(&g_graph_cond, e);
+    for (unsigned int i = 0; i < size; i++) graph_cond_purge_owned_locked(bodies[i]);
+    free(bodies);
+  }
+  pthread_mutex_unlock(&g_graph_cond_lock);
+}
+
+/* Context teardown destroys its graphs without cuGraphDestroy, so records
+ * charged to that context have to go with it. */
+static void graph_cond_forget_ctx(CUcontext ctx) {
+  if (ctx == NULL) return;
+  pthread_mutex_lock(&g_graph_cond_lock);
+  for (size_t i = 0; i < g_graph_cond.capacity;) {
+    graph_cond_entry_t *e = (graph_cond_entry_t *)slot_table_cell(&g_graph_cond, i);
+    if (e->h.key == 0) { i++; continue; }
+    if (e->ctx != ctx) { i++; continue; }
+    CUgraph *bodies = e->bodies;
+    unsigned int size = e->size;
+    slot_table_remove(&g_graph_cond, e);
+    for (unsigned int b = 0; b < size; b++) graph_cond_purge_owned_locked(bodies[b]);
+    free(bodies);
+    /* remove() may move a record into this cell: re-inspect i */
+  }
+  pthread_mutex_unlock(&g_graph_cond_lock);
+}
+
+typedef struct {
+  CUcontext ctx;
+  int host;
+  size_t old_limit;
+  int raised;
+} graph_stack_entry_t;
+
+/* Stack transactions must serialize with explicit setters before either takes
+ * the cross-process device lock for quota accounting. */
+static pthread_mutex_t g_ctx_limit_lock[MAX_DEVICE_COUNT] = {
+    [0 ... MAX_DEVICE_COUNT - 1] = PTHREAD_MUTEX_INITIALIZER,
+};
+
+typedef struct {
+  gpu_device_lock_t lock;
+  unsigned int limit_slots;
+  CUdevice devices[MAX_DEVICE_COUNT];
+  int cancel_state;
+  graph_stack_entry_t *entries;
+  size_t count;
+  size_t capacity;
+  CUgraph *graphs;            /* visited graphs, against cycles */
+  size_t graphs_count;
+  size_t graphs_capacity;
+  int ready;
+  int refuse;                 /* conditional ownership could not be verified */
+} graph_stack_check_t;
+
+static int graph_stack_add_context(graph_stack_check_t *check, CUcontext ctx) {
+  for (size_t i = 0; i < check->count; i++) {
+    if (check->entries[i].ctx == ctx) return 1;
+  }
+  if (check->count == check->capacity) {
+    if (check->capacity > SIZE_MAX / (2 * sizeof(*check->entries))) return 0;
+    size_t capacity = check->capacity ? 2 * check->capacity : 4;
+    graph_stack_entry_t *entries = realloc(check->entries, capacity * sizeof(*entries));
+    if (entries == NULL) return 0;
+    check->entries = entries;
+    check->capacity = capacity;
+  }
+  check->entries[check->count++] = (graph_stack_entry_t){.ctx = ctx};
+  return 1;
+}
+
+/* 1 if graph is still new and can be walked, 0 if it was already visited, -1 on
+ * allocation failure. */
+static int graph_stack_seen_add(graph_stack_check_t *check, CUgraph graph) {
+  for (size_t i = 0; i < check->graphs_count; i++) {
+    if (check->graphs[i] == graph) return 0;
+  }
+  if (check->graphs_count == check->graphs_capacity) {
+    if (check->graphs_capacity > SIZE_MAX / (2 * sizeof(*check->graphs))) return -1;
+    size_t capacity = check->graphs_capacity ? 2 * check->graphs_capacity : 8;
+    CUgraph *graphs = realloc(check->graphs, capacity * sizeof(*graphs));
+    if (graphs == NULL) return -1;
+    check->graphs = graphs;
+    check->graphs_capacity = capacity;
+  }
+  check->graphs[check->graphs_count++] = graph;
+  return 1;
+}
+
+/* 1: every kernel/conditional ownership is known; 0: unknown, leave to the
+ * driver as before; -1: a conditional node is present but unverifiable, which
+ * must refuse instead of skipping the stack check. Caller holds
+ * g_graph_cond_lock. */
+static int graph_stack_collect_contexts(CUgraph graph, graph_stack_check_t *check) {
+  int seen = graph_stack_seen_add(check, graph);
+  if (seen <= 0) return seen < 0 ? 0 : 1;
+  size_t count = 0;
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphGetNodes, graph, NULL, &count) != CUDA_SUCCESS ||
+      count > SIZE_MAX / sizeof(CUgraphNode)) return 0;
+  if (count == 0) return 1;
+  CUgraphNode *nodes = malloc(count * sizeof(*nodes));
+  if (nodes == NULL) return 0;
+  size_t capacity = count;
+  CUresult get_ret = CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphGetNodes, graph, nodes, &count);
+  int known = get_ret == CUDA_SUCCESS && count <= capacity ? 1 : 0;
+  for (size_t i = 0; known == 1 && i < count; i++) {
+    CUgraphNodeType type;
+    if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphNodeGetType, nodes[i], &type) != CUDA_SUCCESS) {
+      known = 0;
+    } else if (type == CU_GRAPH_NODE_TYPE_GRAPH) {
+      CUgraph child = NULL;
+      if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphChildGraphNodeGetGraph,
+                              nodes[i], &child) != CUDA_SUCCESS || child == NULL) {
+        known = 0;
+      } else {
+        known = graph_stack_collect_contexts(child, check);
+      }
+    } else if (type == CU_GRAPH_NODE_TYPE_KERNEL) {
+      CUDA_KERNEL_NODE_PARAMS params = {0};
+      if (_cuGraphKernelNodeGetParams(nodes[i], &params) != CUDA_SUCCESS ||
+          params.ctx == NULL || !graph_stack_add_context(check, params.ctx)) {
+        known = 0;
+      }
+    } else if (type == CU_GRAPH_NODE_TYPE_CONDITIONAL) {
+      const graph_cond_entry_t *e =
+          (const graph_cond_entry_t *)slot_table_find(&g_graph_cond, (uintptr_t)nodes[i], 0);
+      if (e == NULL || e->bodies == NULL || e->size == 0) {
+        known = -1;
+        break;
+      }
+      if (e->ctx != NULL && !graph_stack_add_context(check, e->ctx)) {
+        known = -1;
+        break;
+      }
+      for (unsigned int b = 0; b < e->size && known == 1; b++) {
+        CUgraph body = e->bodies[b];
+        if (body == NULL || graph_stack_collect_contexts(body, check) != 1) {
+          /* Any unverifiable part of a conditional body makes the whole
+           * conditional's stack ownership unsafe to admit. */
+          known = -1;
+        }
+      }
+    }
+  }
+  free(nodes);
+  return known;
+}
+
+static CUresult graph_stack_limit(CUcontext ctx, size_t *limit, int restore) {
+  CUresult ret = _cuCtxPushCurrent(ctx);
+  if (ret != CUDA_SUCCESS) return ret;
+  if (restore) {
+    ret = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxSetLimit, CU_LIMIT_STACK_SIZE, *limit);
+  } else {
+    ret = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetLimit, limit, CU_LIMIT_STACK_SIZE);
+  }
+  CUcontext popped;
+  CUresult pop = _cuCtxPopCurrent(&popped);
+  return ret == CUDA_SUCCESS ? pop : ret;
+}
+
+static void graph_stack_free_entries(void *arg) {
+  graph_stack_check_t *check = arg;
+  free(check->entries);
+  check->entries = NULL;
+  check->count = 0;
+  check->capacity = 0;
+  free(check->graphs);
+  check->graphs = NULL;
+  check->graphs_count = 0;
+  check->graphs_capacity = 0;
+}
+
+static void graph_stack_prepare(graph_stack_check_t *check, CUgraph graph) {
+  if (graph == NULL || capture_maybe_open() ||
+      !CUDA_FIND_ENTRY(cuda_library_entry, cuGraphKernelNodeGetParams_v2)) return;
+  pthread_cleanup_push(graph_stack_free_entries, check);
+  pthread_mutex_lock(&g_graph_cond_lock);
+  int collected = graph_stack_collect_contexts(graph, check);
+  pthread_mutex_unlock(&g_graph_cond_lock);
+  if (collected != 1) {
+    if (collected < 0) check->refuse = 1;
+    goto DONE;
+  }
+  if (check->count == 0) goto DONE;
+  unsigned int slots = 0;
+  for (size_t i = 0; i < check->count; i++) {
+    if (_cuCtxPushCurrent(check->entries[i].ctx) != CUDA_SUCCESS) goto DONE;
+    CUdevice device;
+    CUresult ret = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device);
+    CUcontext popped;
+    CUresult pop = _cuCtxPopCurrent(&popped);
+    if (ret != CUDA_SUCCESS || pop != CUDA_SUCCESS) goto DONE;
+    int host = get_host_device_index_by_cuda_device(device);
+    check->entries[i].host = host;
+    if (host < 0 || host >= MAX_DEVICE_COUNT || !get_device_flag(host, memory_limit)) continue;
+    check->devices[host] = device;
+    slots |= 1u << host;
+  }
+  if (slots == 0) goto DONE;
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &check->cancel_state);
+  check->limit_slots = slots;
+  /* Graphs whose contexts overlap must serialize in the same slot order as
+   * each other, regardless of node traversal or CUDA ordinal order. */
+  for (int host = 0; host < MAX_DEVICE_COUNT; host++) {
+    if (slots & (1u << host)) pthread_mutex_lock(&g_ctx_limit_lock[host]);
+  }
+ DONE:
+  pthread_cleanup_pop(check->limit_slots == 0);
+}
+
+static void graph_stack_begin(graph_stack_check_t *check) {
+  unsigned int slots = check->limit_slots;
+  if (!slots) return;
+  if (!(slots & (slots - 1))) {
+    int host = __builtin_ctz(slots);
+    /* With upload, alloc-node admission may already own the device lock. */
+    if (check->lock.fd >= 0 ? check->lock.device_index != host
+                              : lock_gpu_device(&check->lock, host) < 0) return;
+  }
+  /* On multiple devices the setter mutexes cover the transaction. Take the
+   * cross-process quota locks one at a time during the final recheck. */
+  for (size_t i = 0; i < check->count; i++) {
+    graph_stack_entry_t *entry = &check->entries[i];
+    if (graph_stack_limit(entry->ctx, &entry->old_limit, 0) != CUDA_SUCCESS) return;
+  }
+  check->ready = 1;
+}
+
+static CUresult graph_stack_finish(graph_stack_check_t *check, CUgraphExec *exec, CUresult ret) {
+  unsigned int raised_slots = 0;
+  if (ret == CUDA_SUCCESS && exec != NULL && check->ready) {
+    for (size_t i = 0; i < check->count; i++) {
+      graph_stack_entry_t *entry = &check->entries[i];
+      size_t limit;
+      entry->raised = graph_stack_limit(entry->ctx, &limit, 0) == CUDA_SUCCESS &&
+                      limit > entry->old_limit;
+      if (entry->raised && entry->host >= 0 && entry->host < MAX_DEVICE_COUNT) {
+        raised_slots |= 1u << entry->host;
+      }
+    }
+  }
+  unsigned int slots = check->limit_slots;
+  int multi = (slots & (slots - 1)) != 0;
+  if (multi) unlock_gpu_device(&check->lock);
+  unsigned int over_limit = 0;
+  for (int host = 0; host < MAX_DEVICE_COUNT; host++) {
+    if (!(raised_slots & slots & (1u << host))) continue;
+    int checked_host = -1;
+    if (prepare_memory_allocation(check->devices[host], 0, 0, &checked_host, &check->lock) == MEMORY_PATH_OOM) {
+      over_limit |= 1u << host;
+    }
+    if (multi) unlock_gpu_device(&check->lock);
+  }
+  if (over_limit) {
+    CUresult destroy = CUDA_INTERNAL_CHECK(cuda_library_entry, cuGraphExecDestroy, *exec);
+    if (destroy == CUDA_SUCCESS) {
+      *exec = NULL;
+      for (size_t i = 0; i < check->count; i++) {
+        graph_stack_entry_t *entry = &check->entries[i];
+        if (!entry->raised) continue;
+        CUresult restore = graph_stack_limit(entry->ctx, &entry->old_limit, 1);
+        if (restore != CUDA_SUCCESS) LOGGER(WARNING, "could not restore graph context stack: %d", restore);
+      }
+      for (int host = 0; host < MAX_DEVICE_COUNT; host++) {
+        if (over_limit & (1u << host)) metrics_record_oom(host, METRICS_OOM_TOTAL_LIMIT);
+      }
+      ret = CUDA_ERROR_OUT_OF_MEMORY;
+    } else {
+      LOGGER(WARNING, "could not destroy an over-limit CUDA graph exec: %d", destroy);
+    }
+  }
+  graph_stack_free_entries(check);
+  unlock_gpu_device(&check->lock);
+  if (slots != 0) {
+    for (int host = MAX_DEVICE_COUNT - 1; host >= 0; host--) {
+      if (slots & (1u << host)) pthread_mutex_unlock(&g_ctx_limit_lock[host]);
+    }
+    pthread_setcancelstate(check->cancel_state, NULL);
+  }
+  return ret;
+}
+
+/* A conditional node whose body list could not be recorded must not fall back
+ * to instantiation without a stack check. Refuse before the driver call, the
+ * same way an over-limit admission does. */
+static CUresult graph_stack_refused(graph_stack_check_t *check, CUgraphExec *phGraphExec,
+                                    CUDA_GRAPH_INSTANTIATE_PARAMS *params) {
+  if (!check->refuse) return CUDA_SUCCESS;
+  if (phGraphExec != NULL) *phGraphExec = NULL;
+  if (params != NULL) params->result_out = CUDA_GRAPH_INSTANTIATE_ERROR;
+  LOGGER(VERBOSE, "graph instantiate refused: conditional body ownership could not be verified");
+  return CUDA_ERROR_OUT_OF_MEMORY;
+}
+
+static CUresult graph_stack_abort_refused(graph_stack_check_t *check,
+                                          CUgraphExec *phGraphExec, CUresult refused) {
+  /* begin() may share the device lock acquired by WithParams upload admission;
+   * finish() releases it and frees whatever collection allocated even though
+   * the driver call never happened. */
+  return graph_stack_finish(check, phGraphExec, refused);
+}
+
 static CUresult instantiate_and_capture(CUgraphExec *phGraphExec, CUgraph hGraph,
                                         CUgraphNode *phErrorNode, char *logBuffer,
                                         size_t bufferSize) {
+  graph_stack_check_t check = {.lock = GPU_DEVICE_LOCK_INITIALIZER};
+  if (phGraphExec != NULL) graph_stack_prepare(&check, hGraph);
+  CUresult refused = graph_stack_refused(&check, phGraphExec, NULL);
+  if (refused != CUDA_SUCCESS) return graph_stack_abort_refused(&check, phGraphExec, refused);
+  graph_stack_begin(&check);
   CUresult ret = _cuGraphInstantiate(phGraphExec, hGraph, phErrorNode,
                                      logBuffer, bufferSize);
+  ret = graph_stack_finish(&check, phGraphExec, ret);
   if (ret == CUDA_SUCCESS && phGraphExec) {
     capture_graph_cost(*phGraphExec, hGraph, 0);
   }
@@ -6556,8 +7570,14 @@ CUresult cuGraphInstantiate_v2(CUgraphExec *phGraphExec, CUgraph hGraph,
 
 CUresult cuGraphInstantiateWithFlags(CUgraphExec *phGraphExec, CUgraph hGraph,
                                      unsigned long long flags) {
+  graph_stack_check_t check = {.lock = GPU_DEVICE_LOCK_INITIALIZER};
+  if (phGraphExec != NULL) graph_stack_prepare(&check, hGraph);
+  CUresult refused = graph_stack_refused(&check, phGraphExec, NULL);
+  if (refused != CUDA_SUCCESS) return graph_stack_abort_refused(&check, phGraphExec, refused);
+  graph_stack_begin(&check);
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphInstantiateWithFlags,
                                   phGraphExec, hGraph, flags);
+  ret = graph_stack_finish(&check, phGraphExec, ret);
   if (ret == CUDA_SUCCESS && phGraphExec) {
     capture_graph_cost(*phGraphExec, hGraph, 0);
   }
@@ -6570,27 +7590,37 @@ CUresult cuGraphInstantiateWithFlags(CUgraphExec *phGraphExec, CUgraph hGraph,
 static CUresult instantiate_with_params(CUgraphExec *phGraphExec, CUgraph hGraph,
                                         CUDA_GRAPH_INSTANTIATE_PARAMS *instantiateParams,
                                         int ptsz) {
-  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
+  graph_stack_check_t check = {.lock = GPU_DEVICE_LOCK_INITIALIZER};
+  if (phGraphExec != NULL && instantiateParams != NULL) {
+    graph_stack_prepare(&check, hGraph);
+  }
   if (instantiateParams != NULL && (instantiateParams->flags & CUDA_GRAPH_INSTANTIATE_FLAG_UPLOAD)) {
-    int64_t tokens = 0;
     graph_mem_t mem;
     mem.n = 0;   /* only n needs initialising: entries past it are never read */
     mem.side = 0;
-    walk_graph_cost(hGraph, &tokens, &mem, NULL);
+    walk_graph_cost(hGraph, NULL, &mem, NULL, NULL);
     graph_skey_t k;
     graph_skey_of(instantiateParams->hUploadStream, ptsz, &k);
-    CUresult admit = graph_mem_admit(&mem, &k, NULL, &lock, NULL);
+    CUresult admit = graph_mem_admit(&mem, &k, NULL, &check.lock, NULL);
     if (unlikely(admit != CUDA_SUCCESS)) {
+      if (phGraphExec != NULL) *phGraphExec = NULL;
       instantiateParams->result_out = CUDA_GRAPH_INSTANTIATE_ERROR;
-      return admit;
+      return graph_stack_finish(&check, phGraphExec, admit);
     }
   }
+  CUresult refused = graph_stack_refused(&check, phGraphExec, instantiateParams);
+  if (refused != CUDA_SUCCESS) return graph_stack_abort_refused(&check, phGraphExec, refused);
+  graph_stack_begin(&check);
   CUresult ret = ptsz
       ? CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphInstantiateWithParams_ptsz,
                          phGraphExec, hGraph, instantiateParams)
       : CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphInstantiateWithParams,
                          phGraphExec, hGraph, instantiateParams);
-  unlock_gpu_device(&lock);
+  CUresult driver_ret = ret;
+  ret = graph_stack_finish(&check, phGraphExec, ret);
+  if (driver_ret == CUDA_SUCCESS && ret == CUDA_ERROR_OUT_OF_MEMORY) {
+    instantiateParams->result_out = CUDA_GRAPH_INSTANTIATE_ERROR;
+  }
   if (ret == CUDA_SUCCESS && phGraphExec) {
     capture_graph_cost(*phGraphExec, hGraph, 0);
   }
@@ -6626,7 +7656,7 @@ CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
    * graph_mem_admit holds the cross-process device lock -- nor can the check
    * run before it and drop the lock, since another process could then take
    * the headroom while this one sleeps. */
-  launch_rate_limiter(tokens, host_index, hStream, __CUDA_API_IS_PTSZ);
+  if (tokens > 0) launch_rate_limiter(tokens, host_index, hStream, __CUDA_API_IS_PTSZ);
   gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   /* The running record spans device admission, including the waits in
    * a multi-device graph. Settle its ticket before allowing cancellation. */
@@ -6641,7 +7671,7 @@ CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
     pthread_setcancelstate(cancel_state, NULL);
     goto DONE;
   }
-  int gap = graph_gap_begin(host_index, hStream, __CUDA_API_IS_PTSZ, current == device);
+  int gap = tokens > 0 && graph_gap_begin(host_index, hStream, __CUDA_API_IS_PTSZ, current == device);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuGraphLaunch),
                          hGraphExec, hStream);
   /* The mapping is done once the call returns; gap_end may synchronize and
@@ -6677,7 +7707,7 @@ CUresult cuGraphLaunch_ptsz(CUgraphExec hGraphExec, CUstream hStream) {
    * graph_mem_admit holds the cross-process device lock -- nor can the check
    * run before it and drop the lock, since another process could then take
    * the headroom while this one sleeps. */
-  launch_rate_limiter(tokens, host_index, hStream, 1);
+  if (tokens > 0) launch_rate_limiter(tokens, host_index, hStream, 1);
   gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   /* The running record spans device admission, including the waits in
    * a multi-device graph. Settle its ticket before allowing cancellation. */
@@ -6692,7 +7722,7 @@ CUresult cuGraphLaunch_ptsz(CUgraphExec hGraphExec, CUstream hStream) {
     pthread_setcancelstate(cancel_state, NULL);
     goto DONE;
   }
-  int gap = graph_gap_begin(host_index, hStream, 1, current == device);
+  int gap = tokens > 0 && graph_gap_begin(host_index, hStream, 1, current == device);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphLaunch_ptsz,
                          hGraphExec, hStream);
   /* The mapping is done once the call returns; gap_end may synchronize and
@@ -6813,9 +7843,10 @@ DONE:
  * hStream" (cuda.h), and measured so (V100, driver 580): neither the stream nor
  * the current context decides. No API reports it: cuMemPoolGetAccess answers
  * READWRITE for the owner and for a peer granted access alike. So it is noted
- * where a handle comes from, in a growable table (include/slot_table.h). A pool
- * missing here -- imported, host-located, or out of memory -- falls back to the
- * current context. */
+ * where a handle comes from, in a growable table (include/slot_table.h).
+ * Host NUMA pools also need an entry: their bytes are backed by host memory.
+ * A pool missing from the table falls back to the current context. */
+enum { POOL_UNKNOWN_DEVICE = -1, POOL_HOST_NUMA = -2 };
 typedef struct {
   slot_header_t h;     /* the pool */
   int dev;
@@ -6849,31 +7880,32 @@ static void pool_dev_forget(CUmemoryPool pool) {
 
 /* The device cuMemAllocFromPoolAsync allocates on. */
 static CUresult pool_alloc_device(CUmemoryPool pool, CUdevice *device) {
-  int dev = -1;
+  int dev = POOL_UNKNOWN_DEVICE;
   pthread_mutex_lock(&g_pool_dev_lock);
   const pool_dev_t *e = (const pool_dev_t *)slot_table_find(&g_pool_dev, (uintptr_t)pool, 0);
   if (e != NULL) dev = e->dev;
   pthread_mutex_unlock(&g_pool_dev_lock);
-  if (dev >= 0) {
+  if (dev != POOL_UNKNOWN_DEVICE) {
     *device = (CUdevice)dev;
     return CUDA_SUCCESS;
   }
   return CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, device);
 }
 
-CUresult cuMemPoolCreate(CUmemoryPool *pool, const CUmemPoolProps *poolProps) {
-  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemPoolCreate, pool, poolProps);
-  if (ret == CUDA_SUCCESS && pool != NULL && poolProps != NULL &&
-      poolProps->location.type == CU_MEM_LOCATION_TYPE_DEVICE) {
-    pool_dev_remember(*pool, poolProps->location.id);
+static void pool_dev_remember_location(CUmemoryPool *pool, const CUmemLocation *location) {
+  if (pool == NULL || location == NULL) return;
+  CUdevice device;
+  if (memory_location_device(location, &device)) {
+    pool_dev_remember(*pool, device);
+  } else if (location->type == CU_MEM_LOCATION_TYPE_HOST_NUMA) {
+    pool_dev_remember(*pool, POOL_HOST_NUMA);
   }
-  return ret;
 }
 
-static void pool_dev_remember_location(CUmemoryPool *pool, const CUmemLocation *location) {
-  if (pool != NULL && location != NULL && location->type == CU_MEM_LOCATION_TYPE_DEVICE) {
-    pool_dev_remember(*pool, location->id);
-  }
+CUresult cuMemPoolCreate(CUmemoryPool *pool, const CUmemPoolProps *poolProps) {
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemPoolCreate, pool, poolProps);
+  if (ret == CUDA_SUCCESS && poolProps != NULL) pool_dev_remember_location(pool, &poolProps->location);
+  return ret;
 }
 
 CUresult cuMemGetDefaultMemPool(CUmemoryPool *pool_out, CUmemLocation *location, CUmemAllocationType type) {
@@ -6922,6 +7954,7 @@ CUresult cuMemAllocFromPoolAsync(CUdeviceptr *dptr, size_t bytesize,
   if (unlikely(ret != CUDA_SUCCESS)) {
     goto DONE;
   }
+  if (device == POOL_HOST_NUMA) goto CALL;
   size_t request_size = bytesize;
   path = prepare_async_allocation(device, request_size, 0, hStream, __CUDA_API_IS_PTSZ, &host_index, &lock);
   if (path == MEMORY_PATH_OOM) {
@@ -6967,6 +8000,7 @@ CUresult cuMemAllocFromPoolAsync_ptsz(CUdeviceptr *dptr, size_t bytesize,
   if (unlikely(ret != CUDA_SUCCESS)) {
     goto DONE;
   }
+  if (device == POOL_HOST_NUMA) goto CALL;
   size_t request_size = bytesize;
   path = prepare_async_allocation(device, request_size, 0, hStream, 1, &host_index, &lock);
   if (path == MEMORY_PATH_OOM) {
@@ -7015,12 +8049,14 @@ CUresult cuGraphAddMemAllocNode(CUgraphNode *phGraphNode, CUgraph hGraph,
   /* Declared before `goto CALL`; see _cuArrayCreate. */
   int host_index = -1;
   /* NULL-arg fast path; the driver reports its own error. */
-  if (unlikely(nodeParams == NULL ||
-               nodeParams->poolProps.location.type != CU_MEM_LOCATION_TYPE_DEVICE)) {
+  CUdevice device;
+  if (unlikely(nodeParams == NULL || !memory_location_device(&nodeParams->poolProps.location, &device))) {
     goto CALL;
   }
-  CUdevice device = (CUdevice)nodeParams->poolProps.location.id;
-  path = prepare_allocation(device, nodeParams->bytesize, 0, 1, NULL, 0, &host_index, &lock);
+  const CUmemLocation *location = &nodeParams->poolProps.location;
+  if (location->type == CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN &&
+      (phGraphNode == NULL || hGraph == NULL || !locality_domain_valid(location, device))) goto CALL;
+  path = prepare_allocation(device, nodeParams->bytesize, 0, 1, NULL, 0, &host_index, &lock, NULL, 0);
   if (path == MEMORY_PATH_OOM) {
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     ret = CUDA_ERROR_OUT_OF_MEMORY;
@@ -7044,13 +8080,7 @@ static CUresult mem_free_with_sequence(CUdeviceptr dptr, uint64_t sequence) {
   if (unlikely(ret != CUDA_SUCCESS)) {
     goto DONE;
   }
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemFree_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemFree_v2, dptr);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemFree))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemFree, dptr);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
+  ret = real_mem_free(dptr);
   if (likely(ret == CUDA_SUCCESS)) {
     free_gpu_virt_memory(dptr, sequence);
     graph_held_release(dptr);
@@ -7315,16 +8345,16 @@ static uint64_t graph_sync_snapshot(void) {
   return __atomic_load_n(&g_graph_submitted, __ATOMIC_ACQUIRE);
 }
 
-/* After a synchronize of stream (or of the current context, whole_ctx) succeeded: the
+/* After a synchronize of a stream or context succeeded: the
  * graphs whose launches returned before it began have finished. Their records stop
  * counting, and stop holding on to the largest need of their stream. A launch still
  * under way when it began (pending, or returned after the snapshot) is left alone. */
-static void graph_running_synced(CUstream stream, int ptsz, int whole_ctx, uint64_t snap) {
+static void graph_running_synced(CUstream stream, int ptsz, int whole_ctx, CUcontext ctx, uint64_t snap) {
   if (snap == 0) return;
-  CUcontext ctx = NULL;
   graph_skey_t k;
   memset(&k, 0, sizeof(k));
-  if (whole_ctx || stream == NULL || stream == CU_STREAM_PER_THREAD || stream == CU_STREAM_LEGACY) {
+  if (ctx == NULL &&
+      (whole_ctx || stream == NULL || stream == CU_STREAM_PER_THREAD || stream == CU_STREAM_LEGACY)) {
     if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetCurrent, &ctx) != CUDA_SUCCESS || ctx == NULL) return;
   }
   if (!whole_ctx) {
@@ -7352,21 +8382,28 @@ static void graph_running_synced(CUstream stream, int ptsz, int whole_ctx, uint6
 CUresult cuStreamSynchronize(CUstream hStream) {
   uint64_t snap = graph_sync_snapshot();
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuStreamSynchronize), hStream);
-  if (ret == CUDA_SUCCESS) graph_running_synced(hStream, __CUDA_API_IS_PTSZ, 0, snap);
+  if (ret == CUDA_SUCCESS) graph_running_synced(hStream, __CUDA_API_IS_PTSZ, 0, NULL, snap);
   return ret;
 }
 
 CUresult cuStreamSynchronize_ptsz(CUstream hStream) {
   uint64_t snap = graph_sync_snapshot();
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamSynchronize_ptsz, hStream);
-  if (ret == CUDA_SUCCESS) graph_running_synced(hStream, 1, 0, snap);
+  if (ret == CUDA_SUCCESS) graph_running_synced(hStream, 1, 0, NULL, snap);
   return ret;
 }
 
 CUresult cuCtxSynchronize(void) {
   uint64_t snap = graph_sync_snapshot();
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxSynchronize);
-  if (ret == CUDA_SUCCESS) graph_running_synced(NULL, 0, 1, snap);
+  if (ret == CUDA_SUCCESS) graph_running_synced(NULL, 0, 1, NULL, snap);
+  return ret;
+}
+
+CUresult cuCtxSynchronize_v2(CUcontext ctx) {
+  uint64_t snap = graph_sync_snapshot();
+  CUresult ret = CUDA_ENTRY_CHECK_STRICT(cuda_library_entry, cuCtxSynchronize_v2, ctx);
+  if (ret == CUDA_SUCCESS) graph_running_synced(NULL, 0, 1, ctx, snap);
   return ret;
 }
 
@@ -7380,6 +8417,45 @@ CUresult cuGraphDestroy(CUgraph hGraph) {
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphDestroy, hGraph);
   if (ret == CUDA_SUCCESS) {
     free_gpu_virt_memory_by_graph(hGraph);
+    graph_cond_forget_graph(hGraph);
+  }
+  return ret;
+}
+
+CUresult cuGraphDestroyNode(CUgraphNode hNode) {
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphDestroyNode, hNode);
+  if (ret == CUDA_SUCCESS) {
+    graph_cond_forget_node(hNode);
+  }
+  return ret;
+}
+
+/* cuGraphAddNode and _v2 keep their own ABIs; each wrapper binds its own entry
+ * and records a conditional node's driver-owned body graphs on success. */
+CUresult cuGraphAddNode(CUgraphNode *phGraphNode, CUgraph hGraph,
+                        const CUgraphNode *dependencies, size_t numDependencies,
+                        CUgraphNodeParams *nodeParams) {
+  int conditional = nodeParams != NULL && nodeParams->type == CU_GRAPH_NODE_TYPE_CONDITIONAL;
+  unsigned int size = conditional ? nodeParams->conditional.size : 0;
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphAddNode, phGraphNode, hGraph,
+                                  dependencies, numDependencies, nodeParams);
+  if (ret == CUDA_SUCCESS && conditional) {
+    graph_cond_store(hGraph, phGraphNode != NULL ? *phGraphNode : NULL, nodeParams, size);
+  }
+  return ret;
+}
+
+CUresult cuGraphAddNode_v2(CUgraphNode *phGraphNode, CUgraph hGraph,
+                           const CUgraphNode *dependencies, const CUgraphEdgeData *dependencyData,
+                           size_t numDependencies, CUgraphNodeParams *nodeParams) {
+  /* ABI-conflict new-ABI: adds CUgraphEdgeData*. No fallback to _v1. */
+  int conditional = nodeParams != NULL && nodeParams->type == CU_GRAPH_NODE_TYPE_CONDITIONAL;
+  unsigned int size = conditional ? nodeParams->conditional.size : 0;
+  CUresult ret = CUDA_ENTRY_CHECK_STRICT(cuda_library_entry, cuGraphAddNode_v2, phGraphNode,
+                                         hGraph, dependencies, dependencyData, numDependencies,
+                                         nodeParams);
+  if (ret == CUDA_SUCCESS && conditional) {
+    graph_cond_store(hGraph, phGraphNode != NULL ? *phGraphNode : NULL, nodeParams, size);
   }
   return ret;
 }
@@ -7437,8 +8513,11 @@ CUresult _cuCtxDestroy(CUcontext ctx) {
   }
   if (ret == CUDA_SUCCESS) {
     free_gpu_virt_memory_by_ctx(ctx, through, 1);
+    launch_stack_debt_forget(ctx);
     capture_reg_forget(NULL, ctx);
     graph_cost_forget_ctx(ctx);
+    graph_cond_forget_ctx(ctx);
+    library_resident_forget_ctx(ctx);
   }
   return ret;
 }
@@ -7456,21 +8535,60 @@ CUresult cuCtxDetach(CUcontext ctx) {
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxDetach, ctx);
   /* A successful detach can leave the context live. Only retire charges if
    * the driver confirms that this was the final detach. */
-  if (ret == CUDA_SUCCESS && through != 0) {
+  if (ret == CUDA_SUCCESS && ctx != NULL &&
+      (through != 0 || __atomic_load_n(&g_launch_stack_debt_count, __ATOMIC_ACQUIRE))) {
     unsigned long long id;
     if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetId, ctx, &id) == CUDA_ERROR_CONTEXT_IS_DESTROYED) {
       /* Graph teardown state has its own lifecycle. The legacy wrapper
        * only reconciles actual managed allocations. */
-      free_gpu_virt_memory_by_ctx(ctx, through, 0);
+      launch_stack_debt_forget(ctx);
+      if (through != 0) {
+        free_gpu_virt_memory_by_ctx(ctx, through, 0);
+        graph_cond_forget_ctx(ctx);
+        library_resident_forget_ctx(ctx);
+      }
     }
   }
   return ret;
+}
+
+/* Retain, release and reset of one device's primary context are serialized by
+ * a per-device mutex. Without it a retain can see active=1 from another
+ * thread's just-created context, skip growth admission, and keep that
+ * over-limit context alive while the creator's retain is being refused; a
+ * release or reset can likewise interleave with a retain's active check and
+ * probe handle, resetting the primary so the retain recreates it unchecked.
+ * The mutex is not the device lock: the driver call may wait and must not
+ * stall allocations on other contexts. Reset in child_after_fork because a
+ * parent thread may hold it at fork. */
+static pthread_mutex_t g_primary_ctx_lock[MAX_DEVICE_COUNT] = {
+  [0 ... MAX_DEVICE_COUNT - 1] = PTHREAD_MUTEX_INITIALIZER,
+};
+
+static void primary_ctx_after_fork(void) {
+  for (int i = 0; i < MAX_DEVICE_COUNT; i++) {
+    pthread_mutex_init(&g_primary_ctx_lock[i], NULL);
+  }
+}
+
+static int primary_ctx_lock(CUdevice dev) {
+  int host_index = get_host_device_index_by_cuda_device(dev);
+  if (host_index < 0 || host_index >= MAX_DEVICE_COUNT) return -1;
+  pthread_mutex_lock(&g_primary_ctx_lock[host_index]);
+  return host_index;
+}
+
+static void primary_ctx_unlock(int host_index) {
+  if (host_index >= 0 && host_index < MAX_DEVICE_COUNT) {
+    pthread_mutex_unlock(&g_primary_ctx_lock[host_index]);
+  }
 }
 
 /* The handle is looked up BEFORE the call: the primary context reads as
  * inactive right after a reset or the last release (RTX 3080, driver 595),
  * and an inactive one is never looked up -- retaining it would create it. */
 CUresult _cuDevicePrimaryCtxRelease(CUdevice dev) {
+  int host_index = primary_ctx_lock(dev);
   CUcontext ctx = primary_ctx_handle(dev);
   uint64_t through = ctx != NULL ? gpu_virt_memory_sequence() : 0;
   CUresult ret = CUDA_ERROR_NOT_FOUND;
@@ -7481,10 +8599,14 @@ CUresult _cuDevicePrimaryCtxRelease(CUdevice dev) {
   }
   if (ret == CUDA_SUCCESS && ctx != NULL && primary_ctx_active(dev) == 0) {
     free_gpu_virt_memory_by_ctx(ctx, through, 1);
+    launch_stack_debt_forget(ctx);
     capture_reg_forget(NULL, ctx);
     graph_cost_forget_ctx(ctx);
+    graph_cond_forget_ctx(ctx);
     graph_use_forget_ctx(ctx);
+    library_resident_forget_ctx(ctx);
   }
+  primary_ctx_unlock(host_index);
   return ret;
 }
 
@@ -7500,6 +8622,7 @@ CUresult cuDevicePrimaryCtxRelease(CUdevice dev) {
 }
 
 CUresult _cuDevicePrimaryCtxReset(CUdevice dev) {
+  int host_index = primary_ctx_lock(dev);
   CUcontext ctx = primary_ctx_handle(dev);
   CUresult ret = CUDA_ERROR_NOT_FOUND;
   graph_use_forget_ctx(ctx);   /* before its events go: see _cuCtxDestroy() */
@@ -7511,9 +8634,13 @@ CUresult _cuDevicePrimaryCtxReset(CUdevice dev) {
   }
   if (ret == CUDA_SUCCESS && ctx != NULL) {
     free_gpu_virt_memory_by_ctx(ctx, through, 1);
+    launch_stack_debt_forget(ctx);
     capture_reg_forget(NULL, ctx);
     graph_cost_forget_ctx(ctx);
+    graph_cond_forget_ctx(ctx);
+    library_resident_forget_ctx(ctx);
   }
+  primary_ctx_unlock(host_index);
   return ret;
 }
 
@@ -7525,29 +8652,903 @@ CUresult cuDevicePrimaryCtxReset(CUdevice dev) {
   return _cuDevicePrimaryCtxReset(dev);
 }
 
-CUresult _cuMemHostRegister(void *p, size_t bytesize, unsigned int Flags) {
+/* Lazy CUDA libraries load their module data into a context on the first call
+ * that needs device code. cuKernelGetFunction(), cuLibraryGetGlobal(),
+ * cuKernelGetParamInfo() and cuLibraryGetModule() were all observed to take
+ * the full residency in a fresh context. The driver has no non-allocating way
+ * to ask how much that will take, and a module owned by a library cannot be
+ * unloaded on its own (cuFuncGetModule/cuLibraryGetModule return a module whose
+ * unload is CUDA_ERROR_NOT_PERMITTED), while unloading the whole library would
+ * take the data other contexts are using. So the first context to materialize
+ * a library is deliberately left to driver growth, its observed positive NVML
+ * growth is recorded per (library, device) even when the driver returns an
+ * error after materializing, and later fresh contexts are
+ * admitted against that cost before the driver is called. A zero or missing
+ * NVML delta is not learned: delayed reporting and a context already
+ * materialized through an untracked entry look the same, and caching zero
+ * there would let a later cold context grow without a check. All materializing
+ * entry points share the (library, context) residency and (library, device)
+ * cost caches; kernels are mapped to their library by cuLibraryGetKernel or
+ * resolved once with cuKernelGetLibrary; state is dropped with the library,
+ * the context, or the fork. */
+typedef struct {
+  slot_header_t h;
+  CUlibrary library;
+} library_kernel_entry_t;
+
+typedef struct {
+  slot_header_t h;
+  size_t growth;   /* positive observed growth; zero is never cached */
+} library_cost_entry_t;
+
+typedef struct {
+  slot_header_t h;
+} library_resident_entry_t;
+
+static slot_table_t g_library_kernels =
+    SLOT_TABLE_INIT(library_kernel_entry_t, 256, 1u << 16);
+static slot_table_t g_library_costs =
+    SLOT_TABLE_INIT(library_cost_entry_t, 256, 1u << 16);
+static slot_table_t g_library_contexts =
+    SLOT_TABLE_INIT(library_resident_entry_t, 256, 1u << 16);
+static pthread_mutex_t g_library_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_library_cache_warned = 0;
+
+static void library_cache_warn_full_locked(void) {
+  if (g_library_cache_warned) return;
+  g_library_cache_warned = 1;
+  LOGGER(WARNING, "CUDA library admission cache is full; later kernel function calls may be unchecked or refused");
+}
+
+static int library_cache_of_ctx(void *cell, void *arg) {
+  return ((slot_header_t *)cell)->key2 == (uintptr_t)arg;
+}
+
+static int library_cache_of_library_key(void *cell, void *arg) {
+  return ((slot_header_t *)cell)->key == (uintptr_t)arg;
+}
+
+static int library_cache_of_kernel_library(void *cell, void *arg) {
+  return ((library_kernel_entry_t *)cell)->library == (CUlibrary)arg;
+}
+
+static void library_cache_after_fork(void) {
+  pthread_mutex_init(&g_library_cache_lock, NULL);
+  slot_table_abandon(&g_library_kernels);
+  slot_table_abandon(&g_library_costs);
+  slot_table_abandon(&g_library_contexts);
+  g_library_cache_warned = 0;
+}
+
+static void library_resident_forget_ctx(CUcontext ctx) {
+  if (ctx == NULL) return;
+  pthread_mutex_lock(&g_library_cache_lock);
+  slot_table_retire_if(&g_library_contexts, library_cache_of_ctx, ctx);
+  pthread_mutex_unlock(&g_library_cache_lock);
+}
+
+static void library_kernel_bind(CUkernel kernel, CUlibrary library) {
+  if (kernel == NULL || library == NULL) return;
+  pthread_mutex_lock(&g_library_cache_lock);
+  int created = 0;
+  library_kernel_entry_t *e =
+      (library_kernel_entry_t *)slot_table_insert(&g_library_kernels, (uintptr_t)kernel, 0, &created);
+  if (e != NULL) {
+    e->library = library;
+  } else {
+    library_cache_warn_full_locked();
+  }
+  pthread_mutex_unlock(&g_library_cache_lock);
+}
+
+static CUlibrary library_kernel_library(CUkernel kernel) {
+  if (kernel == NULL) return NULL;
+  pthread_mutex_lock(&g_library_cache_lock);
+  library_kernel_entry_t *e =
+      (library_kernel_entry_t *)slot_table_find(&g_library_kernels, (uintptr_t)kernel, 0);
+  CUlibrary library = e != NULL ? e->library : NULL;
+  pthread_mutex_unlock(&g_library_cache_lock);
+  return library;
+}
+
+/* Kernels obtained through cuLibraryEnumerateKernels() or a runtime path were
+ * never seen by the cuLibraryGetKernel hook. Ask the driver for their library
+ * once and remember the mapping; if the driver cannot tell, stay a passthrough. */
+static CUlibrary library_kernel_resolve(CUkernel kernel) {
+  CUlibrary library = library_kernel_library(kernel);
+  if (library != NULL || kernel == NULL ||
+      !CUDA_FIND_ENTRY(cuda_library_entry, cuKernelGetLibrary)) {
+    return library;
+  }
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuKernelGetLibrary, &library, kernel) != CUDA_SUCCESS ||
+      library == NULL) {
+    return NULL;
+  }
+  library_kernel_bind(kernel, library);
+  return library;
+}
+
+/* Residency is enough to skip admission; a missing cost is the first
+ * materialization and is left unguarded under the device lock. */
+static void library_cache_state(CUlibrary library, CUdevice device, CUcontext ctx,
+                                int *resident, int *known, size_t *cost) {
+  pthread_mutex_lock(&g_library_cache_lock);
+  *resident = slot_table_find(&g_library_contexts, (uintptr_t)library, (uintptr_t)ctx) != NULL;
+  library_cost_entry_t *e =
+      (library_cost_entry_t *)slot_table_find(&g_library_costs, (uintptr_t)library, (uintptr_t)device);
+  *known = e != NULL;
+  *cost = e != NULL ? e->growth : 0;
+  pthread_mutex_unlock(&g_library_cache_lock);
+}
+
+static void library_resident_add(CUlibrary library, CUcontext ctx) {
+  pthread_mutex_lock(&g_library_cache_lock);
+  int created = 0;
+  if (slot_table_insert(&g_library_contexts, (uintptr_t)library, (uintptr_t)ctx, &created) == NULL) {
+    library_cache_warn_full_locked();
+  }
+  pthread_mutex_unlock(&g_library_cache_lock);
+}
+
+static void library_cost_record(CUlibrary library, CUdevice device, size_t growth) {
+  if (growth == 0) return;
+  pthread_mutex_lock(&g_library_cache_lock);
+  int created = 0;
+  library_cost_entry_t *e =
+      (library_cost_entry_t *)slot_table_insert(&g_library_costs, (uintptr_t)library, (uintptr_t)device, &created);
+  if (e == NULL) {
+    library_cache_warn_full_locked();
+  } else if (created || growth > e->growth) {
+    e->growth = growth;
+  }
+  pthread_mutex_unlock(&g_library_cache_lock);
+}
+
+static void library_unload_forget(CUlibrary library) {
+  if (library == NULL) return;
+  pthread_mutex_lock(&g_library_cache_lock);
+  slot_table_retire_if(&g_library_kernels, library_cache_of_kernel_library, library);
+  slot_table_retire_if(&g_library_costs, library_cache_of_library_key, library);
+  slot_table_retire_if(&g_library_contexts, library_cache_of_library_key, library);
+  pthread_mutex_unlock(&g_library_cache_lock);
+}
+
+static int library_used_bytes(int host_index, size_t *used) {
+  return get_used_gpu_memory_by_host_index(host_index, used) == 0;
+}
+
+typedef enum {
+  LIBRARY_CALL_DIRECT,    /* call the driver without holding the device lock */
+  LIBRARY_CALL_LOCKED,    /* call the driver with the device lock held */
+  LIBRARY_CALL_REFUSED,   /* clear the caller's outputs and return OOM */
+} library_call_action_t;
+
+typedef struct {
+  gpu_device_lock_t lock;
+  CUlibrary library;
+  CUcontext ctx;
+  CUdevice device;
+  int host_index;
+  int lock_held;
+  int mark_resident;
+  int before_ok;
+  size_t before;
+} library_call_t;
+
+static int library_call_context(CUlibrary library, CUcontext *ctx, CUdevice *device,
+                                int *host_index) {
+  if (library == NULL) return 0;
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetCurrent, ctx) != CUDA_SUCCESS ||
+      *ctx == NULL ||
+      CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, device) != CUDA_SUCCESS) {
+    return 0;
+  }
+  *host_index = get_host_device_index_by_cuda_device(*device);
+  return *host_index >= 0;
+}
+
+static library_call_action_t library_call_begin(library_call_t *c, CUlibrary library,
+                                                CUcontext ctx, CUdevice device, int host_index,
+                                                const char *what) {
+  int resident = 0, known = 0;
+  size_t cost = 0;
+  c->lock = (gpu_device_lock_t)GPU_DEVICE_LOCK_INITIALIZER;
+  c->library = library;
+  c->ctx = ctx;
+  c->device = device;
+  c->host_index = host_index;
+  c->lock_held = 0;
+  c->mark_resident = 0;
+  c->before_ok = 0;
+  c->before = 0;
+
+  if (!get_device_flag(host_index, memory_limit)) {
+    c->mark_resident = 1;
+    return LIBRARY_CALL_DIRECT;
+  }
+
+  library_cache_state(library, device, ctx, &resident, &known, &cost);
+  if (resident) return LIBRARY_CALL_DIRECT;
+
+  /* The lock serializes the admission decision with every allocation hook. It
+   * is held across this call only for a fresh context, so the learned cost
+   * still matches what the driver takes; the much longer module load already
+   * runs outside the lock. Re-read the cache after taking it: another thread
+   * may have loaded this context or learned the cost while we waited. */
+  lock_gpu_device(&c->lock, host_index);
+  c->lock_held = 1;
+  library_cache_state(library, device, ctx, &resident, &known, &cost);
+  if (resident) {
+    unlock_gpu_device(&c->lock);
+    c->lock_held = 0;
+    return LIBRARY_CALL_DIRECT;
+  }
+
+  if (known &&
+      prepare_memory_allocation(device, cost, 0, &host_index, &c->lock) == MEMORY_PATH_OOM) {
+    metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
+    LOGGER(VERBOSE, "%s refused: device %d lacks %zu bytes for a fresh context", what, device, cost);
+    unlock_gpu_device(&c->lock);
+    c->lock_held = 0;
+    return LIBRARY_CALL_REFUSED;
+  }
+  c->host_index = host_index;
+  c->mark_resident = 1;
+  c->before_ok = library_used_bytes(host_index, &c->before);
+  return LIBRARY_CALL_LOCKED;
+}
+
+static void library_call_finish(library_call_t *c, CUresult ret) {
+  if (c->lock_held) {
+    /* The driver can materialize before rejecting an invalid name or index.
+     * Record any positive growth even when the call failed, otherwise a
+     * fresh context whose first call failed would keep the cost unknown and
+     * let the next fresh context grow unchecked. Residency still requires a
+     * successful call: a failed call gives no reliable proof that all of the
+     * library's device state is usable. */
+    size_t after = 0;
+    int after_ok = library_used_bytes(c->host_index, &after);
+    /* Zero growth is also what delayed NVML reporting looks like; do not
+     * turn missing evidence into a cached zero cost. */
+    if (c->before_ok && after_ok && after > c->before) {
+      library_cost_record(c->library, c->device, after - c->before);
+    }
+  }
+  if (ret == CUDA_SUCCESS) {
+    if (c->mark_resident) library_resident_add(c->library, c->ctx);
+  } else if (ret == CUDA_ERROR_OUT_OF_MEMORY && c->lock_held) {
+    metrics_record_oom(c->host_index, METRICS_OOM_DRIVER_RETURN);
+  }
+  if (c->lock_held) {
+    unlock_gpu_device(&c->lock);
+    c->lock_held = 0;
+  }
+}
+
+/* Creating a context, loading a module and raising a context limit take device memory
+ * inside the driver: nothing tells how much beforehand, and no pointer comes back to
+ * charge. NVML counts it once the call returns, so the limit is checked then, and what
+ * went past it is undone. Memory the driver only takes later (a module loaded lazily, a
+ * context's first launch) is not seen here; NVML counts it for the next allocation. */
+typedef struct {
+  CUdevice device;
+  int host_index;
+  int limited;
+  size_t used;   /* the container's, before the call */
+} driver_growth_t;
+
+static void driver_growth_begin(driver_growth_t *g, CUdevice device) {
+  g->device = device;
+  g->used = 0;
+  g->host_index = get_host_device_index_by_cuda_device(device);
+  g->limited = g->host_index >= 0 && get_device_flag(g->host_index, memory_limit);
+  if (g->limited) get_used_gpu_memory((void *)&g->used, device);
+}
+
+/* After the call: whether the container is past its limit and uses more than before.
+ * Without growth the call is not to blame (a module that fits in what its context
+ * already has), and refusing it would not free anything. Returns with the lock held. */
+static int driver_growth_over_limit(const driver_growth_t *g, gpu_device_lock_t *lock) {
+  int host_index = -1;
+  if (!g->limited ||
+      prepare_memory_allocation(g->device, 0, 0, &host_index, lock) != MEMORY_PATH_OOM) {
+    return 0;
+  }
+  size_t used = 0;
+  get_used_gpu_memory((void *)&used, g->device);
+  if (used <= g->used) return 0;
+  metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
+  return 1;
+}
+
+/* The same with a lock of its own, for what may compile or wait for long: the lock is
+ * taken neither across the driver call nor for undoing it. Checking under it is enough:
+ * of this call and a concurrent allocation, the later check sees both. */
+static int driver_growth_refused(const driver_growth_t *g) {
   gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
+  int refused = driver_growth_over_limit(g, &lock);
+  unlock_gpu_device(&lock);
+  return refused;
+}
+
+static CUresult ctx_created(const driver_growth_t *g, CUcontext *pctx, CUresult ret) {
+  if (ret != CUDA_SUCCESS || !driver_growth_refused(g)) return ret;
+  LOGGER(VERBOSE, "context refused: device %d is past its memory limit with it", g->device);
+  CUresult undone = CUDA_FIND_ENTRY(cuda_library_entry, cuCtxDestroy_v2)
+      ? CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxDestroy_v2, *pctx)
+      : CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxDestroy, *pctx);
+  if (unlikely(undone != CUDA_SUCCESS)) {
+    LOGGER(WARNING, "a refused context could not be destroyed, return: %d", undone);
+    return ret;
+  }
+  *pctx = NULL;
+  return CUDA_ERROR_OUT_OF_MEMORY;
+}
+
+CUresult _cuCtxCreate(CUcontext *pctx, unsigned int flags, CUdevice dev) {
+  CUresult ret;
+  driver_growth_t g;
+  driver_growth_begin(&g, dev);
+  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuCtxCreate_v2))) {
+    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxCreate_v2, pctx, flags, dev);
+  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuCtxCreate))){
+    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxCreate, pctx, flags, dev);
+  } else {
+    ret = CUDA_ERROR_NOT_FOUND;
+  }
+  return ctx_created(&g, pctx, ret);
+}
+
+CUresult cuCtxCreate_v2(CUcontext *pctx, unsigned int flags, CUdevice dev) {
+  return _cuCtxCreate(pctx, flags, dev);
+}
+
+CUresult cuCtxCreate(CUcontext *pctx, unsigned int flags, CUdevice dev) {
+  return _cuCtxCreate(pctx, flags, dev);
+}
+
+CUresult cuCtxCreate_v3(CUcontext *pctx, CUexecAffinityParam *paramsArray,
+                        int numParams, unsigned int flags, CUdevice dev) {
+  driver_growth_t g;
+  driver_growth_begin(&g, dev);
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxCreate_v3, pctx, paramsArray,
+                                  numParams, flags, dev);
+  return ctx_created(&g, pctx, ret);
+}
+
+CUresult cuCtxCreate_v4(CUcontext *pctx, CUctxCreateParams *ctxCreateParams,
+                        unsigned int flags, CUdevice dev) {
+  driver_growth_t g;
+  driver_growth_begin(&g, dev);
+  /* ABI-conflict new-ABI wrapper: must NOT fall back to cuCtxCreate_v2.
+   * If host libcuda.so is too old for _v4, return CUDA_ERROR_NOT_SUPPORTED
+   * rather than dereferencing NULL or calling a differently-shaped ABI. */
+  CUresult ret = CUDA_ENTRY_CHECK_STRICT(cuda_library_entry, cuCtxCreate_v4, pctx,
+                                         ctxCreateParams, flags, dev);
+  return ctx_created(&g, pctx, ret);
+}
+
+/* A green context takes memory on dev, even if another context is current.
+ * The driver retains the primary context; destroying the green context
+ * releases that reference without changing the caller's current context. */
+CUresult cuGreenCtxCreate(CUgreenCtx *pctx, CUdevResourceDesc desc,
+                          CUdevice dev, unsigned int flags) {
+  driver_growth_t g;
+  driver_growth_begin(&g, dev);
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGreenCtxCreate, pctx, desc, dev, flags);
+  if (ret != CUDA_SUCCESS || !driver_growth_refused(&g)) return ret;
+  LOGGER(VERBOSE, "green context refused: device %d is past its memory limit with it", dev);
+  CUresult undone = CUDA_INTERNAL_CHECK(cuda_library_entry, cuGreenCtxDestroy, *pctx);
+  if (unlikely(undone != CUDA_SUCCESS)) {
+    LOGGER(WARNING, "a refused green context could not be destroyed, return: %d", undone);
+    return ret;
+  }
+  *pctx = NULL;
+  return CUDA_ERROR_OUT_OF_MEMORY;
+}
+
+/* Only the retain that creates the primary context takes memory. */
+CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
+  driver_growth_t g = {0};
+  int host_index = primary_ctx_lock(dev);
+  if (primary_ctx_active(dev) != 1) driver_growth_begin(&g, dev);
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuDevicePrimaryCtxRetain, pctx, dev);
+  if (ret == CUDA_SUCCESS && driver_growth_refused(&g)) {
+    LOGGER(VERBOSE, "primary context refused: device %d is past its memory limit with it", dev);
+    CUresult undone = real_primary_ctx_release(dev);
+    if (unlikely(undone != CUDA_SUCCESS)) {
+      LOGGER(WARNING, "a refused primary context could not be released, return: %d", undone);
+    } else {
+      *pctx = NULL;
+      ret = CUDA_ERROR_OUT_OF_MEMORY;
+    }
+  }
+  primary_ctx_unlock(host_index);
+  return ret;
+}
+
+static void driver_growth_begin_current(driver_growth_t *g) {
+  CUdevice device;
+  memset(g, 0, sizeof(*g));
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device) == CUDA_SUCCESS) {
+    driver_growth_begin(g, device);
+  }
+}
+
+static CUresult module_loaded(const driver_growth_t *g, CUmodule *module, CUresult ret) {
+  if (ret != CUDA_SUCCESS || !driver_growth_refused(g)) return ret;
+  LOGGER(VERBOSE, "module refused: device %d is past its memory limit with it", g->device);
+  CUresult undone = CUDA_INTERNAL_CHECK(cuda_library_entry, cuModuleUnload, *module);
+  if (unlikely(undone != CUDA_SUCCESS)) {
+    LOGGER(WARNING, "a refused module could not be unloaded, return: %d", undone);
+    return ret;
+  }
+  *module = NULL;
+  return CUDA_ERROR_OUT_OF_MEMORY;
+}
+
+CUresult cuModuleLoad(CUmodule *module, const char *fname) {
+  driver_growth_t g;
+  driver_growth_begin_current(&g);
+  return module_loaded(&g, module, CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleLoad, module, fname));
+}
+
+CUresult cuModuleLoadData(CUmodule *module, const void *image) {
+  driver_growth_t g;
+  driver_growth_begin_current(&g);
+  return module_loaded(&g, module, CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleLoadData, module, image));
+}
+
+CUresult cuModuleLoadDataEx(CUmodule *module, const void *image,
+                            unsigned int numOptions, CUjit_option *options,
+                            void **optionValues) {
+  driver_growth_t g;
+  driver_growth_begin_current(&g);
+  return module_loaded(&g, module, CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleLoadDataEx, module,
+                                                    image, numOptions, options, optionValues));
+}
+
+CUresult cuModuleLoadFatBinary(CUmodule *module, const void *fatCubin) {
+  driver_growth_t g;
+  driver_growth_begin_current(&g);
+  return module_loaded(&g, module, CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleLoadFatBinary, module,
+                                                    fatCubin));
+}
+
+/* A library load may make code resident on devices other than the current
+ * context's device. Sample every mapped quota slot before calling CUDA. */
+static void library_load_begin(driver_growth_t growth[MAX_DEVICE_COUNT], CUlibrary *library) {
+  if (library == NULL || capture_maybe_open() ||
+      !CUDA_FIND_ENTRY(cuda_library_entry, cuLibraryUnload)) return;
+  int count = 0;
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuDeviceGetCount, &count) != CUDA_SUCCESS) return;
+  for (int ordinal = 0; ordinal < count; ordinal++) {
+    CUdevice device;
+    if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuDeviceGet, &device, ordinal) != CUDA_SUCCESS) continue;
+    int host_index = get_host_device_index_by_cuda_device(device);
+    if (host_index < 0 || host_index >= MAX_DEVICE_COUNT || growth[host_index].limited ||
+        !get_device_flag(host_index, memory_limit)) continue;
+    driver_growth_t *sample = &growth[host_index];
+    sample->device = device;
+    sample->host_index = host_index;
+    sample->limited = library_used_bytes(host_index, &sample->used);
+  }
+}
+
+static CUresult library_load_finish(const driver_growth_t growth[MAX_DEVICE_COUNT],
+                                    CUlibrary *library, CUresult ret) {
+  if (ret != CUDA_SUCCESS || library == NULL || *library == NULL) return ret;
+  /* Recheck one device under its own lock at a time, and unload with no
+   * device lock held. The new library owns the residency on every device. */
+  int refused = 0;
+  for (int i = 0; i < MAX_DEVICE_COUNT; i++) {
+    refused |= driver_growth_refused(&growth[i]);
+  }
+  if (!refused) return ret;
+  CUresult undo = CUDA_INTERNAL_CHECK(cuda_library_entry, cuLibraryUnload, *library);
+  if (undo != CUDA_SUCCESS) {
+    LOGGER(WARNING, "could not unload an over-limit CUDA library: %d", undo);
+    return ret;
+  }
+  *library = NULL;
+  return CUDA_ERROR_OUT_OF_MEMORY;
+}
+
+CUresult cuLibraryLoadData(CUlibrary *library, const void *code,
+                           CUjit_option *jitOptions, void **jitOptionsValues, unsigned int numJitOptions,
+                           CUlibraryOption *libraryOptions, void **libraryOptionValues, unsigned int numLibraryOptions) {
+  driver_growth_t growth[MAX_DEVICE_COUNT] = {0};
+  library_load_begin(growth, library);
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryLoadData, library, code,
+                                 jitOptions, jitOptionsValues, numJitOptions, libraryOptions,
+                                 libraryOptionValues, numLibraryOptions);
+  return library_load_finish(growth, library, ret);
+}
+
+CUresult cuLibraryLoadFromFile(CUlibrary *library, const char *fileName,
+                               CUjit_option *jitOptions, void **jitOptionsValues, unsigned int numJitOptions,
+                               CUlibraryOption *libraryOptions, void **libraryOptionValues, unsigned int numLibraryOptions) {
+  driver_growth_t growth[MAX_DEVICE_COUNT] = {0};
+  library_load_begin(growth, library);
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryLoadFromFile, library, fileName,
+                                 jitOptions, jitOptionsValues, numJitOptions, libraryOptions,
+                                 libraryOptionValues, numLibraryOptions);
+  return library_load_finish(growth, library, ret);
+}
+
+CUresult cuLibraryGetKernel(CUkernel *pKernel, CUlibrary library, const char *name) {
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetKernel, pKernel, library, name);
+  if (ret == CUDA_SUCCESS && pKernel != NULL && *pKernel != NULL && library != NULL) {
+    library_kernel_bind(*pKernel, library);
+  }
+  return ret;
+}
+
+CUresult cuLibraryUnload(CUlibrary library) {
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryUnload, library);
+  if (ret == CUDA_SUCCESS) library_unload_forget(library);
+  return ret;
+}
+
+CUresult cuKernelGetFunction(CUfunction *pFunc, CUkernel kernel) {
+  if (unlikely(pFunc == NULL || kernel == NULL)) {
+    return CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelGetFunction, pFunc, kernel);
+  }
+  CUlibrary library = library_kernel_resolve(kernel);
+  if (library == NULL) {
+    return CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelGetFunction, pFunc, kernel);
+  }
+  CUcontext ctx = NULL;
+  CUdevice device;
+  int host_index = -1;
+  if (!library_call_context(library, &ctx, &device, &host_index)) {
+    return CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelGetFunction, pFunc, kernel);
+  }
+  library_call_t c;
+  if (library_call_begin(&c, library, ctx, device, host_index, "kernel function") ==
+      LIBRARY_CALL_REFUSED) {
+    *pFunc = NULL;
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelGetFunction, pFunc, kernel);
+  library_call_finish(&c, ret);
+  return ret;
+}
+
+CUresult cuLibraryGetGlobal(CUdeviceptr *dptr, size_t *bytes, CUlibrary library, const char *name) {
+  if (unlikely(library == NULL || name == NULL || (dptr == NULL && bytes == NULL))) {
+    return CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetGlobal, dptr, bytes, library, name);
+  }
+  CUcontext ctx = NULL;
+  CUdevice device;
+  int host_index = -1;
+  if (!library_call_context(library, &ctx, &device, &host_index)) {
+    return CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetGlobal, dptr, bytes, library, name);
+  }
+  library_call_t c;
+  if (library_call_begin(&c, library, ctx, device, host_index, "library global") ==
+      LIBRARY_CALL_REFUSED) {
+    if (dptr != NULL) *dptr = 0;
+    if (bytes != NULL) *bytes = 0;
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetGlobal, dptr, bytes, library, name);
+  library_call_finish(&c, ret);
+  return ret;
+}
+
+CUresult cuKernelGetParamInfo(CUkernel kernel, size_t paramIndex,
+                              size_t *paramOffset, size_t *paramSize) {
+  if (unlikely(kernel == NULL || paramOffset == NULL)) {
+    return CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelGetParamInfo,
+                            kernel, paramIndex, paramOffset, paramSize);
+  }
+  CUlibrary library = library_kernel_resolve(kernel);
+  if (library == NULL) {
+    return CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelGetParamInfo,
+                            kernel, paramIndex, paramOffset, paramSize);
+  }
+  CUcontext ctx = NULL;
+  CUdevice device;
+  int host_index = -1;
+  if (!library_call_context(library, &ctx, &device, &host_index)) {
+    return CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelGetParamInfo,
+                            kernel, paramIndex, paramOffset, paramSize);
+  }
+  library_call_t c;
+  if (library_call_begin(&c, library, ctx, device, host_index, "kernel parameter info") ==
+      LIBRARY_CALL_REFUSED) {
+    *paramOffset = 0;
+    if (paramSize != NULL) *paramSize = 0;
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuKernelGetParamInfo,
+                                  kernel, paramIndex, paramOffset, paramSize);
+  library_call_finish(&c, ret);
+  return ret;
+}
+
+CUresult cuLibraryGetModule(CUmodule *pMod, CUlibrary library) {
+  if (unlikely(pMod == NULL || library == NULL)) {
+    return CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetModule, pMod, library);
+  }
+  CUcontext ctx = NULL;
+  CUdevice device;
+  int host_index = -1;
+  if (!library_call_context(library, &ctx, &device, &host_index)) {
+    return CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetModule, pMod, library);
+  }
+  library_call_t c;
+  if (library_call_begin(&c, library, ctx, device, host_index, "library module") ==
+      LIBRARY_CALL_REFUSED) {
+    *pMod = NULL;
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetModule, pMod, library);
+  library_call_finish(&c, ret);
+  return ret;
+}
+
+/* Raising CU_LIMIT_STACK_SIZE makes the driver back the new stack for every thread the
+ * device can hold, gigabytes for a large one. The driver may also wait for prior work
+ * in the calling context, so a per-device mutex serializes limit setters and graph
+ * stack transactions. Keep the device lock only for the post-call growth check;
+ * neither the initial setter nor its restore holds it while waiting in the driver.
+ * Reset in child_after_fork because a parent thread may hold it at fork. Lowering a
+ * limit is never refused. */
+static void ctx_limit_after_fork(void) {
+  pthread_mutex_init(&g_launch_stack_debt_lock, NULL);
+  slot_table_abandon(&g_launch_stack_debts);
+  g_launch_stack_debt_count = 0;
+  for (int i = 0; i < MAX_DEVICE_COUNT; i++) {
+    pthread_mutex_init(&g_ctx_limit_lock[i], NULL);
+  }
+}
+
+CUresult cuCtxSetLimit(CUlimit limit, size_t value) {
+  driver_growth_t g = {0};
+  CUdevice device;
+  size_t old = 0;
+  int raised = 0;
+  int host_index = -1;
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device) == CUDA_SUCCESS) {
+    host_index = get_host_device_index_by_cuda_device(device);
+  }
+  if (host_index < 0 || !get_device_flag(host_index, memory_limit)) {
+    return CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxSetLimit, limit, value);
+  }
+  pthread_mutex_lock(&g_ctx_limit_lock[host_index]);
+  int cancel_state;
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+  CUcontext ctx = NULL;
+  size_t refused_limit;
+  if (limit == CU_LIMIT_STACK_SIZE &&
+      __atomic_load_n(&g_launch_stack_debt_count, __ATOMIC_ACQUIRE) &&
+      CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetCurrent, &ctx) == CUDA_SUCCESS &&
+      launch_stack_debt_get(ctx, &refused_limit) && value > refused_limit &&
+      !launch_stack_debt_recover(ctx, refused_limit)) {
+    pthread_mutex_unlock(&g_ctx_limit_lock[host_index]);
+    pthread_setcancelstate(cancel_state, NULL);
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  CUresult known = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetLimit, &old, limit);
+  raised = known == CUDA_SUCCESS && value > old;
+  if (raised) driver_growth_begin(&g, device);
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxSetLimit, limit, value);
+  if (ret == CUDA_SUCCESS && raised && driver_growth_refused(&g)) {
+    LOGGER(VERBOSE, "context limit %d refused: device %d is past its memory limit at %zu", limit, device, value);
+    CUresult undone = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxSetLimit, limit, old);
+    if (unlikely(undone != CUDA_SUCCESS)) {
+      LOGGER(WARNING, "context limit %d could not be put back to %zu, return: %d", limit, old, undone);
+    } else {
+      ret = CUDA_ERROR_OUT_OF_MEMORY;
+    }
+  }
+  pthread_mutex_unlock(&g_ctx_limit_lock[host_index]);
+  pthread_setcancelstate(cancel_state, NULL);
+  return ret;
+}
+
+static CUresult launch_stack_begin(launch_stack_t *stack, CUfunction function,
+                                   const CUlaunchConfig *config, int ptsz, int cooperative,
+                                   void **params, void **extra) {
+  memset(stack, 0, sizeof(*stack));
+  if (function == NULL || config == NULL) return CUDA_SUCCESS;
+  int supported = config->numAttrs == 0 && (params == NULL || extra == NULL);
+  int preflight = supported && !capture_maybe_open();
+  if (!preflight && !__atomic_load_n(&g_launch_stack_debt_count, __ATOMIC_ACQUIRE)) return CUDA_SUCCESS;
+
+  CUcontext current = NULL;
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetCurrent, &current) != CUDA_SUCCESS) {
+    return CUDA_SUCCESS;
+  }
+  CUcontext target = current;
+  if (config->hStream != NULL && config->hStream != CU_STREAM_LEGACY &&
+      config->hStream != CU_STREAM_PER_THREAD) {
+    CUstream stream = config->hStream;
+    int capturing = 1;
+    /* Keep capture announcement out of the status/ownership lookup. An older
+     * driver can invalidate the capture just by querying its stream context. */
+    if (pthread_rwlock_tryrdlock(&g_capture_gate) == 0) {
+      capturing = __atomic_load_n(&g_capture_beginning, __ATOMIC_ACQUIRE) ||
+                  stream_is_capturing(stream, ptsz);
+      if (!capturing) target = stream_context(stream, ptsz);
+      pthread_rwlock_unlock(&g_capture_gate);
+    }
+    if (capturing) {
+      /* An unregistered stream can belong to a different context, including
+       * during an unrelated capture's startup. Only inspect pending state. */
+      target = capture_reg_stream_origin(stream, ptsz).ctx;
+      if (target != NULL) {
+        return launch_stack_debt_get(target, &stack->old_limit)
+                   ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS;
+      }
+    }
+    if (target == NULL) {
+      return __atomic_load_n(&g_launch_stack_debt_count, __ATOMIC_ACQUIRE)
+                 ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS;
+    }
+  }
+  if (target == NULL) return CUDA_SUCCESS;
+  int pushed = target != current;
+  if (pushed && _cuCtxPushCurrent(target) != CUDA_SUCCESS) return CUDA_SUCCESS;
+
+  CUdevice device;
+  CUresult ret = CUDA_SUCCESS;
+  int cancel_disabled = 0;
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device) != CUDA_SUCCESS) goto done;
+  int host_index = get_host_device_index_by_cuda_device(device);
+  if (host_index < 0 || host_index >= MAX_DEVICE_COUNT || !get_device_flag(host_index, memory_limit)) goto done;
+
+  int local = 0;
+  if (preflight && CUDA_INTERNAL_CHECK(cuda_library_entry, cuFuncGetAttribute, &local,
+                                      CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, function) != CUDA_SUCCESS) {
+    local = 0;
+  }
+  if (local <= 0 && !launch_stack_debt_get(target, &stack->old_limit)) goto done;
+
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &stack->cancel_state);
+  cancel_disabled = 1;
+  pthread_mutex_lock(&g_ctx_limit_lock[host_index]);
+  size_t refused_limit;
+  int recovering = launch_stack_debt_get(target, &refused_limit);
+  if (recovering) {
+    if (!launch_stack_debt_recover(target, refused_limit)) {
+      ret = CUDA_ERROR_OUT_OF_MEMORY;
+      goto unlock;
+    }
+    if (!preflight && supported && !capture_maybe_open() &&
+        CUDA_INTERNAL_CHECK(cuda_library_entry, cuFuncGetAttribute, &local,
+                            CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, function) != CUDA_SUCCESS) {
+      local = 0;
+    }
+  }
+  if (local <= 0) goto unlock;
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetLimit, &stack->old_limit,
+                          CU_LIMIT_STACK_SIZE) != CUDA_SUCCESS) {
+    goto unlock;
+  }
+  /* A concurrent setter can lower even an adequate stack before submission. */
+  if ((size_t)local <= stack->old_limit) goto submit;
+
+  int attr = 0;
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuFuncGetAttribute, &attr,
+                          CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, function) != CUDA_SUCCESS ||
+      attr < 0 || config->sharedMemBytes > (unsigned int)attr) {
+    goto unlock;
+  }
+  unsigned int dimensions[] = {config->blockDimX, config->blockDimY, config->blockDimZ,
+                               config->gridDimX, config->gridDimY, config->gridDimZ};
+  CUdevice_attribute dimension_attributes[] = {
+      CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_X, CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Y,
+      CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Z, CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X,
+      CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y, CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z};
+  for (size_t i = 0; i < sizeof(dimensions) / sizeof(dimensions[0]); i++) {
+    if (dimensions[i] == 0 ||
+        CUDA_INTERNAL_CHECK(cuda_library_entry, cuDeviceGetAttribute, &attr,
+                            dimension_attributes[i], device) != CUDA_SUCCESS ||
+        attr <= 0 || dimensions[i] > (unsigned int)attr) {
+      goto unlock;
+    }
+  }
+  int threads = 0;
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuFuncGetAttribute, &threads,
+                          CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, function) != CUDA_SUCCESS ||
+      threads <= 0 || (uint64_t)config->blockDimX * config->blockDimY * config->blockDimZ >
+          (uint64_t)threads) {
+    goto unlock;
+  }
+
+  if (cooperative) {
+    int blocks, sm_count;
+    int block_size = config->blockDimX * config->blockDimY * config->blockDimZ;
+    uint64_t grid_size = (uint64_t)config->gridDimX * config->gridDimY * config->gridDimZ;
+    if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuDeviceGetAttribute, &attr,
+                            CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH, device) != CUDA_SUCCESS || !attr ||
+        CUDA_INTERNAL_CHECK(cuda_library_entry, cuDeviceGetAttribute, &sm_count,
+                            CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device) != CUDA_SUCCESS ||
+        CUDA_INTERNAL_CHECK(cuda_library_entry, cuOccupancyMaxActiveBlocksPerMultiprocessor,
+                            &blocks, function, block_size, (size_t)config->sharedMemBytes) != CUDA_SUCCESS ||
+        grid_size > (uint64_t)blocks * sm_count) goto unlock;
+  }
+
+  driver_growth_t growth;
+  driver_growth_begin(&growth, device);
+  if (!launch_stack_debt_reserve(target, stack->old_limit)) {
+    ret = CUDA_ERROR_OUT_OF_MEMORY;
+    goto unlock;
+  }
+  if (pthread_rwlock_tryrdlock(&g_capture_gate) != 0) goto skip_raise;
+  if (capture_maybe_open() || stream_is_capturing(config->hStream, ptsz)) {
+    pthread_rwlock_unlock(&g_capture_gate);
+    goto skip_raise;
+  }
+  ret = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxSetLimit, CU_LIMIT_STACK_SIZE, (size_t)local);
+  pthread_rwlock_unlock(&g_capture_gate);
+  if (ret == CUDA_SUCCESS) {
+    /* Admission can take the quota lock and trim a Graph pool. The trim can
+     * take the capture gate itself, so run admission outside that gate. */
+    if (driver_growth_refused(&growth)) {
+      if (launch_stack_restore(stack->old_limit)) launch_stack_debt_forget(target);
+      ret = CUDA_ERROR_OUT_OF_MEMORY;
+      goto unlock;
+    }
+    launch_stack_debt_forget(target);
+    stack->raised = 1;
+    goto submit;
+  }
+  launch_stack_debt_forget(target);
+  if (ret != CUDA_ERROR_OUT_OF_MEMORY) ret = CUDA_SUCCESS;
+  goto unlock;
+
+skip_raise:
+  launch_stack_debt_forget(target);
+  if (recovering) ret = CUDA_ERROR_OUT_OF_MEMORY;
+unlock:
+  pthread_mutex_unlock(&g_ctx_limit_lock[host_index]);
+  goto done;
+submit:
+  stack->context = target;
+  stack->host_index = host_index;
+done:
+  if (pushed) {
+    CUcontext popped = NULL;
+    _cuCtxPopCurrent(&popped);
+  }
+  if (cancel_disabled && stack->context == NULL) {
+    pthread_setcancelstate(stack->cancel_state, NULL);
+  }
+  return ret;
+}
+
+static void launch_stack_end(launch_stack_t *stack, CUresult result) {
+  if (stack->context == NULL) return;
+  if (stack->raised && result != CUDA_SUCCESS) {
+    if (_cuCtxPushCurrent(stack->context) == CUDA_SUCCESS) {
+      launch_stack_restore(stack->old_limit);
+      CUcontext popped;
+      _cuCtxPopCurrent(&popped);
+    } else {
+      LOGGER(WARNING, "could not enter launch context to restore its stack");
+    }
+  }
+  pthread_mutex_unlock(&g_ctx_limit_lock[stack->host_index]);
+}
+
+CUresult _cuMemHostRegister(void *p, size_t bytesize, unsigned int Flags) {
+  driver_growth_t g;
+  driver_growth_begin_current(&g);
   CUresult ret = CUDA_ERROR_NOT_FOUND;
   if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemHostRegister_v2))) {
     ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemHostRegister_v2, p, bytesize, Flags);
   } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemHostRegister))) {
     ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemHostRegister, p, bytesize, Flags);
   }
-  if (likely(ret == CUDA_SUCCESS)) {
-    CUdevice device;
-    if (unlikely(CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device) != CUDA_SUCCESS)) {
-      goto DONE;
-    }
-    // Post check for exceeding memory limit.
-    int host_index = -1;
-    if (prepare_memory_allocation(device, 0, 0, &host_index, &lock) == MEMORY_PATH_OOM) {
-      metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
-      CUDA_INTERNAL_CHECK(cuda_library_entry, cuMemHostUnregister, p);
-      ret = CUDA_ERROR_OUT_OF_MEMORY;
-    }
+  if (ret == CUDA_SUCCESS && driver_growth_refused(&g)) {
+    CUresult undo = CUDA_INTERNAL_CHECK(cuda_library_entry, cuMemHostUnregister, p);
+    if (undo == CUDA_SUCCESS) return CUDA_ERROR_OUT_OF_MEMORY;
+    LOGGER(WARNING, "could not undo over-limit host registration, return: %d", undo);
   }
-DONE:
-  unlock_gpu_device(&lock);
   return ret;
 }
 
@@ -7560,25 +9561,17 @@ CUresult cuMemHostRegister(void *p, size_t bytesize, unsigned int Flags) {
 }
 
 CUresult cuMemHostAlloc(void **pp, size_t bytesize, unsigned int Flags) {
-  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
+  driver_growth_t g;
+  driver_growth_begin_current(&g);
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemHostAlloc, pp, bytesize, Flags);
-  if (likely(ret == CUDA_SUCCESS)) {
-    CUdevice device;
-    if (unlikely(CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device) != CUDA_SUCCESS)) {
-      goto DONE;
+  if (ret == CUDA_SUCCESS && driver_growth_refused(&g)) {
+    CUresult undo = CUDA_INTERNAL_CHECK(cuda_library_entry, cuMemFreeHost, *pp);
+    if (undo == CUDA_SUCCESS) {
+      *pp = NULL;
+      return CUDA_ERROR_OUT_OF_MEMORY;
     }
-    // Post check for exceeding memory limit.
-    int host_index = -1;
-    if (prepare_memory_allocation(device, 0, 0, &host_index, &lock) == MEMORY_PATH_OOM) {
-      metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
-      if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuMemFreeHost, *pp) == CUDA_SUCCESS) {
-        *pp = NULL;
-      }
-      ret = CUDA_ERROR_OUT_OF_MEMORY;
-    }
+    LOGGER(WARNING, "could not free an over-limit host allocation, return: %d", undo);
   }
-DONE:
-  unlock_gpu_device(&lock);
   return ret;
 }
 

@@ -221,6 +221,92 @@ static void failed_create(void) {
   layer_destroy_instance(&g_instance_one);
 }
 
+static void group_submits(int limit_second) {
+  static mock_handle_t second = {&g_key_one};
+  static mock_handle_t cmd = {&g_key_one};
+  setup();
+  g_chain[0].physical_count = 2;
+  g_chain[0].physicals[1] = MOCK_PHYS(&second);
+  g_chain[0].vendor[1] = 0x10DE;
+  g_chain[0].driver_writes_uuid[1] = 1;
+  memcpy(g_chain[0].uuid[1], k_uuid_a, VK_UUID_SIZE);
+  g_chain[0].uuid[1][0] = 0xb1;
+  snprintf(g_stub.slot_uuid[1], sizeof(g_stub.slot_uuid[1]), "GPU-b1234567-89ab-cdef-1032-547698badcfe");
+  g_stub.slot_active[1] = 1;
+  g_stub.core_limit[1] = limit_second;
+
+  VkPhysicalDevice members[] = {MOCK_PHYS(&g_a), MOCK_PHYS(&second)};
+  VkDeviceGroupDeviceCreateInfo group = {.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO,
+                                        .physicalDeviceCount = 2, .pPhysicalDevices = members};
+  VkDevice out;
+  REQUIRE(layer_create_device_with(0, &g_a, &g_device_one, VK_SUCCESS, &group, &out) == VK_SUCCESS,
+          "create device group");
+  CHECK(g_stub.attach_calls == 1 + limit_second, "group attaches=%d", g_stub.attach_calls);
+
+  VkCommandBuffer command = (VkCommandBuffer)&cmd;
+  const uint32_t masks[] = {2, 1, 3};
+  PFN_vkQueueSubmit submit = (PFN_vkQueueSubmit)device_fn("vkQueueSubmit");
+  REQUIRE(submit != NULL, "group vkQueueSubmit missing");
+  for (unsigned i = 0; i < sizeof(masks) / sizeof(masks[0]); ++i) {
+    VkDeviceGroupSubmitInfo mask = {.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO,
+                                  .commandBufferCount = 1, .pCommandBufferDeviceMasks = &masks[i]};
+    VkSubmitInfo info = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &mask,
+                         .commandBufferCount = 1, .pCommandBuffers = &command};
+    int before = g_stub.charge_calls;
+    CHECK(submit((VkQueue)&g_queue, 1, &info, VK_NULL_HANDLE) == VK_SUCCESS, "group submit result");
+    int expected = !!(masks[i] & 1) + ((masks[i] & 2) ? limit_second : 0);
+    CHECK(g_stub.charge_calls - before == expected, "legacy group mask %u charges=%d expected=%d",
+          masks[i], g_stub.charge_calls - before, expected);
+    if (expected) {
+      CHECK(g_stub.charge_host == ((limit_second && (masks[i] & 2)) ? 1 : 2),
+            "legacy group mask %u last charged slot=%d", masks[i], g_stub.charge_host);
+    }
+    CHECK(g_chain[0].charges_at_submit == g_stub.charge_calls, "legacy group charge ordering");
+  }
+
+  const char *names[] = {"vkQueueSubmit2", "vkQueueSubmit2KHR"};
+  const uint32_t masks2[] = {2, 1, 3, 0};
+  for (unsigned entry = 0; entry < sizeof(names) / sizeof(names[0]); ++entry) {
+    PFN_vkQueueSubmit2 submit2 = (PFN_vkQueueSubmit2)device_fn(names[entry]);
+    REQUIRE(submit2 != NULL, "group %s missing", names[entry]);
+    for (unsigned i = 0; i < sizeof(masks2) / sizeof(masks2[0]); ++i) {
+      VkCommandBufferSubmitInfo buffer = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+                                          .commandBuffer = command, .deviceMask = masks2[i]};
+      VkSubmitInfo2 info = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+                           .commandBufferInfoCount = 1, .pCommandBufferInfos = &buffer};
+      int before = g_stub.charge_calls;
+      CHECK(submit2((VkQueue)&g_queue, 1, &info, VK_NULL_HANDLE) == VK_SUCCESS, "group %s result", names[entry]);
+      uint32_t selected = masks2[i] ? masks2[i] : 3;
+      int expected = !!(selected & 1) + ((selected & 2) ? limit_second : 0);
+      CHECK(g_stub.charge_calls - before == expected, "%s group mask %u charges=%d expected=%d",
+            names[entry], masks2[i], g_stub.charge_calls - before, expected);
+      if (expected) {
+        CHECK(g_stub.charge_host == ((limit_second && (selected & 2)) ? 1 : 2),
+              "%s group mask %u last charged slot=%d", names[entry], masks2[i], g_stub.charge_host);
+      }
+      CHECK(g_chain[0].charges_at_submit == g_stub.charge_calls, "%s group charge ordering", names[entry]);
+    }
+  }
+  VkSubmitInfo default_submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                                 .commandBufferCount = 1, .pCommandBuffers = &command};
+  int before = g_stub.charge_calls;
+  CHECK(submit((VkQueue)&g_queue, 1, &default_submit, VK_NULL_HANDLE) == VK_SUCCESS,
+        "legacy submit without group info");
+  CHECK(g_stub.charge_calls == before + 1 && g_stub.charge_host == 2, "legacy default device");
+
+  uint32_t repeated_mask = 1;
+  VkDeviceGroupSubmitInfo repeated_group = {.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO,
+                                          .commandBufferCount = 1,
+                                          .pCommandBufferDeviceMasks = &repeated_mask};
+  VkSubmitInfo batch[] = {default_submit, default_submit};
+  batch[1].pNext = &repeated_group;
+  before = g_stub.charge_calls;
+  CHECK(submit((VkQueue)&g_queue, 2, batch, VK_NULL_HANDLE) == VK_SUCCESS, "legacy group batch");
+  CHECK(g_stub.charge_calls == before + 1 && g_stub.charge_host == 2, "charge once per batch");
+  CHECK(g_chain[0].submit_calls == 5 && g_chain[0].submit2_calls == 8, "group forwarding counts");
+  teardown();
+}
+
 int main(void) {
   layer_open();
   attaches_with_geometry();
@@ -234,5 +320,7 @@ int main(void) {
   submits_charged();
   unlimited_untouched();
   submit2_names_as_the_driver();
+  group_submits(1);
+  group_submits(0);
   return vk_test_report("test_vk_sm");
 }

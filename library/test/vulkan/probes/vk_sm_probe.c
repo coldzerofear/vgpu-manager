@@ -30,6 +30,7 @@
  *               with DEPTH=1 the GPU idles that long (default 0)
  *   RUN_SECONDS run time                             (default 10)
  *   ITERS2      from half time on, use this ITERS    (default: unchanged)
+ *   VERIFY_OUTPUT=1 reads a final known dispatch after timing ends
  *
  * Output: "SM ..." geometry, one "SEC ..." line per second, one "SUMMARY ...". */
 #include "probe_vk.h"
@@ -77,7 +78,10 @@ static int cmp_double(const void *a, const void *b) {
   X(vkGetQueryPoolResults)                                                      \
   X(vkCreateFence)                                                              \
   X(vkWaitForFences)                                                            \
-  X(vkResetFences)
+  X(vkResetFences)                                                              \
+  X(vkMapMemory)                                                                \
+  X(vkUnmapMemory)                                                              \
+  X(vkCmdPipelineBarrier)
 
 typedef struct {
 #define X(n) PFN_##n n;
@@ -135,7 +139,20 @@ int main(void) {
   VkMemoryRequirements req;
   f.vkGetBufferMemoryRequirements(v.device, buf, &req);
   VkDeviceMemory mem;
-  VKCHECK(probe_vk_alloc(&v, (uint32_t)probe_vk_vram_type(&v), req.size, NULL, &mem));
+  int verify = env_ul("VERIFY_OUTPUT", 0) != 0;
+  int memory_type = probe_vk_vram_type(&v);
+  if (verify) {
+    memory_type = -1;
+    VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    for (uint32_t i = 0; i < v.mem.memoryTypeCount; i++) {
+      if ((req.memoryTypeBits & (1u << i)) && (v.mem.memoryTypes[i].propertyFlags & host) == host) {
+        memory_type = (int)i;
+        if (v.mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) break;
+      }
+    }
+    if (memory_type < 0) DIE("no host-coherent memory for verification");
+  }
+  VKCHECK(probe_vk_alloc(&v, (uint32_t)memory_type, req.size, NULL, &mem));
   VKCHECK(f.vkBindBufferMemory(v.device, buf, mem, 0));
 
   VkShaderModuleCreateInfo smci = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
@@ -294,6 +311,43 @@ int main(void) {
          g_lat_n ? g_lat_ms[g_lat_n / 2] : 0.0, g_lat_n ? g_lat_ms[g_lat_n * 99 / 100] : 0.0,
          g_lat_n ? g_lat_ms[g_lat_n - 1] : 0.0);
   VKCHECK(v.vkDeviceWaitIdle(v.device));
+  if (verify) {
+    if (total_submits == 0) DIE("no timed Vulkan submits completed");
+    void *mapped = NULL;
+    VKCHECK(f.vkMapMemory(v.device, mem, 0, VK_WHOLE_SIZE, 0, &mapped));
+    float *output = mapped;
+    for (unsigned int i = 0; i < 256; i++) output[i] = -1.0f;
+
+    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                  .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    VKCHECK(f.vkResetCommandBuffer(cb[0], 0));
+    VKCHECK(f.vkBeginCommandBuffer(cb[0], &bi));
+    f.vkCmdBindPipeline(cb[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    f.vkCmdBindDescriptorSets(cb[0], VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, NULL);
+    uint32_t zero_iters = 0;
+    f.vkCmdPushConstants(cb[0], pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &zero_iters);
+    f.vkCmdDispatch(cb[0], 1, 1, 1);
+    VkMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                               .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                               .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+    f.vkCmdPipelineBarrier(cb[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                           0, 1, &barrier, 0, NULL, 0, NULL);
+    VKCHECK(f.vkEndCommandBuffer(cb[0]));
+    VKCHECK(f.vkResetFences(v.device, 1, &fence[0]));
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                           .commandBufferCount = 1, .pCommandBuffers = &cb[0]};
+    VKCHECK(v.vkQueueSubmit(queue, 1, &submit, fence[0]));
+    VKCHECK(f.vkWaitForFences(v.device, 1, &fence[0], VK_TRUE, UINT64_MAX));
+    for (unsigned int i = 0; i < 256; i++) {
+      float expected = (float)i * 1.0e-3f + 1.0f + 0.999f;
+      if (!(output[i] >= expected - 1.0e-5f && output[i] <= expected + 1.0e-5f)) {
+        DIE("Vulkan output %u: got %.8f expected %.8f", i, output[i], expected);
+      }
+    }
+    f.vkUnmapMemory(v.device, mem);
+    puts("Vulkan compute readback: PASS (256 words)");
+  }
+
   probe_vk_close(&v);
   return 0;
 }

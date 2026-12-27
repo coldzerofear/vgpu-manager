@@ -133,7 +133,7 @@ add_library(vgpu-control SHARED
     include/orphan.h
     src/orphan.c
     ${VGPU_VULKAN_OBJECTS})
-target_link_libraries(vgpu-control ${STATIC_C_LIBRARIES})
+target_link_libraries(vgpu-control ${STATIC_C_LIBRARIES} ${CMAKE_DL_LIBS})
 target_compile_options(vgpu-control PUBLIC $<$<COMPILE_LANGUAGE:CXX>:-std=c++11>)
 
 # Tighten the dynamic-symbol surface of libvgpu-control.so.
@@ -422,6 +422,43 @@ if(BUILD_SM_NODE_TESTS)
     target_include_directories(test_session_pids_concurrency PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
+    # Stand-in downstream provider loaded with dlopen() by the provider tests.
+    add_library(session_downstream_fixture SHARED
+        test/nogpu/session_downstream_fixture.c)
+    target_include_directories(session_downstream_fixture PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+    # Checkpoint provider ABI, fail-closed paths and downstream chaining, with
+    # the real provider source over a temporary session tree (no GPU).
+    add_executable(test_session_provider
+        test/nogpu/test_session_provider.c
+        src/cuda_originals.c
+        src/nvml_originals.c
+        src/cuda_hook.c
+        src/nvml_hook.c
+        src/loader.c
+        src/register.c
+        src/checkpoint_provider.c
+        ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_session_provider PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_definitions(test_session_provider PRIVATE
+        SESSION_FIXTURE_SO_PATH="$<TARGET_FILE:session_downstream_fixture>")
+    add_dependencies(test_session_provider session_downstream_fixture)
+
+    add_executable(test_device_config_env
+        test/nogpu/test_device_config_env.c
+        src/cuda_originals.c
+        src/nvml_originals.c
+        src/cuda_hook.c
+        src/nvml_hook.c
+        src/loader.c
+        src/register.c
+        src/checkpoint_provider.c
+        ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_device_config_env PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
     add_executable(test_sm_node_init_lock
         test/nogpu/test_sm_node_init_lock.c
         src/cuda_originals.c
@@ -491,6 +528,20 @@ if(BUILD_SM_NODE_TESTS)
         src/checkpoint_provider.c
         ${VGPU_NODRIVER_SRCS})
     target_include_directories(test_orphan_export_refusal PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    # Contexts, modules and context limits against the memory limit: the hooks
+    # run for real over a fake driver and a fake NVML.
+    add_executable(test_driver_growth_limit
+        test/nogpu/test_driver_growth_limit.c
+        src/cuda_originals.c
+        src/nvml_originals.c
+        src/cuda_hook.c
+        src/nvml_hook.c
+        src/loader.c
+        src/register.c
+        src/checkpoint_provider.c
+        ${VGPU_NODRIVER_SRCS})
+    target_include_directories(test_driver_growth_limit PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
     # libcuda that cannot be opened (a graphics,utility container): the real
     # loader, so the whole library the way test_session_pids_concurrency has it.
@@ -669,6 +720,8 @@ foreach(vgpu_nogpu_test
         test_gpu_device_lock
         test_session_paths
         test_session_pids_concurrency
+        test_session_provider
+        test_device_config_env
         test_cuda_absent
         test_cgroup_match
         test_container_pid
