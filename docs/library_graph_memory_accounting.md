@@ -2961,4 +2961,6 @@ CPU-only worker 已完成真实端到端验收：隔离 guest 通过 `GPU_ABSENT
 
 隔离 host PID 复用已完成真实 guest 验收：在同一 guest PID namespace 中两次取得 PID `29000`，`/proc/<pid>/stat` 的 starttime 分别为 `35913` 和 `35929`。旧进程退出并回绕同一 PID 后，库的 vmem 账本保留新进程对应槽位和 `641728512` 字节；新进程退出后再次回收为零。夹具输出 `PID_LEDGER_EXIT=0`，证据 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/pid-ledger-vm.ySbJr9/`。guest 使用 TCG 启动较慢，但没有改变该进程身份复用结论。
 
-四框架安装前置仍未齐：CuPy CUDA 12.1 变体已使用最终 Release 完成 native 与 `LD_PRELOAD` 两行 GPU smoke，均退出 0，GPU checksum 均为 `16777216`，预加载行确认映射 `libvgpu-control.so`，归档 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/framework-smoke.JSzgJR/` 且 `artifacts.sha256` 全部通过。PyTorch 安装超时退出 124；TensorFlow 和 MXNet wheel 虽分别从 pip 文件描述符恢复到约 316/319 MB，但续传在 900 秒后仍超时，未通过 SHA256，尚未执行三者及四框架完整原生/预加载 GPU 回读矩阵；整体 framework smoke 仍不记为通过。
+四框架按生产源码 `c07d386d` 分两套环境完成 GPU smoke。CuPy 13.6.0 CUDA 12.1 变体在 R620 使用精确 Release `134cdd1a…`，原生和预加载均退出 0、读回 `16777216`，预加载进程确认映射该库。归档 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/framework-smoke.JSzgJR/`，产物哈希已校验。
+
+PyTorch 2.5.1+cu124、TensorFlow 2.21.0、MXNet 1.9.1 复用 GTX 1050 Ti 上已有的依赖，以 `c07d386dfb96e4ba73449d7ff3bb98b4a3ef806a` 的 Git 归档在 580.196.07 / CUDA 12.9 环境重建 Release 库，SHA256 `351f7a98137588ecc6afc58e4a716d393d410787f16617313b1178e0cba8d57e`。三框架各自的原生和预加载共六行均退出 0，设备 ordinal 0、UUID `GPU-49aa2e6a-33f3-99dd-e08b-ea4beb0e0d28`，同步主机读回均为 `16777216`；原生行无 vGPU 库映射，预加载行确认映射上述重建文件。退出表、库与源码归档哈希、设备身份及日志哈希在 `/var/tmp/vgpu-c07d386d-pascal-frameworks.2e3B7g/`。这六行核销同生产源码的框架 smoke；R620 精确 `134cdd1a…` 上仍只有 CuPy 的框架结果，此前另三个框架的安装或下载超时保留为环境记录。
