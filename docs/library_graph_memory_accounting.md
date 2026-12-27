@@ -3068,3 +3068,11 @@ Rocky 制品。DRA Ubuntu 单库证据及默认 Rocky DRA 未完成状态仍保�
   Vulkan 单成员组与 CUDA/Vulkan 混合提交均验证。实测拓扑未提供多成员
   Vulkan device group。Classic/DRA 真 Pod 和四框架证据对应此前的
   `c07d386d` 源码及相应制品，本轮重新验证范围为运行库。
+- 同一源码的 R620 GPU ASan/UBSan 定向套件 7/7、退出 0，覆盖两版
+  Graph 与 async ledger、VMM accounting、Graph pool trim 与 capture。
+  诊断库 SHA256
+  `9ae17e058667df02cd20bddcf733ac9bd4f0fa9c14b4c360fadf4b220a170d19`。
+  GPU runner 按约定关闭驱动退出时的 LSan，配套无 GPU 测试使用其构建默认值。
+- 尚存已知边界为默认 async pool 复用/capture 误拒、device malloc heap
+  首用增长，以及持续采样异常时 Vulkan 的忙碌率偏差。非零 locality、
+  多成员 Vulkan 组和初始化后 CUDA fork 另需匹配的硬件或驱动。
