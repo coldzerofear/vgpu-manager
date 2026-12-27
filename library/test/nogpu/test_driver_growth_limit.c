@@ -69,6 +69,9 @@ CUresult cuCtxSetLimit(CUlimit limit, size_t value);
 CUresult cuLaunchKernel(CUfunction f, unsigned int gx, unsigned int gy, unsigned int gz,
                         unsigned int bx, unsigned int by, unsigned int bz, unsigned int shared,
                         CUstream stream, void **params, void **extra);
+CUresult cuLaunchKernel_ptsz(CUfunction f, unsigned int gx, unsigned int gy, unsigned int gz,
+                             unsigned int bx, unsigned int by, unsigned int bz, unsigned int shared,
+                             CUstream stream, void **params, void **extra);
 CUresult cuMemAllocPitch_v2(CUdeviceptr *ptr, size_t *pitch, size_t width, size_t height, unsigned int element);
 CUresult cuMemAlloc_v2(CUdeviceptr *ptr, size_t bytes);
 CUresult cuMemHostAlloc(void **ptr, size_t bytes, unsigned int flags);
@@ -1651,7 +1654,30 @@ CUresult cuStreamBeginCaptureToGraph(CUstream stream, CUgraph graph,
 CUresult cuStreamEndCapture(CUstream stream, CUgraph *graph);
 
 static int g_launch_capture_started;
+static int g_launch_capture_invalidated, g_launch_capture_context_queries;
+static CUcontext g_launch_capture_owner;
 static const CUstream launch_capture_stream = (CUstream)0x910;
+
+static CUresult drv_launch_stream_context(CUstream stream, CUcontext *ctx) {
+  CHECK(stream == launch_capture_stream, "unexpected stream context query");
+  if (g_launch_capture_started) {
+    g_launch_capture_context_queries++;
+    g_launch_capture_invalidated = 1;
+    return CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
+  }
+  *ctx = g_launch_capture_owner;
+  return CUDA_SUCCESS;
+}
+
+static CUresult drv_launch_capture_status(CUstream stream, CUstreamCaptureStatus *status) {
+  if (stream != launch_capture_stream || !g_launch_capture_started) {
+    *status = CU_STREAM_CAPTURE_STATUS_NONE;
+  } else {
+    *status = g_launch_capture_invalidated ? CU_STREAM_CAPTURE_STATUS_INVALIDATED
+                                           : CU_STREAM_CAPTURE_STATUS_ACTIVE;
+  }
+  return CUDA_SUCCESS;
+}
 
 static CUresult drv_launch_capture_begin(CUstream stream, CUgraph graph,
                                         const CUgraphNode *dependencies,
@@ -1659,11 +1685,17 @@ static CUresult drv_launch_capture_begin(CUstream stream, CUgraph graph,
                                         size_t count, CUstreamCaptureMode mode) {
   (void)dependencies; (void)edges; (void)count; (void)mode;
   CHECK(stream == launch_capture_stream && graph == GRAPH, "unexpected capture origin");
+  g_launch_capture_started = 1;
   return CUDA_SUCCESS;
 }
 
 static CUresult drv_launch_capture_end(CUstream stream, CUgraph *graph) {
   CHECK(stream == launch_capture_stream, "unexpected capture end stream");
+  g_launch_capture_started = 0;
+  if (g_launch_capture_invalidated) {
+    *graph = NULL;
+    return CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
+  }
   *graph = GRAPH;
   return CUDA_SUCCESS;
 }
@@ -1677,7 +1709,6 @@ static void *start_launch_capture(void *arg) {
 
 static CUresult drv_launch_pool_start_capture(CUdevice dev, CUgraphMem_attribute attr, void *value) {
   if (!g_launch_capture_started) {
-    g_launch_capture_started = 1;
     CUresult ret = CUDA_ERROR_UNKNOWN;
     pthread_t thread;
     REQUIRE(pthread_create(&thread, NULL, start_launch_capture, &ret) == 0, "start capture thread");
@@ -1693,20 +1724,31 @@ static CUresult launch_with_stack(void) {
 static CUresult drv_launch_success(CUfunction fn, unsigned int gx, unsigned int gy, unsigned int gz,
                                    unsigned int bx, unsigned int by, unsigned int bz, unsigned int shared,
                                    CUstream stream, void **params, void **extra) {
+  if (stream == launch_capture_stream && g_launch_capture_invalidated) {
+    return CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
+  }
   CUresult ret = drv_launch_failure(fn, gx, gy, gz, bx, by, bz, shared, stream, params, extra);
   return ret == CUDA_ERROR_INVALID_VALUE ? CUDA_SUCCESS : ret;
 }
 
-static void launch_growth_with_open_capture(void) {
+static void launch_growth_with_open_capture(CUcontext capture_owner) {
   const unsigned long long used = LIMIT - 32 * MIB;
   state(used, 0);
   g_stack = 1024;
   g_pool = MIB;
   g_launch_capture_started = 0;
+  g_launch_capture_invalidated = 0;
+  g_launch_capture_context_queries = 0;
+  g_launch_capture_owner = capture_owner;
   g_limit_test_release = 1;
   CUDA_FAKE(cuFuncGetAttribute, drv_launch_function_attr);
   CUDA_FAKE(cuDeviceGetAttribute, drv_launch_device_attr);
   CUDA_FAKE(cuLaunchKernel, drv_launch_success);
+  CUDA_FAKE(cuLaunchKernel_ptsz, drv_launch_success);
+  CUDA_FAKE(cuStreamGetCtx, drv_launch_stream_context);
+  CUDA_FAKE(cuStreamGetCtx_ptsz, drv_launch_stream_context);
+  CUDA_FAKE(cuStreamIsCapturing, drv_launch_capture_status);
+  CUDA_FAKE(cuStreamIsCapturing_ptsz, drv_launch_capture_status);
   CUDA_FAKE(cuDeviceGetGraphMemAttribute, drv_launch_pool_start_capture);
   CUDA_FAKE(cuStreamBeginCaptureToGraph, drv_launch_capture_begin);
   CUDA_FAKE(cuStreamEndCapture, drv_launch_capture_end);
@@ -1725,6 +1767,22 @@ static void launch_growth_with_open_capture(void) {
   ret = launch_with_stack();
   CHECK(ret == CUDA_SUCCESS && g_limit_test_entered && g_sets == 1,
         "unrelated context blocked during capture: ret %d sets %d", ret, g_sets);
+  for (int ptsz = 0; ptsz <= 1; ptsz++) {
+    const CUcontext contexts[] = {CTX, CTX_B};
+    for (size_t i = 0; i < sizeof(contexts) / sizeof(contexts[0]); i++) {
+      /* Try both current contexts to check that the explicit stream is authoritative. */
+      g_current_ctx = contexts[i];
+      g_limit_test_entered = 0;
+      ret = (ptsz ? cuLaunchKernel_ptsz : cuLaunchKernel)(
+          FUNCTION, 1, 1, 1, 32, 1, 1, 0, launch_capture_stream, NULL, NULL);
+      CUresult expected = capture_owner == CTX ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS;
+      CHECK(ret == expected && g_limit_test_entered == (expected == CUDA_SUCCESS) &&
+            g_launch_capture_context_queries == 0 && g_sets == 1 && g_current_ctx == contexts[i],
+            "explicit capture launch ptsz=%d owner=%p current=%p: ret %d submitted %d unsafe queries %d sets %d",
+            ptsz, (void *)capture_owner, (void *)contexts[i], ret, g_limit_test_entered,
+            g_launch_capture_context_queries, g_sets);
+    }
+  }
   g_current_ctx = CTX;
   g_limit_test_entered = 0;
   CUgraph graph = NULL;
@@ -1747,6 +1805,11 @@ static void launch_growth_with_open_capture(void) {
   CUDA_FAKE(cuFuncGetAttribute, NULL);
   CUDA_FAKE(cuDeviceGetAttribute, NULL);
   CUDA_FAKE(cuLaunchKernel, NULL);
+  CUDA_FAKE(cuLaunchKernel_ptsz, NULL);
+  CUDA_FAKE(cuStreamGetCtx, NULL);
+  CUDA_FAKE(cuStreamGetCtx_ptsz, NULL);
+  CUDA_FAKE(cuStreamIsCapturing, NULL);
+  CUDA_FAKE(cuStreamIsCapturing_ptsz, NULL);
   CUDA_FAKE(cuStreamBeginCaptureToGraph, NULL);
   CUDA_FAKE(cuStreamEndCapture, NULL);
 }
@@ -3355,7 +3418,8 @@ int main(void) {
   launch_limit_serialization(0);
   launch_limit_serialization(1);
   launch_growth_with_capture_announcement();
-  launch_growth_with_open_capture();
+  launch_growth_with_open_capture(CTX);
+  launch_growth_with_open_capture(CTX_B);
   limit_waits_do_not_block_allocation();
   graph_and_setter_do_not_overwrite_stack();
   rollback_failures();

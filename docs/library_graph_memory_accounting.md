@@ -3147,3 +3147,23 @@ capture，分别验证首次 OOM、打开期间重试、同卡不同 context、�
 前述 R620 真机证据属于此次追加修复前的生产源码；本次交错由驱动桩
 定向验证。本地 Classic/DRA 的精确制品双 Pod 复跑已由发布范围决策豁免，
 前文保留各制品对应的部署证据。
+
+### 待恢复栈与显式流 capture
+
+CUDA 550 上，对正在 capture 的显式流调用 `cuStreamGetCtx` 会使
+capture 失效。进程中存在待恢复栈时，普通 kernel launch 通过
+capture 门保护状态与归属查询，避免并发的 capture 开始插入两次查询之间。
+对于 capture 中的显式流，使用 capture 开始前记录的流 context。
+对于没有归属记录的流，沿用 capture 分配路径的当前 context 回退。
+若该 context 尚有待恢复栈，则返回 OOM，恢复留给 capture 结束后的重试。
+其他 context 的 launch 交给驱动捕获。
+
+`test_driver_growth_limit` 注入 CUDA 550 的查询失败与 capture 失效行为。
+显式流归属和 current context 分别在两个 context 间组合，覆盖普通及
+PTSZ 入口。旧源码 10 个断言失败（8 个 launch、2 个结束 capture）。
+修复后，待恢复 context 返回 OOM 且无驱动提交，另一 context 正常捕获，
+两次结束均返回原 graph。默认流、紧额复查与释放后的重试也保留。
+Release 和 ASan/UBSan 各通过 1,593 个断言及 40 项无 GPU 测试。
+Vulkan mock 在 Release 通过 10 项，ASan/UBSan 通过 9 项，
+`test_vk_dlsym` 按构建约定跳过。
+该交错由驱动桩验证，R620 实测归档对应本节追加修复之前的源码。

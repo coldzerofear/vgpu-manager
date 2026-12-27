@@ -2703,16 +2703,19 @@ static capture_origin_t stream_origin_before_capture(CUstream stream, int ptsz) 
   return origin;
 }
 
-/* The device stream's capture began on, -1 if the registry has no answer. */
-static int capture_reg_stream_device(CUstream stream, int ptsz) {
-  int dev = -1;
+/* Stream ownership recorded before capture, when the driver can be queried. */
+static capture_origin_t capture_reg_stream_origin(CUstream stream, int ptsz) {
+  capture_origin_t origin = {-1, NULL};
   uintptr_t key, key2;
   capture_reg_key(stream, ptsz, &key, &key2);
   pthread_mutex_lock(&g_capture_reg_lock);
   const capture_reg_t *e = (const capture_reg_t *)slot_table_find(&g_capture_reg, key, key2);
-  if (e != NULL) dev = e->stream_dev;
+  if (e != NULL) {
+    origin.dev = e->stream_dev;
+    origin.ctx = e->stream_ctx;
+  }
   pthread_mutex_unlock(&g_capture_reg_lock);
-  return dev;
+  return origin;
 }
 
 /* The device cuMemAllocAsync lands on: the stream's, which
@@ -2725,8 +2728,8 @@ static int capture_reg_stream_device(CUstream stream, int ptsz) {
 static CUresult async_alloc_device(CUstream stream, int ptsz, CUdevice *device) {
   int dev = -1;
   if (stream != NULL && stream != CU_STREAM_PER_THREAD) {
-    dev = stream_is_capturing(stream, ptsz) ? capture_reg_stream_device(stream, ptsz)
-                                            : stream_device(stream, ptsz);
+    dev = stream_is_capturing(stream, ptsz) ? capture_reg_stream_origin(stream, ptsz).dev
+                                           : stream_device(stream, ptsz);
   }
   if (dev >= 0) {
     *device = (CUdevice)dev;
@@ -9362,7 +9365,24 @@ static CUresult launch_stack_begin(launch_stack_t *stack, CUfunction function,
   CUcontext target = current;
   if (config->hStream != NULL && config->hStream != CU_STREAM_LEGACY &&
       config->hStream != CU_STREAM_PER_THREAD) {
-    target = stream_context(config->hStream, ptsz);
+    CUstream stream = config->hStream;
+    int capturing = 1;
+    /* Keep capture announcement out of the status/ownership lookup. An older
+     * driver can invalidate the capture just by querying its stream context. */
+    if (pthread_rwlock_tryrdlock(&g_capture_gate) == 0) {
+      capturing = __atomic_load_n(&g_capture_beginning, __ATOMIC_ACQUIRE) ||
+                  stream_is_capturing(stream, ptsz);
+      if (!capturing) target = stream_context(stream, ptsz);
+      pthread_rwlock_unlock(&g_capture_gate);
+    }
+    if (capturing) {
+      /* A stream that joined an existing capture may have no registry entry.
+       * Use the current context in that case, as for capture allocations.
+       * Only inspect pending state during capture. Restore on a later launch. */
+      CUcontext owner = capture_reg_stream_origin(stream, ptsz).ctx;
+      return launch_stack_debt_get(owner != NULL ? owner : current, &stack->old_limit)
+                 ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS;
+    }
   }
   if (target == NULL) return CUDA_SUCCESS;
   int pushed = target != current;
