@@ -1546,8 +1546,7 @@ static void launch_preflight_restore_failure(void) {
     CUresult ret = cuLaunchKernel(FUNCTION, 1, 1, 1, 32, 1, 1, 0, NULL, NULL, NULL);
     const size_t expected_stack = restore_fails ? 64 * 1024 : 1024;
     const unsigned long long expected_used = restore_fails ? LIMIT + 31 * MIB : used;
-    const CUresult expected_ret = restore_fails ? CUDA_ERROR_UNKNOWN : CUDA_ERROR_OUT_OF_MEMORY;
-    CHECK(ret == expected_ret && !g_limit_test_entered &&
+    CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && !g_limit_test_entered &&
           g_sets == 2 && g_undo_attempts == 1 && g_stack == expected_stack &&
           g_used == expected_used && device_lock_free(),
           "launch preflight restore_fails=%d: ret %d submitted %d sets %d attempts %d stack %zu used %llu MiB",
@@ -1561,10 +1560,12 @@ static void launch_preflight_restore_failure(void) {
   CUDA_FAKE(cuLaunchKernel, NULL);
 }
 
-static void launch_limit_serialization(void) {
+static void launch_limit_serialization(int adequate_stack) {
   const unsigned long long used = LIMIT - 128 * MIB;
   state(used, 0);
-  g_stack = 1024;
+  g_stack = adequate_stack ? 64 * 1024 : 1024;
+  const size_t initial_stack = g_stack;
+  const int pre_submit_sets = !adequate_stack;
   CUDA_FAKE(cuFuncGetAttribute, drv_launch_function_attr);
   CUDA_FAKE(cuDeviceGetAttribute, drv_launch_device_attr);
   CUDA_FAKE(cuLaunchKernel, drv_launch_failure);
@@ -1574,13 +1575,13 @@ static void launch_limit_serialization(void) {
   REQUIRE(pthread_create(&launcher, NULL, launch_failure_thread, &launch) == 0, "start launcher");
   pthread_mutex_lock(&g_limit_test_mutex);
   while (!g_limit_test_entered) pthread_cond_wait(&g_limit_test_cond, &g_limit_test_mutex);
-  CHECK(g_sets == 1 && g_stack == 64 * 1024, "launch did not enter with its stack reserved");
+  CHECK(g_sets == pre_submit_sets && g_stack == 64 * 1024, "launch did not enter with its stack reserved");
   pthread_mutex_unlock(&g_limit_test_mutex);
   REQUIRE(pthread_create(&setter_thread, NULL, limit_thread, &setter) == 0, "start setter");
   struct timespec delay = {0, 100 * 1000 * 1000};
   nanosleep(&delay, NULL);
   pthread_mutex_lock(&g_limit_test_mutex);
-  CHECK(g_sets == 1, "setter entered before launch rollback");
+  CHECK(g_sets == pre_submit_sets, "setter entered before launch rollback");
   g_limit_test_release = 1;
   pthread_cond_broadcast(&g_limit_test_cond);
   pthread_mutex_unlock(&g_limit_test_mutex);
@@ -1588,11 +1589,55 @@ static void launch_limit_serialization(void) {
   pthread_join(setter_thread, NULL);
   CHECK(launch == CUDA_ERROR_INVALID_VALUE && setter.ret == CUDA_SUCCESS,
         "native launch return %d, setter return %d", launch, setter.ret);
-  CHECK(g_sets == 3 && g_stack == setter.value && g_used == used + (setter.value - 1024) * 1024,
+  CHECK(g_sets == (adequate_stack ? 1 : 3) && g_stack == setter.value &&
+        g_used == used - initial_stack * 1024 + setter.value * 1024,
         "failed launch rollback did not preserve the subsequent setter");
   CUDA_FAKE(cuFuncGetAttribute, NULL);
   CUDA_FAKE(cuDeviceGetAttribute, NULL);
   CUDA_FAKE(cuLaunchKernel, NULL);
+}
+
+CUresult cuStreamBeginCapture(CUstream stream);
+
+static int g_launch_capture_announcements;
+
+static CUresult drv_launch_capture_rejected(CUstream stream) {
+  (void)stream;
+  g_launch_capture_announcements++;
+  return CUDA_ERROR_INVALID_VALUE;
+}
+
+static CUresult drv_launch_pool_attr(CUdevice dev, CUgraphMem_attribute attr, void *value) {
+  /* Exercise a capture announcement while admission is reading the pool. */
+  CHECK(cuStreamBeginCapture(NULL) == CUDA_ERROR_INVALID_VALUE,
+        "capture announcement did not reach the driver");
+  return drv_graph_attr(dev, attr, value);
+}
+
+static void launch_growth_with_capture_announcement(void) {
+  state(LIMIT - 32 * MIB, 0);
+  g_stack = 1024;
+  g_pool = 31 * MIB;
+  g_launch_capture_announcements = 0;
+  g_limit_test_release = 1;
+  CUDA_FAKE(cuFuncGetAttribute, drv_launch_function_attr);
+  CUDA_FAKE(cuDeviceGetAttribute, drv_launch_device_attr);
+  CUDA_FAKE(cuLaunchKernel, drv_launch_failure);
+  CUDA_FAKE(cuDeviceGetGraphMemAttribute, drv_launch_pool_attr);
+  CUDA_FAKE(cuStreamBeginCapture, drv_launch_capture_rejected);
+
+  alarm(5);
+  CUresult ret = cuLaunchKernel(FUNCTION, 1, 1, 1, 32, 1, 1, 0, NULL, NULL, NULL);
+  alarm(0);
+  CHECK(g_launch_capture_announcements == 2 && g_pool == 0 && g_limit_test_entered &&
+        ret == CUDA_ERROR_INVALID_VALUE && device_lock_free(),
+        "capture and Graph trim progress: ret %d announcements %d pool %llu submit %d",
+        ret, g_launch_capture_announcements, g_pool, g_limit_test_entered);
+  CUDA_FAKE(cuFuncGetAttribute, NULL);
+  CUDA_FAKE(cuDeviceGetAttribute, NULL);
+  CUDA_FAKE(cuLaunchKernel, NULL);
+  CUDA_FAKE(cuDeviceGetGraphMemAttribute, drv_graph_attr);
+  CUDA_FAKE(cuStreamBeginCapture, NULL);
 }
 
 static void library_residency(void) {
@@ -3196,7 +3241,9 @@ int main(void) {
   limits();
   limit_serialization();
   launch_preflight_restore_failure();
-  launch_limit_serialization();
+  launch_limit_serialization(0);
+  launch_limit_serialization(1);
+  launch_growth_with_capture_announcement();
   limit_waits_do_not_block_allocation();
   graph_and_setter_do_not_overwrite_stack();
   rollback_failures();

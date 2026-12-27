@@ -5296,8 +5296,24 @@ typedef struct {
   CUcontext context;
   int host_index;
   int cancel_state;
+  int raised;
   size_t old_limit;
 } launch_stack_t;
+
+/* Caller owns the context-limit lock and has the target context current. */
+static void launch_stack_restore(size_t old_limit) {
+  if (pthread_rwlock_tryrdlock(&g_capture_gate) != 0) {
+    LOGGER(WARNING, "could not acquire capture gate to restore launch context stack");
+    return;
+  }
+  if (capture_maybe_open()) {
+    LOGGER(WARNING, "could not restore launch context stack during stream capture");
+  } else {
+    CUresult restore = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxSetLimit, CU_LIMIT_STACK_SIZE, old_limit);
+    if (restore != CUDA_SUCCESS) LOGGER(WARNING, "could not restore launch context stack: %d", restore);
+  }
+  pthread_rwlock_unlock(&g_capture_gate);
+}
 
 static CUresult launch_stack_begin(launch_stack_t *stack, CUfunction function,
                                    const CUlaunchConfig *config, int ptsz, int cooperative,
@@ -9288,8 +9304,8 @@ static CUresult launch_stack_begin(launch_stack_t *stack, CUfunction function,
                           CU_LIMIT_STACK_SIZE) != CUDA_SUCCESS) {
     goto unlock;
   }
-  /* There is no rollback to serialize for an already sufficient stack. */
-  if ((size_t)local <= stack->old_limit) goto unlock;
+  /* A concurrent setter can lower even an adequate stack before submission. */
+  if ((size_t)local <= stack->old_limit) goto submit;
 
   int attr = 0;
   if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuFuncGetAttribute, &attr,
@@ -9332,23 +9348,26 @@ static CUresult launch_stack_begin(launch_stack_t *stack, CUfunction function,
         grid_size > (uint64_t)blocks * sm_count) goto unlock;
   }
 
+  driver_growth_t growth;
+  driver_growth_begin(&growth, device);
   if (pthread_rwlock_tryrdlock(&g_capture_gate) != 0) goto unlock;
   if (capture_maybe_open() || stream_is_capturing(config->hStream, ptsz)) {
     pthread_rwlock_unlock(&g_capture_gate);
     goto unlock;
   }
-  driver_growth_t growth;
-  driver_growth_begin(&growth, device);
   ret = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxSetLimit, CU_LIMIT_STACK_SIZE, (size_t)local);
-  if (ret == CUDA_SUCCESS && driver_growth_refused(&growth)) {
-    CUresult restore = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxSetLimit, CU_LIMIT_STACK_SIZE, stack->old_limit);
-    if (restore != CUDA_SUCCESS) LOGGER(WARNING, "could not restore launch context stack: %d", restore);
-    pthread_rwlock_unlock(&g_capture_gate);
-    ret = restore == CUDA_SUCCESS ? CUDA_ERROR_OUT_OF_MEMORY : restore;
-    goto unlock;
-  }
   pthread_rwlock_unlock(&g_capture_gate);
-  if (ret == CUDA_SUCCESS) goto submit;
+  if (ret == CUDA_SUCCESS) {
+    /* Admission can take the quota lock and trim a Graph pool. The trim can
+     * take the capture gate itself, so run admission outside that gate. */
+    if (driver_growth_refused(&growth)) {
+      launch_stack_restore(stack->old_limit);
+      ret = CUDA_ERROR_OUT_OF_MEMORY;
+      goto unlock;
+    }
+    stack->raised = 1;
+    goto submit;
+  }
   if (ret != CUDA_ERROR_OUT_OF_MEMORY) ret = CUDA_SUCCESS;
 
 unlock:
@@ -9370,21 +9389,13 @@ done:
 
 static void launch_stack_end(launch_stack_t *stack, CUresult result) {
   if (stack->context == NULL) return;
-  /* Submission can wait on other streams. The capture gate is held only
-   * for the stack changes, and a capture begun meanwhile takes precedence. */
-  if (result != CUDA_SUCCESS) {
-    if (pthread_rwlock_tryrdlock(&g_capture_gate) != 0) {
-      LOGGER(WARNING, "could not acquire capture gate to restore launch context stack");
+  if (stack->raised && result != CUDA_SUCCESS) {
+    if (_cuCtxPushCurrent(stack->context) == CUDA_SUCCESS) {
+      launch_stack_restore(stack->old_limit);
+      CUcontext popped;
+      _cuCtxPopCurrent(&popped);
     } else {
-      if (capture_maybe_open()) {
-        LOGGER(WARNING, "could not restore launch context stack during stream capture");
-      } else if (_cuCtxPushCurrent(stack->context) == CUDA_SUCCESS) {
-        CUresult restore = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxSetLimit, CU_LIMIT_STACK_SIZE, stack->old_limit);
-        if (restore != CUDA_SUCCESS) LOGGER(WARNING, "could not restore launch context stack: %d", restore);
-        CUcontext popped;
-        _cuCtxPopCurrent(&popped);
-      }
-      pthread_rwlock_unlock(&g_capture_gate);
+      LOGGER(WARNING, "could not enter launch context to restore its stack");
     }
   }
   pthread_mutex_unlock(&g_ctx_limit_lock[stack->host_index]);
