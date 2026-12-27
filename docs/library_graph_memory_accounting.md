@@ -3076,3 +3076,49 @@ Rocky 制品。DRA Ubuntu 单库证据及默认 Rocky DRA 未完成状态仍保�
 - 尚存已知边界为默认 async pool 复用/capture 误拒、device malloc heap
   首用增长，以及持续采样异常时 Vulkan 的忙碌率偏差。非零 locality、
   多成员 Vulkan 组和初始化后 CUDA fork 另需匹配的硬件或驱动。
+
+
+#### CUDA launch capture 锁顺序复验（2026-12-27）
+
+扩栈后的显存复查可能进入 Graph 池 trim，再获取 capture 门的读锁。
+候选修复将显存复查移出该门，保留 context-limit 锁直至驱动提交返回，
+避免另一个线程在准备与提交之间降低栈限制。额度拒绝后若驱动无法恢复
+旧栈，记录恢复错误并返回 OOM，kernel 不提交。若 capture 已同时开始，
+保留 capture 并记录回滚受阻，实测常规紧额路径能恢复原栈。
+
+同一桩在 70902d26 复现恢复返回码和并发降栈断言失败，并由 5 秒看门狗
+终止 capture 宣告用例（退出 142）。599707f1 的增长桩 1472 个断言
+全过，Release 无 GPU 40/40，Vulkan mock 10/10。R620 的精确 Release
+库 SHA256 为
+`4605bced1065475a949f3afb8deeba696ca22573e79a59ec1b944db27a5a7217`。
+同夹具旧库紧额 16 条预期失败，修复 16 条通过。另有 48 条原生和两库
+宽额对照通过。每行循环 1000 次提交，16 个配对的修复库减旧库耗时
+中位数为 +0.19 µs/次。计时区间为主机端的 1000 次提交，批尾同步在计时区间外。归档 `final-release.1GTWqL/`。
+
+精确库 R620 单卡 Release 39 通过、0 失败、1 跳过（已初始化父进程的
+CUDA fork）。双卡正逆序 158 通过、0 失败；138 个执行进程均退出 0。
+两张卡各只有一个 locality domain，非零域为原生能力阻塞。GPU
+ASan/UBSan 7/7；无 GPU ASan/UBSan 40/40，Vulkan mock 9 通过、1 项
+按构建合同跳过。R620 上 CuPy 原生与预加载 GPU 校验通过；PyTorch、
+TensorFlow、MXNet 在 GTX 1050 Ti 上按同一源码重建，原生与预加载
+共六行全部读回 16777216。R620 的三个独立虚拟环境未安装对应模块，
+其导入失败的六行另存。
+
+Go watcher → C 联测使用真实 watcher 写入函数和共享格式，通过 Go 夹具
+向物理槽 1 注入采样错误，槽 0 连续更新。精确 C 库在 CUDA 可见顺序正向和
+逆向均只对槽 1 记录 watcher_expired 和 nvml_fallback，两卡读回通过。
+日志、Go 夹具源码和制品清单见 `watcher-bridge.OkHALD/`（首次汇总器
+用 awk 内置名作变量，退出 2。改正后的两行整轮退出均为 0）。
+
+纯 Vulkan 原生、正常采样、冷启动失样和持续失样四行均读回 256 个
+校验值，已核验限流指标和故障注入命中。正常与持续失样的探针忙碌率
+分别为 33.3% 和 33.5%，原生为 91.9%，25% 配置在该探针上仍有偏差。
+故障诊断库从同一份生产源码仅叠加 NVML 查询故障注入，输入制品与
+对应补丁哈希一并归档。日志 `vk-readback.ZAsloM/`。
+
+同一制品的本地 Classic/DRA 部署复跑未闭环。首次均在 DaemonSet
+rollout 窗口超时，runc 曾报告递归绑定 cgroup 的 ENOSPC。延长部署
+窗口后控制面能够创建验收 Pod，Classic holder 和 DRA small 仍未在
+各自等待窗口进入 Ready。当前分支的 Pod 预算、隔离和释放证据仍引用
+较早的 c07d386d 实测。此次重新验证的范围为运行库、采样桥接、Vulkan
+读回及四框架。CPU-only 远程 GPU 维持本轮范围外。
