@@ -2959,6 +2959,6 @@ Classic 同卡 Pod 已实际使用 `graph-classic` 的 webhook、`vgpu-scheduler
 
 CPU-only worker 已完成真实端到端验收：隔离 guest 通过 `GPU_ABSENT_PASS`，以 `containerd://2.3.8-k3s1` 注册 `vgpu-cpu-acceptance`，节点 Ready、无 NVIDIA PCI 设备和 `nvidia.com/*` allocatable；在该节点实际创建的 smoke Pod 输出 `CPU_WORKER_POD_PASS` 并退出 0。首次 Pod 尝试因 flannel 尚未写出 `/run/flannel/subnet.env` 失败，随后 guest 内 flannel 完成初始化并重跑成功；首次失败日志仍保留为启动时序证据。归档：`/var/tmp/vgpu-r620-c07d386d.m7QvVM/cpu-worker.PJEZRj/`。
 
-隔离 host PID 复用仍未完成：PID guest 在无 `/dev/kvm` 的 TCG 启动中卡在 `systemd-networkd-wait-online`，未产生同号 PID 的库归属证据；`pid-ledger-vm.*` 仅作为阻塞归档。
+隔离 host PID 复用已完成真实 guest 验收：在同一 guest PID namespace 中两次取得 PID `29000`，`/proc/<pid>/stat` 的 starttime 分别为 `35913` 和 `35929`。旧进程退出并回绕同一 PID 后，库的 vmem 账本保留新进程对应槽位和 `641728512` 字节；新进程退出后再次回收为零。夹具输出 `PID_LEDGER_EXIT=0`，证据 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/pid-ledger-vm.ySbJr9/`。guest 使用 TCG 启动较慢，但没有改变该进程身份复用结论。
 
 四框架安装前置也未齐：CuPy CUDA 12.1 变体安装退出 0；PyTorch 安装超时退出 124，TensorFlow/MXNet wheel 仍在续传，尚未执行四框架的最终原生/预加载 GPU 回读矩阵。因此本轮不把部分 wheel 下载或单个安装成功记作 framework smoke 通过。
