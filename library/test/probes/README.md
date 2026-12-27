@@ -20,7 +20,7 @@ The results these were written for are in `docs/library_graph_memory_accounting.
 | `probe_async_pool_quota{,_ptsz}` | Which ordinary async allocations reuse backing, and can an enqueued allocation be undone on a blocked stream? | Samples pool counters and headroom around reuse, required growth, capture, and concurrent submissions; `undo` demonstrates retained backing after async free and trim |
 | `probe_library_residency` | At which API boundaries does a CUDA library allocate and release memory? | Prints samples for EAGER and LAZY. Use `file` for `cuLibraryLoadFromFile` or `split` for two GPUs. With preload, one visible GPU and EAGER mode, `quota` checks rejection, unchanged current context, recovered headroom and successful retry. Set `VGPU_PROBE_LIBRARY_GETPROC=1` to cover procedure lookup |
 | `probe_array_residency` | How much device memory do narrow and tall CUDA arrays commit? | Prints residency before and after destruction. With `quota`, requires OOM and restored headroom, then checks that retry succeeds after releasing the filler. Select `3d-api` for `cuArray3DCreate` or `mipmap` for an eight-level mip chain |
-| `probe_launch_stack_quota` | When does a large local frame increase the context stack? | Run with EAGER and LAZY. `preflight` measures an explicit raise and restore. `graph` samples capture, instantiate, upload and launch, and `graph-foreign` instantiates with another context current. With preload, `graph-quota` and `graph-foreign-quota` check OOM, cleared exec, restored stack and headroom, and correct output after retry. `quota` reproduces the remaining ordinary launch gap |
+| `probe_launch_stack_quota` | When does a large local frame increase the context stack? | Run with EAGER and LAZY. `preflight` measures an explicit raise and restore. `graph` samples capture, instantiate, upload and launch, and `graph-foreign` instantiates with another context current. With preload, `graph-quota` and `graph-foreign-quota` check OOM, cleared exec, restored stack and headroom, and correct output after retry. `quota` checks ordinary launch admission and retry. |
 | `probe_graph_conditional` | Do conditional nodes and their body graphs exist on this driver, when do their kernels grow the stack, and does admission cover every body? | Ample runs verify outputs and stack growth at instantiate for `if`, `ifelse`, `switch`, `while`, nested conditionals, child graphs, captured bodies, and `destroy-node`/`destroy-graph`/`destroy-stress`/`restrict`; `v2` selects `cuGraphAddNode_v2`. Under preload, `tight` refuses with OOM before any growth, leaves outputs zero and stack/headroom unchanged, then succeeds with correct outputs and a restorable stack after the filler is freed |
 | `probe_graph_stack_owner` | Do graphs whose kernel or child context ownership is null, implicit, or in another context extend the right stack? | Ample runs print the resolved context and match native output; with preload, `tight` refuses before materialization, keeps the other context's stack unchanged, and succeeds with correct outputs after the filler is freed for `kern-null`, `func-ctx-null`, `kern-ctx`, `graph-move`, `graph-clone` and `cond-cross` |
 | `probe_pool_reuse` | How the graph pool reuses memory inside a graph and across graphs, and whether the library's checks agree. Run by hand, with and without the library: see 6.14 and 6.15 for the commands and the known refusals | Prints; `recapture` returns 1 when the second capture is refused. `model N` and `dagmodel N` compare `include/graph_pool_sim.h` with the driver, on one dependency line and on random graphs |
@@ -206,12 +206,15 @@ a successful probe execution can report an overage.
 
 For ordinary launches, run both `probe_launch_stack_quota` and
 `probe_launch_stack_quota_ptsz` in EAGER and LAZY modes. Set
-`VGPU_PROBE_LAUNCH_EX=1` to use `cuLaunchKernelEx` and
+`VGPU_PROBE_LAUNCH_EX=1` to use `cuLaunchKernelEx`,
+`VGPU_PROBE_LAUNCH_COOPERATIVE=1` to use `cuLaunchCooperativeKernel`, or
 `VGPU_PROBE_LAUNCH_STREAM=1` to use an explicit nonblocking stream. Run without
-arguments on the native driver and with `quota` under preload. The quota check
-asserts rejection before any output is written and clears the output again
-before verifying the retry. Until ordinary launch admission is implemented,
-the quota check is expected to fail after observing a successful submission.
+arguments on the native driver and with `quota` under preload. Set the total
+quota high enough to hold the backed stack after releasing the filler. The
+probe leaves 400 MiB available for the first submission, checks the native
+invalid-launch error and unchanged output, stack and headroom, then verifies
+readback after release and retry. `VGPU_PROBE_LAUNCH_TIMING=1` also measures
+mean submission time over 1,000 launches in a successful run.
 Set `VGPU_PROBE_LAUNCH_FOREIGN=1` to submit to a nonblocking stream while a
 second context on the same GPU is current. The probe checks that the caller's
 context and stack survive both the first submission and the retry.
@@ -236,6 +239,12 @@ alternating destroy rounds) and `restrict`. Under preload, `tight` requires
 preload, so native tight runs skip. Run `probe_graph_stack_owner <kind> [tight]`
 with the same rule for `kern-null`, `func-ctx-null`, `kern-ctx`, `graph-move`,
 `graph-clone` and `cond-cross`; `cond-cross` uses two contexts on one device.
+
+For a launch-quota control on a large GPU, set
+`VGPU_PROBE_LAUNCH_HEADROOM_MIB` to leave less virtual room than the measured
+native stack growth, while keeping enough physical room for that growth.
+The default is 400 MiB. The tighter physical-memory case can make the
+unmodified driver return OOM before the library's quota guard matters.
 
 ### Multi-process quota and session probes
 

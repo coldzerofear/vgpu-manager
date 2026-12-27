@@ -5292,6 +5292,25 @@ CUresult cuMemGetInfo(size_t *free, size_t *total) {
   return _cuMemGetInfo(free, total);
 }
 
+typedef struct {
+  CUcontext context;
+  int host_index;
+  int cancel_state;
+  size_t old_limit;
+} launch_stack_t;
+
+static CUresult launch_stack_begin(launch_stack_t *stack, CUfunction function,
+                                   const CUlaunchConfig *config, int ptsz, int cooperative,
+                                   void **params, void **extra);
+static void launch_stack_end(launch_stack_t *stack, CUresult result);
+
+static void launch_stack_restore_cancel(const launch_stack_t *stack) {
+  if (stack->context != NULL) pthread_setcancelstate(stack->cancel_state, NULL);
+}
+
+#define LAUNCH_CONFIG(stream) {gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, \
+                               blockDimZ, sharedMemBytes, stream, NULL, 0}
+
 CUresult cuLaunchKernel_ptsz(CUfunction f, unsigned int gridDimX,
                              unsigned int gridDimY, unsigned int gridDimZ,
                              unsigned int blockDimX, unsigned int blockDimY,
@@ -5307,11 +5326,17 @@ CUresult cuLaunchKernel_ptsz(CUfunction f, unsigned int gridDimX,
   int host_index = get_host_device_index_by_cuda_device(device);
   launch_rate_limiter(sm_launch_tokens(gridDimX, gridDimY, gridDimZ,
                                 blockDimX, blockDimY, blockDimZ), host_index, hStream, 1);
+  const CUlaunchConfig config = LAUNCH_CONFIG(hStream);
+  launch_stack_t stack;
+  ret = launch_stack_begin(&stack, f, &config, 1, 0, kernelParams, extra);
+  if (ret != CUDA_SUCCESS) return ret;
   int gap = gap_begin(host_index, hStream, 1);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLaunchKernel_ptsz, f, gridDimX,
                          gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ,
                          sharedMemBytes, hStream, kernelParams, extra);
+  launch_stack_end(&stack, ret);
   if (gap) gap_end(host_index, hStream, 1, ret);
+  launch_stack_restore_cancel(&stack);
 DONE:
   return ret;
 }
@@ -5330,19 +5355,26 @@ CUresult cuLaunchKernel(CUfunction f, unsigned int gridDimX,
   int host_index = get_host_device_index_by_cuda_device(device);
   launch_rate_limiter(sm_launch_tokens(gridDimX, gridDimY, gridDimZ,
                                 blockDimX, blockDimY, blockDimZ), host_index, hStream, __CUDA_API_IS_PTSZ);
+  const CUlaunchConfig config = LAUNCH_CONFIG(hStream);
+  launch_stack_t stack;
+  ret = launch_stack_begin(&stack, f, &config, __CUDA_API_IS_PTSZ, 0, kernelParams, extra);
+  if (ret != CUDA_SUCCESS) return ret;
   int gap = gap_begin(host_index, hStream, __CUDA_API_IS_PTSZ);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuLaunchKernel), f, gridDimX,
                          gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ,
                          sharedMemBytes, hStream, kernelParams, extra);
+  launch_stack_end(&stack, ret);
   if (gap) gap_end(host_index, hStream, __CUDA_API_IS_PTSZ, ret);
+  launch_stack_restore_cancel(&stack);
 DONE:
   return ret;
 }
 
 CUresult cuLaunchKernelEx(CUlaunchConfig *config, CUfunction f, 
-                          void **kernelParams, void **extra) {
+                           void **kernelParams, void **extra) {
   CUresult ret;
   CUdevice device;
+  launch_stack_t stack = {0};
   int gap = 0;
   int host_index = -1;
   if (unlikely(config == NULL)) {
@@ -5356,11 +5388,15 @@ CUresult cuLaunchKernelEx(CUlaunchConfig *config, CUfunction f,
   launch_rate_limiter(sm_launch_tokens(config->gridDimX, config->gridDimY, config->gridDimZ,
                                 config->blockDimX, config->blockDimY, config->blockDimZ),
                host_index, config->hStream, __CUDA_API_IS_PTSZ);
+  ret = launch_stack_begin(&stack, f, config, __CUDA_API_IS_PTSZ, 0, kernelParams, extra);
+  if (ret != CUDA_SUCCESS) return ret;
   gap = gap_begin(host_index, config->hStream, __CUDA_API_IS_PTSZ);
 CALL:
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuLaunchKernelEx),
                          config, f, kernelParams, extra);
+  launch_stack_end(&stack, ret);
   if (gap) gap_end(host_index, config->hStream, __CUDA_API_IS_PTSZ, ret);
+  launch_stack_restore_cancel(&stack);
 DONE:
   return ret;
 }
@@ -5369,6 +5405,7 @@ CUresult cuLaunchKernelEx_ptsz(CUlaunchConfig *config, CUfunction f,
                                void **kernelParams, void **extra) {
   CUresult ret; 
   CUdevice device;
+  launch_stack_t stack = {0};
   int gap = 0;
   int host_index = -1;
   if (unlikely(config == NULL)) {
@@ -5382,11 +5419,15 @@ CUresult cuLaunchKernelEx_ptsz(CUlaunchConfig *config, CUfunction f,
   launch_rate_limiter(sm_launch_tokens(config->gridDimX, config->gridDimY, config->gridDimZ,
                                 config->blockDimX, config->blockDimY, config->blockDimZ),
                host_index, config->hStream, 1);
+  ret = launch_stack_begin(&stack, f, config, 1, 0, kernelParams, extra);
+  if (ret != CUDA_SUCCESS) return ret;
   gap = gap_begin(host_index, config->hStream, 1);
 CALL:
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLaunchKernelEx_ptsz,
                          config, f, kernelParams, extra);
+  launch_stack_end(&stack, ret);
   if (gap) gap_end(host_index, config->hStream, 1, ret);
+  launch_stack_restore_cancel(&stack);
 DONE:
   return ret;
 }
@@ -5424,11 +5465,17 @@ CUresult cuLaunchCooperativeKernel_ptsz(
   int host_index = get_host_device_index_by_cuda_device(device);
   launch_rate_limiter(sm_launch_tokens(gridDimX, gridDimY, gridDimZ,
                                 blockDimX, blockDimY, blockDimZ), host_index, hStream, 1);
+  const CUlaunchConfig config = LAUNCH_CONFIG(hStream);
+  launch_stack_t stack;
+  ret = launch_stack_begin(&stack, f, &config, 1, 1, kernelParams, NULL);
+  if (ret != CUDA_SUCCESS) return ret;
   int gap = gap_begin(host_index, hStream, 1);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLaunchCooperativeKernel_ptsz, f,
                          gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY,
                          blockDimZ, sharedMemBytes, hStream, kernelParams);
+  launch_stack_end(&stack, ret);
   if (gap) gap_end(host_index, hStream, 1, ret);
+  launch_stack_restore_cancel(&stack);
 DONE:
   return ret;
 }
@@ -5446,14 +5493,22 @@ CUresult cuLaunchCooperativeKernel(CUfunction f,
   int host_index = get_host_device_index_by_cuda_device(device);
   launch_rate_limiter(sm_launch_tokens(gridDimX, gridDimY, gridDimZ,
                                 blockDimX, blockDimY, blockDimZ), host_index, hStream, __CUDA_API_IS_PTSZ);
+  const CUlaunchConfig config = LAUNCH_CONFIG(hStream);
+  launch_stack_t stack;
+  ret = launch_stack_begin(&stack, f, &config, __CUDA_API_IS_PTSZ, 1, kernelParams, NULL);
+  if (ret != CUDA_SUCCESS) return ret;
   int gap = gap_begin(host_index, hStream, __CUDA_API_IS_PTSZ);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuLaunchCooperativeKernel), f,
                          gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY,
                          blockDimZ, sharedMemBytes, hStream, kernelParams);
+  launch_stack_end(&stack, ret);
   if (gap) gap_end(host_index, hStream, __CUDA_API_IS_PTSZ, ret);
+  launch_stack_restore_cancel(&stack);
 DONE:
   return ret;
 }
+
+#undef LAUNCH_CONFIG
 
 CUresult cuLaunchGrid(CUfunction f, int grid_width, int grid_height) {
   CUresult ret;  
@@ -9193,6 +9248,146 @@ CUresult cuCtxSetLimit(CUlimit limit, size_t value) {
   pthread_mutex_unlock(&g_ctx_limit_lock[host_index]);
   pthread_setcancelstate(cancel_state, NULL);
   return ret;
+}
+
+static CUresult launch_stack_begin(launch_stack_t *stack, CUfunction function,
+                                   const CUlaunchConfig *config, int ptsz, int cooperative,
+                                   void **params, void **extra) {
+  memset(stack, 0, sizeof(*stack));
+  if (function == NULL || config == NULL || capture_maybe_open() ||
+      config->numAttrs != 0 || (params != NULL && extra != NULL)) return CUDA_SUCCESS;
+
+  CUcontext current = NULL;
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetCurrent, &current) != CUDA_SUCCESS) {
+    return CUDA_SUCCESS;
+  }
+  CUcontext target = current;
+  if (config->hStream != NULL && config->hStream != CU_STREAM_LEGACY &&
+      config->hStream != CU_STREAM_PER_THREAD) {
+    target = stream_context(config->hStream, ptsz);
+  }
+  if (target == NULL) return CUDA_SUCCESS;
+  int pushed = target != current;
+  if (pushed && _cuCtxPushCurrent(target) != CUDA_SUCCESS) return CUDA_SUCCESS;
+
+  CUdevice device;
+  CUresult ret = CUDA_SUCCESS;
+  int cancel_disabled = 0;
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device) != CUDA_SUCCESS) goto done;
+  int host_index = get_host_device_index_by_cuda_device(device);
+  if (host_index < 0 || host_index >= MAX_DEVICE_COUNT || !get_device_flag(host_index, memory_limit)) goto done;
+
+  int local = 0;
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuFuncGetAttribute, &local,
+                          CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, function) != CUDA_SUCCESS || local <= 0) goto done;
+
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &stack->cancel_state);
+  cancel_disabled = 1;
+  pthread_mutex_lock(&g_ctx_limit_lock[host_index]);
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetLimit, &stack->old_limit,
+                          CU_LIMIT_STACK_SIZE) != CUDA_SUCCESS) {
+    goto unlock;
+  }
+  /* There is no rollback to serialize for an already sufficient stack. */
+  if ((size_t)local <= stack->old_limit) goto unlock;
+
+  int attr = 0;
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuFuncGetAttribute, &attr,
+                          CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, function) != CUDA_SUCCESS ||
+      attr < 0 || config->sharedMemBytes > (unsigned int)attr) {
+    goto unlock;
+  }
+  unsigned int dimensions[] = {config->blockDimX, config->blockDimY, config->blockDimZ,
+                               config->gridDimX, config->gridDimY, config->gridDimZ};
+  CUdevice_attribute dimension_attributes[] = {
+      CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_X, CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Y,
+      CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Z, CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X,
+      CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y, CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z};
+  for (size_t i = 0; i < sizeof(dimensions) / sizeof(dimensions[0]); i++) {
+    if (dimensions[i] == 0 ||
+        CUDA_INTERNAL_CHECK(cuda_library_entry, cuDeviceGetAttribute, &attr,
+                            dimension_attributes[i], device) != CUDA_SUCCESS ||
+        attr <= 0 || dimensions[i] > (unsigned int)attr) {
+      goto unlock;
+    }
+  }
+  int threads = 0;
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuFuncGetAttribute, &threads,
+                          CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, function) != CUDA_SUCCESS ||
+      threads <= 0 || (uint64_t)config->blockDimX * config->blockDimY * config->blockDimZ >
+          (uint64_t)threads) {
+    goto unlock;
+  }
+
+  if (cooperative) {
+    int blocks, sm_count;
+    int block_size = config->blockDimX * config->blockDimY * config->blockDimZ;
+    uint64_t grid_size = (uint64_t)config->gridDimX * config->gridDimY * config->gridDimZ;
+    if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuDeviceGetAttribute, &attr,
+                            CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH, device) != CUDA_SUCCESS || !attr ||
+        CUDA_INTERNAL_CHECK(cuda_library_entry, cuDeviceGetAttribute, &sm_count,
+                            CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device) != CUDA_SUCCESS ||
+        CUDA_INTERNAL_CHECK(cuda_library_entry, cuOccupancyMaxActiveBlocksPerMultiprocessor,
+                            &blocks, function, block_size, (size_t)config->sharedMemBytes) != CUDA_SUCCESS ||
+        grid_size > (uint64_t)blocks * sm_count) goto unlock;
+  }
+
+  if (pthread_rwlock_tryrdlock(&g_capture_gate) != 0) goto unlock;
+  if (capture_maybe_open() || stream_is_capturing(config->hStream, ptsz)) {
+    pthread_rwlock_unlock(&g_capture_gate);
+    goto unlock;
+  }
+  driver_growth_t growth;
+  driver_growth_begin(&growth, device);
+  ret = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxSetLimit, CU_LIMIT_STACK_SIZE, (size_t)local);
+  if (ret == CUDA_SUCCESS && driver_growth_refused(&growth)) {
+    CUresult restore = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxSetLimit, CU_LIMIT_STACK_SIZE, stack->old_limit);
+    if (restore != CUDA_SUCCESS) LOGGER(WARNING, "could not restore launch context stack: %d", restore);
+    pthread_rwlock_unlock(&g_capture_gate);
+    ret = restore == CUDA_SUCCESS ? CUDA_ERROR_OUT_OF_MEMORY : restore;
+    goto unlock;
+  }
+  pthread_rwlock_unlock(&g_capture_gate);
+  if (ret == CUDA_SUCCESS) goto submit;
+  if (ret != CUDA_ERROR_OUT_OF_MEMORY) ret = CUDA_SUCCESS;
+
+unlock:
+  pthread_mutex_unlock(&g_ctx_limit_lock[host_index]);
+  goto done;
+submit:
+  stack->context = target;
+  stack->host_index = host_index;
+done:
+  if (pushed) {
+    CUcontext popped = NULL;
+    _cuCtxPopCurrent(&popped);
+  }
+  if (cancel_disabled && stack->context == NULL) {
+    pthread_setcancelstate(stack->cancel_state, NULL);
+  }
+  return ret;
+}
+
+static void launch_stack_end(launch_stack_t *stack, CUresult result) {
+  if (stack->context == NULL) return;
+  /* Submission can wait on other streams. The capture gate is held only
+   * for the stack changes, and a capture begun meanwhile takes precedence. */
+  if (result != CUDA_SUCCESS) {
+    if (pthread_rwlock_tryrdlock(&g_capture_gate) != 0) {
+      LOGGER(WARNING, "could not acquire capture gate to restore launch context stack");
+    } else {
+      if (capture_maybe_open()) {
+        LOGGER(WARNING, "could not restore launch context stack during stream capture");
+      } else if (_cuCtxPushCurrent(stack->context) == CUDA_SUCCESS) {
+        CUresult restore = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxSetLimit, CU_LIMIT_STACK_SIZE, stack->old_limit);
+        if (restore != CUDA_SUCCESS) LOGGER(WARNING, "could not restore launch context stack: %d", restore);
+        CUcontext popped;
+        _cuCtxPopCurrent(&popped);
+      }
+      pthread_rwlock_unlock(&g_capture_gate);
+    }
+  }
+  pthread_mutex_unlock(&g_ctx_limit_lock[stack->host_index]);
 }
 
 CUresult _cuMemHostRegister(void *p, size_t bytesize, unsigned int Flags) {

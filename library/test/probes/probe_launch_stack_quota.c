@@ -5,6 +5,7 @@
 #include <cuda.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "test_utils.h"
 
@@ -252,21 +253,31 @@ static int run_mixed_graph(CUfunction fn, CUdeviceptr dst) {
   return failed;
 }
 
+enum launch_mode { LAUNCH_STANDARD, LAUNCH_EXTENDED, LAUNCH_COOPERATIVE };
+
 static CUresult submit(CUfunction fn, unsigned int threads, CUstream stream,
-                       void **params, int extended) {
-  if (extended) {
+                       void **params, enum launch_mode mode, unsigned int shared) {
+  if (mode == LAUNCH_COOPERATIVE) {
+    return cuLaunchCooperativeKernel(fn, 1, 1, 1, threads, 1, 1, shared, stream, params);
+  }
+  if (mode == LAUNCH_EXTENDED) {
     CUlaunchConfig config = {
         .gridDimX = 1, .gridDimY = 1, .gridDimZ = 1,
         .blockDimX = threads, .blockDimY = 1, .blockDimZ = 1,
+        .sharedMemBytes = shared,
         .hStream = stream,
     };
     return cuLaunchKernelEx(&config, fn, params, NULL);
   }
-  return cuLaunchKernel(fn, 1, 1, 1, threads, 1, 1, 0, stream, params, NULL);
+  return cuLaunchKernel(fn, 1, 1, 1, threads, 1, 1, shared, stream, params, NULL);
+}
+
+static double elapsed_us(struct timespec start, struct timespec end) {
+  return (end.tv_sec - start.tv_sec) * 1e6 + (end.tv_nsec - start.tv_nsec) / 1e3;
 }
 
 static int run(CUfunction fn, CUdeviceptr dst, int quota, int preflight, int local,
-               CUstream stream, int extended, CUcontext caller) {
+               CUstream stream, enum launch_mode mode, CUcontext caller) {
   const size_t margin = (size_t)16 << 20;
   size_t initial_room, initial_stack, room, stack;
   CHECK_DRV_API(cuMemsetD32(dst, 0, 128));
@@ -274,7 +285,17 @@ static int run(CUfunction fn, CUdeviceptr dst, int quota, int preflight, int loc
   CHECK_DRV_API(sample("before launch", &initial_room, &initial_stack));
   CUdeviceptr filler = 0;
   if (quota) {
-    const size_t leave = (size_t)400 << 20;
+    size_t leave = (size_t)400 << 20;
+    const char *headroom = getenv("VGPU_PROBE_LAUNCH_HEADROOM_MIB");
+    if (headroom != NULL) {
+      char *end;
+      unsigned long long mib = strtoull(headroom, &end, 10);
+      if (*headroom < '0' || *headroom > '9' || *end != '\0' || mib == 0 || mib > (SIZE_MAX >> 20)) {
+        fprintf(stderr, "invalid VGPU_PROBE_LAUNCH_HEADROOM_MIB\n");
+        return 2;
+      }
+      leave = (size_t)mib << 20;
+    }
     if (initial_room <= leave || cuMemAlloc(&filler, initial_room - leave) != CUDA_SUCCESS) {
       printf("SKIP (could not fill the context quota)\n");
       return VGPU_TEST_RC_SKIP;
@@ -293,7 +314,7 @@ static int run(CUfunction fn, CUdeviceptr dst, int quota, int preflight, int loc
   CHECK_DRV_API(cuFuncGetAttribute(&max_threads, CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, fn));
   const unsigned int invalid_blocks[] = {0, (unsigned int)max_threads + 1};
   for (size_t i = 0; i < sizeof(invalid_blocks) / sizeof(invalid_blocks[0]); i++) {
-    CUresult invalid = submit(fn, invalid_blocks[i], stream, params, extended);
+    CUresult invalid = submit(fn, invalid_blocks[i], stream, params, mode, 0);
     CHECK_DRV_API(sample("after invalid launch", &room, &stack));
     printf("invalid launch (%u threads)=%d\n", invalid_blocks[i], invalid);
     if (invalid != CUDA_ERROR_INVALID_VALUE || stack != initial_stack ||
@@ -302,12 +323,28 @@ static int run(CUfunction fn, CUdeviceptr dst, int quota, int preflight, int loc
       return 1;
     }
   }
+  CUresult invalid = submit(fn, 128, stream, params, mode, 1u << 30);
+  CHECK_DRV_API(sample("after invalid dynamic shared memory", &room, &stack));
+  CHECK_DRV_API(cuCtxSynchronize());
+  unsigned int result[128];
+  CHECK_DRV_API(cuMemcpyDtoH(result, dst, sizeof(result)));
+  printf("invalid dynamic shared memory=%d\n", invalid);
+  CUresult expected_invalid = mode == LAUNCH_COOPERATIVE ? CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE
+                                                         : CUDA_ERROR_INVALID_VALUE;
+  int failed = invalid != expected_invalid || stack != initial_stack || room != initial_room;
+  for (size_t i = 0; i < sizeof(result) / sizeof(result[0]); i++) {
+    failed |= result[i] != 0;
+  }
   size_t caller_stack = 0;
   if (caller != NULL) {
     CHECK_DRV_API(cuCtxPushCurrent(caller));
     CHECK_DRV_API(cuCtxGetLimit(&caller_stack, CU_LIMIT_STACK_SIZE));
   }
-  CUresult launch = submit(fn, 128, stream, params, extended);
+  struct timespec start, end;
+  clock_gettime(CLOCK_MONOTONIC, &start);
+  CUresult launch = submit(fn, 128, stream, params, mode, 0);
+  clock_gettime(CLOCK_MONOTONIC, &end);
+  printf("first_submit_us=%.3f\n", elapsed_us(start, end));
   int caller_preserved = 1;
   if (caller != NULL) {
     CUcontext popped;
@@ -320,7 +357,6 @@ static int run(CUfunction fn, CUdeviceptr dst, int quota, int preflight, int loc
   CHECK_DRV_API(sample("after launch", &room, &stack));
   CHECK_DRV_API(cuCtxSynchronize());
   CHECK_DRV_API(sample("after synchronize", &room, &stack));
-  unsigned int result[128];
   CHECK_DRV_API(cuMemcpyDtoH(result, dst, sizeof(result)));
   printf("launch=%d output[0]=%u output[127]=%u\n", launch, result[0], result[127]);
   int wrote = 1, untouched = 1;
@@ -330,17 +366,28 @@ static int run(CUfunction fn, CUdeviceptr dst, int quota, int preflight, int loc
   }
 
   if (!quota) {
-    return launch != CUDA_SUCCESS || !wrote || !caller_preserved ||
+    if (launch == CUDA_SUCCESS && getenv("VGPU_PROBE_LAUNCH_TIMING") != NULL) {
+      const int repeats = 1000;
+      clock_gettime(CLOCK_MONOTONIC, &start);
+      for (int i = 0; i < repeats; i++) {
+        CHECK_DRV_API(submit(fn, 128, stream, params, mode, 0));
+      }
+      clock_gettime(CLOCK_MONOTONIC, &end);
+      CHECK_DRV_API(cuCtxSynchronize());
+      printf("repeat_submit_us=%.3f count=%d\n", elapsed_us(start, end) / repeats, repeats);
+    }
+    return failed || launch != CUDA_SUCCESS || !wrote || !caller_preserved ||
            stack <= initial_stack || room >= initial_room;
   }
 
-  int failed = launch != CUDA_ERROR_OUT_OF_MEMORY || !untouched || !caller_preserved ||
-               stack != initial_stack || (room < initial_room && initial_room - room > margin);
+  failed |= launch != CUDA_ERROR_OUT_OF_MEMORY || !untouched || !caller_preserved ||
+                stack != initial_stack || room != initial_room;
   CHECK_DRV_API(cuMemFree(filler));
+  CHECK_DRV_API(sample("after releasing filler", &room, &stack));
   CHECK_DRV_API(cuMemsetD32(dst, 0, 128));
   CHECK_DRV_API(cuCtxSynchronize());
   if (caller != NULL) CHECK_DRV_API(cuCtxPushCurrent(caller));
-  CUresult retry = submit(fn, 128, stream, params, extended);
+  CUresult retry = submit(fn, 128, stream, params, mode, 0);
   if (caller != NULL) {
     CUcontext popped;
     size_t after;
@@ -402,10 +449,12 @@ int main(int argc, char **argv) {
       if (popped != caller) return 1;
     }
   }
-  int extended = getenv("VGPU_PROBE_LAUNCH_EX") != NULL;
+  enum launch_mode mode = LAUNCH_STANDARD;
+  if (getenv("VGPU_PROBE_LAUNCH_EX") != NULL) mode = LAUNCH_EXTENDED;
+  if (getenv("VGPU_PROBE_LAUNCH_COOPERATIVE") != NULL) mode = LAUNCH_COOPERATIVE;
   int verdict = mixed_quota ? run_mixed_graph(fn, dst) :
                 (graph || graph_quota || foreign) ? run_graph(fn, dst, graph_quota, foreign)
-                                                 : run(fn, dst, quota, preflight, local, stream, extended, caller);
+                                                 : run(fn, dst, quota, preflight, local, stream, mode, caller);
   if (caller != NULL) CHECK_DRV_API(cuCtxDestroy(caller));
   if (stream != NULL) CHECK_DRV_API(cuStreamDestroy(stream));
   CHECK_DRV_API(cuModuleUnload(mod));

@@ -66,6 +66,9 @@ CUresult cuModuleLoadData(CUmodule *module, const void *image);
 CUresult cuModuleLoadDataEx(CUmodule *module, const void *image, unsigned int n, CUjit_option *options, void **values);
 CUresult cuModuleLoadFatBinary(CUmodule *module, const void *fatCubin);
 CUresult cuCtxSetLimit(CUlimit limit, size_t value);
+CUresult cuLaunchKernel(CUfunction f, unsigned int gx, unsigned int gy, unsigned int gz,
+                        unsigned int bx, unsigned int by, unsigned int bz, unsigned int shared,
+                        CUstream stream, void **params, void **extra);
 CUresult cuMemAllocPitch_v2(CUdeviceptr *ptr, size_t *pitch, size_t width, size_t height, unsigned int element);
 CUresult cuMemAlloc_v2(CUdeviceptr *ptr, size_t bytes);
 CUresult cuMemHostAlloc(void **ptr, size_t bytes, unsigned int flags);
@@ -1489,6 +1492,107 @@ static void mipmap_sample_failure(void) {
         g_used == LIMIT - 4 * MIB, "mipmap retry after releasing filler");
   CHECK(drv_mipmap_destroy(chain) == CUDA_SUCCESS && g_used == LIMIT - 16 * MIB,
         "mipmap retry cleanup");
+}
+
+static CUresult drv_launch_function_attr(int *value, CUfunction_attribute attr, CUfunction fn) {
+  CHECK(fn == FUNCTION, "unexpected launch function");
+  switch (attr) {
+    case CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES: *value = 64 * 1024; break;
+    case CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: *value = 48 * 1024; break;
+    case CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK: *value = 1024; break;
+    default: return CUDA_ERROR_INVALID_VALUE;
+  }
+  return CUDA_SUCCESS;
+}
+
+static CUresult drv_launch_device_attr(int *value, CUdevice_attribute attr, CUdevice dev) {
+  (void)attr;
+  CHECK(dev == 0, "unexpected launch device");
+  *value = 1024;
+  return CUDA_SUCCESS;
+}
+
+static CUresult drv_launch_failure(CUfunction fn, unsigned int gx, unsigned int gy, unsigned int gz,
+                                   unsigned int bx, unsigned int by, unsigned int bz, unsigned int shared,
+                                   CUstream stream, void **params, void **extra) {
+  (void)fn; (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz;
+  (void)shared; (void)stream; (void)params; (void)extra;
+  pthread_mutex_lock(&g_limit_test_mutex);
+  g_limit_test_entered = 1;
+  pthread_cond_broadcast(&g_limit_test_cond);
+  while (!g_limit_test_release) pthread_cond_wait(&g_limit_test_cond, &g_limit_test_mutex);
+  pthread_mutex_unlock(&g_limit_test_mutex);
+  return CUDA_ERROR_INVALID_VALUE;
+}
+
+static void *launch_failure_thread(void *arg) {
+  CUresult *ret = arg;
+  *ret = cuLaunchKernel(FUNCTION, 1, 1, 1, 32, 1, 1, 0, NULL, NULL, NULL);
+  return NULL;
+}
+
+static void launch_preflight_restore_failure(void) {
+  const unsigned long long used = LIMIT - 32 * MIB;
+  CUDA_FAKE(cuFuncGetAttribute, drv_launch_function_attr);
+  CUDA_FAKE(cuDeviceGetAttribute, drv_launch_device_attr);
+  CUDA_FAKE(cuLaunchKernel, drv_launch_failure);
+
+  for (int restore_fails = 0; restore_fails <= 1; ++restore_fails) {
+    state(used, 0);
+    g_stack = 1024;
+    g_limit_restore_ret = restore_fails ? CUDA_ERROR_UNKNOWN : CUDA_SUCCESS;
+    /* An unexpected submission must fail the assertion rather than hang. */
+    g_limit_test_release = 1;
+    CUresult ret = cuLaunchKernel(FUNCTION, 1, 1, 1, 32, 1, 1, 0, NULL, NULL, NULL);
+    const size_t expected_stack = restore_fails ? 64 * 1024 : 1024;
+    const unsigned long long expected_used = restore_fails ? LIMIT + 31 * MIB : used;
+    const CUresult expected_ret = restore_fails ? CUDA_ERROR_UNKNOWN : CUDA_ERROR_OUT_OF_MEMORY;
+    CHECK(ret == expected_ret && !g_limit_test_entered &&
+          g_sets == 2 && g_undo_attempts == 1 && g_stack == expected_stack &&
+          g_used == expected_used && device_lock_free(),
+          "launch preflight restore_fails=%d: ret %d submitted %d sets %d attempts %d stack %zu used %llu MiB",
+          restore_fails, ret, g_limit_test_entered, g_sets, g_undo_attempts, g_stack, g_used / MIB);
+    printf("launch preflight restore_fails=%d: ret=%d submitted=%d stack=%zu used=%llu MiB\n",
+           restore_fails, ret, g_limit_test_entered, g_stack, g_used / MIB);
+  }
+
+  CUDA_FAKE(cuFuncGetAttribute, NULL);
+  CUDA_FAKE(cuDeviceGetAttribute, NULL);
+  CUDA_FAKE(cuLaunchKernel, NULL);
+}
+
+static void launch_limit_serialization(void) {
+  const unsigned long long used = LIMIT - 128 * MIB;
+  state(used, 0);
+  g_stack = 1024;
+  CUDA_FAKE(cuFuncGetAttribute, drv_launch_function_attr);
+  CUDA_FAKE(cuDeviceGetAttribute, drv_launch_device_attr);
+  CUDA_FAKE(cuLaunchKernel, drv_launch_failure);
+  CUresult launch = CUDA_ERROR_UNKNOWN;
+  limit_call_t setter = {.value = 32 * 1024, .ret = CUDA_ERROR_UNKNOWN};
+  pthread_t launcher, setter_thread;
+  REQUIRE(pthread_create(&launcher, NULL, launch_failure_thread, &launch) == 0, "start launcher");
+  pthread_mutex_lock(&g_limit_test_mutex);
+  while (!g_limit_test_entered) pthread_cond_wait(&g_limit_test_cond, &g_limit_test_mutex);
+  CHECK(g_sets == 1 && g_stack == 64 * 1024, "launch did not enter with its stack reserved");
+  pthread_mutex_unlock(&g_limit_test_mutex);
+  REQUIRE(pthread_create(&setter_thread, NULL, limit_thread, &setter) == 0, "start setter");
+  struct timespec delay = {0, 100 * 1000 * 1000};
+  nanosleep(&delay, NULL);
+  pthread_mutex_lock(&g_limit_test_mutex);
+  CHECK(g_sets == 1, "setter entered before launch rollback");
+  g_limit_test_release = 1;
+  pthread_cond_broadcast(&g_limit_test_cond);
+  pthread_mutex_unlock(&g_limit_test_mutex);
+  pthread_join(launcher, NULL);
+  pthread_join(setter_thread, NULL);
+  CHECK(launch == CUDA_ERROR_INVALID_VALUE && setter.ret == CUDA_SUCCESS,
+        "native launch return %d, setter return %d", launch, setter.ret);
+  CHECK(g_sets == 3 && g_stack == setter.value && g_used == used + (setter.value - 1024) * 1024,
+        "failed launch rollback did not preserve the subsequent setter");
+  CUDA_FAKE(cuFuncGetAttribute, NULL);
+  CUDA_FAKE(cuDeviceGetAttribute, NULL);
+  CUDA_FAKE(cuLaunchKernel, NULL);
 }
 
 static void library_residency(void) {
@@ -3091,6 +3195,8 @@ int main(void) {
   primary_serialization();
   limits();
   limit_serialization();
+  launch_preflight_restore_failure();
+  launch_limit_serialization();
   limit_waits_do_not_block_allocation();
   graph_and_setter_do_not_overwrite_stack();
   rollback_failures();

@@ -64,6 +64,8 @@ set_root(ROOT)
 # structs whose field ORDER matters for CUDA 11/12 <-> CUDA 13 calling
 # convention, so a size-only check is not enough.
 ABI_CONFLICT_OFFSET_CHECKS = [
+    ("CUlaunchConfig", ["gridDimX", "gridDimY", "gridDimZ", "blockDimX", "blockDimY",
+                        "blockDimZ", "sharedMemBytes", "hStream", "attrs", "numAttrs"]),
     ("CUctxCreateParams", ["execAffinityParams", "numExecAffinityParams", "cigParams"]),
     ("CUmemLocation",     ["type", "id", "localized.deviceId", "localized.localityDomainId"]),
     ("CUmemAllocationProp", ["location", "win32HandleMetaData", "allocFlags"]),

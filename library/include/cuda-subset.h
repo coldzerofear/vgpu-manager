@@ -103,6 +103,19 @@ typedef struct CUtexref_st *CUtexref;                        /**< CUDA texture r
 typedef struct CUsurfref_st *CUsurfref;                      /**< CUDA surface reference */
 typedef struct CUevent_st *CUevent;                          /**< CUDA event */
 typedef struct CUstream_st *CUstream;                        /**< CUDA stream */
+
+typedef struct CUlaunchConfig_st {
+    unsigned int gridDimX;
+    unsigned int gridDimY;
+    unsigned int gridDimZ;
+    unsigned int blockDimX;
+    unsigned int blockDimY;
+    unsigned int blockDimZ;
+    unsigned int sharedMemBytes;
+    CUstream hStream;
+    struct CUlaunchAttribute_st *attrs;
+    unsigned int numAttrs;
+} CUlaunchConfig;
 typedef struct CUgraphicsResource_st *CUgraphicsResource;    /**< CUDA graphics interop resource */
 typedef unsigned long long CUtexObject_v1;                   /**< An opaque value that represents a CUDA texture object */
 typedef CUtexObject_v1 CUtexObject;                          /**< An opaque value that represents a CUDA texture object */
