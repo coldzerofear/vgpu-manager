@@ -2959,7 +2959,7 @@ Classic 同卡 SM 已通过真实 Pod 工作负载对照。复用 `graph-classic
 
 单跑中位数：10% 为 707、无限额为 7514 kernels/s；并发为 158 和 7150 kernels/s。并发 10% 的逐窗跨度为 63–828 kernels/s，表明同卡竞争下仍有节流且持续产生有效读回，不能把 10% 视作最低吞吐保证。证据 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/sm-classic-workloads.PsmWhQ/`；旧调度合同归档 `sm-classic-final.WxBUdH/`，本次首次启动因旧诊断挂载遮住注入文件而在 CUDA 初始化前退出，证据 `sm-classic-workloads.FCQUAN/` 和 `classic-injection-restore.589z7Q/`。持续 NVML 失样下故障卡接近不限额仍按冻结 main 与候选共有的降级行为跟踪（见 `sm_delta_validation.md`），本轮健康采样的 Classic 对照不核销失样持续守额。
 
-CPU-only worker 已完成真实端到端验收：隔离 guest 通过 `GPU_ABSENT_PASS`，以 `containerd://2.3.8-k3s1` 注册 `vgpu-cpu-acceptance`，节点 Ready、无 NVIDIA PCI 设备和 `nvidia.com/*` allocatable；在该节点实际创建的 smoke Pod 输出 `CPU_WORKER_POD_PASS` 并退出 0。首次 Pod 尝试因 flannel 尚未写出 `/run/flannel/subnet.env` 失败，随后 guest 内 flannel 完成初始化并重跑成功；首次失败日志仍保留为启动时序证据。归档：`/var/tmp/vgpu-r620-c07d386d.m7QvVM/cpu-worker.PJEZRj/`。
+CPU-only worker 的 Kubernetes 前置已通过：隔离 guest 输出 `GPU_ABSENT_PASS`，以 `containerd://2.3.8-k3s1` 注册 `vgpu-cpu-acceptance`，节点 Ready、无 NVIDIA PCI 设备和本地 `nvidia.com/*` allocatable；该节点的普通 smoke Pod 检查无 `/dev/nvidiactl`，输出 `CPU_WORKER_POD_PASS` 并退出 0。首次 Pod 因 flannel 尚未写出 `/run/flannel/subnet.env` 失败，网络初始化后重跑成功。归档 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/cpu-worker.PJEZRj/` 只覆盖 worker 前置；远程 GPU 自然注入、CUDA 读回、配额及会话回收需另有端到端证据。
 
 隔离 host PID 复用已完成真实 guest 验收：在同一 guest PID namespace 中两次取得 PID `29000`，`/proc/<pid>/stat` 的 starttime 分别为 `35913` 和 `35929`。旧进程退出并回绕同一 PID 后，库的 vmem 账本保留新进程对应槽位和 `641728512` 字节；新进程退出后再次回收为零。夹具输出 `PID_LEDGER_EXIT=0`，证据 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/pid-ledger-vm.ySbJr9/`。guest 使用 TCG 启动较慢，但没有改变该进程身份复用结论。
 
