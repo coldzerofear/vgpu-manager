@@ -133,7 +133,7 @@ add_library(vgpu-control SHARED
     include/orphan.h
     src/orphan.c
     ${VGPU_VULKAN_OBJECTS})
-target_link_libraries(vgpu-control ${STATIC_C_LIBRARIES})
+target_link_libraries(vgpu-control ${STATIC_C_LIBRARIES} ${CMAKE_DL_LIBS})
 target_compile_options(vgpu-control PUBLIC $<$<COMPILE_LANGUAGE:CXX>:-std=c++11>)
 
 # Tighten the dynamic-symbol surface of libvgpu-control.so.
