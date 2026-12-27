@@ -2961,6 +2961,12 @@ Classic 同卡 SM 已通过真实 Pod 工作负载对照。复用 `graph-classic
 
 CPU-only worker 的 Kubernetes 前置已通过：隔离 guest 输出 `GPU_ABSENT_PASS`，以 `containerd://2.3.8-k3s1` 注册 `vgpu-cpu-acceptance`，节点 Ready、无 NVIDIA PCI 设备和本地 `nvidia.com/*` allocatable；该节点的普通 smoke Pod 检查无 `/dev/nvidiactl`，输出 `CPU_WORKER_POD_PASS` 并退出 0。首次 Pod 因 flannel 尚未写出 `/run/flannel/subnet.env` 失败，网络初始化后重跑成功。归档 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/cpu-worker.PJEZRj/` 只覆盖 worker 前置；远程 GPU 自然注入、CUDA 读回、配额及会话回收需另有端到端证据。
 
+#### 远程 GPU 发布制品核对（2026-12-27）
+
+`deploy/classic-remote/` 和 `deploy/dra-remote/` 默认引用同一对 lupine `v2.2.2-cuda-13.3.1` 制品。R620 的 containerd 内容存储中，`linux/amd64` client manifest 为 `sha256:95d98b73fded2e74e3988954d857a9e3427eed18e183531e69b5e8aff0c405db`，server 为 `sha256:17ad8da42c5fb0202c105f51d7e527467dbadcc0e11d5baee0ba7d6d0072394a`。对 manifest 和所指向的 config 分别重算 SHA256；两者均为 CUDA `13.3.1`，lupine 源码修订同为 `0ff5a41a7003f90dc2710d70f26abc317749cc7a`。client 目标平台拉取退出 0；读取 server manifest 和 config 只核对镜像身份，不证明所有 layer 已拉取或已可启动。
+
+从 `c07d386d` 归档构建的 `remote-agent`、`device-plugin`、`device-monitor`、`kubelet-plugin`、`device-scheduler`、`device-webhook` 在 R620 节点按构建端清单校验 SHA256，六项均通过。节点的精确 Release 库重新计算为 `134cdd1a3550272cd285f0c13b1cb439b58612b421f6c440b5a402eae0eae538`，ELF 符号版本要求至 `GLIBC_2.38`；server config 的构建底座为 Rocky Linux 8，仍须在容器内验证动态加载和实际进程映射。镜像 config、校验清单及拉取日志见 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/remote-k8s-preflight.oGYxG4/`。
+
 隔离 host PID 复用已完成真实 guest 验收：在同一 guest PID namespace 中两次取得 PID `29000`，`/proc/<pid>/stat` 的 starttime 分别为 `35913` 和 `35929`。旧进程退出并回绕同一 PID 后，库的 vmem 账本保留新进程对应槽位和 `641728512` 字节；新进程退出后再次回收为零。夹具输出 `PID_LEDGER_EXIT=0`，证据 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/pid-ledger-vm.ySbJr9/`。guest 使用 TCG 启动较慢，但没有改变该进程身份复用结论。
 
 四框架按生产源码 `c07d386d` 分两套环境完成 GPU smoke。CuPy 13.6.0 CUDA 12.1 变体在 R620 使用精确 Release `134cdd1a…`，原生和预加载均退出 0、读回 `16777216`，预加载进程确认映射该库。归档 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/framework-smoke.JSzgJR/`，产物哈希已校验。
