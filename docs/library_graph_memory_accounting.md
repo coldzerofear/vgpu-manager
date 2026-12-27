@@ -2973,9 +2973,35 @@ CPU-only worker 的 Kubernetes 前置已通过：隔离 guest 输出 `GPU_ABSENT
 
 server 的常规 `linux/amd64` 重试退出 `124`，仅余 `sha256:744b4585033e33073763cb0e180cb508e7e4f1bb28b849f519dc2350f6e911ac` layer 未提交。按 manifest 的大小与 SHA256 验证从原 registry 取得的 layer 后导入内容缓存，同 tag 再拉取及解包退出 `0`。完整 Rocky OCI 镜像内复现上述三条 glibc 诊断；Ubuntu 24.04 容器内，glibc 2.39 可解析相同服务端二进制与精确库，`dlopen` 成功取到 provider 符号。归档同上，见 `server.retry.exit`、`server-layer-recovery.sha256.log`、`server.cache-retry.exit`、`provider-full-image.*/provider-vendor-image.log` 和 `provider-layer-preflight.dXb8GI/ubuntu-container-abi.log`。这项容器加载对照不包含 CUDA RPC。
 
+Rocky 8.10/glibc 2.28 同源码重建 `c07d386d` Release，SHA256 `d4e91a28b3d50cbc5480a4f58aee67a61d1de33d1d0adc5d5ea471d479b9063b`。它不要求 `GLIBC_2.38`，但 `DT_NEEDED` 没有 `libdl.so.2`；对一个自身未链接 libdl 的空程序用 `LD_PRELOAD` 和 `LD_BIND_NOW=1` 加载，报 `undefined symbol: dlopen`，退出 `127`。`de15cc5a` 为生产目标增加 `${CMAKE_DL_LIBS}`，同 Rocky 8 工具链重建得 `73dc03664e12702b08f6f85551db109643ba53d9ea74bd5e40403513e01780d5`，出现 `NEEDED libdl.so.2`，同夹具退出 `0`。默认 lupine Rocky 镜像中的服务端自身链接 libdl；注入节点同一驱动文件后，上述两份 Rocky 重建均在服务端进程 maps 中可见、进程监听 14833，检查均退出 `0`。该结果只覆盖父进程加载，原 Ubuntu 构建 `134cdd1a…` 仍不兼容 Rocky，默认镜像的会话与 CUDA 远程路径须独立验收。归档 `rocky-build/` 和 `remote-k8s-preflight.oGYxG4/provider-full-image.JDGAK8/`。
+
+链接修复在 Ubuntu/glibc 2.39 上通过 `make -C library test-nogpu test-vulkan WITH_CUDA_TOOLS=OFF CMAKE_EXTRA_ARGS=-DVGPU_RUN_HOOK_CHECKS=OFF`：40 个无 GPU 用例和 10 个模拟 Vulkan loader 用例全部通过。日志见 `rocky-build/ubuntu-make-tests.log`，复现入口见 `repro/r620-nogpu-fixed.sh`。
+
+DRA Ubuntu 实验 `remote-k8s.XX0yOT/`：Claim 已分配 `vgpu-0`，关联 Pod UID 与 `reservedFor` 一致；Pod 在无 NVIDIA 设备的 CPU worker 上自然注入并映射指定 shim。CUDA 同步读回 73；1 GiB 配额下，持有 64 MiB 后再申请返回 2、输出指针仍为 0、输出仍为 73、余量保持；释放后重试成功并读回 91。客户端 UUID 与 NVML 记录的服务端会话进程所在卡一致。该进程同时映射 `/lab-provider/libvgpu-control.so` 和节点旧库，故批次在精确库哈希断言退出 1，不能把正向结果归因于单一制品。缺配额拒绝及会话目录回收未执行；保留 `first-error.log`、`provider-child.maps`、`provider-child.sha256`、`server-active-gpu.csv` 及工作负载日志。
+
+Classic 默认 Rocky 首轮 `remote-k8s.3D6hGe/`：事件确认节点使用缓存的默认 Rocky 服务端镜像。GPU 服务端 DaemonSet 在 150 秒 rollout 窗口内未就绪，未提交消费 Pod。此轮证明了镜像进入容器创建阶段；CUDA RPC 和会话子进程装载验证仍待单库轮次。
+
+DRA Ubuntu 单库轮次 `remote-k8s.BJ9VBx/`：Claim 分配 `vgpu-0`，其 `reservedFor` 与消费 Pod UID 一致；对应 ResourceSlice 的属性键为 `accessMode`，值为 `remote`。无本地 GPU 的 CPU worker 自然注入 shim；服务端 NVML PID 366146 位于该会话的 `pids.config`，且只映射 `/etc/vgpu-manager/driver/libvgpu-control.so.v1.0.0`，实载 SHA256 为 `134cdd1a3550272cd285f0c13b1cb439b58612b421f6c440b5a402eae0eae538`。1 GiB 配额下同步读回 73，紧额返回 OOM `2`，指针保持为零、输出保持 73；释放后同步读回 91，余量恢复至 845152256 字节。缺配额新连接返回 `cuInit=46`，服务端日志确认原因。Pod 退出 `0`；删除 Pod 和 Claim 后记录 `SESSION_RECLAIMED`。夹具最后汇总 `cat` 退出 `1`；清理删除了实验节点及命名空间、还原节点标签，但本地 Classic 插件的 90 秒恢复窗口超时。此轮的 CUDA RPC 证据属于 Ubuntu 精确库，不用于核销默认 Rocky 或最终 Release。
+
+同轮清理前的 `components.final` 后来记录 GPU 服务端及 Classic server/consumer 插件分别为 `3/3`、`1/1`、`1/1`。这是超过原 rollout 窗口后的状态。单库复测沿用默认镜像，并给出 420 秒的夹具观测窗口。
+
+Classic 默认 Rocky 单库轮次 `remote-k8s.raCzhp/` 已取得远程 CUDA 功能证据：服务端会话子进程只映射标准安装路径的库，实载 SHA256 `73dc03664e12702b08f6f85551db109643ba53d9ea74bd5e40403513e01780d5`。读回 73，紧额返回 2、指针为零、输出仍为 73；释放后读回 91、余量恢复至 845152256 字节。缺配额返回 46，删除 Pod 后记录 `SESSION_RECLAIMED`。此制品来自 `de15cc5a` 链接修复的 Rocky 构建，最终生产提交仍需复验。
+
+NVML 失样候选的 Linux Go 回归：`pkg/device/manager`、`pkg/config/watcher` 和 `pkg/metrics/collector` 均通过 `go build`、`go vet` 和 `go test -v`。新用例 `TestWatcherSampleFailureExpiresOnlyAffectedCard` 覆盖查询失败使该卡时间戳归零、邻卡缓存保持、`NOT_FOUND` 与成功查询恢复推进时间戳；保留 `rocky-build/linux-watcher-go-verify.log`。该用例验证共享缓存写入与指标侧兼容，CUDA/Vulkan 逐窗限流另由真机对照验证。
+
+前一失样候选 `sm-compare.WeeI5d/` 对两个 CUDA ordinal 顺序各执行不限额、10% 限额、持续失样、失样后恢复四种模式，冻结 main 和候选共 16 条，退出码全为 0，逐窗同步读回及 UUID 与物理槽校验通过。持续失样末两窗，故障卡在冻结 main 达不限额对照的 84.6%–100.8%，前一候选为 9.1%–9.6%；候选邻卡仍为正常限额对照的 100.9%–102.8%。故障解除后，候选末窗达到正常限额对照的 104.1%–107.2%。这些比例只适用于该负载、故障夹具和前一制品；`sm-compare.l961Zg/` 另测更新候选。
+
+普通 launch 基线 `launch-stack.vC3Gq9/` 使用 `c07d386d` 的 R620 精确库。标准和 PTSZ × EAGER 和 LAZY 的四条紧额测试均退出 1：非法动态共享内存返回原生错误 1，栈、余量和输出保持；合法 launch 仍成功，栈从 1024 增至 65536、余量降至 0、读回 1–128。四条原生对照及四条无 filler 的配额对照均退出 0。这是旧库的失败基线，不能核销修复。
+
+候选 `launch-stack.CabCbk/` 使用 SHA256 `4efda0d6932ad54a2965482733f61ce05f63af16c58896673bd91a72a95ab224`。标准、Ex 和显式异 context stream 的紧额首发均返回 OOM `2`，栈维持 1024、余量维持 418947072，输出仍为零；但释放 filler 后仍受 3 GiB 上限约束，重试未成功。Graph 紧额实例化同样提前 OOM，释放后重试仍失败。同机原生 cooperative launch 对超量动态共享内存返回 `CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE`（720），不是该夹具原先统一期望的 1。该批次只证明相应的首次拒绝和原生错误，完整红绿复测改用可容纳扩栈的 9 GiB 上限并保留 400 MiB 紧额窗口。
+
+R620 CUDA 头文件与库的 `CUlaunchConfig` 对照结果一致：结构大小 56 字节，`hStream`、`attrs`、`numAttrs` 偏移分别为 32、40、48。隔离构建分别启用 launch 和 NVML 改动，两个 `make test-nogpu test-vulkan` 均通过；launch 的并发 setter 和失败回滚用例在 `test_driver_growth_limit` 组实际执行。见 `rocky-build/ubuntu-launch-isolated.log` 和 `rocky-build/ubuntu-nvml-isolated.log`。
+
+9 GiB 基线 `launch-stack.8Bl5lG/` 使用 `c07d386d` 精确库 `134cdd1a…`，40 条通过中包含 4 条 Graph 紧额用例；16 条普通 launch 紧额用例退出 1。逐行区分这个结果与 3 GiB 的成功越限反例：9 GiB 基线的合法首发已经返回 OOM `2`，输出为零且栈保持 1024，但显存余量改变。标准 EAGER 例从 418947072 变为 586719232 字节，释放后重试读回 1–128。原生非法动态共享内存错误仍为 cooperative `720`、其他已测入口 `1`。每个批次使用 `artifacts.sha256` 中对应的两个探针二进制，不能用其中一个批次的二进制哈希代替另一批次；旧 runner 被 SIGTERM 终止的 `143` 单列为中断。
+
 #### 第 5 项发布合并依据（2026-12-27）
 
-目标分支 `integration/library-main-acceptance`。冻结 main 为 `fb762424981929ff46da63c62b970ff5e66a103e`，与 `origin` 上的 main 和集成合并点 `fadff095` 的第一亲本一致。生产基线 `c07d386dfb96e4ba73449d7ff3bb98b4a3ef806a`。后续 CMake 差异只登记 `test_device_config_env`，Release 代码未变。以下结果以实际入口及制品范围为准。
+目标分支 `integration/library-main-acceptance`。冻结 main 为 `fb762424981929ff46da63c62b970ff5e66a103e`，与 `origin` 上的 main 和集成合并点 `fadff095` 的第一亲本一致。下表生产基线为 `c07d386dfb96e4ba73449d7ff3bb98b4a3ef806a`，后续登记 `test_device_config_env` 不改变该 Release。`de15cc5a` 的生产链接修复及 Rocky 重建按上面的独立证据验收；下表历史矩阵未在重建库上重跑。以下结果以实际入口及制品范围为准。
 
 | 专项及入口 | 结果与归档 |
 | --- | --- |
@@ -2992,3 +3018,53 @@ server 的常规 `linux/amd64` 重试退出 `124`，仅余 `sha256:744b4585033e3
 四框架按生产源码 `c07d386d` 分两套环境完成 GPU smoke。CuPy 13.6.0 CUDA 12.1 变体在 R620 使用精确 Release `134cdd1a…`，原生和预加载均退出 0、读回 `16777216`，预加载进程确认映射该库。归档 `/var/tmp/vgpu-r620-c07d386d.m7QvVM/framework-smoke.JSzgJR/`，产物哈希已校验。
 
 PyTorch 2.5.1+cu124、TensorFlow 2.21.0、MXNet 1.9.1 复用 GTX 1050 Ti 上已有的依赖，以 `c07d386dfb96e4ba73449d7ff3bb98b4a3ef806a` 的 Git 归档在 580.196.07 / CUDA 12.9 环境重建 Release 库，SHA256 `351f7a98137588ecc6afc58e4a716d393d410787f16617313b1178e0cba8d57e`。三框架各自的原生和预加载共六行均退出 0，设备 ordinal 0、UUID `GPU-49aa2e6a-33f3-99dd-e08b-ea4beb0e0d28`，同步主机读回均为 `16777216`；原生行无 vGPU 库映射，预加载行确认映射上述重建文件。退出表、库与源码归档哈希、设备身份及日志哈希在 `/var/tmp/vgpu-c07d386d-pascal-frameworks.2e3B7g/`。这六行核销同生产源码的框架 smoke；R620 精确 `134cdd1a…` 上仍只有 CuPy 的框架结果，此前另三个框架的安装或下载超时保留为环境记录。
+
+
+#### 最终本地 GPU 合并候选（2026-12-27）
+
+本轮发布验收覆盖本地 GPU 和本地 Kubernetes Classic/DRA；CPU-only
+远程 GPU 不在本轮验收范围。之前的 Rocky Classic `remote-k8s.raCzhp/`
+已记录整轮退出 0、缺配额拒绝和会话回收，使用的是更早的 `de15cc5a`
+Rocky 制品。DRA Ubuntu 单库证据及默认 Rocky DRA 未完成状态仍保留。
+
+生产源码 `9debe3f6ee80a1ae7f3ebe8f9526c9e61803716c`，R620 Release
+库 SHA256 `3522d01b3ca5e010b1f92d294619bc567b2520391aba31eaffc931fec935f8d0`。
+冻结 main 为 `fb762424981929ff46da63c62b970ff5e66a103e`。归档
+`/var/tmp/vgpu-r620-c07d386d.m7QvVM/final-release.W8gdl9/` 包含源码与
+产物清单、静态检查、显存探针逐进程日志及退出码。
+
+- 隐式栈增长。保留原生参数错误，在目标 stream 的 context 中进行额度
+  检查。已够用的栈不持 context-limit 锁穿过提交。捕获门在调用 native
+  launch 前释放；若并发 capture 已开始，以 capture 安全为先，在日志中
+  记录无法立即恢复的栈。拒绝后的栈回滚若失败，返回恢复错误并保留日志；
+  该分支不调用 native launch。带 attributes 的 Ex、无法读取函数属性、
+  已有 capture 等条件沿用驱动路径。
+- 真机用 9 GiB 配额、6144 MiB 紧额窗口区分物理和虚拟显存。两个 ABI ×
+  EAGER/LAZY × 常规/Ex/cooperative/异 context stream 共 16 个逐项对照。
+  旧库 `c07d386d` 成功提交且栈增长，探针 16 个退出 1；精确 Release
+  16 个退出 0，紧额返回 2，保持原栈、输出及余量，释放填充后回读 1–128。
+  400 MiB 批次的原生物理 OOM 不能替代这组红绿。详见
+  `stack-old/exits.tsv`、`stack-fixed/exits.tsv` 及对应逐行日志。
+- NVML 查询错误与有效零、无新样本分开处理。共享桶在错误时保留最近
+  补给，冷启动补给只偿还欠额；Go watcher 仅使失败槽的采样时间戳
+  过期，保持现有共享内存布局。最新故障注入构建正逆序 CUDA 16/16，
+  CUDA/Vulkan 短错、冷启动、持续错补充 12/12。CUDA 故障卡末窗为
+  不限额的 9.4%–12.7%，冻结 main 为 98.3%–100.4%；健康卡为正常
+  限额对照的 96.3%–102.3%，恢复末窗为 94.7%–102.8%。Vulkan
+  持续提交，故障时忙碌率仍会偏离设定值。故障证据使用诊断制品，见
+  `sm-compare.l961Zg/` 及 `sm-compare.eoIked/`。
+
+- R620 单卡 Release 运行 40 项，39 通过、0 失败、1 跳过。跳过项
+  为初始化后 CUDA fork，严格入口因此返回 1。无 GPU Release 和
+  ASan/UBSan 各通过 40 项，模拟 Vulkan 分别为 10 通过与 9 通过、
+  1 跳过。sanitized 库按构建约定不导出 `dlsym`。CUDA 13.4 布局、
+  87 个版本化 ABI 家族、hook 一致性、会话路径、导出和依赖检查通过。
+  Go 设备管理、采样配置和指标收集包通过 build、vet 和 test。
+
+- R620 双卡正逆序为 158 PASS、0 FAIL、0 普通 SKIP、1 INCOMPLETE。
+  88 条主矩阵与 50 条补充的进程退出码均为 0。冻结 main 上已有的
+  126 项通过记录均能逐项匹配本次通过记录。统一入口返回 1，唯一原因
+  是两张 RTX 3080 只支持 locality domain 0，原生非零域请求返回 801。
+  Vulkan 单成员组与 CUDA/Vulkan 混合提交均验证。实测拓扑未提供多成员
+  Vulkan device group。Classic/DRA 真 Pod 和四框架证据对应此前的
+  `c07d386d` 源码及相应制品，本轮重新验证范围为运行库。
