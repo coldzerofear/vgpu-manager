@@ -3154,9 +3154,11 @@ CUDA 550 上，对正在 capture 的显式流调用 `cuStreamGetCtx` 会使
 capture 失效。进程中存在待恢复栈时，普通 kernel launch 通过
 capture 门保护状态与归属查询，避免并发的 capture 开始插入两次查询之间。
 对于 capture 中的显式流，使用 capture 开始前记录的流 context。
-对于没有归属记录的流，沿用 capture 分配路径的当前 context 回退。
-若该 context 尚有待恢复栈，则返回 OOM，恢复留给 capture 结束后的重试。
-其他 context 的 launch 交给驱动捕获。
+若已知流 context 尚有待恢复栈，则返回 OOM，恢复留给 capture 结束后的重试。
+capture 启动期间，普通显式流也可能暂时无法安全查询归属。无归属记录时，
+调用线程的 current context 无法确定流归属。只要还有待恢复记录，
+该次 launch 保守返回 OOM，调用方可在流归属可确认时重试。
+归属已知且没有待恢复栈的流继续交给驱动。
 
 `test_driver_growth_limit` 注入 CUDA 550 的查询失败与 capture 失效行为。
 显式流归属和 current context 分别在两个 context 间组合，覆盖普通及
@@ -3166,4 +3168,11 @@ PTSZ 入口。旧源码 10 个断言失败（8 个 launch、2 个结束 capture�
 Release 和 ASan/UBSan 各通过 1,593 个断言及 40 项无 GPU 测试。
 Vulkan mock 在 Release 通过 10 项，ASan/UBSan 通过 9 项，
 `test_vk_dlsym` 按构建约定跳过。
-该交错由驱动桩验证，R620 实测归档对应本节追加修复之前的源码。
+
+另外将 capture 线程暂停在驱动 begin 内，验证此时通过另一个 context
+提交普通显式流的情况。上一版的普通和 PTSZ 入口均提交成功，
+修复后均返回 OOM 且无提交，暂停的 capture 可以正常完成。
+结束后，普通流紧额重试仍拒绝，释放填充后重试成功。
+同一夹具在上一版复现 4 个失败，修复版 Release 和 ASan/UBSan
+均通过 1,611 个断言。
+这些交错由驱动桩验证，R620 实测归档对应本节追加修复之前的源码。

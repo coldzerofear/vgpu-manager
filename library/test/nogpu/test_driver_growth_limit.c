@@ -1654,11 +1654,17 @@ CUresult cuStreamBeginCaptureToGraph(CUstream stream, CUgraph graph,
 CUresult cuStreamEndCapture(CUstream stream, CUgraph *graph);
 
 static int g_launch_capture_started;
+static int g_hold_capture_begin, g_capture_begin_entered, g_release_capture_begin;
 static int g_launch_capture_invalidated, g_launch_capture_context_queries;
 static CUcontext g_launch_capture_owner;
 static const CUstream launch_capture_stream = (CUstream)0x910;
+static const CUstream launch_idle_stream = (CUstream)0x911;
 
 static CUresult drv_launch_stream_context(CUstream stream, CUcontext *ctx) {
+  if (stream == launch_idle_stream) {
+    *ctx = CTX;
+    return CUDA_SUCCESS;
+  }
   CHECK(stream == launch_capture_stream, "unexpected stream context query");
   if (g_launch_capture_started) {
     g_launch_capture_context_queries++;
@@ -1685,7 +1691,14 @@ static CUresult drv_launch_capture_begin(CUstream stream, CUgraph graph,
                                         size_t count, CUstreamCaptureMode mode) {
   (void)dependencies; (void)edges; (void)count; (void)mode;
   CHECK(stream == launch_capture_stream && graph == GRAPH, "unexpected capture origin");
+  pthread_mutex_lock(&g_limit_test_mutex);
+  if (g_hold_capture_begin) {
+    g_capture_begin_entered = 1;
+    pthread_cond_broadcast(&g_limit_test_cond);
+    while (!g_release_capture_begin) pthread_cond_wait(&g_limit_test_cond, &g_limit_test_mutex);
+  }
   g_launch_capture_started = 1;
+  pthread_mutex_unlock(&g_limit_test_mutex);
   return CUDA_SUCCESS;
 }
 
@@ -1789,13 +1802,46 @@ static void launch_growth_with_open_capture(CUcontext capture_owner) {
   CHECK(cuStreamEndCapture(launch_capture_stream, &graph) == CUDA_SUCCESS && graph == GRAPH,
         "capture must end normally");
   CUDA_FAKE(cuDeviceGetGraphMemAttribute, drv_graph_attr);
-  ret = launch_with_stack();
+  g_hold_capture_begin = 1;
+  g_capture_begin_entered = 0;
+  g_release_capture_begin = 0;
+  pthread_t capture_thread;
+  CUresult begin = CUDA_ERROR_UNKNOWN;
+  REQUIRE(pthread_create(&capture_thread, NULL, start_launch_capture, &begin) == 0,
+          "start paused capture");
+  pthread_mutex_lock(&g_limit_test_mutex);
+  while (!g_capture_begin_entered) pthread_cond_wait(&g_limit_test_cond, &g_limit_test_mutex);
+  pthread_mutex_unlock(&g_limit_test_mutex);
+
+  g_current_ctx = CTX_B;
+  for (int ptsz = 0; ptsz <= 1; ptsz++) {
+    g_limit_test_entered = 0;
+    ret = (ptsz ? cuLaunchKernel_ptsz : cuLaunchKernel)(
+        FUNCTION, 1, 1, 1, 32, 1, 1, 0, launch_idle_stream, NULL, NULL);
+    CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && !g_limit_test_entered && g_sets == 1 &&
+          g_current_ctx == CTX_B,
+          "idle cross-context stream during capture begin ptsz=%d: ret %d submitted %d sets %d",
+          ptsz, ret, g_limit_test_entered, g_sets);
+  }
+  pthread_mutex_lock(&g_limit_test_mutex);
+  g_release_capture_begin = 1;
+  pthread_cond_broadcast(&g_limit_test_cond);
+  pthread_mutex_unlock(&g_limit_test_mutex);
+  REQUIRE(pthread_join(capture_thread, NULL) == 0 && begin == CUDA_SUCCESS,
+          "paused capture did not begin: %d", begin);
+  g_hold_capture_begin = 0;
+  graph = NULL;
+  CHECK(cuStreamEndCapture(launch_capture_stream, &graph) == CUDA_SUCCESS && graph == GRAPH,
+        "paused capture must end normally");
+  g_current_ctx = CTX;
+  g_limit_test_entered = 0;
+  ret = cuLaunchKernel(FUNCTION, 1, 1, 1, 32, 1, 1, 0, launch_idle_stream, NULL, NULL);
   CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && !g_limit_test_entered && g_stack == 1024 &&
         g_used <= used && device_lock_free(),
         "tight retry after capture must recover and recheck: ret %d submitted %d stack %zu used %llu MiB",
         ret, g_limit_test_entered, g_stack, g_used / MIB);
   g_used -= 64 * MIB;
-  ret = launch_with_stack();
+  ret = cuLaunchKernel_ptsz(FUNCTION, 1, 1, 1, 32, 1, 1, 0, launch_idle_stream, NULL, NULL);
   CHECK(ret == CUDA_SUCCESS && g_limit_test_entered && g_stack == 64 * 1024 &&
         g_used <= used - MIB && device_lock_free(),
         "retry after releasing filler must reach native launch: ret %d submitted %d stack %zu used %llu MiB",

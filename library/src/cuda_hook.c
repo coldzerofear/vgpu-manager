@@ -9376,11 +9376,16 @@ static CUresult launch_stack_begin(launch_stack_t *stack, CUfunction function,
       pthread_rwlock_unlock(&g_capture_gate);
     }
     if (capturing) {
-      /* A stream that joined an existing capture may have no registry entry.
-       * Use the current context in that case, as for capture allocations.
-       * Only inspect pending state during capture. Restore on a later launch. */
-      CUcontext owner = capture_reg_stream_origin(stream, ptsz).ctx;
-      return launch_stack_debt_get(owner != NULL ? owner : current, &stack->old_limit)
+      /* An unregistered stream can belong to a different context, including
+       * during an unrelated capture's startup. Only inspect pending state. */
+      target = capture_reg_stream_origin(stream, ptsz).ctx;
+      if (target != NULL) {
+        return launch_stack_debt_get(target, &stack->old_limit)
+                   ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS;
+      }
+    }
+    if (target == NULL) {
+      return __atomic_load_n(&g_launch_stack_debt_count, __ATOMIC_ACQUIRE)
                  ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS;
     }
   }
