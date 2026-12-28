@@ -3210,3 +3210,28 @@ Release 链接命令含 `-pthread` 和 `-ldl`，单独运行该目标通过 1,61
 普通提交的 `used64` 在 launch 前同值 setter 返回 `CUDA_SUCCESS`，launch 返回后和同步后返回 `CUDA_ERROR_INVALID_VALUE`。Graph 的 `used64` 在结束 capture 后为 56 MiB，同值 setter 成功；`cuGraphInstantiateWithFlags` 返回后已达到 570 MiB，同值 setter 开始返回 `CUDA_ERROR_INVALID_VALUE`。随后 upload 和 launch 的样本均保持 570 MiB。关闭同值 setter 后仍在实例化阶段增长。两条路径的 `unused` 均维持 56 MiB，同值 setter 持续成功。
 
 显式预留需要覆盖首次可能驻留的 Graph 实例化入口。此夹具的首次可见增量为 514 MiB，高于 heap limit 本身的 512 MiB，也高于从默认值计算的 504 MiB 增量。现有样本只给出整个进程的差值，无法把额外 2 MiB 单独归因于 heap，也无法确定跨尺寸或驱动的上界。同值 setter 的结果仍需与同一配额视图的采样时序和多 context 归属分开验证。
+
+### 多尺寸和双 context 对照
+
+同一 GTX 1050 Ti、580.196.07、CUDA 12.9 和上述归档库，空闲物理显存 4024 MiB。每条运行使用新进程。80 条尺寸对照覆盖 EAGER/LAZY、普通提交/Graph、使用/未使用。首次驻留采样点为直接 launch 返回后，或 Graph instantiate 返回后。十种输入的 NVML 增量在两种加载方式和两条提交路径上一致。未使用分支均为零。
+
+| 请求字节数 | 生效 MiB | 首次驻留增量 MiB |
+| --- | ---: | ---: |
+| 不调用初始 setter | 8 | 10 |
+| 1048577 | 4 | 6 |
+| 8388608 | 8 | 10 |
+| 8388609 | 8.0625 | 10 |
+| 33554432 | 32 | 34 |
+| 67108865 | 64.0625 | 66 |
+| 134217728 | 128 | 130 |
+| 268435457 | 256.0625 | 258 |
+| 536870912 | 512 | 514 |
+| 1073741824 | 1024 | 1026 |
+
+本矩阵的经验包络为生效尺寸加 2 MiB。默认 heap 在首次使用前也没有驻留，因此从 8 MiB baseline 只计显式增量，会低于此设备实测的完整 backing 增长。样本不能确定驱动舍入或额外开销的通用上界。
+
+16 条双 context 对照覆盖 EAGER/LAZY、普通提交/Graph、使用/未使用、原生/1536 MiB 预加载。创建 peer 并分配 64 MiB 后，PID 实占增加 110 MiB，目标的同值 setter 仍成功。目标使用 512 MiB heap 后，目标返回 `CUDA_ERROR_INVALID_VALUE`，peer 仍返回成功。销毁 peer 使 PID 实占下降 110 MiB，目标的返回码不变。紧接首次驻留操作的 NVML 查询已见目标增加 514 MiB，随后的 `cuMemGetInfo` 余量也减少 514 MiB。未使用分支两项都没有变化。该对照把普通分配的 PID 增长与目标 context 状态区分开，但两个读取是顺序调用，未验证并发场景下的原子交接。
+
+首轮日志和脚本在 `/var/tmp/vgpu-heap-size-peer.bHJEZw/`。新增断言验证首次驻留增量与余量变化、peer 增长时目标仍可设置、peer 销毁后目标状态保持，复跑日志在 `/var/tmp/vgpu-heap-assertions.vO56PY/`。
+
+新增断言后 96 条全部通过；另复跑 8 条紧额基线。512 MiB 预加载的 `used64 within` 在 EAGER/LAZY 均退出 1，反向的 `used64 over`、未使用与原生对照均退出 0。日志在 `/var/tmp/vgpu-heap-old-red.fY2F7d/`。尚无生产候选库可执行新绿。候选必须在 setter 拒绝时保持原 limit 和余量，释放 filler 后允许在同一 context 重试，并在直接 launch 和 Graph instantiate 的首次实占已纳入配额时冲销对应预留。

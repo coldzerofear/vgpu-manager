@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include <cuda.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -29,9 +30,29 @@ static int sample(nvmlDevice_t gpu, const char *stage, size_t *used) {
   return 0;
 }
 
-static void sample_heap_setter(const char *stage, size_t limit) {
+static CUresult sample_heap_setter(const char *stage, size_t limit) {
   CUresult rc = cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, limit);
   printf("%s: same_limit_rc=%d\n", stage, rc);
+  return rc;
+}
+
+static int sample_view(nvmlDevice_t gpu, const char *stage, size_t *used, size_t *room) {
+  if (sample(gpu, stage, used)) return 1;
+  size_t quota;
+  CHECK_DRV_API(cuMemGetInfo(room, &quota));
+  printf("%s: room=%zu quota=%zu\n", stage, *room, quota);
+  return 0;
+}
+
+static int check_first_use(bool uses_heap, size_t before, size_t after,
+                           size_t room_before, size_t room_after) {
+  if (after < before || room_after > room_before ||
+      (after > before) != uses_heap || after - before != room_before - room_after) {
+    fprintf(stderr, "unexpected first-use samples: heap=%d PID %zu -> %zu room %zu -> %zu\n",
+            uses_heap, before, after, room_before, room_after);
+    return 1;
+  }
+  return 0;
 }
 
 int main(int argc, char **argv) {
@@ -44,6 +65,20 @@ int main(int argc, char **argv) {
   bool uses_heap = strcmp(argv[2], "unused") != 0;
   bool sample_setter = getenv("VGPU_PROBE_HEAP_SAME_LIMIT") != NULL;
   bool use_graph = getenv("VGPU_PROBE_HEAP_GRAPH") != NULL;
+  bool use_peer = getenv("VGPU_PROBE_HEAP_PEER") != NULL;
+  const char *limit_arg = getenv("VGPU_PROBE_HEAP_BYTES");
+  size_t requested_limit = 512 * MIB;
+  if (limit_arg != NULL) {
+    char *end;
+    errno = 0;
+    unsigned long long bytes = strtoull(limit_arg, &end, 10);
+    if (limit_arg[0] < '0' || limit_arg[0] > '9' || *end || errno || !bytes ||
+        bytes > (size_t)-1) {
+      fprintf(stderr, "invalid VGPU_PROBE_HEAP_BYTES\n");
+      return 2;
+    }
+    requested_limit = (size_t)bytes;
+  }
   CHECK_DRV_API(cuInit(0));
   int count;
   CHECK_DRV_API(cuDeviceGetCount(&count));
@@ -57,9 +92,12 @@ int main(int argc, char **argv) {
   size_t base, set, loaded, resolved, launched, synced, unloaded, destroyed, room, quota;
   if (sample(gpu, "before setter", &base)) return 1;
   size_t original_limit, effective_limit;
-  const size_t requested_limit = 512 * MIB;
   CHECK_DRV_API(cuCtxGetLimit(&original_limit, CU_LIMIT_MALLOC_HEAP_SIZE));
-  CHECK_DRV_API(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, requested_limit));
+  if (limit_arg != NULL || !getenv("VGPU_PROBE_HEAP_DEFAULT")) {
+    CHECK_DRV_API(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, requested_limit));
+  } else {
+    requested_limit = original_limit;
+  }
   CHECK_DRV_API(cuCtxGetLimit(&effective_limit, CU_LIMIT_MALLOC_HEAP_SIZE));
   printf("heap limit: original=%zu requested=%zu effective=%zu\n",
          original_limit, requested_limit, effective_limit);
@@ -69,7 +107,20 @@ int main(int argc, char **argv) {
   if (sample(gpu, "after load", &loaded)) return 1;
   CUfunction fn;
   CHECK_DRV_API(cuModuleGetFunction(&fn, module, uses_heap ? "heap_used" : "heap_unused"));
-  if (sample(gpu, "after get function", &resolved)) return 1;
+  if (sample_view(gpu, "after get function", &resolved, &room)) return 1;
+  size_t before_use = resolved, room_before_use = room;
+  CUcontext peer = NULL;
+  CUdeviceptr peer_alloc;
+  size_t peer_limit;
+  if (use_peer) {
+    CHECK_DRV_API(CUCTX_CREATE(&peer, 0, 0));
+    CHECK_DRV_API(cuCtxGetLimit(&peer_limit, CU_LIMIT_MALLOC_HEAP_SIZE));
+    CHECK_DRV_API(cuMemAlloc(&peer_alloc, 64 * MIB));
+    if (sample_view(gpu, "after peer allocation", &before_use, &room_before_use) ||
+        before_use <= resolved) return 1;
+    CHECK_DRV_API(cuCtxSetCurrent(ctx));
+    if (sample_heap_setter("target after peer allocation", effective_limit) != CUDA_SUCCESS) return 1;
+  }
   if (sample_setter) sample_heap_setter("before launch", effective_limit);
   size_t bytes = strcmp(argv[2], "used64") == 0 ? 64 : 4 * MIB;
   void *params[] = {&out, &bytes};
@@ -77,15 +128,17 @@ int main(int argc, char **argv) {
   CUgraph graph = NULL;
   CUgraphExec exec = NULL;
   if (use_graph) {
-    size_t stage_bytes;
+    size_t stage_bytes, stage_room;
     CHECK_DRV_API(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING));
     CHECK_DRV_API(cuStreamBeginCapture(stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL));
     CHECK_DRV_API(cuLaunchKernel(fn, 1, 1, 1, 1, 1, 1, 0, stream, params, NULL));
     CHECK_DRV_API(cuStreamEndCapture(stream, &graph));
-    if (sample(gpu, "after capture", &stage_bytes)) return 1;
+    if (sample_view(gpu, "after capture", &before_use, &room_before_use)) return 1;
     if (sample_setter) sample_heap_setter("after capture", effective_limit);
     CHECK_DRV_API(cuGraphInstantiateWithFlags(&exec, graph, 0));
-    if (sample(gpu, "after instantiate", &stage_bytes)) return 1;
+    if (sample_view(gpu, "after instantiate", &stage_bytes, &stage_room)) return 1;
+    if (use_peer && check_first_use(uses_heap, before_use, stage_bytes, room_before_use, stage_room))
+      return 1;
     if (sample_setter) sample_heap_setter("after instantiate", effective_limit);
     CHECK_DRV_API(cuGraphUpload(exec, stream));
     CHECK_DRV_API(cuStreamSynchronize(stream));
@@ -95,7 +148,9 @@ int main(int argc, char **argv) {
   } else {
     CHECK_DRV_API(cuLaunchKernel(fn, 1, 1, 1, 1, 1, 1, 0, NULL, params, NULL));
   }
-  if (sample(gpu, "after launch", &launched)) return 1;
+  if (sample_view(gpu, "after launch", &launched, &room)) return 1;
+  if (use_peer && !use_graph && check_first_use(uses_heap, before_use, launched, room_before_use, room))
+    return 1;
   if (sample_setter) sample_heap_setter("after launch", effective_limit);
   CHECK_DRV_API(cuCtxSynchronize());
   if (sample(gpu, "after sync", &synced)) return 1;
@@ -105,6 +160,18 @@ int main(int argc, char **argv) {
   CHECK_DRV_API(cuMemGetInfo(&room, &quota));
   bool exceeded = synced > quota;
   printf("result: value=%u room=%zu total=%zu exceeded=%d\n", value, room, quota, exceeded);
+  if (use_peer) {
+    CUresult expected = uses_heap ? CUDA_ERROR_INVALID_VALUE : CUDA_SUCCESS;
+    if (sample_heap_setter("target after execution", effective_limit) != expected) return 1;
+    CHECK_DRV_API(cuCtxSetCurrent(peer));
+    if (sample_heap_setter("peer after target execution", peer_limit) != CUDA_SUCCESS) return 1;
+    CHECK_DRV_API(cuMemFree(peer_alloc));
+    CHECK_DRV_API(cuCtxDestroy(peer));
+    size_t after_peer_destroy;
+    if (sample(gpu, "after peer destroy", &after_peer_destroy) || after_peer_destroy >= synced) return 1;
+    CHECK_DRV_API(cuCtxSetCurrent(ctx));
+    if (sample_heap_setter("target after peer destroy", effective_limit) != expected) return 1;
+  }
   if (use_graph) {
     CHECK_DRV_API(cuGraphExecDestroy(exec));
     CHECK_DRV_API(cuGraphDestroy(graph));

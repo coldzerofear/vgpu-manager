@@ -211,6 +211,19 @@ record the result of setting the effective limit again at the observation
 points outside capture. Repeat with this option unset to measure residency
 without the extra driver calls.
 
+Use `VGPU_PROBE_HEAP_BYTES` to request a specific positive size in bytes, or
+`VGPU_PROBE_HEAP_DEFAULT=1` without a byte request to leave the default limit
+untouched. The probe reports the driver readback. For the controlled
+two-context comparison, use `VGPU_PROBE_HEAP_PEER=1` with `used64` and
+`unused` in separate processes. Use an idle GPU and, with preload, sufficient
+quota for both contexts (1536 MiB for the 512 MiB heap on the Pascal fixture).
+This mode allocates 64 MiB in the peer, checks the target's same-value setter
+before and after first use, and verifies that the first-use PID increase
+matches the decrease in available memory. It also checks that the unused
+peer stays mutable after target execution and that destroying the peer does
+not change the target's setter result. The exact view comparison in this
+mode is for the controlled fixture with adequate headroom.
+
 For ordinary launches, run both `probe_launch_stack_quota` and
 `probe_launch_stack_quota_ptsz` in EAGER and LAZY modes. Set
 `VGPU_PROBE_LAUNCH_EX=1` to use `cuLaunchKernelEx`,
