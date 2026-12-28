@@ -246,6 +246,19 @@ envelope, pass `--heap-bytes` and `--max-backing-overhead-bytes`; the bound is
 relative to the driver readback. Checkpoints compare stable views with both
 processes alive and do not resolve ordering between the checkpoints.
 
+Pass `--interleave-backing-bytes 538968064` for the 512 MiB Pascal fixture
+to interleave actual allocations in the observer with the target. The
+controller tests a request 32 MiB above the expected post-backing headroom
+before first use. While the target is paused just after launch or
+instantiation returns, the controller requires that request to fail and
+one 32 MiB below the expected headroom to succeed. Each successful request
+is freed and the observer's view must recover. The larger request is
+expected to fit before first use on the old library with no reservation.
+With a full reservation it should be refused before and after first use.
+The checkpoints surround the public CUDA call. A candidate implementing
+settlement inside the hook needs an additional internal test synchronization
+point to exercise the interval before publication.
+
 For ordinary launches, run both `probe_launch_stack_quota` and
 `probe_launch_stack_quota_ptsz` in EAGER and LAZY modes. Set
 `VGPU_PROBE_LAUNCH_EX=1` to use `cuLaunchKernelEx`,

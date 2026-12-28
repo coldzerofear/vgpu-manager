@@ -60,9 +60,25 @@ static int checkpoint(const char *stage, nvmlDevice_t gpu) {
   if (!getenv("VGPU_PROBE_HEAP_CHECKPOINTS")) return 0;
   printf("checkpoint: %s\n", stage);
   fflush(stdout);
-  char command[16];
+  char command[64];
   while (fgets(command, sizeof(command), stdin)) {
     if (!strcmp(command, "next\n")) return 0;
+    if (!strncmp(command, "alloc ", 6)) {
+      char *end;
+      errno = 0;
+      unsigned long long bytes = strtoull(command + 6, &end, 10);
+      if (errno || end == command + 6 || strcmp(end, "\n") || !bytes || bytes > (size_t)-1)
+        break;
+      CUdeviceptr ptr;
+      CUresult rc = cuMemAlloc(&ptr, (size_t)bytes);
+      printf("allocation: bytes=%llu rc=%d\n", bytes, rc);
+      if (rc == CUDA_SUCCESS) {
+        CHECK_DRV_API(cuMemFree(ptr));
+      }
+      puts("allocation complete");
+      fflush(stdout);
+      continue;
+    }
     if (strcmp(command, "view\n")) break;
     size_t used, room;
     if (sample_view(gpu, stage, &used, &room)) return 1;
@@ -157,11 +173,11 @@ int main(int argc, char **argv) {
     if (sample_setter) sample_heap_setter("after capture", effective_limit);
     if (checkpoint("before first use", gpu)) return 1;
     CHECK_DRV_API(cuGraphInstantiateWithFlags(&exec, graph, 0));
+    if (checkpoint("after first use", gpu)) return 1;
     if (sample_view(gpu, "after instantiate", &stage_bytes, &stage_room)) return 1;
     if (use_peer && check_first_use(uses_heap, before_use, stage_bytes, room_before_use, stage_room))
       return 1;
     if (sample_setter) sample_heap_setter("after instantiate", effective_limit);
-    if (checkpoint("after first use", gpu)) return 1;
     CHECK_DRV_API(cuGraphUpload(exec, stream));
     CHECK_DRV_API(cuStreamSynchronize(stream));
     if (sample(gpu, "after upload sync", &stage_bytes)) return 1;

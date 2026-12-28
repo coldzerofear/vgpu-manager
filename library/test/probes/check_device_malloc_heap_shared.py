@@ -66,6 +66,14 @@ class Probe:
             raise RuntimeError(f"{self.label}: incomplete view at {stage}")
         return int(used[1]), int(space[1]), int(space[2])
 
+    def allocate(self, size):
+        self.command(f"alloc {size}")
+        lines = self.until("allocation complete")
+        result = re.search(rf"^allocation: bytes={size} rc=(\d+)$", "\n".join(lines), re.MULTILINE)
+        if not result:
+            raise RuntimeError(f"{self.label}: missing allocation result")
+        return int(result[1])
+
     def finish(self):
         self.command("next")
         equal(f"{self.label} exit", self.process.wait(timeout=15), 0)
@@ -88,6 +96,10 @@ def main():
     parser.add_argument("--unused", action="store_true")
     parser.add_argument("--heap-bytes", type=int)
     parser.add_argument("--max-backing-overhead-bytes", type=int)
+    parser.add_argument(
+        "--interleave-backing-bytes", type=int,
+        help="expected real growth for the competing admission checks",
+    )
     parser.add_argument("--quota-bytes", type=int, required=True)
     parser.add_argument("--reservation-bytes", type=int, required=True)
     args = parser.parse_args()
@@ -97,6 +109,8 @@ def main():
         parser.error("invalid heap size")
     if args.max_backing_overhead_bytes is not None and args.max_backing_overhead_bytes < 0:
         parser.error("invalid backing overhead")
+    if args.interleave_backing_bytes is not None and (args.interleave_backing_bytes <= 0 or args.unused):
+        parser.error("interleaved allocation needs a positive backing size and a heap-using target")
 
     env = os.environ.copy()
     for name in (
@@ -124,14 +138,19 @@ def main():
         )
         stack.callback(target.close)
 
-        def shared_view(stage):
-            lines = target.checkpoint(stage)
+        def shared_view(stage, already_paused=False):
+            lines = [] if already_paused else target.checkpoint(stage)
             used, room, quota = target.view(stage)
             equal(f"{stage} target quota", quota, args.quota_bytes)
             observer_now, observer_room, _ = observer.view(initial)
             equal(f"{stage} observer residency", observer_now, observer_used)
             equal(f"{stage} shared headroom", observer_room, room)
             return used, room, lines
+
+        def check_admission(label, size, expected):
+            before = observer.view(initial)
+            equal(label, observer.allocate(size), expected)
+            equal(f"{label} restored observer view", observer.view(initial), before)
 
         base, room, _ = shared_view(initial)
         equal("second process charge", idle_room - room, base)
@@ -146,10 +165,30 @@ def main():
         target.command("next")
         before_use, use_room, _ = shared_view("before first use")
         equal("module and capture charge", set_room - use_room, before_use - after_set)
+        if args.interleave_backing_bytes is not None:
+            # Keep a margin for the competing allocation's own driver overhead.
+            margin = 32 << 20
+            unreserved_room = use_room + args.reservation_bytes
+            expected_room = unreserved_room - args.interleave_backing_bytes
+            if expected_room <= margin or args.interleave_backing_bytes <= 2 * margin:
+                raise RuntimeError("insufficient headroom to distinguish the admission outcomes")
+            larger = expected_room + margin
+            smaller = expected_room - margin
+            if abs(use_room - larger) < margin:
+                raise RuntimeError("pre-use reservation is too close to the competing admission boundary")
+            check_admission("competing large allocation before use", larger, 0 if larger < use_room else 2)
         target.command("next")
-        used, backed_room, _ = shared_view("after first use")
+        if args.interleave_backing_bytes is not None:
+            target.checkpoint("after first use")
+            check_admission("competing large allocation after backing", larger, 2)
+            check_admission("competing small allocation after backing", smaller, 0)
+        used, backed_room, _ = shared_view(
+            "after first use", already_paused=args.interleave_backing_bytes is not None
+        )
         growth = used - before_use
         equal("first use increased residency", growth > 0, not args.unused)
+        if args.interleave_backing_bytes is not None:
+            equal("backing growth used for competing admissions", growth, args.interleave_backing_bytes)
         if args.max_backing_overhead_bytes is not None and not args.unused:
             ceiling = effective + args.max_backing_overhead_bytes
             if growth > ceiling:
