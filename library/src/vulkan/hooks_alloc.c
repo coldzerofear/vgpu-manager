@@ -94,7 +94,7 @@ static int over_total(const limited_t *m, size_t used, VkDeviceSize size) {
 static VkResult check_members(limited_t *m, int n, VkDeviceSize size) {
   for (int i = 0; i < n; i++) {
     size_t used = 0;
-    if (get_used_gpu_memory_by_host_index(m[i].host_index, &used) != 0) {
+    if (!sample_gpu_budget_usage(m[i].host_index, NULL, &used, NULL)) {
       LOGGER(ERROR, "vkAllocateMemory: usage of host device %d unknown, %llu bytes refused",
              m[i].host_index, (unsigned long long)size);
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -136,18 +136,15 @@ VKAPI_ATTR VkResult VKAPI_CALL vgpu_vk_AllocateMemory(VkDevice device, const VkM
   if (n == 0) {
     result = d.next_allocate(device, info, allocator, memory);
   } else {
-    /* held across the driver call, so that no other allocation of the
-     * container checks against a usage this one is about to change. As on
-     * the CUDA path, a lock that cannot be had is logged by lock_gpu_device
-     * and the check goes on without it. */
-    for (int i = 0; i < n; i++) {
-      lock_gpu_device(&m[i].lock, m[i].host_index);
-    }
-    result = check_members(m, n, info->allocationSize);
+    /* Hold every member's lock through the driver call. A failed wait
+     * cannot authorize an allocation from an unsynchronized view. */
+    int locked = 0;
+    while (locked < n && lock_gpu_budget(&m[locked].lock, m[locked].host_index)) locked++;
+    result = locked == n ? check_members(m, n, info->allocationSize) : VK_ERROR_OUT_OF_DEVICE_MEMORY;
     if (result == VK_SUCCESS) {
       result = d.next_allocate(device, info, allocator, memory);
     }
-    for (int i = n - 1; i >= 0; i--) {
+    for (int i = locked - 1; i >= 0; i--) {
       unlock_gpu_device(&m[i].lock);
     }
   }

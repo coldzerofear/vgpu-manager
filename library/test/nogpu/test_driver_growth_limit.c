@@ -2714,11 +2714,11 @@ static void lock_open_failure(void) {
         ret, (void *)ctx, g_undone, g_used / MIB);
   CHECK(g_lock_free_in_call == -1, "driver call saw a free lock path: %d", g_lock_free_in_call);
 
-  /* A budget refusal on the allocation path also proceeds without the lock. */
+  /* Ordinary admission must stop even when the request would fit. */
   state(LIMIT - 64 * MIB, 0);
   g_lock_probe_may_fail = 1;
   ptr = 0;
-  ret = cuMemAlloc_v2(&ptr, LIMIT);
+  ret = cuMemAlloc_v2(&ptr, MIB);
   CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && ptr == 0 && g_used == LIMIT - 64 * MIB,
         "allocation with unusable lock file: ret %d ptr %p used %llu",
         ret, (void *)ptr, g_used / MIB);
@@ -2726,6 +2726,48 @@ static void lock_open_failure(void) {
   CHECK(rmdir(path) == 0, "unblock %s: %s", path, strerror(errno));
   g_lock_probe_may_fail = 0;
   CHECK(device_lock_free(), "device lock left held after unusable lock file");
+}
+
+static CUresult drv_budget_info(size_t *room, size_t *total) {
+  *room = 2 * LIMIT;
+  *total = 4 * LIMIT;
+  return CUDA_SUCCESS;
+}
+
+static nvmlReturn_t fake_budget_info(nvmlDevice_t device, nvmlMemory_t *memory) {
+  (void)device;
+  *memory = (nvmlMemory_t){.free = 2 * LIMIT, .total = 4 * LIMIT};
+  return NVML_SUCCESS;
+}
+
+static void budget_sample_recovery(void) {
+  extern CUresult cuMemGetInfo_v2(size_t *, size_t *);
+  extern nvmlReturn_t nvmlDeviceGetMemoryInfo(nvmlDevice_t, nvmlMemory_t *);
+  CUDA_FAKE(cuMemGetInfo_v2, drv_budget_info);
+  NVML_FAKE(nvmlDeviceGetMemoryInfo, fake_budget_info);
+  state(LIMIT - 64 * MIB, 0);
+  g_nvml_compute_fail_mask = 15;
+  CUdeviceptr ptr = 0;
+  size_t room = 0, total = 0;
+  CHECK(cuMemAlloc_v2(&ptr, MIB) == CUDA_ERROR_OUT_OF_MEMORY && ptr == 0,
+        "admission opened during sample loss");
+  CHECK(cuMemGetInfo_v2(&room, &total) == CUDA_SUCCESS && room == 0 && total == LIMIT,
+        "CUDA reported available memory during sample loss");
+  g_nvml_compute_fail_mask = 1u << g_nvml_compute_seq | 1u << (g_nvml_compute_seq + 1);
+  nvmlDevice_t dev = NULL;
+  CHECK(_nvmlDeviceGetHandleByIndex(0, &dev) == NVML_SUCCESS, "fake NVML handle unavailable");
+  nvmlMemory_t memory;
+  CHECK(nvmlDeviceGetMemoryInfo(dev, &memory) == NVML_SUCCESS && memory.free == 0 && memory.total == LIMIT,
+        "NVML reported available memory during sample loss");
+  /* Lose only the next sample and recover on the in-call retry. */
+  g_nvml_compute_fail_mask = 1u << g_nvml_compute_seq;
+  CHECK(cuMemGetInfo_v2(&room, &total) == CUDA_SUCCESS && room == 64 * MIB && total == LIMIT,
+        "CUDA did not replace its lost sample with the recovered one");
+  g_nvml_compute_fail_mask = 0;
+  CHECK(nvmlDeviceGetMemoryInfo(dev, &memory) == NVML_SUCCESS && memory.free == room,
+        "NVML did not recover the same headroom");
+  CUDA_FAKE(cuMemGetInfo_v2, NULL);
+  NVML_FAKE(nvmlDeviceGetMemoryInfo, NULL);
 }
 
 static void driver_nvml_failures(void) {
@@ -2755,53 +2797,52 @@ static void driver_nvml_failures(void) {
         "post-sample failure fail-open: ret %d ctx %p undone %d used %llu seq %u fails %d",
         ret, (void *)ctx, g_undone, g_used / MIB, g_nvml_compute_seq, g_nvml_failures);
 
-  /* A failed prepare sample also stops the growth check as under-limit. */
+  /* A lost prepare sample is retried before deciding that growth fits. */
   state(LIMIT - 64 * MIB, 65 * MIB);
   g_nvml_compute_fail_mask = 1u << 1;   /* prepare sample only */
   ret = cuCtxCreate_v2(&ctx, 0, 0);
-  CHECK(ret == CUDA_SUCCESS && ctx == CTX && g_undone == 0 &&
-        g_used == LIMIT + MIB && g_nvml_failures == 1 &&
-        g_nvml_compute_seq == 2 && device_lock_free(),
-        "prepare-sample failure fail-open: ret %d ctx %p undone %d used %llu seq %u fails %d",
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && ctx == NULL && g_undone == 1 &&
+        g_used == LIMIT - 64 * MIB && g_nvml_failures == 1 &&
+        g_nvml_compute_seq == 4 && device_lock_free(),
+        "prepare-sample recovery: ret %d ctx %p undone %d used %llu seq %u fails %d",
         ret, (void *)ctx, g_undone, g_used / MIB, g_nvml_compute_seq, g_nvml_failures);
 
-  /* Losing the compute list under-counts by that list even when the
-   * graphics list still succeeds: prepare sees 32 MiB instead of over limit. */
+  /* The graphics-only lower bound does not authorize growth. */
   state(LIMIT - 64 * MIB, 65 * MIB);
   g_graphics_part = 32 * MIB;
-  g_nvml_compute_fail_mask = (1u << 1) | (1u << 2);   /* prepare + direct probe */
+  g_nvml_compute_fail_mask = (1u << 1) | (1u << 2);   /* prepare and its retry */
   ret = cuCtxCreate_v2(&ctx, 0, 0);
-  CHECK(ret == CUDA_SUCCESS && ctx == CTX && g_undone == 0 &&
-        g_used == LIMIT + MIB && g_nvml_failures == 1 &&
-        g_nvml_compute_seq == 2 && device_lock_free(),
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && ctx == NULL && g_undone == 1 &&
+        g_used == LIMIT - 64 * MIB && g_nvml_failures == 2 &&
+        g_nvml_compute_seq == 4 && device_lock_free(),
         "compute partial-list failure: ret %d ctx %p undone %d used %llu seq %u fails %d",
         ret, (void *)ctx, g_undone, g_used / MIB, g_nvml_compute_seq, g_nvml_failures);
   visible = 0xdead;
+  g_nvml_compute_fail_mask = 1u << g_nvml_compute_seq;
   CHECK(get_used_gpu_memory_by_host_index(0, &visible) == 0 &&
-        visible == 32 * MIB && g_nvml_compute_seq == 3 &&
-        g_nvml_graphics_seq == 3 && g_nvml_failures == 2,
+        visible == 32 * MIB && g_nvml_compute_seq == 5 &&
+        g_nvml_graphics_seq == 5 && g_nvml_failures == 3,
         "compute-list loss undercount: visible %zu compute seq %u graphics seq %u fails %d",
         visible, g_nvml_compute_seq, g_nvml_graphics_seq, g_nvml_failures);
   g_nvml_compute_fail_mask = 0;
   visible = 0xdead;
-  CHECK(get_used_gpu_memory_by_host_index(0, &visible) == 0 && visible == LIMIT + MIB,
+  CHECK(get_used_gpu_memory_by_host_index(0, &visible) == 0 && visible == LIMIT - 64 * MIB,
         "compute list restored: visible %zu", visible);
 
-  /* Losing the graphics list keeps the compute list but drops that 32 MiB,
-   * leaving the over-limit call under the threshold. */
+  /* A transient graphics failure is also recovered before admission. */
   state(LIMIT - 64 * MIB, 65 * MIB);
   g_graphics_part = 32 * MIB;
   g_nvml_graphics_fail_mask = 1u << 1;   /* prepare sample */
   ret = cuCtxCreate_v2(&ctx, 0, 0);
-  CHECK(ret == CUDA_SUCCESS && ctx == CTX && g_undone == 0 &&
-        g_used == LIMIT + MIB && g_nvml_failures == 1 &&
-        g_nvml_graphics_seq == 2 && g_nvml_compute_seq == 2 && device_lock_free(),
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && ctx == NULL && g_undone == 1 &&
+        g_used == LIMIT - 64 * MIB && g_nvml_failures == 1 &&
+        g_nvml_graphics_seq == 4 && g_nvml_compute_seq == 4 && device_lock_free(),
         "graphics partial-list failure: ret %d ctx %p undone %d used %llu gseq %u cseq %u fails %d",
         ret, (void *)ctx, g_undone, g_used / MIB, g_nvml_graphics_seq,
         g_nvml_compute_seq, g_nvml_failures);
   visible = 0xdead;
   CHECK(get_used_gpu_memory_by_host_index(0, &visible) == 0 &&
-        visible == LIMIT + MIB && g_nvml_graphics_seq == 3 && g_nvml_failures == 1,
+        visible == LIMIT - 64 * MIB && g_nvml_graphics_seq == 5 && g_nvml_failures == 1,
         "graphics-list restored sample: visible %zu gseq %u fails %d",
         visible, g_nvml_graphics_seq, g_nvml_failures);
 
@@ -3483,6 +3524,7 @@ int main(void) {
   library_delayed_nvml();
   driver_delayed_nvml();
   lock_open_failure();
+  budget_sample_recovery();
   driver_nvml_failures();
   lock_timeout();
   graph_stack_lock_failure();

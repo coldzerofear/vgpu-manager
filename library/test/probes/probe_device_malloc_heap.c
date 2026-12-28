@@ -63,6 +63,12 @@ static int checkpoint(const char *stage, nvmlDevice_t gpu) {
   char command[64];
   while (fgets(command, sizeof(command), stdin)) {
     if (!strcmp(command, "next\n")) return 0;
+    if (!strcmp(command, "retry sample\n")) {
+      CHECK_DRV_API(cuCtxSynchronize());
+      puts("retry complete");
+      fflush(stdout);
+      continue;
+    }
     if (!strncmp(command, "alloc ", 6)) {
       char *end;
       errno = 0;

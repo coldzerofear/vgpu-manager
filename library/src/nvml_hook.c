@@ -99,15 +99,15 @@ nvmlReturn_t nvmlDeviceGetMemoryInfo(nvmlDevice_t device, nvmlMemory_t *memory) 
   device_t dsnap = get_device_snapshot(host_index);
   if (dsnap.memory_limit && memory != NULL) {
     gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
-    lock_gpu_device(&lock, host_index);
-
     size_t used = 0, vmem_used = 0;
-    get_used_gpu_memory_by_device((void *)&used, device);
-    get_used_gpu_virt_memory((void *)&vmem_used, host_index);
+    int complete = lock_gpu_budget(&lock, host_index) &&
+                   sample_gpu_budget_usage(host_index, device, &used, NULL);
+    if (complete) get_used_gpu_virt_memory((void *)&vmem_used, host_index);
 
     size_t total_memory = dsnap.total_memory;
     memory->total = total_memory;
-    memory->used = (used + vmem_used) >= total_memory ? total_memory : (used + vmem_used);
+    memory->used = !complete || used >= total_memory || vmem_used >= total_memory - used
+                       ? total_memory : used + vmem_used;
     memory->free = memory->total - memory->used;
 
     unlock_gpu_device(&lock);
@@ -132,16 +132,15 @@ nvmlReturn_t nvmlDeviceGetMemoryInfo_v2(nvmlDevice_t device, nvmlMemory_v2_t *me
   device_t dsnap = get_device_snapshot(host_index);
   if (dsnap.memory_limit && memory != NULL) {
     gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
-    lock_gpu_device(&lock, host_index);
-
     size_t used = 0, vmem_used = 0;
-    get_used_gpu_memory_by_device((void *)&used, device);
-    get_used_gpu_virt_memory((void *)&vmem_used, host_index);
+    int complete = lock_gpu_budget(&lock, host_index) &&
+                   sample_gpu_budget_usage(host_index, device, &used, NULL);
+    if (complete) get_used_gpu_virt_memory((void *)&vmem_used, host_index);
 
     size_t total = dsnap.total_memory;
-    size_t total_used = used + vmem_used;
     memory->total = total;
-    memory->used = total_used >= total ? total : total_used;
+    memory->used = !complete || used >= total || vmem_used >= total - used
+                       ? total : used + vmem_used;
     memory->free = memory->total - memory->used;
     /* The quota describes workload memory; firmware reservations belong to
      * the physical device view returned outside this branch. */

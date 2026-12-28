@@ -85,11 +85,18 @@ int get_used_gpu_memory_and_self_by_host_index(int host_index, size_t *used, siz
   return r;
 }
 
+int sample_gpu_budget_usage(int host_index, nvmlDevice_t device, size_t *used, size_t *self_used) {
+  (void)device;
+  return (self_used ? get_used_gpu_memory_and_self_by_host_index(host_index, used, self_used)
+                    : get_used_gpu_memory_by_host_index(host_index, used)) == 0;
+}
+
 int lock_gpu_device(gpu_device_lock_t *lock, int host_index) {
   if (g_stub.lock_calls < 8) {
     g_stub.lock_order[g_stub.lock_calls] = host_index;
   }
   g_stub.lock_calls++;
+  if (g_stub.lock_fails) return -1;
   lock->fd = 100 + host_index;
   return lock->fd;
 }

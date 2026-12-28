@@ -306,11 +306,19 @@ static void imports(void) {
 static void usage_unknown(void) {
   setup();
   device_on(&g_a, NULL);
-  g_stub.used_fails = 1;
+  g_stub.lock_fails = 1;
   VkResult r = allocate(TYPE_VRAM, 1 * MIB);
+  CHECK(r == VK_ERROR_OUT_OF_DEVICE_MEMORY && g_chain[0].allocate_calls == 0 &&
+        g_stub.used_calls == 0, "allocation after lock failure: %d", r);
+  g_stub.lock_fails = 0;
+  g_stub.used_fails = 1;
+  r = allocate(TYPE_VRAM, 1 * MIB);
   CHECK(r == VK_ERROR_OUT_OF_DEVICE_MEMORY, "allocated without knowing the usage: %d", r);
-  CHECK(g_chain[0].allocate_calls == 0 && locks_balanced(), "driver %d, locks %d/%d", g_chain[0].allocate_calls,
+  CHECK(g_chain[0].allocate_calls == 0 && g_stub.lock_calls == g_stub.unlock_calls + 1, "driver %d, locks %d/%d", g_chain[0].allocate_calls,
         g_stub.lock_calls, g_stub.unlock_calls);
+  g_stub.used_fails = 0;
+  CHECK(allocate(TYPE_VRAM, 1 * MIB) == VK_SUCCESS && g_chain[0].allocate_calls == 1,
+        "allocation did not recover after a complete sample");
   teardown();
 }
 

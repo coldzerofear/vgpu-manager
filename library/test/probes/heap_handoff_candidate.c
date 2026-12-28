@@ -65,6 +65,8 @@ static void publish(int fd, size_t pending) {
 
 /* The controller uses one explicitly configured target per fresh state file. */
 static CUcontext reservation_owner;
+static size_t recovery_room;
+static int needs_recovery;
 
 static CUresult get_room(size_t *room, size_t *total) {
   return NEXT(cuMemGetInfo_v2)(room, total);
@@ -134,6 +136,8 @@ static int begin_use(size_t *room) {
 static void finish_use(int fd, size_t before, CUresult result) {
   if (fd < 0) return;
   if (result == CUDA_SUCCESS && getenv("VGPU_TEST_HEAP_HANDOFF_SAMPLE_LOSS")) {
+    recovery_room = before;
+    needs_recovery = 1;
     puts("handoff: backing sample unavailable");
     fflush(stdout);
     close(fd);
@@ -161,6 +165,21 @@ static void finish_use(int fd, size_t before, CUresult result) {
   close(fd);
 }
 
+CUresult cuCtxSynchronize(void) {
+  CUresult rc = NEXT(cuCtxSynchronize)();
+  if (rc != CUDA_SUCCESS || !needs_recovery) return rc;
+  int fd = lock_state(0);
+  size_t room, total;
+  if (get_room(&room, &total) == CUDA_SUCCESS && recovery_room >= room &&
+      recovery_room - room == FIXTURE_BACKING && reservation(fd) == FIXTURE_BACKING) {
+    publish(fd, 0);
+    needs_recovery = 0;
+    reservation_owner = NULL;
+  }
+  close(fd);
+  return rc;
+}
+
 CUresult cuCtxDestroy_v2(CUcontext ctx) {
   if (!reservation_owner || ctx != reservation_owner) return NEXT(cuCtxDestroy_v2)(ctx);
   int fd = lock_state(0);
@@ -168,6 +187,7 @@ CUresult cuCtxDestroy_v2(CUcontext ctx) {
   if (rc == CUDA_SUCCESS) {
     publish(fd, 0);
     reservation_owner = NULL;
+    needs_recovery = 0;
   }
   close(fd);
   return rc;

@@ -442,7 +442,7 @@ static memory_sample_t get_used_gpu_memory(void *, CUdevice);
 static void note_unsized_array(const char *api, int format, int sized);
 static int load_limited_memory_view(CUdevice device, int *host_index,
                                     gpu_device_lock_t *lock, size_t *used,
-                                    size_t *vmem_used, int verify);
+                                    size_t *vmem_used);
 
 /* What of a graph allocation the device's idle graph pool would hold. NVML reports the
  * pool, and a captured or hand-built allocation takes its memory from it when the graph
@@ -527,10 +527,11 @@ static memory_path_t prepare_allocation(CUdevice device,
   size_t used = 0;
   size_t vmem_used = 0;
 
-  int view = load_limited_memory_view(device, host_index, lock, &used, &vmem_used, verify);
+  int view = load_limited_memory_view(device, host_index, lock, &used, &vmem_used);
   if (view == 0) {
     return MEMORY_PATH_GPU;
   }
+  if (view < 0 && !verify) return MEMORY_PATH_OOM;
 
   /* One tear-free snapshot for the whole decision -- total_memory,
    * memory_oversold and real_memory must be read as a consistent set, or
@@ -598,7 +599,7 @@ static int load_limited_memory_view(CUdevice device,
                                     int *host_index,
                                     gpu_device_lock_t *lock,
                                     size_t *used,
-                                    size_t *vmem_used, int verify) {
+                                    size_t *vmem_used) {
   *host_index = get_host_device_index_by_cuda_device(device);
   if (*host_index < 0) {
     return 0;
@@ -607,20 +608,10 @@ static int load_limited_memory_view(CUdevice device,
     return 0;
   }
 
-  if (lock->fd < 0) lock_gpu_device(lock, *host_index);   /* cuCtxSetLimit holds it already */
-  memory_sample_t sample = get_used_gpu_memory(used, device);
-  /* Only mipmap's post-create check verifies the sample. A second snapshot
-   * can recover a transient error, but two partial snapshots must not be
-   * added together: the same process may appear in both. */
-  if (verify && sample == MEMORY_SAMPLE_INCOMPLETE) {
-    size_t retry_used;
-    sample = get_used_gpu_memory(&retry_used, device);
-    if (sample == MEMORY_SAMPLE_COMPLETE || retry_used > *used) {
-      *used = retry_used;
-    }
-  }
+  if (!lock_gpu_budget(lock, *host_index)) return -1;
+  int complete = sample_gpu_budget_usage(*host_index, NULL, used, NULL);
   get_used_gpu_virt_memory((void *)vmem_used, *host_index);
-  return verify && sample == MEMORY_SAMPLE_INCOMPLETE ? -1 : 1;
+  return complete ? 1 : -1;
 }
 
 /* Sizing the array hooks' budget request lives in include/array_size.h, which
@@ -3450,18 +3441,22 @@ static int device_pid_is_self(unsigned int device_pid, int local) {
 
 /* One process's usage counted for the container, and for this process too
  * when it is this process (self_used, when asked for). */
-static void charge_process(size_t *used_memory, size_t *self_used, const nvmlProcessInfo_t *p, int local) {
+static int charge_process(size_t *used_memory, size_t *self_used, const nvmlProcessInfo_t *p, int local) {
+  if (p->usedGpuMemory == ULLONG_MAX ||
+      p->usedGpuMemory > SIZE_MAX - *used_memory) return 0;
   LOGGER(VERBOSE, "process id %d use gpu memory: %lld", p->pid, p->usedGpuMemory);
   *used_memory += p->usedGpuMemory;
   if (self_used != NULL && device_pid_is_self(p->pid, local)) {
     *self_used += p->usedGpuMemory;
   }
+  return 1;
 }
 
-void accumulate_used_memory(size_t *used_memory, size_t *self_used, nvmlProcessInfo_t *pids_on_device,
-                            unsigned int size_on_device, container_pid_cache_t *cache) {
+static int accumulate_used_memory(size_t *used_memory, size_t *self_used, nvmlProcessInfo_t *pids_on_device,
+                                   unsigned int size_on_device, container_pid_cache_t *cache) {
   unsigned int i;
   int matchOpenKernel = 0;
+  int complete = 1;
   int openKernelMode = (g_vgpu_config->compatibility_mode & OPEN_KERNEL_COMPATIBILITY_MODE) == OPEN_KERNEL_COMPATIBILITY_MODE;
   /* Read once for this whole device query instead of once per pid. Lazily
    * loaded, so a mode that never consults cgroups pays nothing. */
@@ -3480,7 +3475,7 @@ void accumulate_used_memory(size_t *used_memory, size_t *self_used, nvmlProcessI
     const container_pid_cache_t *container = load_container_pids(cache);
     for (i = 0; i < size_on_device; i++) {
       if (check_device_pid_in_ordered_container_pids(pids_on_device[i].pid, container->pids, container->size) == 0) {
-        charge_process(used_memory, self_used, &pids_on_device[i], 1);
+        complete &= charge_process(used_memory, self_used, &pids_on_device[i], 1);
       }
     }
   } else if ((g_vgpu_config->compatibility_mode & CLIENT_COMPATIBILITY_MODE) == CLIENT_COMPATIBILITY_MODE) {
@@ -3489,10 +3484,10 @@ void accumulate_used_memory(size_t *used_memory, size_t *self_used, nvmlProcessI
     for (i = 0; i < size_on_device; i++) {
       if (!matchOpenKernel && check_device_pid_in_ordered_container_pids(pids_on_device[i].pid, container->pids, container->size) == 0) {
         matchClientMode = 1;
-        charge_process(used_memory, self_used, &pids_on_device[i], 0);
+        complete &= charge_process(used_memory, self_used, &pids_on_device[i], 0);
       } else if (!matchClientMode && openKernelMode && check_device_pid_in_local_container_pid(pids_on_device[i].pid, &self_cg) == 0) {
         matchOpenKernel = 1;
-        charge_process(used_memory, self_used, &pids_on_device[i], 1);
+        complete &= charge_process(used_memory, self_used, &pids_on_device[i], 1);
       }
     }
   } else if ((g_vgpu_config->compatibility_mode & CGROUPV2_COMPATIBILITY_MODE) == CGROUPV2_COMPATIBILITY_MODE ||
@@ -3501,28 +3496,29 @@ void accumulate_used_memory(size_t *used_memory, size_t *self_used, nvmlProcessI
     for (i = 0; i < size_on_device; i++) {
       if (!matchOpenKernel && check_device_pid_in_host_cgroup_container(pids_on_device[i].pid, &self_cg) == 0) {
         matchCGroupMode = 1;
-        charge_process(used_memory, self_used, &pids_on_device[i], 0);
+        complete &= charge_process(used_memory, self_used, &pids_on_device[i], 0);
       } else if (!matchCGroupMode && openKernelMode && check_device_pid_in_local_container_pid(pids_on_device[i].pid, &self_cg) == 0) {
         matchOpenKernel = 1;
-        charge_process(used_memory, self_used, &pids_on_device[i], 1);
+        complete &= charge_process(used_memory, self_used, &pids_on_device[i], 1);
       }
     }
   } else if (openKernelMode) {
     for (i = 0; i < size_on_device; i++) {
       if (check_device_pid_in_local_container_pid(pids_on_device[i].pid, &self_cg) == 0) {
         matchOpenKernel = 1;
-        charge_process(used_memory, self_used, &pids_on_device[i], 1);
+        complete &= charge_process(used_memory, self_used, &pids_on_device[i], 1);
       }
     }
   } else if (g_vgpu_config->compatibility_mode == HOST_COMPATIBILITY_MODE) {
     // Host Mode does not verify PID
     for (i = 0; i < size_on_device; i++) {
-      charge_process(used_memory, self_used, &pids_on_device[i], 1);
+      complete &= charge_process(used_memory, self_used, &pids_on_device[i], 1);
     }
   } else {
     LOGGER(FATAL, "unsupported environment compatibility mode: %d", g_vgpu_config->compatibility_mode);
   }
 
+  return complete;
 }
 
 nvmlReturn_t _nvmlDeviceGetComputeRunningProcesses(nvmlDevice_t device, unsigned int *infoCount, nvmlProcessInfo_t *infos) {
@@ -3765,8 +3761,8 @@ static memory_sample_t used_memory_of_device(nvmlDevice_t device, size_t *used_m
    * the snapshot that decides whether it is ours is newer than the list it
    * shows up in. Loading during the first pass would judge the second list
    * against a snapshot older than the list itself and could miss it. */
-  accumulate_used_memory(used_memory, self_used, compute_pids, compute_count, &container_pids);
-  accumulate_used_memory(used_memory, self_used, graphic_pids, graphic_count, &container_pids);
+  compute_ok &= accumulate_used_memory(used_memory, self_used, compute_pids, compute_count, &container_pids);
+  graphics_ok &= accumulate_used_memory(used_memory, self_used, graphic_pids, graphic_count, &container_pids);
 
   charge_orphaned_exports(used_memory, device, compute_pids, compute_count, graphic_pids,
                           graphic_count);
@@ -3830,6 +3826,31 @@ int get_used_gpu_memory_and_self_by_host_index(int host_index, size_t *used, siz
 
 int get_used_gpu_memory_by_host_index(int host_index, size_t *used) {
   return get_used_gpu_memory_and_self_by_host_index(host_index, used, NULL);
+}
+
+static memory_sample_t sample_gpu_budget_once(int index, nvmlDevice_t device, size_t *used, size_t *self_used) {
+  if (device != NULL) return used_memory_of_device(device, used, self_used);
+  memory_sample_t sample = MEMORY_SAMPLE_INCOMPLETE;
+  get_used_gpu_memory_by_nvml_index(index, used, self_used, &sample);
+  return sample;
+}
+
+int sample_gpu_budget_usage(int host_index, nvmlDevice_t device, size_t *used, size_t *self_used) {
+  int index = device == NULL ? get_nvml_device_index_by_host_index(host_index) : -1;
+  if (device == NULL && index < 0) {
+    *used = 0;
+    if (self_used) *self_used = 0;
+    return 0;
+  }
+  if (sample_gpu_budget_once(index, device, used, self_used) == MEMORY_SAMPLE_COMPLETE) return 1;
+  size_t first_used = *used;
+  size_t first_self = self_used ? *self_used : 0;
+  if (sample_gpu_budget_once(index, device, used, self_used) == MEMORY_SAMPLE_COMPLETE) return 1;
+  if (*used < first_used) {
+    *used = first_used;
+    if (self_used) *self_used = first_self;
+  }
+  return 0;
 }
 
 static nvmlReturn_t get_process_utilization_samples(
@@ -5257,7 +5278,8 @@ CUresult _cuMemGetInfo(size_t *free, size_t *total) {
   load_necessary_data();
   int host_index = -1;
   size_t used = 0, vmem_used = 0;
-  if (load_limited_memory_view(device, &host_index, &lock, &used, &vmem_used, 0)) {
+  int view = load_limited_memory_view(device, &host_index, &lock, &used, &vmem_used);
+  if (view != 0) {
     device_t dsnap = get_device_snapshot(host_index);
     size_t configured = dsnap.total_memory;
     size_t actual_total = 0, actual_free = 0;
@@ -5280,7 +5302,7 @@ CUresult _cuMemGetInfo(size_t *free, size_t *total) {
       actual_free  = (used + vmem_used) >= actual_total ? 0 : (actual_total - used - vmem_used);
     }
     if (total != NULL) *total = actual_total;
-    if (free != NULL) *free = actual_free;
+    if (free != NULL) *free = view > 0 ? actual_free : 0;
   }
 DONE:
   unlock_gpu_device(&lock);

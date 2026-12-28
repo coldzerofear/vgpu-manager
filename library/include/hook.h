@@ -1009,6 +1009,9 @@ int get_used_gpu_memory_by_host_index(int host_index, size_t *used);
 /* The same, plus this process's own entry of that one enumeration in
  * *self_used (0 when it has none, or it cannot be told apart). */
 int get_used_gpu_memory_and_self_by_host_index(int host_index, size_t *used, size_t *self_used);
+/* A quota view needs a complete process sample. Use the supplied NVML handle,
+ * or resolve it from host_index when the caller has no handle. */
+int sample_gpu_budget_usage(int host_index, nvmlDevice_t device, size_t *used, size_t *self_used);
 
 /**
  * Retrieve the used virtual memory recorded on the GPU
@@ -1041,6 +1044,10 @@ typedef struct {
 #define GPU_DEVICE_LOCK_INITIALIZER { .fd = -1 }
 int lock_gpu_device(gpu_device_lock_t *lock, int device_index);
 void unlock_gpu_device(gpu_device_lock_t *lock);
+
+static inline int lock_gpu_budget(gpu_device_lock_t *lock, int host_index) {
+  return lock->fd >= 0 || lock_gpu_device(lock, host_index) >= 0;
+}
 
 typedef struct {
   pthread_mutex_t *guard;

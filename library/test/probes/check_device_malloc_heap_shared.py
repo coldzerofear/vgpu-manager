@@ -245,6 +245,17 @@ def main():
             print(f"first backing: {growth}, effective limit: {effective}, ceiling: {ceiling}")
         consumed = 0 if args.unused or args.lose_backing_sample else args.reservation_bytes
         equal("first-use net charge", use_room - backed_room, growth - consumed)
+        if args.lose_backing_sample:
+            target.command("retry sample")
+            target.until("retry complete")
+            recovered_used, recovered_room, _ = shared_view("after first use", already_paused=True)
+            equal("recovery residency", recovered_used, used)
+            equal("recovered reservation exactly once", recovered_room - backed_room, args.reservation_bytes)
+            check_admission("competing large allocation after recovery", larger, 2)
+            check_admission("competing small allocation after recovery", smaller, 0)
+            target.command("retry sample")
+            target.until("retry complete")
+            equal("second recovery unchanged headroom", observer.view(initial)[1], recovered_room)
         target.command("next")
         target.checkpoint("after context destroy")
         _, restored, _ = observer.view(initial)

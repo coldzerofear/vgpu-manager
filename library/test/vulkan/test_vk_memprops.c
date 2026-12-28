@@ -203,7 +203,7 @@ static void budget(void) {
   CHECK(q.budget.heapBudget[2] == 200 * MIB, "small heap budget changed");
 
   CHECK(g_stub.used_calls == 1, "container usage read %d times", g_stub.used_calls);
-  CHECK(g_stub.lock_calls == 0, "a report took the device lock");
+  CHECK(g_stub.lock_calls == 1 && g_stub.unlock_calls == 1, "report did not synchronize the budget sample");
 
   /* (3) this process's share comes from the same enumeration as the pod's,
    * not from the driver's heapUsage (1 GiB here): the others are 1 GiB */
@@ -227,10 +227,11 @@ static void budget(void) {
   g_stub.pod_used[1] = 1536 * MIB;
   g_stub.pod_self[1] = 1 * GIB;
 
-  /* NVML failed: the driver's figures, heaps still cut */
+  /* NVML failed: preserve the driver's usage and report the extension floor. */
   g_stub.used_fails = 1;
   props2(&q, 1, "vkGetPhysicalDeviceMemoryProperties2");
-  CHECK(q.budget.heapUsage[0] == 1 * GIB && q.budget.heapBudget[0] == 9 * GIB, "budget changed without usage");
+  CHECK(q.budget.heapUsage[0] == 1 * GIB && q.budget.heapBudget[0] == VGPU_VK_BUDGET_FLOOR,
+        "budget did not fall to its floor without usage");
   CHECK(q.props.memoryProperties.memoryHeaps[0].size == 2 * GIB, "heap not cut when usage failed");
   teardown();
 }

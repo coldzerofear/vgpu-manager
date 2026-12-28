@@ -37,6 +37,7 @@ typedef struct {
   uint64_t pod_used[STUB_SLOTS]; /* NVML usage of the container */
   uint64_t pod_self[STUB_SLOTS]; /* this process's entry of the same enumeration */
   int used_fails;                /* get_used_gpu_memory_by_host_index fails */
+  int lock_fails;
   int used_calls, lock_calls, unlock_calls;
   int lock_order[8]; /* host indexes, in the order they were locked */
   int oom_calls, oom_host;
