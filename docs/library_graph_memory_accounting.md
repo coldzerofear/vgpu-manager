@@ -3199,3 +3199,8 @@ Release 链接命令含 `-pthread` 和 `-ldl`，单独运行该目标通过 1,61
 | 超大块释放返回错误 | 90 | 10 | 100 | 1 |
 
 失败的子测试不打印成功。桩拒绝未分配或重复释放的指针，修订版未触发该检查。此处验证的是 Release 测试控制流和错误传播。GPU 配额行为沿用独立的真机测试。
+## 显式 device malloc heap 的 64 字节对照
+
+2026-12-28，探针基线为 `eea1ffb8`。GTX 1050 Ti，驱动 580.196.07，CUDA 12.9，使用历史归档的预加载库（SHA256 `0776240f170413a494457795f7ccbe7b618a6a984c3efa32bd80e361a9607afc`）。运行脚本和逐项日志在 `/var/tmp/vgpu-heap-validation.4LyCnf/`。每条用例使用新进程，EAGER 和 LAZY 各四条。
+
+两种加载模式下，heap 从默认 8 MiB 调到 512 MiB，回读等于请求值，setter 前后均为 48 MiB。加载和取函数后为 56 MiB。原生和 512 MiB 预加载的 `used64` 在 launch 返回后首个 NVML 样本均为 570 MiB，随后同步及卸载后相同。预加载的 `unused` 一直保持 56 MiB。全部读回 73，销毁 context 后均归零。原生 `within`、预加载未使用 `within` 和预加载使用 `over` 均退出 0；预加载使用 `within` 均退出 1。首个 launch 后样本无法区分驱动提交时分配和 kernel 执行时分配。

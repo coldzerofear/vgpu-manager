@@ -196,13 +196,15 @@ cannot supply this evidence.
 Compile the device code for the test GPU, for example with CUDA 12.9 and a
 Pascal card: `nvcc -arch=sm_61 -cubin library/test/probes/heap_device_kernel.cu -o /var/tmp/heap.cubin`.
 With one visible GPU and host PID visibility, run
-`probe_device_malloc_heap /var/tmp/heap.cubin used|unused "$gpu_uuid"`
+`probe_device_malloc_heap /var/tmp/heap.cubin used|used64|unused "$gpu_uuid" [within|over]`
 in fresh processes, with `CUDA_MODULE_LOADING=EAGER` and `LAZY`. For each,
 compare native against 3072 and 512 MiB preload cases in a private config.
 The two functions are in the same cubin and both must read back 73. The probe
 samples NVML through context destruction and reports `exceeded=1` if actual
 residency exceeds the CUDA quota view. This reproduces the open admission gap;
-a successful probe execution can report an overage.
+a successful probe execution can report an overage when no expectation is
+specified. Use `used64` to exercise a 64-byte allocation. Use `within` or
+`over` to assert the expected quota comparison after synchronization.
 
 For ordinary launches, run both `probe_launch_stack_quota` and
 `probe_launch_stack_quota_ptsz` in EAGER and LAZY modes. Set

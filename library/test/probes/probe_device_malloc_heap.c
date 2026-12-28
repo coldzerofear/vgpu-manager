@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include <cuda.h>
+#include <stdbool.h>
 #include <unistd.h>
 #include "test_utils.h"
 
@@ -28,11 +29,13 @@ static int sample(nvmlDevice_t gpu, const char *stage, size_t *used) {
 }
 
 int main(int argc, char **argv) {
-  if (argc != 4 || (strcmp(argv[2], "used") && strcmp(argv[2], "unused"))) {
-    fprintf(stderr, "usage: %s cubin used|unused GPU-uuid\n", argv[0]);
+  if (argc < 4 || argc > 5 ||
+      (strcmp(argv[2], "used") && strcmp(argv[2], "used64") && strcmp(argv[2], "unused")) ||
+      (argc == 5 && strcmp(argv[4], "within") && strcmp(argv[4], "over"))) {
+    fprintf(stderr, "usage: %s cubin used|used64|unused GPU-uuid [within|over]\n", argv[0]);
     return 2;
   }
-  int uses_heap = !strcmp(argv[2], "used");
+  bool uses_heap = strcmp(argv[2], "unused") != 0;
   CHECK_DRV_API(cuInit(0));
   int count;
   CHECK_DRV_API(cuDeviceGetCount(&count));
@@ -45,7 +48,13 @@ int main(int argc, char **argv) {
   CHECK_DRV_API(cuMemAlloc(&out, sizeof(unsigned)));
   size_t base, set, loaded, resolved, launched, synced, unloaded, destroyed, room, quota;
   if (sample(gpu, "before setter", &base)) return 1;
-  CHECK_DRV_API(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 512 * MIB));
+  size_t original_limit, effective_limit;
+  const size_t requested_limit = 512 * MIB;
+  CHECK_DRV_API(cuCtxGetLimit(&original_limit, CU_LIMIT_MALLOC_HEAP_SIZE));
+  CHECK_DRV_API(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, requested_limit));
+  CHECK_DRV_API(cuCtxGetLimit(&effective_limit, CU_LIMIT_MALLOC_HEAP_SIZE));
+  printf("heap limit: original=%zu requested=%zu effective=%zu\n",
+         original_limit, requested_limit, effective_limit);
   if (sample(gpu, "after setter", &set)) return 1;
   CUmodule module;
   CHECK_DRV_API(cuModuleLoad(&module, argv[1]));
@@ -53,7 +62,7 @@ int main(int argc, char **argv) {
   CUfunction fn;
   CHECK_DRV_API(cuModuleGetFunction(&fn, module, uses_heap ? "heap_used" : "heap_unused"));
   if (sample(gpu, "after get function", &resolved)) return 1;
-  size_t bytes = 4 * MIB;
+  size_t bytes = strcmp(argv[2], "used64") == 0 ? 64 : 4 * MIB;
   void *params[] = {&out, &bytes};
   CHECK_DRV_API(cuLaunchKernel(fn, 1, 1, 1, 1, 1, 1, 0, NULL, params, NULL));
   if (sample(gpu, "after launch", &launched)) return 1;
@@ -62,10 +71,16 @@ int main(int argc, char **argv) {
   unsigned value;
   CHECK_DRV_API(cuMemcpyDtoH(&value, out, sizeof(value)));
   CHECK_DRV_API(cuMemGetInfo(&room, &quota));
-  printf("result: value=%u room=%zu total=%zu exceeded=%d\n", value, room, quota, synced > quota);
+  bool exceeded = synced > quota;
+  printf("result: value=%u room=%zu total=%zu exceeded=%d\n", value, room, quota, exceeded);
   CHECK_DRV_API(cuModuleUnload(module));
   if (sample(gpu, "after unload", &unloaded)) return 1;
   CHECK_DRV_API(cuCtxDestroy(ctx));
   if (sample(gpu, "after destroy", &destroyed) || nvmlShutdown() != NVML_SUCCESS) return 1;
+  if (argc == 5 && exceeded != (strcmp(argv[4], "over") == 0)) {
+    fprintf(stderr, "expected residency %s quota, observed %zu bytes against %zu bytes\n",
+            argv[4], synced, quota);
+    return 1;
+  }
   return value != 73 || base == 0 || destroyed != 0;
 }
