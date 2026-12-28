@@ -3326,3 +3326,11 @@ EAGER/LAZY × 普通 launch/Graph instantiate 各三种，共 12 条通过，日
 另在真实 vGPU Vulkan 层已生效（device-local heap 报告 1536 MiB）的单卡夹具中，分配 64 MiB 后持有同一设备锁，直接调用 `vkFreeMemory`。返回后仍持锁时，原始 NVML graphics PID 实占已从 71503872 字节恢复到基线 4395008 字节。Vulkan loader 1.3.275，设备 API 1.4.312，脚本在 `/var/tmp/vgpu-heap-vulkan-free.2016gM/`。
 
 普通 free 候选在该窗口能保留目标 backing 的准确样本，解除等待后释放语义正常。它没有拦截销毁或 Vulkan 释放，且只在公开首次调用返回之后持锁，不证明可以把同一锁嵌套到现有 Graph hook 的驱动调用外。只改普通 free 仍不足以建立生产隔离窗口。未接入共享 heap 账本，未启动该账本的失样及旧红新绿。
+
+### 扩展释放同步候选与 Graph 再入锁
+
+同一 GTX 1050 Ti、580.196.07、CUDA 12.9、1536 MiB 私有额度。CUDA 的独立测试 interposer 为 `cuMemFree_v2` 及显式启用的 `cuCtxDestroy_v2` 复用真实 OFD 锁，再进入现有释放或销毁实现。16 条对照覆盖 EAGER/LAZY、普通 launch/Graph instantiate、普通释放/context 销毁、未加锁/候选加锁。未加锁的 8 条在持锁期结束前完成；候选 8 条在 200 ms 观察窗均等待，解锁后在有界时间内回收，普通释放回收 514 MiB，context 销毁回收 560 MiB。目标的驻留样本在候选持锁窗口不被抵消，最终均读回 73 且未越限。普通错误指针和空 context 仍返回 `CUDA_ERROR_INVALID_VALUE`。日志 `/var/tmp/vgpu-heap-sync-release.xYZlgW/`。销毁候选只针对单卡普通 context，未验证跨卡非当前 context、primary release/reset 或错误回滚。
+
+Vulkan 用 `VGPU_TEST_HEAP_VULKAN_FREE_LOCK` 单独编译真实隐式层。只在该测试构建中，对单成员设备的非空句柄，在已有查找释放函数之后、导出账目更新和实际释放之前取得设备锁。原库与候选分别测 64 和 514 MiB。原库在锁内完成释放，候选在锁内保持全部实占、解锁后降回基线；持锁调用空句柄均立即返回。候选库 SHA256 `00c066c2d928f431777da266c7b8a918106b34e0a8f341a204e04d68da2dc20c`。四条日志在 `/var/tmp/vgpu-release-vk-validate.5qAce8/`。不涉及设备组或导入、导出内存。
+
+在同目录做反向锁顺序检查，主线程额外打开同一锁文件持有 OFD 写锁，再调用实际 vGPU hook。普通 `cuLaunchKernel` 在此夹具约 0.159 ms 返回成功；`cuGraphInstantiateWithFlags(flags=0)` 在 `graph_stack_begin` 再次尝试拿同设备锁，日志显示锁超时，约 10.002 s 后仍返回成功。这说明不能用第二份外层 OFD 锁包住现有 Graph 入口。要扩展采样区间需在已有锁拥有者内采样并发布，或明确传递同一个已持锁 token。三个释放点在调用返回之后的测试窗口已经可隔离，但完整的生产驻留事务还缺这段锁顺序整合，因此没有接真实 heap 账本。

@@ -258,6 +258,22 @@ until the sampling lock is released, then drop residency by 514 MiB.
 pointer return. Use `VGPU_PROBE_HEAP_PEER_INTERLEAVE=destroy` with the
 device lock option to check the separate context teardown path.
 
+Set `VGPU_PROBE_HEAP_SERIALIZE_DESTROY=1` with the test interposer and
+`destroy` to require the peer teardown to wait for the sample.
+`VGPU_PROBE_HEAP_CHECK_INVALID_DESTROY=1` checks the original null-context
+return. To probe lock re-entry, set `VGPU_PROBE_HEAP_OUTER_LOCK=1` and the
+device lock path with no peer. This holds a separate OFD lock across the
+public first-use call and reports its duration and CUDA result. Use an
+external timeout. This is a negative lock-ordering check, not a way to
+protect production launches.
+
+For the separate Vulkan release probe, build a private test library with
+`-DVGPU_TEST_HEAP_VULKAN_FREE_LOCK` in `CMAKE_C_FLAGS`. Run
+`vk_free_lock_probe DEVICE_LOCK_PATH wait` with that layer and the
+1536 MiB fixture. The unmodified-versus-test comparison uses the same
+probe without `wait` for the baseline. Set
+`VGPU_PROBE_HEAP_PEER_MATCH=1` for 514 MiB instead of 64 MiB.
+
 An optional build with `-DVGPU_PROBE_HEAP_CUPTI`, the local CUPTI headers,
 and `libcupti.so.12` records MEMORY2 activity and context IDs. Use only
 the headers paired with the local CUPTI library. The ordinary build

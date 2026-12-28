@@ -137,19 +137,37 @@ static int timed_peer_join(pthread_t thread, long milliseconds) {
   return pthread_timedjoin_np(thread, NULL, &deadline);
 }
 
-static int interleave_under_device_lock(nvmlDevice_t gpu, const char *path, CUcontext peer,
-                                        const char *operation, size_t peer_bytes,
-                                        CUdeviceptr *peer_alloc, CUdeviceptr *peer_extra) {
-  bool destroy = !strcmp(operation, "destroy");
-  bool release = destroy || !strcmp(operation, "free");
-  bool wait_for_unlock = !release || (!destroy && getenv("VGPU_PROBE_HEAP_SERIALIZE_FREE") != NULL);
+static int open_device_sample_lock(const char *path) {
   int fd = open(path, O_RDWR | O_CLOEXEC);
   struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
   if (fd < 0 || fcntl(fd, F_OFD_SETLK, &lock) != 0) {
     perror("holding library device lock");
     if (fd >= 0) close(fd);
-    return 1;
+    return -1;
   }
+  return fd;
+}
+
+static int report_locked_call(int fd, struct timespec start, CUresult result) {
+  if (fd < 0) return 0;
+  close(fd);
+  struct timespec end;
+  if (clock_gettime(CLOCK_MONOTONIC, &end) != 0) return 1;
+  long long elapsed = (end.tv_sec - start.tv_sec) * 1000000000LL + end.tv_nsec - start.tv_nsec;
+  printf("first use with outer OFD: duration_ns=%lld cuda_result=%d\n", elapsed, result);
+  return 0;
+}
+
+static int interleave_under_device_lock(nvmlDevice_t gpu, const char *path, CUcontext peer,
+                                        const char *operation, size_t peer_bytes,
+                                        CUdeviceptr *peer_alloc, CUdeviceptr *peer_extra) {
+  bool destroy = !strcmp(operation, "destroy");
+  bool release = destroy || !strcmp(operation, "free");
+  bool wait_for_unlock = !release ||
+                         getenv(destroy ? "VGPU_PROBE_HEAP_SERIALIZE_DESTROY" :
+                                         "VGPU_PROBE_HEAP_SERIALIZE_FREE") != NULL;
+  int fd = open_device_sample_lock(path);
+  if (fd < 0) return 1;
   size_t before = 0, while_locked = 0, after = 0;
   int ready[2];
   if (sample(gpu, "device lock before peer call", &before) || pipe2(ready, O_CLOEXEC) != 0) {
@@ -359,6 +377,12 @@ int main(int argc, char **argv) {
   bool sample_setter = getenv("VGPU_PROBE_HEAP_SAME_LIMIT") != NULL;
   bool use_graph = getenv("VGPU_PROBE_HEAP_GRAPH") != NULL;
   bool use_peer = getenv("VGPU_PROBE_HEAP_PEER") != NULL;
+  bool outer_lock = getenv("VGPU_PROBE_HEAP_OUTER_LOCK") != NULL;
+  const char *lock_path = getenv("VGPU_PROBE_HEAP_DEVICE_LOCK");
+  if (outer_lock && (!lock_path || use_peer)) {
+    fprintf(stderr, "outer-lock probe requires a lock path and no peer\n");
+    return 2;
+  }
   const char *peer_operation = getenv("VGPU_PROBE_HEAP_PEER_INTERLEAVE");
   bool isolate_sample = getenv("VGPU_PROBE_HEAP_ISOLATED_SAMPLE") != NULL;
   size_t peer_bytes = (peer_operation && getenv("VGPU_PROBE_HEAP_PEER_MATCH") ? 514 : 64) * MIB;
@@ -405,6 +429,11 @@ int main(int argc, char **argv) {
   if (getenv("VGPU_PROBE_HEAP_CHECK_INVALID_FREE") && cuMemFree(1) != CUDA_ERROR_INVALID_VALUE) {
     fprintf(stderr, "invalid cuMemFree did not propagate the driver result\n");
     return 1;
+  }
+  if (getenv("VGPU_PROBE_HEAP_CHECK_INVALID_DESTROY")) {
+    CUresult rc = cuCtxDestroy(NULL);
+    printf("invalid cuCtxDestroy: rc=%d\n", rc);
+    if (rc != CUDA_ERROR_INVALID_CONTEXT && rc != CUDA_ERROR_INVALID_VALUE) return 1;
   }
   size_t base, set, loaded, resolved, launched, synced, unloaded, destroyed, room, quota;
   if (sample(gpu, "before setter", &base)) return 1;
@@ -457,6 +486,8 @@ int main(int argc, char **argv) {
   CUstream stream = NULL;
   CUgraph graph = NULL;
   CUgraphExec exec = NULL;
+  struct timespec lock_start = {0};
+  int call_lock = -1;
   if (use_graph) {
     size_t stage_bytes, stage_room;
     CHECK_DRV_API(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING));
@@ -469,7 +500,11 @@ int main(int argc, char **argv) {
 #ifdef VGPU_PROBE_HEAP_CUPTI
     if (activity_stage("before instantiate")) return 1;
 #endif
-    CHECK_DRV_API(cuGraphInstantiateWithFlags(&exec, graph, 0));
+    if (outer_lock && ((call_lock = open_device_sample_lock(lock_path)) < 0 ||
+                       clock_gettime(CLOCK_MONOTONIC, &lock_start) != 0)) return 1;
+    CUresult instantiated = cuGraphInstantiateWithFlags(&exec, graph, 0);
+    if (report_locked_call(call_lock, lock_start, instantiated)) return 1;
+    CHECK_DRV_API(instantiated);
 #ifdef VGPU_PROBE_HEAP_CUPTI
     if (activity_stage("after instantiate")) return 1;
 #endif
@@ -496,7 +531,11 @@ int main(int argc, char **argv) {
 #ifdef VGPU_PROBE_HEAP_CUPTI
     if (activity_stage("before launch")) return 1;
 #endif
-    CHECK_DRV_API(cuLaunchKernel(fn, 1, 1, 1, 1, 1, 1, 0, NULL, params, NULL));
+    if (outer_lock && ((call_lock = open_device_sample_lock(lock_path)) < 0 ||
+                       clock_gettime(CLOCK_MONOTONIC, &lock_start) != 0)) return 1;
+    CUresult launched_rc = cuLaunchKernel(fn, 1, 1, 1, 1, 1, 1, 0, NULL, params, NULL);
+    if (report_locked_call(call_lock, lock_start, launched_rc)) return 1;
+    CHECK_DRV_API(launched_rc);
 #ifdef VGPU_PROBE_HEAP_CUPTI
     if (activity_stage("after launch")) return 1;
 #endif

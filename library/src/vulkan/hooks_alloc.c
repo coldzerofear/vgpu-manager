@@ -189,6 +189,18 @@ VKAPI_ATTR void VKAPI_CALL vgpu_vk_FreeMemory(VkDevice device, VkDeviceMemory me
     LOGGER(ERROR, "vkFreeMemory: unknown device %p", (void *)device);
     return;
   }
+#ifdef VGPU_TEST_HEAP_VULKAN_FREE_LOCK
+  /* Experiment only. This fixture has one known device and no imported
+   * allocations. Do not deploy this build as a release library. */
+  gpu_device_lock_t test_lock = GPU_DEVICE_LOCK_INITIALIZER;
+  if (memory != VK_NULL_HANDLE && d.member_count == 1) {
+    int slot = vgpu_vk_physdev_host_index(d.members[0]);
+    if (slot >= 0 && !lock_gpu_budget(&test_lock, slot)) {
+      LOGGER(FATAL, "test-only vkFreeMemory failed to take the device lock");
+      return;
+    }
+  }
+#endif
   /* Reported before the driver frees it, as cuMemRelease does: the other
    * order leaves a moment in which the memory is off the process (NVML) and
    * not yet an orphan, and an allocation checked then misses it. Early, it
@@ -197,4 +209,7 @@ VKAPI_ATTR void VKAPI_CALL vgpu_vk_FreeMemory(VkDevice device, VkDeviceMemory me
     orphan_track_released(ORPHAN_KIND_VULKAN, (uint64_t)(uintptr_t)memory);
   }
   d.next_free(device, memory, allocator);
+#ifdef VGPU_TEST_HEAP_VULKAN_FREE_LOCK
+  unlock_gpu_device(&test_lock);
+#endif
 }
