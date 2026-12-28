@@ -3176,3 +3176,11 @@ Vulkan mock 在 Release 通过 10 项，ASan/UBSan 通过 9 项，
 同一夹具在上一版复现 4 个失败，修复版 Release 和 ASan/UBSan
 均通过 1,611 个断言。
 这些交错由驱动桩验证，R620 实测归档对应本节追加修复之前的源码。
+
+### Rocky Linux 8 测试链接验证
+
+在 glibc 2.28 的 Rocky Linux 8 容器中，原 CMake 配置构建 `test_driver_growth_limit`
+时出现 pthread 和 dl 符号未定义。把该目标加入 GPU-less 测试的公共链接列表后，
+Release 链接命令含 `-pthread` 和 `-ldl`，单独运行该目标通过 1,611 项断言。
+同一容器使用 Python 3.12 执行 `make -C library test-nogpu test-vulkan WITH_CUDA_TOOLS=OFF`，
+40 项无 GPU 测试和 10 项 Vulkan mock 测试全部通过。

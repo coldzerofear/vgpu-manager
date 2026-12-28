@@ -722,6 +722,7 @@ foreach(vgpu_nogpu_test
         test_session_pids_concurrency
         test_session_provider
         test_device_config_env
+        test_driver_growth_limit
         test_cuda_absent
         test_cgroup_match
         test_container_pid
