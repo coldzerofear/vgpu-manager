@@ -248,6 +248,16 @@ and residency after releasing the lock. The current production baseline
 expects allocation to wait and free to finish under the lock. Compile
 with `-pthread` when building this probe manually.
 
+For the test-only CUDA free candidate, compile `heap_free_lock_candidate.c`
+with the CUDA driver headers, `-shared -fPIC`, and `-ldl`. Preload it
+before libvgpu-control and set `VGPU_PROBE_HEAP_SERIALIZE_FREE=1`.
+With `VGPU_PROBE_HEAP_PEER_INTERLEAVE=free` and
+`VGPU_PROBE_HEAP_PEER_MATCH=1`, the probe expects the peer free to wait
+until the sampling lock is released, then drop residency by 514 MiB.
+`VGPU_PROBE_HEAP_CHECK_INVALID_FREE=1` checks the downstream invalid
+pointer return. Use `VGPU_PROBE_HEAP_PEER_INTERLEAVE=destroy` with the
+device lock option to check the separate context teardown path.
+
 An optional build with `-DVGPU_PROBE_HEAP_CUPTI`, the local CUPTI headers,
 and `libcupti.so.12` records MEMORY2 activity and context IDs. Use only
 the headers paired with the local CUPTI library. The ordinary build

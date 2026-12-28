@@ -3316,3 +3316,13 @@ EAGER/LAZY × 普通/Graph × 原生/预加载 × peer 分配/释放 × 目标�
 16 条对照覆盖 EAGER/LAZY、普通 launch/Graph instantiate、使用/未使用、peer alloc/free。8 条 `cuMemAlloc` 在 200 ms 持锁窗口都没有返回，PID 实占未变化；解锁后分配成功，实占才增加。8 条 `cuMemFree` 在锁仍持有时已完成，PID 实占当时已下降。日志在 `/var/tmp/vgpu-heap-real-lock.4thFPa/`。
 
 另跑 4 条匹配大小的使用分支。peer 在持锁期间释放 514 MiB，四条都把目标首次驻留的 514 MiB 增量抵消为零，PID 净增量与配额余量净变化均为零，目标同值 setter 仍确认了状态变化。日志在 `/var/tmp/vgpu-heap-real-lock-matched.RLV36v/`。生产锁阻塞分配的事实不足以建立隔离采样窗口；直接将同 PID 实占差值用作退账会漏掉真实 backing。当前没有接入真实 heap 账本，也没有该账本的新一轮交错、失样或旧红新绿结果。
+
+### 同步普通释放的最小测试候选
+
+在同一设备、驱动、toolkit 和 1536 MiB 共享额度下，用独立 interposer 包装 `cuMemFree_v2`。它等待生产设备锁文件上的同一个 OFD 锁，然后沿正常 vGPU 释放路径调用驱动，保留其返回值。该代码只用于测试，锁文件由私有单卡夹具注入。采样线程在普通 launch 或 Graph instantiate 返回后持锁，再让同 PID 的 peer 线程请求等量释放。
+
+EAGER/LAZY × 普通 launch/Graph instantiate 各三种，共 12 条通过，日志在 `/var/tmp/vgpu-heap-free-lock.t4zYOm/`。四条旧行为对照在锁内释放 514 MiB，与目标增长抵消。四条候选对照在 200 ms 持锁阶段未返回，PID 实占保持首次驻留后的 1184890880 字节；解锁后在有界等待内完成，降为 645922816 字节。另四条在加载候选时直接销毁 peer context，仍于锁内完成，PID 实占下降 560 MiB（含 peer context 自身）。所有用例都有有效释放或销毁、无效指针返回原生 `CUDA_ERROR_INVALID_VALUE` 的检查，目标读回 73，未越额。
+
+另在真实 vGPU Vulkan 层已生效（device-local heap 报告 1536 MiB）的单卡夹具中，分配 64 MiB 后持有同一设备锁，直接调用 `vkFreeMemory`。返回后仍持锁时，原始 NVML graphics PID 实占已从 71503872 字节恢复到基线 4395008 字节。Vulkan loader 1.3.275，设备 API 1.4.312，脚本在 `/var/tmp/vgpu-heap-vulkan-free.2016gM/`。
+
+普通 free 候选在该窗口能保留目标 backing 的准确样本，解除等待后释放语义正常。它没有拦截销毁或 Vulkan 释放，且只在公开首次调用返回之后持锁，不证明可以把同一锁嵌套到现有 Graph hook 的驱动调用外。只改普通 free 仍不足以建立生产隔离窗口。未接入共享 heap 账本，未启动该账本的失样及旧红新绿。
