@@ -3306,3 +3306,13 @@ EAGER/LAZY × 普通/Graph × 原生/预加载 × peer 分配/释放 × 目标�
 使用节点上已有的 CUPTI 12 库和配套头文件，以 `MEMORY2` 记录测试 context ID 与内存操作。LAZY × 普通/Graph × 原生/1536 MiB × 使用/未使用共 8 条通过，未报告丢失记录。普通 64 MiB 分配和释放有活动记录，但从首次操作到同步及销毁都没有报告能够解释 514 MiB backing 的内存事件。日志在 `/var/tmp/vgpu-heap-cupti.PUQBzY/`。此结果只约束该平台的 CUPTI 活动种类，不能把 context ID 或 CUPTI 当成生产冲销依据。
 
 目前能确认的范围是该驱动及设备、显式生效 512 MiB、上述两种入口和探针预先保证无其他显存变化的阶段。其他尺寸的经验包络仍只有 PID 级数据。没有覆盖 Runtime、其他 Graph 实例化入口或其他驱动的 context 归属和冲销。因此真实 heap 账本与生产旧红新绿没有推进。
+
+### 生产共享设备锁的隔离边界
+
+源码核对：有限额的普通 CUDA `cuMemAlloc` 和 Vulkan `vkAllocateMemory` 设备本地新分配在共享设备锁内准入并调用驱动。CUDA async 分配也在准入和提交时持锁，但该锁本身不等待已提交的 stream 工作完成。CUDA/NVML/Vulkan 的限额视图在读取时等同一把锁。CUDA `cuMemFree` 走驱动释放并清理本地记录，Vulkan `vkFreeMemory` 调用下一层释放，它们都没有按共享设备锁包围释放。context 销毁也直接调用驱动；context 创建、部分 module 加载和 limit 上调使用 driver-growth 事后复查，设备锁没有覆盖相应的驱动调用。这些路径不能仅凭已有共享设备锁视为已隔离。除下述 CUDA 普通分配和释放，其余为源码核对。
+
+同一 GTX 1050 Ti、580.196.07、CUDA 12.9、1536 MiB 非超卖私有额度，使用真实构建的共享预算库（SHA256 `8b2785cca78dd0656d5be8040c9c103ad451c975dbbfe015e65e940dcacf2ae3`）。目标首次可能驻留操作返回后，主线程在生产库使用的 `/tmp/.vgpu_lock/vgpu_0.lock` 上持有同一 OFD 写锁。另一线程进入同 PID 的 peer context，并通过管道确认准备开始分配或释放。主线程在持锁期间用原始 NVML 进程样本观测实际占用，释放锁后检查线程结果与占用变化。Graph 仍在 upload 前执行检查。
+
+16 条对照覆盖 EAGER/LAZY、普通 launch/Graph instantiate、使用/未使用、peer alloc/free。8 条 `cuMemAlloc` 在 200 ms 持锁窗口都没有返回，PID 实占未变化；解锁后分配成功，实占才增加。8 条 `cuMemFree` 在锁仍持有时已完成，PID 实占当时已下降。日志在 `/var/tmp/vgpu-heap-real-lock.4thFPa/`。
+
+另跑 4 条匹配大小的使用分支。peer 在持锁期间释放 514 MiB，四条都把目标首次驻留的 514 MiB 增量抵消为零，PID 净增量与配额余量净变化均为零，目标同值 setter 仍确认了状态变化。日志在 `/var/tmp/vgpu-heap-real-lock-matched.RLV36v/`。生产锁阻塞分配的事实不足以建立隔离采样窗口；直接将同 PID 实占差值用作退账会漏掉真实 backing。当前没有接入真实 heap 账本，也没有该账本的新一轮交错、失样或旧红新绿结果。

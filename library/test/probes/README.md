@@ -239,6 +239,15 @@ the same quota headroom from the peer context before allowing its
 allocation or release. The 250 ms cap is a measurement deadline, not
 an assumption about NVML publication latency.
 
+In a private one-device preload fixture, set `VGPU_PROBE_HEAP_DEVICE_LOCK`
+to the actual device lock file, typically `/tmp/.vgpu_lock/vgpu_0.lock`
+in local mode. With peer interleaving enabled, the probe holds the same
+OFD record lock and runs the peer operation on another thread in the same
+process. It samples NVML while the lock is held, then verifies completion
+and residency after releasing the lock. The current production baseline
+expects allocation to wait and free to finish under the lock. Compile
+with `-pthread` when building this probe manually.
+
 An optional build with `-DVGPU_PROBE_HEAP_CUPTI`, the local CUPTI headers,
 and `libcupti.so.12` records MEMORY2 activity and context IDs. Use only
 the headers paired with the local CUPTI library. The ordinary build

@@ -2,8 +2,14 @@
  * Copyright 2026 The vgpu-manager Authors.
  * SPDX-License-Identifier: Apache-2.0
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <cuda.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <time.h>
@@ -92,6 +98,93 @@ static int sample(nvmlDevice_t gpu, const char *stage, size_t *used) {
   return 0;
 }
 
+typedef struct {
+  CUcontext context;
+  int ready;
+  bool release;
+  size_t bytes;
+  CUdeviceptr *allocation;
+  CUresult result;
+} peer_lock_operation_t;
+
+static void *run_peer_lock_operation(void *arg) {
+  peer_lock_operation_t *op = arg;
+  op->result = cuCtxSetCurrent(op->context);
+  char started = op->result == CUDA_SUCCESS ? '+' : '-';
+  if (write(op->ready, &started, 1) != 1 || op->result != CUDA_SUCCESS) return NULL;
+  if (op->release) {
+    op->result = cuMemFree(*op->allocation);
+    if (op->result == CUDA_SUCCESS) *op->allocation = 0;
+  } else {
+    op->result = cuMemAlloc(op->allocation, op->bytes);
+  }
+  return NULL;
+}
+
+static int timed_peer_join(pthread_t thread, long milliseconds) {
+  struct timespec deadline;
+  if (clock_gettime(CLOCK_REALTIME, &deadline) != 0) return errno;
+  deadline.tv_sec += milliseconds / 1000;
+  deadline.tv_nsec += (milliseconds % 1000) * 1000000L;
+  if (deadline.tv_nsec >= 1000000000L) {
+    deadline.tv_sec++;
+    deadline.tv_nsec -= 1000000000L;
+  }
+  return pthread_timedjoin_np(thread, NULL, &deadline);
+}
+
+static int interleave_under_device_lock(nvmlDevice_t gpu, const char *path, CUcontext peer,
+                                        const char *operation, size_t peer_bytes,
+                                        CUdeviceptr *peer_alloc, CUdeviceptr *peer_extra) {
+  bool release = !strcmp(operation, "free");
+  int fd = open(path, O_RDWR | O_CLOEXEC);
+  struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+  if (fd < 0 || fcntl(fd, F_OFD_SETLK, &lock) != 0) {
+    perror("holding library device lock");
+    if (fd >= 0) close(fd);
+    return 1;
+  }
+  size_t before = 0, while_locked = 0, after = 0;
+  int ready[2];
+  if (sample(gpu, "device lock before peer call", &before) || pipe2(ready, O_CLOEXEC) != 0) {
+    close(fd);
+    return 1;
+  }
+  peer_lock_operation_t op = {
+      .context = peer, .ready = ready[1], .release = release, .bytes = peer_bytes,
+      .allocation = release ? peer_alloc : peer_extra,
+  };
+  pthread_t thread;
+  if (pthread_create(&thread, NULL, run_peer_lock_operation, &op) != 0) {
+    close(ready[0]);
+    close(ready[1]);
+    close(fd);
+    return 1;
+  }
+  struct pollfd signal = {.fd = ready[0], .events = POLLIN};
+  char started = 0;
+  bool worker_started = poll(&signal, 1, 3000) == 1 && read(ready[0], &started, 1) == 1 && started == '+';
+  int held_result = worker_started ? timed_peer_join(thread, 200) : ETIMEDOUT;
+  int missing_sample = sample(gpu, "device lock held after peer starts", &while_locked);
+  close(fd);
+  if (held_result != 0 && timed_peer_join(thread, 3000) != 0) {
+    fprintf(stderr, "peer did not finish after releasing device lock\n");
+    _Exit(1);
+  }
+  close(ready[0]);
+  close(ready[1]);
+  if (sample(gpu, "device lock released", &after)) return 1;
+  printf("peer %s under device lock: joined=%d cuda_result=%d\n", operation, held_result == 0, op.result);
+  if (!worker_started || missing_sample || op.result != CUDA_SUCCESS ||
+      (release ? held_result != 0 || before < peer_bytes || while_locked != before - peer_bytes ||
+                     after != while_locked
+               : held_result != ETIMEDOUT || while_locked != before || after != before + peer_bytes)) {
+    fprintf(stderr, "unexpected peer completion or residency at the device lock boundary\n");
+    return 1;
+  }
+  return 0;
+}
+
 static CUresult sample_heap_setter(const char *stage, size_t limit) {
   CUresult rc = cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, limit);
   printf("%s: same_limit_rc=%d\n", stage, rc);
@@ -117,8 +210,12 @@ static int check_first_use(bool uses_heap, size_t before, size_t after,
   return 0;
 }
 
-static int interleave_peer(CUcontext target, CUcontext peer, const char *operation,
+static int interleave_peer(nvmlDevice_t gpu, CUcontext target, CUcontext peer, const char *operation,
                            size_t peer_bytes, CUdeviceptr *peer_alloc, CUdeviceptr *peer_extra) {
+  const char *lock_path = getenv("VGPU_PROBE_HEAP_DEVICE_LOCK");
+  if (lock_path != NULL) {
+    return interleave_under_device_lock(gpu, lock_path, peer, operation, peer_bytes, peer_alloc, peer_extra);
+  }
   CHECK_DRV_API(cuCtxSetCurrent(peer));
   if (!strcmp(operation, "free")) {
     CHECK_DRV_API(cuMemFree(*peer_alloc));
@@ -363,7 +460,7 @@ int main(int argc, char **argv) {
     if (checkpoint("after first use", gpu)) return 1;
     if (isolate_sample && check_context_window(gpu, ctx, peer, uses_heap, before_use, room_before_use,
                                                effective_limit, peer_limit)) return 1;
-    if (peer_operation && interleave_peer(ctx, peer, peer_operation, peer_bytes, &peer_alloc, &peer_extra))
+    if (peer_operation && interleave_peer(gpu, ctx, peer, peer_operation, peer_bytes, &peer_alloc, &peer_extra))
       return 1;
     if (sample_view(gpu, "after instantiate", &stage_bytes, &stage_room)) return 1;
     if (peer_operation && check_interleaved_use(uses_heap, peer_operation, before_use, stage_bytes,
@@ -390,7 +487,7 @@ int main(int argc, char **argv) {
     if (checkpoint("after first use", gpu)) return 1;
     if (isolate_sample && check_context_window(gpu, ctx, peer, uses_heap, before_use, room_before_use,
                                                effective_limit, peer_limit)) return 1;
-    if (peer_operation && interleave_peer(ctx, peer, peer_operation, peer_bytes, &peer_alloc, &peer_extra))
+    if (peer_operation && interleave_peer(gpu, ctx, peer, peer_operation, peer_bytes, &peer_alloc, &peer_extra))
       return 1;
   }
   if (sample_view(gpu, "after launch", &launched, &room)) return 1;
