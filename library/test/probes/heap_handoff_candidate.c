@@ -64,7 +64,7 @@ static void publish(int fd, size_t pending) {
 }
 
 /* The controller uses one explicitly configured target per fresh state file. */
-static int owns_reservation;
+static CUcontext reservation_owner;
 
 static CUresult get_room(size_t *room, size_t *total) {
   return NEXT(cuMemGetInfo_v2)(room, total);
@@ -112,8 +112,9 @@ CUresult cuCtxSetLimit(CUlimit limit, size_t value) {
       size_t effective;
       if (cuCtxGetLimit(&effective, limit) != CUDA_SUCCESS || effective != FIXTURE_HEAP)
         fail("unexpected effective heap size");
+      if (cuCtxGetCurrent(&reservation_owner) != CUDA_SUCCESS || !reservation_owner)
+        fail("missing reservation context");
       publish(fd, FIXTURE_BACKING);
-      owns_reservation = 1;
     }
   }
   close(fd);
@@ -121,7 +122,9 @@ CUresult cuCtxSetLimit(CUlimit limit, size_t value) {
 }
 
 static int begin_use(size_t *room) {
-  if (!owns_reservation) return -1;
+  if (!reservation_owner) return -1;
+  CUcontext current;
+  if (cuCtxGetCurrent(&current) != CUDA_SUCCESS || current != reservation_owner) return -1;
   int fd = lock_state(0);
   size_t total;
   if (get_room(room, &total) != CUDA_SUCCESS) fail("cannot sample before first use");
@@ -130,6 +133,12 @@ static int begin_use(size_t *room) {
 
 static void finish_use(int fd, size_t before, CUresult result) {
   if (fd < 0) return;
+  if (result == CUDA_SUCCESS && getenv("VGPU_TEST_HEAP_HANDOFF_SAMPLE_LOSS")) {
+    puts("handoff: backing sample unavailable");
+    fflush(stdout);
+    close(fd);
+    return;
+  }
   size_t room, total;
   if (result == CUDA_SUCCESS && get_room(&room, &total) == CUDA_SUCCESS && room < before) {
     if (before - room != FIXTURE_BACKING || reservation(fd) != FIXTURE_BACKING)
@@ -143,13 +152,25 @@ static void finish_use(int fd, size_t before, CUresult result) {
         fail("missing publish command");
     }
     publish(fd, 0);
-    owns_reservation = 0;
+    reservation_owner = NULL;
     if (pause) {
       puts("handoff: published");
       fflush(stdout);
     }
   }
   close(fd);
+}
+
+CUresult cuCtxDestroy_v2(CUcontext ctx) {
+  if (!reservation_owner || ctx != reservation_owner) return NEXT(cuCtxDestroy_v2)(ctx);
+  int fd = lock_state(0);
+  CUresult rc = NEXT(cuCtxDestroy_v2)(ctx);
+  if (rc == CUDA_SUCCESS) {
+    publish(fd, 0);
+    reservation_owner = NULL;
+  }
+  close(fd);
+  return rc;
 }
 
 CUresult cuLaunchKernel(CUfunction function, unsigned gx, unsigned gy, unsigned gz,

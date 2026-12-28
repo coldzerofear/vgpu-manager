@@ -240,6 +240,7 @@ int main(int argc, char **argv) {
   CHECK_DRV_API(cuModuleUnload(module));
   if (sample(gpu, "after unload", &unloaded)) return 1;
   CHECK_DRV_API(cuCtxDestroy(ctx));
+  if (checkpoint("after context destroy", gpu)) return 1;
   if (sample(gpu, "after destroy", &destroyed) || nvmlShutdown() != NVML_SUCCESS) return 1;
   if (argc == 5 && exceeded != (strcmp(argv[4], "over") == 0)) {
     fprintf(stderr, "expected residency %s quota, observed %zu bytes against %zu bytes\n",

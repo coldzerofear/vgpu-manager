@@ -114,6 +114,10 @@ def main():
         "--pause-handoff", choices=("large", "small"),
         help="pause the test interposer before publishing and queue this admission",
     )
+    parser.add_argument(
+        "--lose-backing-sample", action="store_true",
+        help="simulate an unavailable post-driver sample in the test interposer",
+    )
     parser.add_argument("--quota-bytes", type=int, required=True)
     parser.add_argument("--reservation-bytes", type=int, required=True)
     args = parser.parse_args()
@@ -127,6 +131,10 @@ def main():
         parser.error("interleaved allocation needs a positive backing size and a heap-using target")
     if args.pause_handoff and not (args.interleave_backing_bytes and args.reservation_bytes):
         parser.error("handoff pause needs an interleaved allocation and reservation")
+    if args.lose_backing_sample and (
+        args.pause_handoff or not args.interleave_backing_bytes or not args.reservation_bytes
+    ):
+        parser.error("sample loss needs an interleaved allocation and reservation without a publish pause")
 
     env = os.environ.copy()
     for name in (
@@ -142,6 +150,8 @@ def main():
         target_env["VGPU_PROBE_HEAP_GRAPH"] = "1"
     if args.pause_handoff:
         target_env["VGPU_TEST_HEAP_HANDOFF_PAUSE"] = "1"
+    if args.lose_backing_sample:
+        target_env["VGPU_TEST_HEAP_HANDOFF_SAMPLE_LOSS"] = "1"
     if args.heap_bytes is not None:
         target_env["VGPU_PROBE_HEAP_BYTES"] = str(args.heap_bytes)
     common = [args.probe, args.cubin]
@@ -212,9 +222,15 @@ def main():
                 2 if args.pause_handoff == "large" else 0,
             )
         if args.interleave_backing_bytes is not None:
+            if args.lose_backing_sample:
+                target.until("handoff: backing sample unavailable")
             target.checkpoint("after first use")
             check_admission("competing large allocation after backing", larger, 2)
-            check_admission("competing small allocation after backing", smaller, 0)
+            check_admission(
+                "competing small allocation after backing",
+                smaller,
+                2 if args.lose_backing_sample else 0,
+            )
         used, backed_room, _ = shared_view(
             "after first use", already_paused=args.interleave_backing_bytes is not None
         )
@@ -227,12 +243,16 @@ def main():
             if growth > ceiling:
                 raise RuntimeError(f"first backing {growth} exceeds measured ceiling {ceiling}")
             print(f"first backing: {growth}, effective limit: {effective}, ceiling: {ceiling}")
-        consumed = 0 if args.unused else args.reservation_bytes
+        consumed = 0 if args.unused or args.lose_backing_sample else args.reservation_bytes
         equal("first-use net charge", use_room - backed_room, growth - consumed)
+        target.command("next")
+        target.checkpoint("after context destroy")
+        _, restored, _ = observer.view(initial)
+        equal("headroom after target context destroy", restored, idle_room)
         target.finish()
         _, restored, _ = observer.view(initial)
         equal("headroom after target exit", restored, idle_room)
-        for stage in ("after setter", "before first use", "after first use"):
+        for stage in ("after setter", "before first use", "after first use", "after context destroy"):
             observer.command("next")
             observer.checkpoint(stage)
         observer.finish()

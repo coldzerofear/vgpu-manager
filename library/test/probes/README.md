@@ -287,6 +287,16 @@ residency, and headroom stay unchanged, frees the filler, and retries in
 the same context. Run the same test with and without the interposer, using
 a fresh configuration when changing quotas.
 
+The controller also verifies that the observer's headroom recovers after
+target context destruction while the target process is still alive.
+With the test interposer, run the shared controller with the nonzero
+reservation and `--unused` to exercise an unconsumed reservation. Run
+with `--interleave-backing-bytes 538968064 --lose-backing-sample` instead
+to suppress the candidate's post-driver sample. In that case the small
+allocation is expected to remain blocked by the conservative accounting
+until the context is destroyed. The injected loss affects the interposer
+only and does not cause host NVML queries to fail.
+
 For ordinary launches, run both `probe_launch_stack_quota` and
 `probe_launch_stack_quota_ptsz` in EAGER and LAZY modes. Set
 `VGPU_PROBE_LAUNCH_EX=1` to use `cuLaunchKernelEx`,
