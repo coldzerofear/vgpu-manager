@@ -224,6 +224,28 @@ peer stays mutable after target execution and that destroying the peer does
 not change the target's setter result. The exact view comparison in this
 mode is for the controlled fixture with adequate headroom.
 
+Run `check_device_malloc_heap_shared.py` under the same preload and private
+quota configuration used for the probe. It starts a target and an observer
+under that configuration and controls the probe checkpoints over stdin.
+For the 1536 MiB old-library baseline:
+
+```sh
+python3 library/test/probes/check_device_malloc_heap_shared.py \
+  ./probe_device_malloc_heap /var/tmp/heap.cubin "$gpu_uuid" \
+  --quota-bytes 1610612736 --reservation-bytes 0
+```
+
+Repeat with `CUDA_MODULE_LOADING=EAGER` and `LAZY`, independently selecting
+`--graph` and `--unused`. For a candidate library, pass the expected setter
+reservation as `--reservation-bytes`. A pre-use sample checks that the
+reservation remains charged through module loading and capture. The
+first-use check expects the observed real growth minus the consumed
+reservation, with the observer's own residency unchanged. The unused case
+expects its reservation to persist until target exit. For a measured budget
+envelope, pass `--heap-bytes` and `--max-backing-overhead-bytes`; the bound is
+relative to the driver readback. Checkpoints compare stable views with both
+processes alive and do not resolve ordering between the checkpoints.
+
 For ordinary launches, run both `probe_launch_stack_quota` and
 `probe_launch_stack_quota_ptsz` in EAGER and LAZY modes. Set
 `VGPU_PROBE_LAUNCH_EX=1` to use `cuLaunchKernelEx`,

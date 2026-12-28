@@ -3235,3 +3235,13 @@ Release 链接命令含 `-pthread` 和 `-ldl`，单独运行该目标通过 1,61
 首轮日志和脚本在 `/var/tmp/vgpu-heap-size-peer.bHJEZw/`。新增断言验证首次驻留增量与余量变化、peer 增长时目标仍可设置、peer 销毁后目标状态保持，复跑日志在 `/var/tmp/vgpu-heap-assertions.vO56PY/`。
 
 新增断言后 96 条全部通过；另复跑 8 条紧额基线。512 MiB 预加载的 `used64 within` 在 EAGER/LAZY 均退出 1，反向的 `used64 over`、未使用与原生对照均退出 0。日志在 `/var/tmp/vgpu-heap-old-red.fY2F7d/`。尚无生产候选库可执行新绿。候选必须在 setter 拒绝时保持原 limit 和余量，释放 filler 后允许在同一 context 重试，并在直接 launch 和 Graph instantiate 的首次实占已纳入配额时冲销对应预留。
+
+### 同额双进程的首次驻留交接
+
+同一 GPU、驱动、CUDA 和归档库，物理可用 4024 MiB，共用 1536 MiB 私有配置，未启用超卖。使用 `check_device_malloc_heap_shared.py`，一个进程停留在未使用 heap 的 context 中，通过 `cuMemGetInfo` 观察同一额度，另一个按 setter 前、setter 后、首次可驻留操作前后四个检查点暂停。每个检查点都断言两个进程读到相同余量、观察进程的 NVML 实占不变。还断言目标退出后恢复到第二个进程加入前的余量。
+
+EAGER/LAZY × 普通提交/Graph × 使用/未使用共 8 条旧库基线通过。setter 的预留变化为 0，使用分支在普通 launch 或 `cuGraphInstantiateWithFlags` 后的 514 MiB 实占增长在两份余量中均只体现一次；未使用分支没有对应增长。日志和脚本位于 `/var/tmp/vgpu-heap-shared.gn5mtd/`。
+
+同额双进程再跑 48 条使用分支，覆盖两种加载模式和两条路径。请求值为 1048577、8388608、8388609、33554432、67108865 字节，以及 127、128、129、511、512、513、1024 MiB。全部位于驱动回读加 2 MiB 的经验上界内。将上界改为回读加 1 MiB，512 MiB 用例退出 1，报告首次增长 538968064 字节超过 537919488 字节。将预期 setter 预留改为 538968064 字节，旧库也退出 1，因为实际为 0。日志和脚本位于 `/var/tmp/vgpu-heap-shared-sizes.6uEqc2/`。
+
+未来候选的同一夹具要求首次使用前的余量持续包含预留，首次驻留时的净扣减等于实占增长减去已消费的预留，未使用时预留持续到目标退出。现有旧库没有预留，当前只验证观测路径和旧红。两个进程交错读取稳定检查点，尚未覆盖从驱动返回到共享状态发布之间的并发准入，也未覆盖实际 NVML 失样。此结果支持同机、非超卖、两种已测路径的预算假设，不能直接推广到其他驱动或 Graph 入口。

@@ -55,6 +55,24 @@ static int check_first_use(bool uses_heap, size_t before, size_t after,
   return 0;
 }
 
+/* A controller may hold the process at defined boundaries and query its view. */
+static int checkpoint(const char *stage, nvmlDevice_t gpu) {
+  if (!getenv("VGPU_PROBE_HEAP_CHECKPOINTS")) return 0;
+  printf("checkpoint: %s\n", stage);
+  fflush(stdout);
+  char command[16];
+  while (fgets(command, sizeof(command), stdin)) {
+    if (!strcmp(command, "next\n")) return 0;
+    if (strcmp(command, "view\n")) break;
+    size_t used, room;
+    if (sample_view(gpu, stage, &used, &room)) return 1;
+    puts("view complete");
+    fflush(stdout);
+  }
+  fprintf(stderr, "unexpected checkpoint command at %s\n", stage);
+  return 1;
+}
+
 int main(int argc, char **argv) {
   if (argc < 4 || argc > 5 ||
       (strcmp(argv[2], "used") && strcmp(argv[2], "used64") && strcmp(argv[2], "unused")) ||
@@ -91,6 +109,7 @@ int main(int argc, char **argv) {
   CHECK_DRV_API(cuMemAlloc(&out, sizeof(unsigned)));
   size_t base, set, loaded, resolved, launched, synced, unloaded, destroyed, room, quota;
   if (sample(gpu, "before setter", &base)) return 1;
+  if (checkpoint("before setter", gpu)) return 1;
   size_t original_limit, effective_limit;
   CHECK_DRV_API(cuCtxGetLimit(&original_limit, CU_LIMIT_MALLOC_HEAP_SIZE));
   if (limit_arg != NULL || !getenv("VGPU_PROBE_HEAP_DEFAULT")) {
@@ -102,6 +121,7 @@ int main(int argc, char **argv) {
   printf("heap limit: original=%zu requested=%zu effective=%zu\n",
          original_limit, requested_limit, effective_limit);
   if (sample(gpu, "after setter", &set)) return 1;
+  if (checkpoint("after setter", gpu)) return 1;
   CUmodule module;
   CHECK_DRV_API(cuModuleLoad(&module, argv[1]));
   if (sample(gpu, "after load", &loaded)) return 1;
@@ -135,18 +155,22 @@ int main(int argc, char **argv) {
     CHECK_DRV_API(cuStreamEndCapture(stream, &graph));
     if (sample_view(gpu, "after capture", &before_use, &room_before_use)) return 1;
     if (sample_setter) sample_heap_setter("after capture", effective_limit);
+    if (checkpoint("before first use", gpu)) return 1;
     CHECK_DRV_API(cuGraphInstantiateWithFlags(&exec, graph, 0));
     if (sample_view(gpu, "after instantiate", &stage_bytes, &stage_room)) return 1;
     if (use_peer && check_first_use(uses_heap, before_use, stage_bytes, room_before_use, stage_room))
       return 1;
     if (sample_setter) sample_heap_setter("after instantiate", effective_limit);
+    if (checkpoint("after first use", gpu)) return 1;
     CHECK_DRV_API(cuGraphUpload(exec, stream));
     CHECK_DRV_API(cuStreamSynchronize(stream));
     if (sample(gpu, "after upload sync", &stage_bytes)) return 1;
     if (sample_setter) sample_heap_setter("after upload sync", effective_limit);
     CHECK_DRV_API(cuGraphLaunch(exec, stream));
   } else {
+    if (checkpoint("before first use", gpu)) return 1;
     CHECK_DRV_API(cuLaunchKernel(fn, 1, 1, 1, 1, 1, 1, 0, NULL, params, NULL));
+    if (checkpoint("after first use", gpu)) return 1;
   }
   if (sample_view(gpu, "after launch", &launched, &room)) return 1;
   if (use_peer && !use_graph && check_first_use(uses_heap, before_use, launched, room_before_use, room))
