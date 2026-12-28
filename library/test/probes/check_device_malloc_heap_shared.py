@@ -68,11 +68,21 @@ class Probe:
 
     def allocate(self, size):
         self.command(f"alloc {size}")
+        return self.allocation_result(size)
+
+    def allocation_result(self, size):
         lines = self.until("allocation complete")
         result = re.search(rf"^allocation: bytes={size} rc=(\d+)$", "\n".join(lines), re.MULTILINE)
         if not result:
             raise RuntimeError(f"{self.label}: missing allocation result")
         return int(result[1])
+
+    def expect_blocked(self):
+        try:
+            line = self.lines.get(timeout=0.15)
+        except queue.Empty:
+            return
+        raise RuntimeError(f"{self.label}: unexpected output before publication: {line!r}")
 
     def finish(self):
         self.command("next")
@@ -100,6 +110,10 @@ def main():
         "--interleave-backing-bytes", type=int,
         help="expected real growth for the competing admission checks",
     )
+    parser.add_argument(
+        "--pause-handoff", choices=("large", "small"),
+        help="pause the test interposer before publishing and queue this admission",
+    )
     parser.add_argument("--quota-bytes", type=int, required=True)
     parser.add_argument("--reservation-bytes", type=int, required=True)
     args = parser.parse_args()
@@ -111,6 +125,8 @@ def main():
         parser.error("invalid backing overhead")
     if args.interleave_backing_bytes is not None and (args.interleave_backing_bytes <= 0 or args.unused):
         parser.error("interleaved allocation needs a positive backing size and a heap-using target")
+    if args.pause_handoff and not (args.interleave_backing_bytes and args.reservation_bytes):
+        parser.error("handoff pause needs an interleaved allocation and reservation")
 
     env = os.environ.copy()
     for name in (
@@ -121,7 +137,11 @@ def main():
         env.pop(name, None)
     env["VGPU_PROBE_HEAP_CHECKPOINTS"] = "1"
     observer_env = dict(env, VGPU_PROBE_HEAP_DEFAULT="1")
-    target_env = dict(env, VGPU_PROBE_HEAP_GRAPH="1") if args.graph else env
+    target_env = env.copy()
+    if args.graph:
+        target_env["VGPU_PROBE_HEAP_GRAPH"] = "1"
+    if args.pause_handoff:
+        target_env["VGPU_TEST_HEAP_HANDOFF_PAUSE"] = "1"
     if args.heap_bytes is not None:
         target_env["VGPU_PROBE_HEAP_BYTES"] = str(args.heap_bytes)
     common = [args.probe, args.cubin]
@@ -178,6 +198,19 @@ def main():
                 raise RuntimeError("pre-use reservation is too close to the competing admission boundary")
             check_admission("competing large allocation before use", larger, 0 if larger < use_room else 2)
         target.command("next")
+        if args.pause_handoff:
+            target.until("handoff: driver returned")
+            waiting_size = larger if args.pause_handoff == "large" else smaller
+            observer.command(f"alloc {waiting_size}")
+            observer.until("handoff: allocation waiting")
+            observer.expect_blocked()
+            target.command("publish")
+            target.until("handoff: published")
+            equal(
+                f"queued {args.pause_handoff} allocation after publication",
+                observer.allocation_result(waiting_size),
+                2 if args.pause_handoff == "large" else 0,
+            )
         if args.interleave_backing_bytes is not None:
             target.checkpoint("after first use")
             check_admission("competing large allocation after backing", larger, 2)

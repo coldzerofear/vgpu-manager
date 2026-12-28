@@ -259,6 +259,34 @@ The checkpoints surround the public CUDA call. A candidate implementing
 settlement inside the hook needs an additional internal test synchronization
 point to exercise the interval before publication.
 
+The standalone `heap_handoff_candidate.c` interposer provides that point
+for the controlled Pascal experiment. Compile it with the CUDA 12.9 driver
+headers and the Linux driver library:
+
+```sh
+cc -O2 -Wall -Wextra -shared -fPIC -I"$CUDA_HOME/include" \
+  library/test/probes/heap_handoff_candidate.c -o candidate.so \
+  -ldl -l:libcuda.so.1
+```
+
+Use a fresh eight-byte zeroed state file per run and set
+`VGPU_TEST_HEAP_HANDOFF_FILE` to its absolute path. Preload the interposer
+before the archived vGPU library in the private fixture. It handles the
+512 MiB request, the observed 514 MiB backing, and only the launch,
+instantiation, allocation, and quota view entry points used by this
+fixture. Run the shared controller with `--reservation-bytes 538968064
+--interleave-backing-bytes 538968064 --pause-handoff large`, then with
+`--pause-handoff small`. Repeat in EAGER/LAZY with and without `--graph`.
+The allocator must report the contended lock before publication and may
+only complete after the controller tells the target to publish.
+
+For a separate 768 MiB private configuration, use
+`VGPU_PROBE_HEAP_TIGHT_SETTER=1` and `used64 ... within`. The probe allocates
+a 320 MiB filler, expects the setter to return OOM while the limit, PID
+residency, and headroom stay unchanged, frees the filler, and retries in
+the same context. Run the same test with and without the interposer, using
+a fresh configuration when changing quotas.
+
 For ordinary launches, run both `probe_launch_stack_quota` and
 `probe_launch_stack_quota_ptsz` in EAGER and LAZY modes. Set
 `VGPU_PROBE_LAUNCH_EX=1` to use `cuLaunchKernelEx`,

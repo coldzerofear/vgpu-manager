@@ -89,6 +89,24 @@ static int checkpoint(const char *stage, nvmlDevice_t gpu) {
   return 1;
 }
 
+static int verify_setter_refusal(nvmlDevice_t gpu, size_t original, size_t requested) {
+  CUdeviceptr filler;
+  CHECK_DRV_API(cuMemAlloc(&filler, 320 * MIB));
+  size_t used, room, after_used, after_room, after_limit;
+  if (sample_view(gpu, "before expected setter refusal", &used, &room)) return 1;
+  CUresult rc = cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, requested);
+  printf("tight setter: rc=%d\n", rc);
+  CHECK_DRV_API(cuCtxGetLimit(&after_limit, CU_LIMIT_MALLOC_HEAP_SIZE));
+  if (sample_view(gpu, "after expected setter refusal", &after_used, &after_room)) return 1;
+  CHECK_DRV_API(cuMemFree(filler));
+  if (rc != CUDA_ERROR_OUT_OF_MEMORY || after_limit != original ||
+      used != after_used || room != after_room) {
+    fprintf(stderr, "expected setter OOM with unchanged limit, residency and headroom\n");
+    return 1;
+  }
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (argc < 4 || argc > 5 ||
       (strcmp(argv[2], "used") && strcmp(argv[2], "used64") && strcmp(argv[2], "unused")) ||
@@ -128,6 +146,8 @@ int main(int argc, char **argv) {
   if (checkpoint("before setter", gpu)) return 1;
   size_t original_limit, effective_limit;
   CHECK_DRV_API(cuCtxGetLimit(&original_limit, CU_LIMIT_MALLOC_HEAP_SIZE));
+  if (getenv("VGPU_PROBE_HEAP_TIGHT_SETTER") &&
+      verify_setter_refusal(gpu, original_limit, requested_limit)) return 1;
   if (limit_arg != NULL || !getenv("VGPU_PROBE_HEAP_DEFAULT")) {
     CHECK_DRV_API(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, requested_limit));
   } else {
