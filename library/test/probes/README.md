@@ -205,6 +205,11 @@ residency exceeds the CUDA quota view. This reproduces the open admission gap;
 a successful probe execution can report an overage when no expectation is
 specified. Use `used64` to exercise a 64-byte allocation. Use `within` or
 `over` to assert the expected quota comparison after synchronization.
+Set `VGPU_PROBE_HEAP_GRAPH=1` to capture the kernel and sample after capture,
+instantiation, upload, and launch. Set `VGPU_PROBE_HEAP_SAME_LIMIT=1` to
+record the result of setting the effective limit again at the observation
+points outside capture. Repeat with this option unset to measure residency
+without the extra driver calls.
 
 For ordinary launches, run both `probe_launch_stack_quota` and
 `probe_launch_stack_quota_ptsz` in EAGER and LAZY modes. Set

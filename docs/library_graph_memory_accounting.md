@@ -3204,3 +3204,9 @@ Release 链接命令含 `-pthread` 和 `-ldl`，单独运行该目标通过 1,61
 2026-12-28，探针基线为 `eea1ffb8`。GTX 1050 Ti，驱动 580.196.07，CUDA 12.9，使用历史归档的预加载库（SHA256 `0776240f170413a494457795f7ccbe7b618a6a984c3efa32bd80e361a9607afc`）。运行脚本和逐项日志在 `/var/tmp/vgpu-heap-validation.4LyCnf/`。每条用例使用新进程，EAGER 和 LAZY 各四条。
 
 两种加载模式下，heap 从默认 8 MiB 调到 512 MiB，回读等于请求值，setter 前后均为 48 MiB。加载和取函数后为 56 MiB。原生和 512 MiB 预加载的 `used64` 在 launch 返回后首个 NVML 样本均为 570 MiB，随后同步及卸载后相同。预加载的 `unused` 一直保持 56 MiB。全部读回 73，销毁 context 后均归零。原生 `within`、预加载未使用 `within` 和预加载使用 `over` 均退出 0；预加载使用 `within` 均退出 1。首个 launch 后样本无法区分驱动提交时分配和 kernel 执行时分配。
+
+同一 GPU、驱动和归档库继续跑三组，每组 EAGER/LAZY 各四条。普通提交开启同值 setter，Graph 分别开启和关闭同值 setter。沿用上述脚本，设置 `VGPU_PROBE_HEAP_SAME_LIMIT=1` 和/或 `VGPU_PROBE_HEAP_GRAPH=1`。三组原始日志依次在 `/var/tmp/vgpu-heap-signal.RC8DGR/`、`/var/tmp/vgpu-heap-graph.MvvHMH/`、`/var/tmp/vgpu-heap-graph-control.Owtkba/`。每组读回和退出码均与上述对照一致。
+
+普通提交的 `used64` 在 launch 前同值 setter 返回 `CUDA_SUCCESS`，launch 返回后和同步后返回 `CUDA_ERROR_INVALID_VALUE`。Graph 的 `used64` 在结束 capture 后为 56 MiB，同值 setter 成功；`cuGraphInstantiateWithFlags` 返回后已达到 570 MiB，同值 setter 开始返回 `CUDA_ERROR_INVALID_VALUE`。随后 upload 和 launch 的样本均保持 570 MiB。关闭同值 setter 后仍在实例化阶段增长。两条路径的 `unused` 均维持 56 MiB，同值 setter 持续成功。
+
+显式预留需要覆盖首次可能驻留的 Graph 实例化入口。此夹具的首次可见增量为 514 MiB，高于 heap limit 本身的 512 MiB，也高于从默认值计算的 504 MiB 增量。现有样本只给出整个进程的差值，无法把额外 2 MiB 单独归因于 heap，也无法确定跨尺寸或驱动的上界。同值 setter 的结果仍需与同一配额视图的采样时序和多 context 归属分开验证。
