@@ -110,7 +110,8 @@ static inline int vgpu_preloaded(void) {
 #define CHECK_ALLOC_TEST(f)                                                   \
   do {                                                                        \
     fprintf(stderr, "Testing %s\n", #f);                                      \
-    (f);                                                                      \
+    int _status = (f);                                                        \
+    if (_status != 0) return _status;                                         \
     fprintf(stderr, "Test %s succeed\n", #f);                                 \
   } while (0)
 
