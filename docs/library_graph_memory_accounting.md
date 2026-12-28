@@ -3281,3 +3281,18 @@ GTX 1050 Ti 节点从工作树构建实际库，使用 CUDA 12.9 做针对性构
 首次驻留采样失效由 interposer 注入。普通 launch 和 Graph instantiate 在 EAGER/LAZY 下各跑一条：恢复前大、小申请均拒绝；目标请求重试后，观察方的余量增加恰好 514 MiB，大申请仍拒绝、小申请成功；第二次重试余量不变。四条都通过，日志在 `/var/tmp/vgpu-budget-recovery.Fwu41S/`。该验证使用已知单归属夹具，尚未把 heap 预留或冲销写进生产共享账本。
 
 514 MiB 是此设备上观察到的 `597688320 - 58720256 = 538968064` 字节 PID 增量。可用相同方式动态量出隔离场景中已经发生的增长，并用完整样本复查。它不能在首次驻留前给出承诺需要的上界，也不能在其他分配和释放同时发生时独立识别目标 context 的贡献。测试不能证明额外 2 MiB 在其他驱动上普遍成立，预算计算继续区分驱动回读、已知支持范围的上界、实际观测。
+
+### 进程增量无法归因到 CUDA context
+
+GTX 1050 Ti、580.196.07、CUDA 12.9，使用原生驱动和构建自共享预算改动的 1536 MiB 非超卖预加载库（SHA256 `8b2785cca78dd0656d5be8040c9c103ad451c975dbbfe015e65e940dcacf2ae3`）。目标普通 launch 或 Graph instantiate 返回后，采样之前切换到同 PID 的 peer context，由 peer 分配或释放普通显存。Graph 的切换发生在 upload 前。该交错刻意固定顺序，只改变两次观测间的显存活动。
+
+EAGER/LAZY × 普通/Graph × 原生/预加载 × peer 分配/释放 × 目标使用/未使用，32 条 64 MiB 干扰对照通过。目标使用时，PID 增量和配额余量减少为 578 或 450 MiB；未使用时为 64 或 −64 MiB。再跑 16 条匹配大小的对照：
+
+| 目标行为 | Peer 操作 | PID 增量及配额余量减少 | 目标同值 setter |
+| --- | --- | ---: | --- |
+| 未触发 backing | 分配 514 MiB | 514 MiB | `CUDA_SUCCESS` |
+| 触发 backing | 释放 514 MiB | 0 MiB | `CUDA_ERROR_INVALID_VALUE` |
+
+两条提交路径都检查了目标和 peer 的返回码以及 CUDA 读回。日志和脚本在 `/var/tmp/vgpu-heap-ownership-match.2CtAnQ/`。同值 setter 在该驱动上仍可区分所查询 context 的状态，NVML 与配额视图则无法区分相互抵消的变化。两项同时观测也不能从单个净增量推出目标 backing 的字节数。生产预留冲销必须依赖可归因的驻留观测，或者明确限定能隔离其他显存变化的采样区间。
+
+同机再补 152 条原生尺寸边界用例，使用 LAZY 和普通 launch/Graph instantiate。取 19 个奇数 MiB 尺寸（5–1023 MiB），各测 `−1`、`0`、`+1`、`+65535` 字节偏移。最大首次驻留增量比驱动生效值高 1 MiB；此前覆盖偶数尺寸和默认配置的矩阵仍有 2 MiB 的实测值。日志在 `/var/tmp/vgpu-heap-budget-borders.NASNp5/`。生效值加 2 MiB 仍覆盖本平台已采到的矩阵，作为夹具约束；离散测试不能把包络扩展为任意驱动、任意 heap 尺寸或多 context 下的生产上界。

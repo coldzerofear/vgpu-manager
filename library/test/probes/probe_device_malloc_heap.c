@@ -55,6 +55,35 @@ static int check_first_use(bool uses_heap, size_t before, size_t after,
   return 0;
 }
 
+static int interleave_peer(CUcontext target, CUcontext peer, const char *operation,
+                           size_t peer_bytes, CUdeviceptr *peer_alloc, CUdeviceptr *peer_extra) {
+  CHECK_DRV_API(cuCtxSetCurrent(peer));
+  if (!strcmp(operation, "free")) {
+    CHECK_DRV_API(cuMemFree(*peer_alloc));
+    *peer_alloc = 0;
+  } else {
+    CHECK_DRV_API(cuMemAlloc(peer_extra, peer_bytes));
+  }
+  CHECK_DRV_API(cuCtxSetCurrent(target));
+  return 0;
+}
+
+static int check_interleaved_use(bool uses_heap, const char *operation, size_t before, size_t after,
+                                 size_t room_before, size_t room_after, size_t peer_bytes) {
+  long long change = (long long)after - (long long)before;
+  long long room_change = (long long)room_before - (long long)room_after;
+  long long peer_change = (long long)peer_bytes;
+  long long expected = (uses_heap ? 514LL * (long long)MIB : 0) +
+                       (!strcmp(operation, "free") ? -peer_change : peer_change);
+  printf("interleaved sample: pid_delta=%lld room_delta=%lld expected=%lld\n",
+         change, room_change, expected);
+  if (change != expected || room_change != change) {
+    fprintf(stderr, "peer interleaving did not produce the expected isolated fixture delta\n");
+    return 1;
+  }
+  return 0;
+}
+
 /* A controller may hold the process at defined boundaries and query its view. */
 static int checkpoint(const char *stage, nvmlDevice_t gpu) {
   if (!getenv("VGPU_PROBE_HEAP_CHECKPOINTS")) return 0;
@@ -124,6 +153,13 @@ int main(int argc, char **argv) {
   bool sample_setter = getenv("VGPU_PROBE_HEAP_SAME_LIMIT") != NULL;
   bool use_graph = getenv("VGPU_PROBE_HEAP_GRAPH") != NULL;
   bool use_peer = getenv("VGPU_PROBE_HEAP_PEER") != NULL;
+  const char *peer_operation = getenv("VGPU_PROBE_HEAP_PEER_INTERLEAVE");
+  size_t peer_bytes = (peer_operation && getenv("VGPU_PROBE_HEAP_PEER_MATCH") ? 514 : 64) * MIB;
+  if (peer_operation != NULL &&
+      (!use_peer || (strcmp(peer_operation, "alloc") && strcmp(peer_operation, "free")))) {
+    fprintf(stderr, "peer interleaving requires VGPU_PROBE_HEAP_PEER and alloc or free\n");
+    return 2;
+  }
   const char *limit_arg = getenv("VGPU_PROBE_HEAP_BYTES");
   size_t requested_limit = 512 * MIB;
   if (limit_arg != NULL) {
@@ -160,6 +196,10 @@ int main(int argc, char **argv) {
     requested_limit = original_limit;
   }
   CHECK_DRV_API(cuCtxGetLimit(&effective_limit, CU_LIMIT_MALLOC_HEAP_SIZE));
+  if (peer_operation != NULL && effective_limit != 512 * MIB) {
+    fprintf(stderr, "peer interleaving requires the 512 MiB fixture limit\n");
+    return 2;
+  }
   printf("heap limit: original=%zu requested=%zu effective=%zu\n",
          original_limit, requested_limit, effective_limit);
   if (sample(gpu, "after setter", &set)) return 1;
@@ -172,12 +212,12 @@ int main(int argc, char **argv) {
   if (sample_view(gpu, "after get function", &resolved, &room)) return 1;
   size_t before_use = resolved, room_before_use = room;
   CUcontext peer = NULL;
-  CUdeviceptr peer_alloc;
+  CUdeviceptr peer_alloc = 0, peer_extra = 0;
   size_t peer_limit;
   if (use_peer) {
     CHECK_DRV_API(CUCTX_CREATE(&peer, 0, 0));
     CHECK_DRV_API(cuCtxGetLimit(&peer_limit, CU_LIMIT_MALLOC_HEAP_SIZE));
-    CHECK_DRV_API(cuMemAlloc(&peer_alloc, 64 * MIB));
+    CHECK_DRV_API(cuMemAlloc(&peer_alloc, peer_bytes));
     if (sample_view(gpu, "after peer allocation", &before_use, &room_before_use) ||
         before_use <= resolved) return 1;
     CHECK_DRV_API(cuCtxSetCurrent(ctx));
@@ -200,8 +240,14 @@ int main(int argc, char **argv) {
     if (checkpoint("before first use", gpu)) return 1;
     CHECK_DRV_API(cuGraphInstantiateWithFlags(&exec, graph, 0));
     if (checkpoint("after first use", gpu)) return 1;
+    if (peer_operation && interleave_peer(ctx, peer, peer_operation, peer_bytes, &peer_alloc, &peer_extra))
+      return 1;
     if (sample_view(gpu, "after instantiate", &stage_bytes, &stage_room)) return 1;
-    if (use_peer && check_first_use(uses_heap, before_use, stage_bytes, room_before_use, stage_room))
+    if (peer_operation && check_interleaved_use(uses_heap, peer_operation, before_use, stage_bytes,
+                                               room_before_use, stage_room, peer_bytes))
+      return 1;
+    if (use_peer && !peer_operation &&
+        check_first_use(uses_heap, before_use, stage_bytes, room_before_use, stage_room))
       return 1;
     if (sample_setter) sample_heap_setter("after instantiate", effective_limit);
     CHECK_DRV_API(cuGraphUpload(exec, stream));
@@ -213,9 +259,15 @@ int main(int argc, char **argv) {
     if (checkpoint("before first use", gpu)) return 1;
     CHECK_DRV_API(cuLaunchKernel(fn, 1, 1, 1, 1, 1, 1, 0, NULL, params, NULL));
     if (checkpoint("after first use", gpu)) return 1;
+    if (peer_operation && interleave_peer(ctx, peer, peer_operation, peer_bytes, &peer_alloc, &peer_extra))
+      return 1;
   }
   if (sample_view(gpu, "after launch", &launched, &room)) return 1;
-  if (use_peer && !use_graph && check_first_use(uses_heap, before_use, launched, room_before_use, room))
+  if (peer_operation && !use_graph &&
+      check_interleaved_use(uses_heap, peer_operation, before_use, launched, room_before_use, room, peer_bytes))
+    return 1;
+  if (use_peer && !peer_operation && !use_graph &&
+      check_first_use(uses_heap, before_use, launched, room_before_use, room))
     return 1;
   if (sample_setter) sample_heap_setter("after launch", effective_limit);
   CHECK_DRV_API(cuCtxSynchronize());
@@ -231,7 +283,8 @@ int main(int argc, char **argv) {
     if (sample_heap_setter("target after execution", effective_limit) != expected) return 1;
     CHECK_DRV_API(cuCtxSetCurrent(peer));
     if (sample_heap_setter("peer after target execution", peer_limit) != CUDA_SUCCESS) return 1;
-    CHECK_DRV_API(cuMemFree(peer_alloc));
+    if (peer_extra) CHECK_DRV_API(cuMemFree(peer_extra));
+    if (peer_alloc) CHECK_DRV_API(cuMemFree(peer_alloc));
     CHECK_DRV_API(cuCtxDestroy(peer));
     size_t after_peer_destroy;
     if (sample(gpu, "after peer destroy", &after_peer_destroy) || after_peer_destroy >= synced) return 1;

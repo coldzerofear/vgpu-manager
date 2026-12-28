@@ -224,6 +224,14 @@ peer stays mutable after target execution and that destroying the peer does
 not change the target's setter result. The exact view comparison in this
 mode is for the controlled fixture with adequate headroom.
 
+With `VGPU_PROBE_HEAP_PEER=1`, set `VGPU_PROBE_HEAP_PEER_INTERLEAVE=alloc`
+or `free` to put the peer allocation or release between the target's
+first-use return and its accounting sample. With the 512 MiB Pascal heap,
+`VGPU_PROBE_HEAP_PEER_MATCH=1` changes the peer allocation to 514 MiB.
+Run `alloc` with `unused` and `free` with `used64` to verify that the
+process and quota deltas can fully imitate or hide the target's first
+backing. The probe separately checks the two contexts' setter results.
+
 Run `check_device_malloc_heap_shared.py` under the same preload and private
 quota configuration used for the probe. It starts a target and an observer
 under that configuration and controls the probe checkpoints over stdin.
