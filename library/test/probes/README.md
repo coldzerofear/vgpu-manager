@@ -274,6 +274,21 @@ For the separate Vulkan release probe, build a private test library with
 probe without `wait` for the baseline. Set
 `VGPU_PROBE_HEAP_PEER_MATCH=1` for 514 MiB instead of 64 MiB.
 
+To test actual lock-token ownership, build a separate library with
+`-DVGPU_TEST_HEAP_TOKEN` in `CMAKE_C_FLAGS`, and build the probe with
+`-pthread -rdynamic` so the library can call the probe's test callback.
+Preload `heap_free_lock_candidate.so` ahead of this library. For each
+test, initialize a fresh file with one native-endian 64-bit value of
+538968064, and set `VGPU_TEST_HEAP_TOKEN_FILE` to that path. Use
+`VGPU_PROBE_HEAP_PEER=1`, `VGPU_PROBE_HEAP_PEER_INTERLEAVE=free`,
+`VGPU_PROBE_HEAP_PEER_MATCH=1`, and the actual
+`VGPU_PROBE_HEAP_DEVICE_LOCK` path. Run `used64` at 1536 MiB
+with `CUDA_MODULE_LOADING=EAGER` and `LAZY`, with and without
+`VGPU_PROBE_HEAP_GRAPH=1`. The probe starts the peer free from the
+callback inside the hook, verifies it is still waiting, then confirms
+publication and the peer's 514 MiB release. The record is fixture state
+and is independent of the production quota view.
+
 An optional build with `-DVGPU_PROBE_HEAP_CUPTI`, the local CUPTI headers,
 and `libcupti.so.12` records MEMORY2 activity and context IDs. Use only
 the headers paired with the local CUPTI library. The ordinary build

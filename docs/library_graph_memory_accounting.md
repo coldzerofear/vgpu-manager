@@ -3334,3 +3334,11 @@ EAGER/LAZY × 普通 launch/Graph instantiate 各三种，共 12 条通过，日
 Vulkan 用 `VGPU_TEST_HEAP_VULKAN_FREE_LOCK` 单独编译真实隐式层。只在该测试构建中，对单成员设备的非空句柄，在已有查找释放函数之后、导出账目更新和实际释放之前取得设备锁。原库与候选分别测 64 和 514 MiB。原库在锁内完成释放，候选在锁内保持全部实占、解锁后降回基线；持锁调用空句柄均立即返回。候选库 SHA256 `00c066c2d928f431777da266c7b8a918106b34e0a8f341a204e04d68da2dc20c`。四条日志在 `/var/tmp/vgpu-release-vk-validate.5qAce8/`。不涉及设备组或导入、导出内存。
 
 在同目录做反向锁顺序检查，主线程额外打开同一锁文件持有 OFD 写锁，再调用实际 vGPU hook。普通 `cuLaunchKernel` 在此夹具约 0.159 ms 返回成功；`cuGraphInstantiateWithFlags(flags=0)` 在 `graph_stack_begin` 再次尝试拿同设备锁，日志显示锁超时，约 10.002 s 后仍返回成功。这说明不能用第二份外层 OFD 锁包住现有 Graph 入口。要扩展采样区间需在已有锁拥有者内采样并发布，或明确传递同一个已持锁 token。三个释放点在调用返回之后的测试窗口已经可隔离，但完整的生产驻留事务还缺这段锁顺序整合，因此没有接真实 heap 账本。
+
+### 复用实际锁 token 的测试发布窗口
+
+单独构建 `VGPU_TEST_HEAP_TOKEN` 版本，在实际 `cuGraphInstantiateWithFlags(flags=0)` hook 的 `graph_stack_begin` 和 `graph_stack_finish` 之间，用 `check.lock` 包住驱动调用、前后完整样本和夹具记录发布。普通 `cuLaunchKernel` 在 stack 准备之后取得设备锁，驱动调用后在 token 释放前发布。两者都直接读取已有的共享预算样本，不调用会再次获取锁的公开余量入口。默认构建不包含该夹具。
+
+GTX 1050 Ti、580.196.07、CUDA 12.9、1536 MiB 非超卖配置，测试库 SHA256 `0755ca1d66e28df702498f884819ce3dd88bcc5c3f76d35da2548d058df76b2a`。EAGER/LAZY × 普通/Graph × 两次重复共 8 条通过。每次以 514 MiB 夹具预留开始，锁内完整样本确认真实驻留增加 514 MiB；回调在发布前触发同 PID peer 的等量 `cuMemFree`。它在 200 ms 的断言窗口无返回，实占保持 1184890880 字节。发布将夹具文件置零，正常解锁后 peer 释放使实占降为 645922816 字节。无再入超时，目标均读回 73。脚本和日志在 `/var/tmp/vgpu-heap-real-token.SWmMAm/`。
+
+该结果验证了采样与发布的具体锁位置，并覆盖测试 interposer 中串行化的 peer 普通释放。夹具记录没有写入真实 heap 账本或参与准入；真实接入仍需确定驱动适用范围、首次驻留上界及 context 归属，并覆盖未参与该窗口的活动。生产账本的双进程交错、失样恢复和旧红新绿未在本轮执行。

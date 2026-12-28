@@ -137,6 +137,53 @@ static int timed_peer_join(pthread_t thread, long milliseconds) {
   return pthread_timedjoin_np(thread, NULL, &deadline);
 }
 
+/* Resolved from the executable only in the test build of the actual hooks. */
+static peer_lock_operation_t token_peer;
+static pthread_t token_thread;
+static size_t token_held_sample;
+static nvmlDevice_t token_gpu;
+static bool token_worker_started;
+
+int vgpu_test_heap_before_publish(void) {
+  int ready[2];
+  if (pipe2(ready, O_CLOEXEC) != 0) return 1;
+  token_peer.ready = ready[1];
+  if (pthread_create(&token_thread, NULL, run_peer_lock_operation, &token_peer) != 0) {
+    close(ready[0]);
+    close(ready[1]);
+    return 1;
+  }
+  struct pollfd signal = {.fd = ready[0], .events = POLLIN};
+  char started = 0;
+  bool ready_to_free = poll(&signal, 1, 3000) == 1 &&
+                       read(ready[0], &started, 1) == 1 && started == '+';
+  if (!ready_to_free) _Exit(1);
+  close(ready[0]);
+  close(ready[1]);
+  int result = timed_peer_join(token_thread, 200);
+  printf("token publish boundary: peer waiting=%d\n", result == ETIMEDOUT);
+  if (result != ETIMEDOUT) return 1;
+  token_worker_started = true;
+  return sample(token_gpu, "token locked before publication", &token_held_sample);
+}
+
+static int verify_token_release(const char *path) {
+  if (!token_worker_started || timed_peer_join(token_thread, 3000) != 0 ||
+      token_peer.result != CUDA_SUCCESS) _Exit(1);
+  size_t after;
+  uint64_t pending;
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return 1;
+  ssize_t got = read(fd, &pending, sizeof(pending));
+  close(fd);
+  if (got != sizeof(pending) || pending != 0 ||
+      sample(token_gpu, "token released after publication", &after) ||
+      token_held_sample < token_peer.bytes || after != token_held_sample - token_peer.bytes)
+    return 1;
+  puts("token fixture reservation published and peer released");
+  return 0;
+}
+
 static int open_device_sample_lock(const char *path) {
   int fd = open(path, O_RDWR | O_CLOEXEC);
   struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
@@ -238,6 +285,8 @@ static int check_first_use(bool uses_heap, size_t before, size_t after,
 
 static int interleave_peer(nvmlDevice_t gpu, CUcontext target, CUcontext peer, const char *operation,
                            size_t peer_bytes, CUdeviceptr *peer_alloc, CUdeviceptr *peer_extra) {
+  const char *token_path = getenv("VGPU_TEST_HEAP_TOKEN_FILE");
+  if (token_path != NULL) return verify_token_release(token_path);
   const char *lock_path = getenv("VGPU_PROBE_HEAP_DEVICE_LOCK");
   if (lock_path != NULL) {
     return interleave_under_device_lock(gpu, lock_path, peer, operation, peer_bytes, peer_alloc, peer_extra);
@@ -377,6 +426,7 @@ int main(int argc, char **argv) {
   bool sample_setter = getenv("VGPU_PROBE_HEAP_SAME_LIMIT") != NULL;
   bool use_graph = getenv("VGPU_PROBE_HEAP_GRAPH") != NULL;
   bool use_peer = getenv("VGPU_PROBE_HEAP_PEER") != NULL;
+  const char *token_path = getenv("VGPU_TEST_HEAP_TOKEN_FILE");
   bool outer_lock = getenv("VGPU_PROBE_HEAP_OUTER_LOCK") != NULL;
   const char *lock_path = getenv("VGPU_PROBE_HEAP_DEVICE_LOCK");
   if (outer_lock && (!lock_path || use_peer)) {
@@ -395,6 +445,11 @@ int main(int argc, char **argv) {
   }
   if (isolate_sample && peer_operation == NULL) {
     fprintf(stderr, "isolated sampling requires a deferred peer operation\n");
+    return 2;
+  }
+  if (token_path && (!uses_heap || !peer_operation || strcmp(peer_operation, "free") ||
+                     peer_bytes != 514 * MIB || isolate_sample || outer_lock)) {
+    fprintf(stderr, "token fixture requires a heap-using target and a matching peer free\n");
     return 2;
   }
   const char *limit_arg = getenv("VGPU_PROBE_HEAP_BYTES");
@@ -479,6 +534,12 @@ int main(int argc, char **argv) {
     if (destroy_peer) peer_change = before_use - resolved;
     CHECK_DRV_API(cuCtxSetCurrent(ctx));
     if (sample_heap_setter("target after peer allocation", effective_limit) != CUDA_SUCCESS) return 1;
+    if (token_path) {
+      token_gpu = gpu;
+      token_peer = (peer_lock_operation_t){
+          .context = peer, .release = true, .bytes = peer_bytes, .allocation = &peer_alloc,
+      };
+    }
   }
   if (sample_setter) sample_heap_setter("before launch", effective_limit);
   size_t bytes = strcmp(argv[2], "used64") == 0 ? 64 : 4 * MIB;

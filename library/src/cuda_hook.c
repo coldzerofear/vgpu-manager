@@ -3853,6 +3853,48 @@ int sample_gpu_budget_usage(int host_index, nvmlDevice_t device, size_t *used, s
   return 0;
 }
 
+#ifdef VGPU_TEST_HEAP_TOKEN
+/* Fixed-size fixture only. The record is owned by the test controller and
+ * is not consulted by production allocation hooks. */
+typedef struct {
+  int state;
+  size_t before;
+} heap_token_test_t;
+
+extern int vgpu_test_heap_before_publish(void) __attribute__((weak));
+
+static void heap_token_test_begin(heap_token_test_t *test, const char *path,
+                                  const gpu_device_lock_t *lock) {
+  uint64_t pending;
+  if (lock->fd < 0 || vgpu_test_heap_before_publish == NULL) {
+    LOGGER(FATAL, "heap test requires an owned device lock and a publish callback");
+    return;
+  }
+  test->state = open(path, O_RDWR | O_CLOEXEC);
+  if (test->state < 0 || pread(test->state, &pending, sizeof(pending), 0) != sizeof(pending) ||
+      pending != (514ULL << 20) ||
+      !sample_gpu_budget_usage(lock->device_index, NULL, &test->before, NULL)) {
+    LOGGER(FATAL, "heap test could not read its reservation and initial sample");
+  }
+}
+
+static void heap_token_test_finish(heap_token_test_t *test, const gpu_device_lock_t *lock,
+                                   CUresult result) {
+  if (test->state < 0) return;
+  size_t after;
+  if (result != CUDA_SUCCESS ||
+      !sample_gpu_budget_usage(lock->device_index, NULL, &after, NULL) ||
+      after < test->before || after - test->before != (514ULL << 20) ||
+      vgpu_test_heap_before_publish() != 0) {
+    LOGGER(FATAL, "heap test did not observe isolated fixture backing");
+  }
+  uint64_t pending = 0;
+  if (pwrite(test->state, &pending, sizeof(pending), 0) != sizeof(pending))
+    LOGGER(FATAL, "heap test could not publish settlement");
+  close(test->state);
+}
+#endif
+
 static nvmlReturn_t get_process_utilization_samples(
   nvmlDevice_t device, nvmlProcessUtilizationSample_t *processes_sample,
   unsigned int *out_count, uint64_t last_seen) {
@@ -5460,9 +5502,23 @@ CUresult cuLaunchKernel(CUfunction f, unsigned int gridDimX,
   ret = launch_stack_begin(&stack, f, &config, __CUDA_API_IS_PTSZ, 0, kernelParams, extra);
   if (ret != CUDA_SUCCESS) return ret;
   int gap = gap_begin(host_index, hStream, __CUDA_API_IS_PTSZ);
+#ifdef VGPU_TEST_HEAP_TOKEN
+  gpu_device_lock_t heap_test_lock = GPU_DEVICE_LOCK_INITIALIZER;
+  heap_token_test_t heap_test = {.state = -1};
+  const char *heap_test_path = getenv("VGPU_TEST_HEAP_TOKEN_FILE");
+  if (heap_test_path && hStream == NULL) {
+    if (!lock_gpu_budget(&heap_test_lock, host_index))
+      LOGGER(FATAL, "heap test could not take launch device lock");
+    heap_token_test_begin(&heap_test, heap_test_path, &heap_test_lock);
+  }
+#endif
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuLaunchKernel), f, gridDimX,
                          gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ,
                          sharedMemBytes, hStream, kernelParams, extra);
+#ifdef VGPU_TEST_HEAP_TOKEN
+  heap_token_test_finish(&heap_test, &heap_test_lock, ret);
+  unlock_gpu_device(&heap_test_lock);
+#endif
   launch_stack_end(&stack, ret);
   if (gap) gap_end(host_index, hStream, __CUDA_API_IS_PTSZ, ret);
   launch_stack_restore_cancel(&stack);
@@ -7597,8 +7653,16 @@ CUresult cuGraphInstantiateWithFlags(CUgraphExec *phGraphExec, CUgraph hGraph,
   CUresult refused = graph_stack_refused(&check, phGraphExec, NULL);
   if (refused != CUDA_SUCCESS) return graph_stack_abort_refused(&check, phGraphExec, refused);
   graph_stack_begin(&check);
+#ifdef VGPU_TEST_HEAP_TOKEN
+  heap_token_test_t heap_test = {.state = -1};
+  const char *heap_test_path = getenv("VGPU_TEST_HEAP_TOKEN_FILE");
+  if (heap_test_path) heap_token_test_begin(&heap_test, heap_test_path, &check.lock);
+#endif
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphInstantiateWithFlags,
                                   phGraphExec, hGraph, flags);
+#ifdef VGPU_TEST_HEAP_TOKEN
+  heap_token_test_finish(&heap_test, &check.lock, ret);
+#endif
   ret = graph_stack_finish(&check, phGraphExec, ret);
   if (ret == CUDA_SUCCESS && phGraphExec) {
     capture_graph_cost(*phGraphExec, hGraph, 0);
