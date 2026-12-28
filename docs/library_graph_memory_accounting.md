@@ -3296,3 +3296,13 @@ EAGER/LAZY × 普通/Graph × 原生/预加载 × peer 分配/释放 × 目标�
 两条提交路径都检查了目标和 peer 的返回码以及 CUDA 读回。日志和脚本在 `/var/tmp/vgpu-heap-ownership-match.2CtAnQ/`。同值 setter 在该驱动上仍可区分所查询 context 的状态，NVML 与配额视图则无法区分相互抵消的变化。两项同时观测也不能从单个净增量推出目标 backing 的字节数。生产预留冲销必须依赖可归因的驻留观测，或者明确限定能隔离其他显存变化的采样区间。
 
 同机再补 152 条原生尺寸边界用例，使用 LAZY 和普通 launch/Graph instantiate。取 19 个奇数 MiB 尺寸（5–1023 MiB），各测 `−1`、`0`、`+1`、`+65535` 字节偏移。最大首次驻留增量比驱动生效值高 1 MiB；此前覆盖偶数尺寸和默认配置的矩阵仍有 2 MiB 的实测值。日志在 `/var/tmp/vgpu-heap-budget-borders.NASNp5/`。生效值加 2 MiB 仍覆盖本平台已采到的矩阵，作为夹具约束；离散测试不能把包络扩展为任意驱动、任意 heap 尺寸或多 context 下的生产上界。
+
+### 隔离采样窗口和 context 级事件
+
+仍用 GTX 1050 Ti、580.196.07、CUDA 12.9。将 peer 普通分配或释放安排在目标采样窗口之后。窗口起点为普通 `cuLaunchKernel` 前或 capture 结束、`cuGraphInstantiateWithFlags(flags=0)` 前。退出对应调用后检查 NVML PID 样本和 `cuMemGetInfo`，最多轮询 250 ms。切换到有不同 `cuCtxGetId` 的 peer 再读余量，确认它看到同一份预算，并验证两边的同值 setter 结果。然后才执行 peer 的分配或释放并复查合成增量。
+
+48 条对照全部在第一次窗口采样达到预期：覆盖 EAGER/LAZY、原生及 1536 MiB 非超卖预加载、普通/Graph、使用/未使用、64 MiB 干扰与 514 MiB 匹配反例。窗口内使用分支的 PID 增量和 quota 余量减少均为 514 MiB，未使用均为零；两个 context 读到相同余量。日志在 `/var/tmp/vgpu-heap-context-window.BQ6Pk3/`。窗口由探针控制顺序获得，生产预算锁只能约束接入它的调用，不能据此证明驱动内部或其他没有拿锁的路径也静止。
+
+使用节点上已有的 CUPTI 12 库和配套头文件，以 `MEMORY2` 记录测试 context ID 与内存操作。LAZY × 普通/Graph × 原生/1536 MiB × 使用/未使用共 8 条通过，未报告丢失记录。普通 64 MiB 分配和释放有活动记录，但从首次操作到同步及销毁都没有报告能够解释 514 MiB backing 的内存事件。日志在 `/var/tmp/vgpu-heap-cupti.PUQBzY/`。此结果只约束该平台的 CUPTI 活动种类，不能把 context ID 或 CUPTI 当成生产冲销依据。
+
+目前能确认的范围是该驱动及设备、显式生效 512 MiB、上述两种入口和探针预先保证无其他显存变化的阶段。其他尺寸的经验包络仍只有 PID 级数据。没有覆盖 Runtime、其他 Graph 实例化入口或其他驱动的 context 归属和冲销。因此真实 heap 账本与生产旧红新绿没有推进。

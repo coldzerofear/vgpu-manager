@@ -232,6 +232,20 @@ Run `alloc` with `unused` and `free` with `used64` to verify that the
 process and quota deltas can fully imitate or hide the target's first
 backing. The probe separately checks the two contexts' setter results.
 
+Add `VGPU_PROBE_HEAP_ISOLATED_SAMPLE=1` to first take a bounded sample
+with the peer operation deferred. The probe verifies distinct CUDA
+context IDs where supported, the expected PID and quota changes, and
+the same quota headroom from the peer context before allowing its
+allocation or release. The 250 ms cap is a measurement deadline, not
+an assumption about NVML publication latency.
+
+An optional build with `-DVGPU_PROBE_HEAP_CUPTI`, the local CUPTI headers,
+and `libcupti.so.12` records MEMORY2 activity and context IDs. Use only
+the headers paired with the local CUPTI library. The ordinary build
+has no CUPTI dependency. The tracing build flushes activity before
+and after first use, after synchronization, and after teardown, and
+fails the probe if CUPTI reports dropped records.
+
 Run `check_device_malloc_heap_shared.py` under the same preload and private
 quota configuration used for the probe. It starts a target and an observer
 under that configuration and controls the probe checkpoints over stdin.

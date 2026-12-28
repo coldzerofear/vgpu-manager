@@ -6,10 +6,72 @@
 #include <errno.h>
 #include <stdbool.h>
 #include <stdlib.h>
+#include <time.h>
 #include <unistd.h>
 #include "test_utils.h"
 
 #define MIB ((size_t)1 << 20)
+
+#ifdef VGPU_PROBE_HEAP_CUPTI
+#include <cupti.h>
+#include <stdatomic.h>
+
+static atomic_int activity_failure;
+
+static void CUPTIAPI activity_request(uint8_t **buffer, size_t *size, size_t *records) {
+  *size = 64 * 1024;
+  *records = 0;
+  *buffer = malloc(*size);
+  if (*buffer == NULL) {
+    *size = 0;
+    atomic_store(&activity_failure, 1);
+  }
+}
+
+static void CUPTIAPI activity_complete(CUcontext context, uint32_t stream, uint8_t *buffer,
+                                      size_t size, size_t valid) {
+  (void)size;
+  CUpti_Activity *record;
+  CUptiResult rc = CUPTI_ERROR_MAX_LIMIT_REACHED;
+  while (valid != 0 && (rc = cuptiActivityGetNextRecord(buffer, valid, &record)) == CUPTI_SUCCESS) {
+    if (record->kind == CUPTI_ACTIVITY_KIND_MEMORY2) {
+      const CUpti_ActivityMemory3 *memory = (const CUpti_ActivityMemory3 *)record;
+      printf("CUPTI memory: context=%u operation=%u bytes=%llu correlation=%u\n",
+             memory->contextId, (unsigned)memory->memoryOperationType,
+             (unsigned long long)memory->bytes, memory->correlationId);
+    }
+  }
+  size_t dropped = 0;
+  if (rc != CUPTI_ERROR_MAX_LIMIT_REACHED ||
+      cuptiActivityGetNumDroppedRecords(context, stream, &dropped) != CUPTI_SUCCESS || dropped != 0) {
+    fprintf(stderr, "CUPTI activity incomplete: result=%d dropped=%zu\n", rc, dropped);
+    atomic_store(&activity_failure, 1);
+  }
+  free(buffer);
+}
+
+static int activity_start(void) {
+  uint32_t version = 0;
+  CUptiResult rc = cuptiGetVersion(&version);
+  if (rc == CUPTI_SUCCESS) rc = cuptiActivityRegisterCallbacks(activity_request, activity_complete);
+  if (rc == CUPTI_SUCCESS) rc = cuptiActivityEnable(CUPTI_ACTIVITY_KIND_MEMORY2);
+  printf("CUPTI start: version=%u result=%d\n", version, rc);
+  return rc != CUPTI_SUCCESS;
+}
+
+static int activity_stage(const char *stage) {
+  printf("CUPTI stage: %s\n", stage);
+  return cuptiActivityFlushAll(0) != CUPTI_SUCCESS || atomic_load(&activity_failure);
+}
+
+static int activity_context(const char *label, CUcontext context) {
+  uint32_t id;
+  CUptiResult rc = cuptiGetContextId(context, &id);
+  if (rc != CUPTI_SUCCESS) return 1;
+  printf("CUPTI identity: %s=%u\n", label, id);
+  return 0;
+}
+#endif
 
 static int sample(nvmlDevice_t gpu, const char *stage, size_t *used) {
   nvmlProcessInfo_t processes[128];
@@ -84,6 +146,45 @@ static int check_interleaved_use(bool uses_heap, const char *operation, size_t b
   return 0;
 }
 
+static int check_context_window(nvmlDevice_t gpu, CUcontext target, CUcontext peer,
+                                bool uses_heap, size_t before, size_t room_before,
+                                size_t target_limit, size_t peer_limit) {
+#if CUDA_VERSION >= 12000
+  unsigned long long target_id, peer_id;
+  CHECK_DRV_API(cuCtxGetId(target, &target_id));
+  CHECK_DRV_API(cuCtxGetId(peer, &peer_id));
+  printf("window context IDs: target=%llu peer=%llu\n", target_id, peer_id);
+  if (target_id == peer_id) return 1;
+#endif
+  const size_t growth = uses_heap ? 514 * MIB : 0;
+  if (room_before < growth) return 1;
+  struct timespec start, now;
+  if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) return 1;
+  for (;;) {
+    size_t used = 0, room = 0;
+    if (!sample_view(gpu, "isolated target sample", &used, &room) &&
+        used == before + growth && room == room_before - growth) {
+      size_t peer_room, peer_total;
+      CHECK_DRV_API(cuCtxSetCurrent(peer));
+      CHECK_DRV_API(cuMemGetInfo(&peer_room, &peer_total));
+      printf("isolated peer view: room=%zu total=%zu\n", peer_room, peer_total);
+      if (sample_heap_setter("isolated peer", peer_limit) != CUDA_SUCCESS) return 1;
+      CHECK_DRV_API(cuCtxSetCurrent(target));
+      CUresult expected = uses_heap ? CUDA_ERROR_INVALID_VALUE : CUDA_SUCCESS;
+      if (peer_room == room && sample_heap_setter("isolated target", target_limit) == expected) return 0;
+      return 1;
+    }
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 1;
+    long long elapsed_ns = (now.tv_sec - start.tv_sec) * 1000000000LL + now.tv_nsec - start.tv_nsec;
+    if (elapsed_ns >= 250000000LL) {
+      fprintf(stderr, "no matching isolated PID and quota sample within 250 ms\n");
+      return 1;
+    }
+    const struct timespec interval = {.tv_nsec = 1000000};
+    nanosleep(&interval, NULL);
+  }
+}
+
 /* A controller may hold the process at defined boundaries and query its view. */
 static int checkpoint(const char *stage, nvmlDevice_t gpu) {
   if (!getenv("VGPU_PROBE_HEAP_CHECKPOINTS")) return 0;
@@ -154,10 +255,15 @@ int main(int argc, char **argv) {
   bool use_graph = getenv("VGPU_PROBE_HEAP_GRAPH") != NULL;
   bool use_peer = getenv("VGPU_PROBE_HEAP_PEER") != NULL;
   const char *peer_operation = getenv("VGPU_PROBE_HEAP_PEER_INTERLEAVE");
+  bool isolate_sample = getenv("VGPU_PROBE_HEAP_ISOLATED_SAMPLE") != NULL;
   size_t peer_bytes = (peer_operation && getenv("VGPU_PROBE_HEAP_PEER_MATCH") ? 514 : 64) * MIB;
   if (peer_operation != NULL &&
       (!use_peer || (strcmp(peer_operation, "alloc") && strcmp(peer_operation, "free")))) {
     fprintf(stderr, "peer interleaving requires VGPU_PROBE_HEAP_PEER and alloc or free\n");
+    return 2;
+  }
+  if (isolate_sample && peer_operation == NULL) {
+    fprintf(stderr, "isolated sampling requires a deferred peer operation\n");
     return 2;
   }
   const char *limit_arg = getenv("VGPU_PROBE_HEAP_BYTES");
@@ -174,6 +280,9 @@ int main(int argc, char **argv) {
     requested_limit = (size_t)bytes;
   }
   CHECK_DRV_API(cuInit(0));
+#ifdef VGPU_PROBE_HEAP_CUPTI
+  if (activity_start()) return 1;
+#endif
   int count;
   CHECK_DRV_API(cuDeviceGetCount(&count));
   if (count != 1) return VGPU_TEST_RC_SKIP;
@@ -181,6 +290,9 @@ int main(int argc, char **argv) {
   if (nvmlInit() != NVML_SUCCESS || nvmlDeviceGetHandleByUUID(argv[3], &gpu) != NVML_SUCCESS) return 1;
   CUcontext ctx;
   CHECK_DRV_API(CUCTX_CREATE(&ctx, 0, 0));
+#ifdef VGPU_PROBE_HEAP_CUPTI
+  if (activity_context("target", ctx)) return 1;
+#endif
   CUdeviceptr out;
   CHECK_DRV_API(cuMemAlloc(&out, sizeof(unsigned)));
   size_t base, set, loaded, resolved, launched, synced, unloaded, destroyed, room, quota;
@@ -216,6 +328,9 @@ int main(int argc, char **argv) {
   size_t peer_limit;
   if (use_peer) {
     CHECK_DRV_API(CUCTX_CREATE(&peer, 0, 0));
+#ifdef VGPU_PROBE_HEAP_CUPTI
+    if (activity_context("peer", peer)) return 1;
+#endif
     CHECK_DRV_API(cuCtxGetLimit(&peer_limit, CU_LIMIT_MALLOC_HEAP_SIZE));
     CHECK_DRV_API(cuMemAlloc(&peer_alloc, peer_bytes));
     if (sample_view(gpu, "after peer allocation", &before_use, &room_before_use) ||
@@ -238,8 +353,16 @@ int main(int argc, char **argv) {
     if (sample_view(gpu, "after capture", &before_use, &room_before_use)) return 1;
     if (sample_setter) sample_heap_setter("after capture", effective_limit);
     if (checkpoint("before first use", gpu)) return 1;
+#ifdef VGPU_PROBE_HEAP_CUPTI
+    if (activity_stage("before instantiate")) return 1;
+#endif
     CHECK_DRV_API(cuGraphInstantiateWithFlags(&exec, graph, 0));
+#ifdef VGPU_PROBE_HEAP_CUPTI
+    if (activity_stage("after instantiate")) return 1;
+#endif
     if (checkpoint("after first use", gpu)) return 1;
+    if (isolate_sample && check_context_window(gpu, ctx, peer, uses_heap, before_use, room_before_use,
+                                               effective_limit, peer_limit)) return 1;
     if (peer_operation && interleave_peer(ctx, peer, peer_operation, peer_bytes, &peer_alloc, &peer_extra))
       return 1;
     if (sample_view(gpu, "after instantiate", &stage_bytes, &stage_room)) return 1;
@@ -257,8 +380,16 @@ int main(int argc, char **argv) {
     CHECK_DRV_API(cuGraphLaunch(exec, stream));
   } else {
     if (checkpoint("before first use", gpu)) return 1;
+#ifdef VGPU_PROBE_HEAP_CUPTI
+    if (activity_stage("before launch")) return 1;
+#endif
     CHECK_DRV_API(cuLaunchKernel(fn, 1, 1, 1, 1, 1, 1, 0, NULL, params, NULL));
+#ifdef VGPU_PROBE_HEAP_CUPTI
+    if (activity_stage("after launch")) return 1;
+#endif
     if (checkpoint("after first use", gpu)) return 1;
+    if (isolate_sample && check_context_window(gpu, ctx, peer, uses_heap, before_use, room_before_use,
+                                               effective_limit, peer_limit)) return 1;
     if (peer_operation && interleave_peer(ctx, peer, peer_operation, peer_bytes, &peer_alloc, &peer_extra))
       return 1;
   }
@@ -271,6 +402,9 @@ int main(int argc, char **argv) {
     return 1;
   if (sample_setter) sample_heap_setter("after launch", effective_limit);
   CHECK_DRV_API(cuCtxSynchronize());
+#ifdef VGPU_PROBE_HEAP_CUPTI
+  if (activity_stage("after sync")) return 1;
+#endif
   if (sample(gpu, "after sync", &synced)) return 1;
   if (sample_setter) sample_heap_setter("after sync", effective_limit);
   unsigned value;
@@ -299,6 +433,9 @@ int main(int argc, char **argv) {
   CHECK_DRV_API(cuModuleUnload(module));
   if (sample(gpu, "after unload", &unloaded)) return 1;
   CHECK_DRV_API(cuCtxDestroy(ctx));
+#ifdef VGPU_PROBE_HEAP_CUPTI
+  if (activity_stage("after destroy")) return 1;
+#endif
   if (checkpoint("after context destroy", gpu)) return 1;
   if (sample(gpu, "after destroy", &destroyed) || nvmlShutdown() != NVML_SUCCESS) return 1;
   if (argc == 5 && exceeded != (strcmp(argv[4], "over") == 0)) {
