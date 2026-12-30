@@ -42,7 +42,7 @@ if ! command -v nm >/dev/null 2>&1; then
 fi
 
 # ABI-conflict families: "base old_abi_sym new_abi_sym".
-# Must stay in sync with is_abi_conflict_base() in include/cuda-helper.h
+# Keep these family pairs in sync with the CUDA ABI checker.
 # and ABI_CONFLICT_FAMILIES in check_cuda_hook_consistency.py.
 FAMILIES=(
   "cuCtxCreate                   cuCtxCreate_v2                 cuCtxCreate_v4"
@@ -68,7 +68,7 @@ FAMILIES=(
   # cuGetProcAddress above is listed for export-completeness (we must
   # export both ABI versions of this symbol) even though its substitution
   # logic is handled specially inside cuGetProcAddress() / _v2() in
-  # cuda_hook.c rather than via is_abi_conflict_base().
+  # cuda_hook.c.
 )
 
 # Snapshot exported defined text symbols (functions only — used by the
@@ -162,6 +162,7 @@ FORBIDDEN_HELPERS=(
   get_used_gpu_virt_memory
   get_gpu_virt_memory_type
   lookup_cuda_hook_ptr
+  cuda_symbol_needs_exact_route
   note_unhooked_symbol
   get_device_snapshot
   config_device_read_lock

@@ -1265,8 +1265,7 @@ extern const int cuda_hook_nums;
  * Substituting a hook by base name risks the wrong ABI, so instead we look up
  * the exact pointer the driver returned and match it to the hook with the
  * same exact symbol name -- an ABI mismatch becomes structurally impossible.
- * This is verified once at runtime (getproc_probe); the old name-based
- * blacklist stays as a fallback if verification fails. */
+ * Unidentified pointers for versioned families stay with the driver. */
 typedef struct {
   void       *real_fn;   /* pointer the driver hands out for this exact symbol */
   void       *hook_fn;   /* our hook of the same name, or NULL if we hook none */
@@ -1310,19 +1309,6 @@ static void build_driver_routes(void) {
   }
   qsort(g_routes, g_routes_n, sizeof(g_routes[0]), route_cmp);
 
-  /* Distinct names can alias to one address (an unversioned name that just
-   * points at the current version). Give every entry sharing that address
-   * whichever hook the group has -- the address IS the function. */
-  for (int i = 0; i < g_routes_n; ) {
-    int j = i;
-    void *hook = NULL;
-    while (j < g_routes_n && g_routes[j].real_fn == g_routes[i].real_fn) {
-      if (!hook && g_routes[j].hook_fn) hook = g_routes[j].hook_fn;
-      j++;
-    }
-    if (hook) for (int k = i; k < j; k++) g_routes[k].hook_fn = hook;
-    i = j;
-  }
   LOGGER(INFO, "driver route index built: %d entries", g_routes_n);
 }
 
@@ -1376,6 +1362,25 @@ static int symbol_in_family(const char *cand, const char *req) {
   if (rv != 0 && rv != cv) return 0;                      /* version pinned   */
   if (rs != SFX_NONE && rs != cs) return 0;               /* suffix pinned    */
   return 1;
+}
+
+/* With an unidentified native pointer the base name cannot select a version.
+ * Include entries absent on this driver so a missing export cannot turn the
+ * fallback into an implicit ABI conversion. */
+int cuda_symbol_needs_exact_route(const char *symbol) {
+  size_t base_len;
+  int version, suffix;
+  split_symbol(symbol, &base_len, &version, &suffix);
+  if (version != 0) return 1;
+  for (int i = 0; i < CUDA_ENTRY_END; i++) {
+    size_t entry_base_len;
+    int entry_version, entry_suffix;
+    const char *entry = cuda_library_entry[i].name;
+    split_symbol(entry, &entry_base_len, &entry_version, &entry_suffix);
+    if (entry_version != 0 && entry_base_len == base_len &&
+        memcmp(entry, symbol, base_len) == 0) return 1;
+  }
+  return 0;
 }
 
 /* Resolve the pointer cuGetProcAddress produced for `symbol` to our hook.

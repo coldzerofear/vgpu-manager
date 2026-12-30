@@ -6,9 +6,9 @@ that classification against the tables this repository keeps by hand.
 The problem it answers: for a base name that exists in cuda_library_entry[]
 both plain and as _vN, does the unversioned ELF SYMBOL take the same C
 parameter list as the versioned one, or a different one? Everything about how
-a wrapper may be written follows from that answer - a family whose two ABIs
-differ must never share a dispatcher, must never fall back across versions,
-and must never be hooked under its base name (rules 1-3 in cuda-helper.h).
+a wrapper may pass to the driver follows from that answer. Each ELF export
+uses its own parameter layout and entry. A shared hook transaction can take
+the exact entry selected by the wrapper.
 
 ELF symbols, not what source code means by a name: those differ. cuda.h has
 a block of `#define cuFoo cuFoo_vN` at the top that redirects calls, and the
@@ -24,10 +24,9 @@ ELF cuGraphInstantiate and cuGraphInstantiate_v2 take the same five
 arguments as each other. Reading the body prototype as "the modern form of
 the base symbol" calls that family a conflict when it is not.
 
-  SAME       both ABIs take the same parameter list. Sharing one wrapper is
-             a semantic choice, not an ABI hazard. Belongs in R7_ALLOWLIST.
+  SAME       both ABIs take the same parameter list. Belongs in R7_ALLOWLIST.
   DIFFERS    the ABIs are incompatible. Belongs in ABI_CONFLICT_FAMILIES,
-             and rules 1-3 apply.
+             or LEGACY_WIDTH_FAMILIES for the CUDA 3.x widening.
   UNRESOLVED cuda.h alone does not declare both forms - the GL and VDPAU
              entry points live in cudaGL.h / cudaVDPAU.h. Reported, never
              guessed.
@@ -45,15 +44,9 @@ against the ABI of the ELF symbol it is named after. That is the check which
 would have caught the kernel-node bug on its own, without anyone having to
 classify the family first.
 
-Reading its output on this library today: most of what it reports is the
-CUDA 3.2 -> 4.0 widening, where a wrapper for the unversioned name declares
-the modern 64-bit form while the plain ELF symbol is still the 32-bit one
-(cuMemAlloc, the cuMemcpy and cuMemset families, cuArray*, cuTexRef*). That
-is the same shape as the kernel-node bug and it is not a false report - but
-the only callers it could affect build against CUDA 3.x headers, and the
-wrappers were written for the callers that exist. Changing them is a
-judgement about who may dlsym a plain name, not a mechanical fix, so they are
-reported and left alone.
+The legacy 32-bit exports are checked against their original ELF signatures.
+For versioned families the wrapper's dispatch must also reach its exact
+symbol, even when sibling prototypes are identical.
 
 If <cuda.h> is not found the script exits 0 with a skip message, so hosts
 without a CUDA toolkit are not blocked.
@@ -73,7 +66,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_cuda_hook_consistency import (  # noqa: E402
     ABI_CONFLICT_FAMILIES,
     BIND_ALLOWLIST,
-    MODERN_ONLY_FAMILIES,
+    LEGACY_WIDTH_FAMILIES,
     R7_ALLOWLIST,
     UNDECLARED_FAMILIES,
 )
@@ -338,12 +331,7 @@ def check_wrapper_bindings(families: dict[str, list[str]], body: dict, legacy: d
                 continue
             line = (f"wrapper {name} declares ({', '.join(have)}) but the "
                     f"ELF symbol takes ({', '.join(want)})")
-            # A modern-only family is the deliberate version of this: the plain
-            # wrapper carries the newer ABI on purpose. Only the plain name is
-            # expected to differ - a _vN wrapper that drifts is still a bug.
             if name in BIND_ALLOWLIST:
-                expected.append(line)
-            elif base in MODERN_ONLY_FAMILIES and name == base:
                 expected.append(line)
             else:
                 errors.append(f"[BIND] {line}")
@@ -351,80 +339,43 @@ def check_wrapper_bindings(families: dict[str, list[str]], body: dict, legacy: d
 
 
 
-# Seeing through __CUDA_API_PTDS/PTSZ(), which wrap the symbol name in the
-# call rather than being part of it.
+# PTDS/PTSZ build-time redirects preserve the corresponding default-stream ABI.
 ENTRY_CALL_RE = re.compile(
-    r"CUDA_(?:FIND_ENTRY|ENTRY_CHECK\w*|INTERNAL_\w+)\(\s*cuda_library_entry,\s*"
-    r"(?:__CUDA_API_PT[DS][SZ]?\(\s*)?(\w+)")
-VERSION_SUFFIX_RE = re.compile(r"_v(\d+)(?:_pt[ds][sz])?$")
-
-
-def symbol_version(name: str) -> int:
-    """1 for an unversioned name, N for _vN, ignoring any _ptsz/_ptds tail."""
-    m = VERSION_SUFFIX_RE.search(name)
-    return int(m.group(1)) if m else 1
+    r"CUDA_(?:ENTRY_CHECK(?:_STRICT)?|INTERNAL_\w+)\(\s*cuda_library_entry,\s*"
+    r"(?:__CUDA_API_PT(?:DS|SZ)\(\s*)?(\w+)")
+SELECTED_ENTRY_RE = re.compile(r"CUDA_ENTRY_ENUM\(\s*(\w+)\s*\)")
+VERSION_SUFFIX_RE = re.compile(r"_v\d+(?=_pt(?:ds|sz)$|$)")
 
 
 def wrapper_body(name: str, source: str) -> str | None:
-    m = re.search(rf"^CUresult {re.escape(name)}\([^;{{]*\)\s*\{{(.*?)^\}}",
+    m = re.search(rf"^CUresult\s+{re.escape(name)}\([^;{{]*\)\s*\{{(.*?)^\}}",
                   source, re.S | re.M)
     return m.group(1) if m else None
 
 
-def check_dispatch_targets(families: dict[str, list[str]], body: dict, legacy: dict,
-                           redirects: dict[str, str],
-                           roots: dict[str, str]) -> tuple[list[str], list[str]]:
-    """In an ABI-conflict family, a wrapper must reach the entry of its own name.
-
-    Comparing declarations does not cover this. Both wrappers can declare
-    exactly the right parameters and still call each other's entry, which is
-    what cuStreamBeginCapture did: the one-argument wrapper called the
-    two-argument entry and vice versa, so one caller's capture mode was
-    dropped and the other's was read from a register nobody set. Every
-    signature check passed.
-
-    Only ABI-conflict families are held to this, and within one only a target
-    whose own parameters DIFFER from the wrapper's counts. cuCtxCreate calling
-    cuCtxCreate_v2 is not a crossing worth reporting: cuda.h gives those two
-    the same three arguments, and the family is a conflict because of _v3 and
-    _v4. What matters is reaching an entry that would read the frame
-    differently, not reaching one with another number in its name.
-    """
+def check_dispatch_targets(families: dict[str, list[str]]) -> tuple[list[str], list[str]]:
+    """Catch dispatch to a sibling even when its parameters have the same type."""
     source = "\n".join((ROOT / rel).read_text(errors="replace")
-                        for rel in WRAPPER_FILES if (ROOT / rel).is_file())
+                       for rel in WRAPPER_FILES if (ROOT / rel).is_file())
     all_wrappers = collect_wrapper_signatures()
     errors: list[str] = []
     skipped: list[str] = []
     for base, siblings in families.items():
-        if base not in ABI_CONFLICT_FAMILIES:
-            continue
         for family_name in (base, *siblings):
-          for name in per_thread_variants(family_name, all_wrappers):
-            wrapper_src = wrapper_body(name, source)
-            if wrapper_src is None:
-                skipped.append(name)
-                continue
-            trampoline = re.search(r"return (_cu\w+)\(", wrapper_src)
-            if trampoline:
-                inner = wrapper_body(trampoline.group(1), source)
-                if inner is not None:
-                    wrapper_src = inner
-            targets = ENTRY_CALL_RE.findall(wrapper_src)
-            if not targets:
-                skipped.append(name)
-                continue
-            target = targets[0]
-            if symbol_version(target) == symbol_version(name):
-                continue
-            mine = elf_signature(name, base, body, legacy, redirects)
-            theirs = elf_signature(target, base, body, legacy, redirects)
-            if mine is None or theirs is None:
-                skipped.append(name)
-                continue
-            if canonical(mine, roots) != canonical(theirs, roots):
-                errors.append(
-                    f"[DISPATCH] wrapper {name} ({', '.join(mine)}) calls "
-                    f"{target} ({', '.join(theirs)})")
+            for name in per_thread_variants(family_name, all_wrappers):
+                wrapper_src = wrapper_body(name, source)
+                if wrapper_src is None:
+                    skipped.append(name)
+                    continue
+                targets = SELECTED_ENTRY_RE.findall(wrapper_src) + ENTRY_CALL_RE.findall(wrapper_src)
+                same_family = [target for target in targets
+                               if VERSION_SUFFIX_RE.sub("", target) == VERSION_SUFFIX_RE.sub("", name)]
+                if not same_family:
+                    skipped.append(name)
+                    continue
+                for target in same_family:
+                    if target != name:
+                        errors.append(f"[DISPATCH] wrapper {name} calls {target}")
     return errors, skipped
 
 
@@ -496,12 +447,12 @@ def main() -> int:
         if base in R7_ALLOWLIST:
             errors.append(f"[ABI] {base} is in R7_ALLOWLIST as signature-stable, but "
                           f"the ABIs differ: {detail}")
-        elif base not in ABI_CONFLICT_FAMILIES and base not in MODERN_ONLY_FAMILIES:
+        elif base not in ABI_CONFLICT_FAMILIES and base not in LEGACY_WIDTH_FAMILIES:
             warnings.append(f"[ABI] {base} has two incompatible ABIs and is in no "
                             f"table: {detail}")
     for base, detail in buckets["UNRESOLVED"]:
         if (base not in ABI_CONFLICT_FAMILIES and base not in R7_ALLOWLIST
-                and base not in MODERN_ONLY_FAMILIES
+                and base not in LEGACY_WIDTH_FAMILIES
                 and base not in UNDECLARED_FAMILIES):
             warnings.append(f"[ABI] {base} could not be classified from this header "
                             f"and is in no table: {detail}")
@@ -512,12 +463,11 @@ def main() -> int:
         bind_errors, bind_expected, bind_skipped = check_wrapper_bindings(
             families, body, legacy, redirects, roots)
         print(f"[INFO] wrapper binding: {len(bind_errors)} mismatch(es), "
-              f"{len(bind_expected)} deliberate (MODERN_ONLY_FAMILIES), "
+              f"{len(bind_expected)} deliberate type aliases, "
               f"{len(bind_skipped)} name(s) not comparable")
         errors.extend(bind_errors)
 
-        disp_errors, disp_skipped = check_dispatch_targets(
-            families, body, legacy, redirects, roots)
+        disp_errors, disp_skipped = check_dispatch_targets(families)
         print(f"[INFO] dispatch targets: {len(disp_errors)} crossed, "
               f"{len(disp_skipped)} not followed")
         errors.extend(disp_errors)

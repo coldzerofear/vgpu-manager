@@ -63,8 +63,7 @@ set_root(ROOT)
 
 # ABI-conflict families: base name -> (old_abi_symbol, new_abi_symbol).
 #
-# Related to is_abi_conflict_base() in include/cuda-helper.h but not identical
-# to it, and conflating the two costs real behaviour. This table is the set of
+# The loader requires exact routing for versioned families. This table is the set of
 # families whose two ABIs take different parameters. That list is the subset of
 # them whose base name cuGetProcAddress must answer with the driver's own
 # pointer - which is only right for a family we do not hook. A family we DO
@@ -99,8 +98,7 @@ ABI_CONFLICT_FAMILIES = {
     # Four arguments against five (the fifth being
     # CUdriverProcAddressQueryResult*). It is in this table because its ABIs do
     # differ, and in R5_ALLOWLIST because its base name has to stay hooked:
-    # see the note in is_abi_conflict_base(), which keeps it out of THAT list
-    # for the opposite reason - handing back the driver's own resolver would
+    # the resolver hooks preserve self-lookup because returning the driver's resolver would
     # let every later lookup bypass cuda_hooks_entry[] entirely.
     "cuGetProcAddress":              ("cuGetProcAddress",                "cuGetProcAddress_v2"),
     "cuStreamBeginCapture":          ("cuStreamBeginCapture",            "cuStreamBeginCapture_v2"),
@@ -150,41 +148,10 @@ R5_ALLOWLIST: set = {
     "cuGraphAddNode",
 }
 
-# Families upstream gave two ABIs where this library deliberately implements
-# only the newer one, under both exported names.
-#
-# These are the CUDA 3.2 -> 4.0 widening: upstream's plain ELF symbol still
-# takes 32-bit sizes and CUdeviceptr_v1, its _v2 takes size_t and the 64-bit
-# CUdeviceptr. Both of our wrappers declare the 64-bit form and the shared
-# trampoline tries the _v2 entry first, so a caller using the current types
-# gets the current behaviour whichever name it came in through. Checked, not
-# assumed: all forty were followed through their trampolines and every one
-# reaches a versioned entry first.
-#
-# What this costs is a caller built against CUDA 3.x headers, which would hand
-# 32-bit arguments to a 64-bit wrapper. Those headers predate 2011 and this
-# library needs far newer ones to build at all.
-#
-# The trampolines do still keep an `else` that calls the plain v1 entry with
-# the modern arguments if _v2 is missing - a rule 2 deviation that can only be
-# reached on a pre-CUDA-4.0 driver, i.e. never. Left alone rather than churning
-# forty hot-path functions for a branch nothing executes; recorded here so the
-# next reader does not have to re-derive it.
-#
-# Generated and verified by hack/check_abi_signatures.py --check-wrappers
-# against CUDA 13.4.2 (2026-10).
-MODERN_ONLY_FAMILIES: set = {
-    # cuTexRefSetAddress2D was in R7_ALLOWLIST as signature-stable on the
-    # strength of _v2 and _v3 agreeing, which they do - but the plain ELF
-    # symbol takes CUDA_ARRAY_DESCRIPTOR_v1, CUdeviceptr_v1 and unsigned int.
-    # All three wrappers declare the modern form and _cuTexRefSetAddress2D
-    # tries _v3, then _v2, then the plain entry, so this is the modern-only
-    # pattern and not an exemption. Texture references were removed in CUDA
-    # 12, which is why nobody noticed.
+# The CUDA 3.x ELF exports use their original 32-bit types. Later versions
+# use the widened types, and each wrapper binds only to its own entry.
+LEGACY_WIDTH_FAMILIES: set = {
     "cuTexRefSetAddress2D",
-    # Same shape, from cudaGL.h: the wrappers declare CUdeviceptr and size_t
-    # while the plain ELF symbols take CUdeviceptr_v1 and unsigned int, and
-    # both trampolines try the _v2 entry first. Read, not assumed.
     "cuGLMapBufferObject",  "cuGLMapBufferObjectAsync",
     "cuArray3DCreate",  "cuArray3DGetDescriptor",  "cuArrayCreate",
     "cuArrayGetDescriptor",  "cuDeviceTotalMem",
@@ -510,7 +477,7 @@ def main() -> int:
             vers.append(1)
     multi_ver = {b: sorted(v) for b, v in multi_ver_bases.items() if len(v) >= 2}
     classified = (set(ABI_CONFLICT_FAMILIES) | set(R7_ALLOWLIST)
-                  | set(MODERN_ONLY_FAMILIES) | set(UNDECLARED_FAMILIES))
+                  | LEGACY_WIDTH_FAMILIES | set(UNDECLARED_FAMILIES))
     unclassified = {b: vs for b, vs in multi_ver.items() if b not in classified}
     if unclassified:
         lines = []
@@ -526,9 +493,8 @@ def main() -> int:
             "                                   wrapper binds its own entry)\n"
             "           R7_ALLOWLIST           (every version takes the SAME\n"
             "                                   parameter list)\n"
-            "           MODERN_ONLY_FAMILIES   (they differ upstream, and this\n"
-            "                                   library implements only the\n"
-            "                                   newer ABI under both names)\n"
+            "           LEGACY_WIDTH_FAMILIES  (the plain ELF entry uses the\n"
+            "                                   CUDA 3.x widths)\n"
             "           UNDECLARED_FAMILIES    (no public header declares both\n"
             "                                   forms, so it cannot be said)\n"
             "         hack/check_abi_signatures.py decides which, from a real\n"

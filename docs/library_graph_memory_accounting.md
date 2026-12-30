@@ -3209,3 +3209,11 @@ Release 链接命令含 `-pthread` 和 `-ldl`，单独运行该目标通过 1,61
 | 超大块释放返回错误 | 90 | 10 | 100 | 1 |
 
 失败的子测试不打印成功。桩拒绝未分配或重复释放的指针，修订版未触发该检查。此处验证的是 Release 测试控制流和错误传播。GPU 配额行为沿用独立的真机测试。
+
+### 版本化 CUDA 和 NVML 入口的原生派发（2026-12-30）
+
+版本化导出直接调用对应的驱动符号。共用准入、清理或可见性逻辑的入口由 wrapper 传递具体符号枚举。内部自行发起的采样、映射和回滚仍按其内部契约选择可用符号。恢复 CUDA 3.x 显存、拷贝和 array 入口的 32 位参数及描述符布局。旧分配入口不能承载 managed 分配返回的宽指针，因此沿旧 ABI 做设备分配及配额拒绝。NVML 会话旧索引按旧枚举和设备身份匹配会话槽位，避免用新索引解释旧句柄。
+
+用 GTX 1050 Ti、驱动 580.196.07、CUDA 12.9 比较原生、基线 3218a789 与候选。四个 context 导出每种模式各三轮，共 36 条。非当前 context 的旧 destroy 在基线预加载时成功，候选与原生都返回 201，且目标可同步。两次 retain 后 reset，重建并释放，再额外 release 两次，旧 reset 在基线返回 0/0，候选和原生为 0/201。两个 v2 对照保持原生行为。Driver API 过程查询与 context/module/limit 56 项通过。Heap setter 预检的 EAGER/LAZY、普通 launch/Graph、使用/未使用组合在基线和候选各通过 8 条，均验证紧额拒绝和释放后重试、读回 73。
+
+Release 无 GPU 与 Vulkan mock 合计 50 项全部通过。无 GPU 驱动桩 Release 及 ASan/UBSan 各 1643 项通过。CUDA ABI 检查覆盖 87 家族，导出和动态依赖检查通过。新增四个 32 位描述符的大小及字段偏移与 CUDA 12.9 一致。全布局检查仍报告基线已有的四个 Graph 结构大小差异。Graph 准入套件在独立 3072 MiB 配置下，基线和候选的普通/PTSZ 都在三种 capture 模式的空闲池用例 L 报同一失败，其他已执行断言未报错。最终 Release 库 SHA256 为 423e4efae8548487cadec0163e508887ff8a3fd2bd6e41065071a32c722b7246。归档目录为 /var/tmp/vgpu-exact-version-dispatch/verify.RWM6We/，GPU 日志在 gpu-test/ 下。

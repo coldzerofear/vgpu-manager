@@ -198,23 +198,13 @@ static int device_is_visible(nvmlDevice_t device) {
   return config_visible_index_of(g_vgpu_config, get_host_device_index_by_nvml_device(device)) >= 0;
 }
 
-nvmlReturn_t _nvmlDeviceGetCount(unsigned int *deviceCount) {
-  nvmlReturn_t ret = NVML_ERROR_FUNCTION_NOT_FOUND;
-  if (likely(NVML_FIND_ENTRY(nvml_library_entry, nvmlDeviceGetCount_v2))) {
-    ret = NVML_ENTRY_CHECK(nvml_library_entry, nvmlDeviceGetCount_v2, deviceCount);
-  } else if (likely(NVML_FIND_ENTRY(nvml_library_entry, nvmlDeviceGetCount))) {
-    ret = NVML_ENTRY_CHECK(nvml_library_entry, nvmlDeviceGetCount, deviceCount);
-  }
-  return ret;
-}
-
-nvmlReturn_t nvmlDeviceGetCount_v2(unsigned int *deviceCount) {
+static nvmlReturn_t device_get_count(unsigned int *deviceCount, nvml_entry_enum_t entry) {
   /* Session test first, and only then any initialisation: outside a session
    * this must be the passthrough it has always been, down to not pulling the
    * library's lazy init into a call that never did so before. Same shape in
    * every hook below. */
   if (likely(!session_enabled())) {
-    return _nvmlDeviceGetCount(deviceCount);
+    return NVML_ENTRY_CHECK_SELECTED(nvml_library_entry, entry, deviceCount);
   }
   load_necessary_data();
   if (deviceCount == NULL) {
@@ -226,45 +216,58 @@ nvmlReturn_t nvmlDeviceGetCount_v2(unsigned int *deviceCount) {
   return NVML_SUCCESS;
 }
 
-nvmlReturn_t nvmlDeviceGetCount(unsigned int *deviceCount) {
-  return nvmlDeviceGetCount_v2(deviceCount);
+nvmlReturn_t nvmlDeviceGetCount_v2(unsigned int *deviceCount) {
+  return device_get_count(deviceCount, NVML_ENTRY_ENUM(nvmlDeviceGetCount_v2));
 }
 
-nvmlReturn_t _nvmlDeviceGetHandleByIndex_v2(unsigned int index, nvmlDevice_t *device) {
-  nvmlReturn_t ret = NVML_ERROR_FUNCTION_NOT_FOUND;
-  if (likely(NVML_FIND_ENTRY(nvml_library_entry, nvmlDeviceGetHandleByIndex_v2))) {
-    ret = NVML_ENTRY_CHECK(nvml_library_entry, nvmlDeviceGetHandleByIndex_v2, index, device);
-  } else if (likely(NVML_FIND_ENTRY(nvml_library_entry, nvmlDeviceGetHandleByIndex))) {
-    ret = NVML_ENTRY_CHECK(nvml_library_entry, nvmlDeviceGetHandleByIndex, index, device);
+nvmlReturn_t nvmlDeviceGetCount(unsigned int *deviceCount) {
+  return device_get_count(deviceCount, NVML_ENTRY_ENUM(nvmlDeviceGetCount));
+}
+
+static nvmlReturn_t device_get_handle_by_index(unsigned int index, nvmlDevice_t *device, nvml_entry_enum_t entry) {
+  if (session_enabled()) {
+    load_necessary_data();
+    if (device == NULL) return NVML_ERROR_INVALID_ARGUMENT;
+    int host_index = config_allowed_device_at(g_vgpu_config, index);
+    if (host_index < 0) {
+      LOGGER(VERBOSE, "nvml index %u is outside the session's devices", index);
+      return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    if (entry == NVML_ENTRY_ENUM(nvmlDeviceGetHandleByIndex)) {
+      /* Legacy enumeration can omit devices that v2 includes. Resolve the
+       * session slot by identity before publishing a legacy handle. */
+      unsigned int count = 0;
+      nvmlReturn_t ret = NVML_ENTRY_CHECK(nvml_library_entry, nvmlDeviceGetCount, &count);
+      if (ret != NVML_SUCCESS) return ret;
+      for (unsigned int candidate = 0; candidate < count; candidate++) {
+        nvmlDevice_t handle = NULL;
+        ret = NVML_ENTRY_CHECK_SELECTED(nvml_library_entry, entry, candidate, &handle);
+        if (ret == NVML_SUCCESS && get_host_device_index_by_nvml_device(handle) == host_index) {
+          *device = handle;
+          return NVML_SUCCESS;
+        }
+        if (ret == NVML_ERROR_FUNCTION_NOT_FOUND) return ret;
+      }
+      return NVML_ERROR_NOT_FOUND;
+    }
+    int nvml_index = get_nvml_device_index_by_host_index(host_index);
+    if (nvml_index < 0) {
+      LOGGER(ERROR, "session device %d (host index %d) was not found on this node",
+             index, host_index);
+      return NVML_ERROR_NOT_FOUND;
+    }
+    LOGGER(DETAIL, "hooking nvml index %u -> physical %d", index, nvml_index);
+    index = (unsigned int)nvml_index;
   }
-  return ret;
+  return NVML_ENTRY_CHECK_SELECTED(nvml_library_entry, entry, index, device);
 }
 
 nvmlReturn_t nvmlDeviceGetHandleByIndex_v2(unsigned int index, nvmlDevice_t *device) {
-  if (likely(!session_enabled())) {
-    return _nvmlDeviceGetHandleByIndex_v2(index, device);
-  }
-  load_necessary_data();
-  if (device == NULL) {
-    return NVML_ERROR_INVALID_ARGUMENT;
-  }
-  int host_index = config_allowed_device_at(g_vgpu_config, index);
-  if (host_index < 0) {
-    LOGGER(VERBOSE, "nvml index %u is outside the session's devices", index);
-    return NVML_ERROR_INVALID_ARGUMENT;
-  }
-  int nvml_index = get_nvml_device_index_by_host_index(host_index);
-  if (nvml_index < 0) {
-    LOGGER(ERROR, "session device %d (host index %d) was not found on this node",
-           index, host_index);
-    return NVML_ERROR_NOT_FOUND;
-  }
-  LOGGER(DETAIL, "hooking nvmlDeviceGetHandleByIndex_v2 %u -> physical %d", index, nvml_index);
-  return _nvmlDeviceGetHandleByIndex_v2((unsigned int)nvml_index, device);
+  return device_get_handle_by_index(index, device, NVML_ENTRY_ENUM(nvmlDeviceGetHandleByIndex_v2));
 }
 
 nvmlReturn_t nvmlDeviceGetHandleByIndex(unsigned int index, nvmlDevice_t *device) {
-  return nvmlDeviceGetHandleByIndex_v2(index, device);
+  return device_get_handle_by_index(index, device, NVML_ENTRY_ENUM(nvmlDeviceGetHandleByIndex));
 }
 
 /* Lookup by UUID / PCI id resolves against the whole node, so the result has
@@ -283,18 +286,8 @@ nvmlReturn_t nvmlDeviceGetHandleByUUID(const char *uuid, nvmlDevice_t *device) {
   return ret;
 }
 
-nvmlReturn_t _nvmlDeviceGetHandleByPciBusId(const char *pciBusId, nvmlDevice_t *device) {
-  nvmlReturn_t ret = NVML_ERROR_FUNCTION_NOT_FOUND;
-  if (likely(NVML_FIND_ENTRY(nvml_library_entry, nvmlDeviceGetHandleByPciBusId_v2))) {
-    ret = NVML_ENTRY_CHECK(nvml_library_entry, nvmlDeviceGetHandleByPciBusId_v2, pciBusId, device);
-  } else if (likely(NVML_FIND_ENTRY(nvml_library_entry, nvmlDeviceGetHandleByPciBusId))) {
-    ret = NVML_ENTRY_CHECK(nvml_library_entry, nvmlDeviceGetHandleByPciBusId, pciBusId, device);
-  }
-  return ret;
-}
-
-nvmlReturn_t nvmlDeviceGetHandleByPciBusId_v2(const char *pciBusId, nvmlDevice_t *device) {
-  nvmlReturn_t ret = _nvmlDeviceGetHandleByPciBusId(pciBusId, device);
+static nvmlReturn_t device_get_handle_by_pci_bus_id(const char *pciBusId, nvmlDevice_t *device, nvml_entry_enum_t entry) {
+  nvmlReturn_t ret = NVML_ENTRY_CHECK_SELECTED(nvml_library_entry, entry, pciBusId, device);
   if (ret != NVML_SUCCESS || !session_enabled()) {
     return ret;
   }
@@ -306,8 +299,12 @@ nvmlReturn_t nvmlDeviceGetHandleByPciBusId_v2(const char *pciBusId, nvmlDevice_t
   return ret;
 }
 
+nvmlReturn_t nvmlDeviceGetHandleByPciBusId_v2(const char *pciBusId, nvmlDevice_t *device) {
+  return device_get_handle_by_pci_bus_id(pciBusId, device, NVML_ENTRY_ENUM(nvmlDeviceGetHandleByPciBusId_v2));
+}
+
 nvmlReturn_t nvmlDeviceGetHandleByPciBusId(const char *pciBusId, nvmlDevice_t *device) {
-  return nvmlDeviceGetHandleByPciBusId_v2(pciBusId, device);
+  return device_get_handle_by_pci_bus_id(pciBusId, device, NVML_ENTRY_ENUM(nvmlDeviceGetHandleByPciBusId));
 }
 
 /* lupine does not currently forward this one, so no remote client can reach

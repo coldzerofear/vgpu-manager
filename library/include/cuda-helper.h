@@ -111,6 +111,23 @@ extern "C" {
     _ret;                                                                      \
   })
 
+/* A shared hook transaction receives the one entry selected by its wrapper. */
+#define CUDA_ENTRY_CHECK_SELECTED(table, entry, ...)                            \
+  ({                                                                           \
+    const entry_t *_selected = &(table)[entry];                                 \
+    cuda_sym_t _selected_fn = _selected->fn_ptr;                                 \
+    CUresult _selected_ret = CUDA_ERROR_NOT_FOUND;                              \
+    if (likely(_selected_fn)) {                                                \
+      LOGGER(DETAIL, "hooking %s", _selected->name);                            \
+      _selected_ret = _selected_fn(__VA_ARGS__);                                \
+    }                                                                          \
+    if (unlikely(_selected_ret != CUDA_SUCCESS)) {                              \
+      LOGGER(VERBOSE, "%s call failed, return: %d, str: %s",                     \
+             _selected->name, _selected_ret, CUDA_ERROR(table, _selected_ret));  \
+    }                                                                          \
+    _selected_ret;                                                             \
+  })
+
 /* CUDA_ENTRY_CHECK_STRICT: for ABI-incompatible versioned symbols (e.g.
  * cuCtxCreate_v4, cuMemAdvise_v2, graph *_v2). These wrappers must NOT fall
  * through or dereference a NULL fn_ptr -- an absent symbol means the host
@@ -1318,67 +1335,9 @@ typedef void (*cuda_debug_void_sym_t)();
  */
 typedef CUDBGResult (*cuda_debug_result_sym_t)();
 
-/*
- * ABI-conflict API families.
- *
- * These are CUDA Driver API base names whose C-language unversioned form
- * resolves to a DIFFERENT versioned ELF symbol with a DIFFERENT signature
- * depending on the CUDA major version of the caller's headers:
- *
- *   CUDA 11/12 source: cuCtxCreate(...) -> ELF cuCtxCreate_v2(pctx, flags, dev)
- *   CUDA 13   source: cuCtxCreate(...) -> ELF cuCtxCreate_v4(pctx, params, flags, dev)
- *
- * Correctness rules for this library:
- *
- *   1. Every versioned ELF symbol (cuCtxCreate_v2 / _v4, cuMemAdvise / _v2,
- *      cuMemPrefetchAsync / _v2, graph / _v2, ...) MUST be exported as a
- *      separate function with the exact signature for that version.
- *   2. A wrapper for a newer ABI must NEVER fall back to an older ABI
- *      implementation. Use CUDA_ENTRY_CHECK_STRICT.
- *   3. Register exact ELF names for hooks, even when one ABI uses the base
- *      name. Never substitute that base solely by name for an unknown pointer.
- *
- * is_abi_conflict_base() enforces rule 3 at runtime.
- */
-static inline int is_abi_conflict_base(const char *sym) {
-  static const char *const g_abi_conflict_bases[] = {
-    "cuCtxCreate",                 /* v2 (3 args) -> v4 (CUctxCreateParams*)   */
-    "cuCtxGetDevice",              /* _v2 adds a context argument             */
-    "cuCtxSynchronize",            /* _v2 adds a context argument             */
-    "cuMemAdvise",                 /* (CUdevice)  -> _v2 (CUmemLocation)       */
-    "cuMemPrefetchAsync",          /* 4 args      -> _v2 (+CUmemLocation,flags)*/
-    "cuGraphGetEdges",             /* +CUgraphEdgeData* in _v2                 */
-    "cuGraphNodeGetDependencies",
-    "cuGraphNodeGetDependentNodes",
-    "cuGraphAddDependencies",
-    "cuGraphRemoveDependencies",
-    "cuGraphAddNode",
-    "cuStreamGetCaptureInfo",
-    "cuGraphAddKernelNode",        /* _v2 appends kern+ctx to the params   */
-    "cuGraphKernelNodeSetParams",  /* 56-byte v1 struct -> 72-byte _v2     */
-    "cuGraphKernelNodeGetParams",  /* ditto, and this one is an out-param  */
-    "cuStreamBeginCapture",
-    "cuStreamUpdateCaptureDependencies",
-    /*
-     * Note: cuGetProcAddress is intentionally NOT listed here even though
-     * its unversioned form also has cross-major ABI drift (v1 4-arg vs _v2
-     * 5-arg with CUdriverProcAddressQueryResult*). The usual "keep the real
-     * libcuda pointer" short-circuit would break a different invariant:
-     * the caller uses the returned pointer to look up other CUDA symbols,
-     * and those subsequent lookups must STILL go through our hook so
-     * cuda_hooks_entry[] substitution can happen. Handling of that case
-     * lives directly in cuGetProcAddress() / cuGetProcAddress_v2() where
-     * we substitute *pfn with our matching-ABI wrapper (4-arg hook -> our
-     * 4-arg wrapper, 5-arg hook -> our 5-arg wrapper).
-     */
-    NULL,
-  };
-  if (sym == NULL) return 0;
-  for (const char *const *p = g_abi_conflict_bases; *p != NULL; ++p) {
-    if (strcmp(sym, *p) == 0) return 1;
-  }
-  return 0;
-}
+/* Versioned exports use their own ABI and native symbol. Shared hook
+ * transactions take that symbol from the exported wrapper. A resolver can
+ * substitute a versioned hook only when it identifies the native route. */
 
 /*
  * NOTE: full struct layout validation is done by hack/check_struct_layout.py,

@@ -99,6 +99,22 @@ extern "C" {
     _ret;                                                                      \
   })
 
+#define NVML_ENTRY_CHECK_SELECTED(table, entry, ...)                            \
+  ({                                                                           \
+    const entry_t *_selected = &(table)[entry];                                 \
+    driver_sym_t _selected_fn = _selected->fn_ptr;                                 \
+    nvmlReturn_t _selected_ret = NVML_ERROR_FUNCTION_NOT_FOUND;                              \
+    if (likely(_selected_fn)) {                                                \
+      LOGGER(DETAIL, "hooking %s", _selected->name);                            \
+      _selected_ret = _selected_fn(__VA_ARGS__);                                \
+    }                                                                          \
+    if (unlikely(_selected_ret != NVML_SUCCESS)) {                              \
+      LOGGER(VERBOSE, "%s call failed, return: %d, str: %s",                     \
+             _selected->name, _selected_ret, NVML_ERROR(table, _selected_ret));  \
+    }                                                                          \
+    _selected_ret;                                                             \
+  })
+
 typedef nvmlReturn_t (*driver_sym_t)();
 
 /**

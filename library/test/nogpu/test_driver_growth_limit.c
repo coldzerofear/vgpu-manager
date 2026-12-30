@@ -88,6 +88,12 @@ CUresult cuKernelGetParamInfo(CUkernel kernel, size_t paramIndex, size_t *offset
 CUresult cuLibraryGetModule(CUmodule *mod, CUlibrary library);
 CUresult cuLibraryUnload(CUlibrary library);
 CUresult cuCtxDestroy_v2(CUcontext ctx);
+CUresult cuCtxDestroy(CUcontext ctx);
+CUresult cuDevicePrimaryCtxReset(CUdevice dev);
+CUresult cuMemGetInfo(unsigned int *free, unsigned int *total);
+CUresult cuMemGetInfo_v2(size_t *free, size_t *total);
+CUresult cuMemcpyHtoD(CUdeviceptr_v1 dst, const void *src, unsigned int bytes);
+CUresult cuMemcpyHtoD_v2(CUdeviceptr dst, const void *src, size_t bytes);
 CUresult cuMipmappedArrayCreate(CUmipmappedArray *array, const CUDA_ARRAY3D_DESCRIPTOR *desc,
                                unsigned int levels);
 CUresult cuGraphInstantiateWithFlags(CUgraphExec *exec, CUgraph graph, unsigned long long flags);
@@ -725,14 +731,16 @@ static void legacy_nvml_count(void) {
   NVML_FAKE(nvmlDeviceGetCount, fake_legacy_count);
   NVML_FAKE(nvmlDeviceGetCount_v2, fake_count);
   unsigned int count = 0;
-  CHECK(nvmlDeviceGetCount(&count) == NVML_SUCCESS && count == 1, "legacy wrapper did not prefer v2");
+  CHECK(nvmlDeviceGetCount(&count) == NVML_SUCCESS && count == 3, "legacy wrapper called the wrong driver entry");
+  CHECK(nvmlDeviceGetCount_v2(&count) == NVML_SUCCESS && count == 1, "v2 wrapper called the wrong driver entry");
   NVML_FAKE(nvmlDeviceGetCount_v2, NULL);
   CHECK(nvmlDeviceGetCount(&count) == NVML_SUCCESS && count == 3, "legacy-only driver count changed");
   count = 0;
-  CHECK(nvmlDeviceGetCount_v2(&count) == NVML_SUCCESS && count == 3, "v2 wrapper did not fall back");
+  CHECK(nvmlDeviceGetCount_v2(&count) == NVML_ERROR_FUNCTION_NOT_FOUND && count == 0,
+        "missing v2 count fell back to the legacy entry");
   CHECK(nvmlDeviceGetCount(NULL) == NVML_ERROR_INVALID_ARGUMENT, "legacy driver error changed");
   NVML_FAKE(nvmlDeviceGetCount, NULL);
-  CHECK(nvmlDeviceGetCount(&count) == NVML_ERROR_FUNCTION_NOT_FOUND && count == 3,
+  CHECK(nvmlDeviceGetCount(&count) == NVML_ERROR_FUNCTION_NOT_FOUND && count == 0,
         "missing driver entries changed the count");
 }
 
@@ -3239,6 +3247,68 @@ static CUresult drv_ctx_sync_explicit(CUcontext ctx) {
   return ctx == CTX_B && g_current_ctx == NULL ? CUDA_SUCCESS : CUDA_ERROR_INVALID_CONTEXT;
 }
 
+static CUresult drv_legacy_destroy(CUcontext ctx) {
+  return ctx == CTX_B ? CUDA_ERROR_INVALID_CONTEXT : CUDA_ERROR_INVALID_VALUE;
+}
+
+static CUresult drv_legacy_reset(CUdevice dev) {
+  return dev == 0 ? CUDA_ERROR_INVALID_CONTEXT : CUDA_ERROR_INVALID_DEVICE;
+}
+
+static CUresult drv_legacy_mem_info(unsigned int *free, unsigned int *total) {
+  if (!free || !total) return CUDA_ERROR_INVALID_VALUE;
+  *free = 80 * MIB;
+  *total = 128 * MIB;
+  return CUDA_SUCCESS;
+}
+
+static CUresult drv_legacy_copy(CUdeviceptr_v1 dst, const void *src, unsigned int bytes) {
+  return dst == 73 && src && bytes == 16 ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
+}
+
+static CUresult drv_modern_copy(CUdeviceptr dst, const void *src, size_t bytes) {
+  return dst == (CUdeviceptr)UINT64_C(0x100000049) && src && bytes == 16
+      ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
+}
+
+static void exact_version_dispatch(void) {
+  CHECK(cuCtxDestroy(CTX_B) == CUDA_ERROR_NOT_FOUND, "missing legacy destroy selected v2");
+  CHECK(cuDevicePrimaryCtxReset(0) == CUDA_ERROR_NOT_FOUND, "missing legacy reset selected v2");
+  CUDA_FAKE(cuCtxDestroy, drv_legacy_destroy);
+  CUDA_FAKE(cuDevicePrimaryCtxReset, drv_legacy_reset);
+  CHECK(cuCtxDestroy(CTX_B) == CUDA_ERROR_INVALID_CONTEXT, "legacy destroy lost its native error");
+  CHECK(cuDevicePrimaryCtxReset(0) == CUDA_ERROR_INVALID_CONTEXT, "legacy reset lost its native error");
+  CUDA_FAKE(cuCtxDestroy, NULL);
+  CUDA_FAKE(cuDevicePrimaryCtxReset, NULL);
+
+  struct {
+    unsigned int free, free_guard, total, total_guard;
+  } view = {0, 0xfeedface, 0, 0xdecafbad};
+  state(16 * MIB, 0);
+  CUDA_FAKE(cuMemGetInfo, drv_legacy_mem_info);
+  CHECK(cuMemGetInfo(&view.free, &view.total) == CUDA_SUCCESS &&
+        view.free == 112 * MIB && view.total == 128 * MIB &&
+        view.free_guard == 0xfeedface && view.total_guard == 0xdecafbad,
+        "legacy memory view did not observe the quota with 32-bit writes");
+  void *saved_mem_info = cuda_library_entry[CUDA_ENTRY_ENUM(cuMemGetInfo_v2)].fn_ptr;
+  CUDA_FAKE(cuMemGetInfo_v2, NULL);
+  size_t free = 17, total = 23;
+  CHECK(cuMemGetInfo_v2(&free, &total) == CUDA_ERROR_NOT_FOUND && free == 17 && total == 23,
+        "missing v2 memory view fell back to a 32-bit driver output");
+  CUDA_FAKE(cuMemGetInfo_v2, saved_mem_info);
+  CUDA_FAKE(cuMemGetInfo, NULL);
+
+  char source[16] = {0};
+  CUDA_FAKE(cuMemcpyHtoD, drv_legacy_copy);
+  CUDA_FAKE(cuMemcpyHtoD_v2, drv_modern_copy);
+  CHECK(cuMemcpyHtoD(73, source, sizeof(source)) == CUDA_SUCCESS, "legacy copy used the modern entry");
+  CHECK(cuMemcpyHtoD_v2(UINT64_C(0x100000049), source, sizeof(source)) == CUDA_SUCCESS,
+        "modern copy lost high pointer bits");
+  CUDA_FAKE(cuMemcpyHtoD, NULL);
+  CHECK(cuMemcpyHtoD(73, source, sizeof(source)) == CUDA_ERROR_NOT_FOUND, "missing legacy copy selected v2");
+  CUDA_FAKE(cuMemcpyHtoD_v2, NULL);
+}
+
 static void explicit_context_abi(void) {
   g_current_ctx = NULL;
   CUdevice device = -1;
@@ -3548,5 +3618,6 @@ int main(void) {
   graph_stack_lock_failure();
   locality_admission();
   core_limit_env();
+  exact_version_dispatch();
   return test_report("test_driver_growth_limit");
 }

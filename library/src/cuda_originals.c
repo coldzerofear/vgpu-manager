@@ -53,26 +53,13 @@ CUresult cuDeviceGetPCIBusId(char *pciBusId, int len, CUdevice dev) {
                          dev);
 }
 
-CUresult _cuDevicePrimaryCtxSetFlags(CUdevice dev, unsigned int flags) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuDevicePrimaryCtxSetFlags_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuDevicePrimaryCtxSetFlags_v2,
-                           dev, flags);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuDevicePrimaryCtxSetFlags))){
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuDevicePrimaryCtxSetFlags,
-                           dev, flags);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuDevicePrimaryCtxSetFlags_v2(CUdevice dev, unsigned int flags) {
-  return _cuDevicePrimaryCtxSetFlags(dev, flags);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuDevicePrimaryCtxSetFlags_v2, dev, flags);
 }
 
 CUresult cuDevicePrimaryCtxSetFlags(CUdevice dev, unsigned int flags) {
-  return _cuDevicePrimaryCtxSetFlags(dev, flags);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuDevicePrimaryCtxSetFlags, dev, flags);
 }
 
 CUresult cuDevicePrimaryCtxGetState(CUdevice dev, unsigned int *flags,
@@ -144,29 +131,14 @@ CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod,
                          name);
 }
 
-CUresult _cuModuleGetGlobal(CUdeviceptr *dptr, size_t *bytes, CUmodule hmod,
-                           const char *name) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuModuleGetGlobal_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleGetGlobal_v2,
-                           dptr, bytes, hmod, name);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuModuleGetGlobal))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleGetGlobal,
-                           dptr, bytes, hmod, name);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuModuleGetGlobal_v2(CUdeviceptr *dptr, size_t *bytes, CUmodule hmod,
                               const char *name) {
-  return _cuModuleGetGlobal(dptr, bytes, hmod, name);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleGetGlobal_v2, dptr, bytes, hmod, name);
 }
 
-CUresult cuModuleGetGlobal(CUdeviceptr *dptr, size_t *bytes, CUmodule hmod,
-                           const char *name) {
-  return _cuModuleGetGlobal(dptr, bytes, hmod, name);
+CUresult cuModuleGetGlobal(CUdeviceptr_v1 *dptr, unsigned int *bytes, CUmodule hmod, const char *name) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleGetGlobal, dptr, bytes, hmod, name);
 }
 
 CUresult cuModuleGetTexRef(CUtexref *pTexRef, CUmodule hmod, const char *name) {
@@ -230,52 +202,26 @@ CUresult cuLinkDestroy(CUlinkState state) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuLinkDestroy, state);
 }
 
-CUresult _cuMemGetAddressRange(CUdeviceptr *pbase, size_t *psize, CUdeviceptr dptr) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemGetAddressRange_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemGetAddressRange_v2,
-                           pbase, psize, dptr);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemGetAddressRange))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemGetAddressRange,
-                           pbase, psize, dptr);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuMemGetAddressRange_v2(CUdeviceptr *pbase, size_t *psize, CUdeviceptr dptr) {
-  return _cuMemGetAddressRange(pbase, psize, dptr);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemGetAddressRange_v2, pbase, psize, dptr);
 }
 
-CUresult cuMemGetAddressRange(CUdeviceptr *pbase, size_t *psize, CUdeviceptr dptr) {
-  return _cuMemGetAddressRange(pbase, psize, dptr);
+CUresult cuMemGetAddressRange(CUdeviceptr_v1 *pbase, unsigned int *psize, CUdeviceptr_v1 dptr) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemGetAddressRange, pbase, psize, dptr);
 }
 
 CUresult cuMemFreeHost(void *p) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemFreeHost, p);
 }
 
-CUresult _cuMemHostGetDevicePointer(CUdeviceptr *pdptr, void *p, unsigned int Flags) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemHostGetDevicePointer_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry,  cuMemHostGetDevicePointer_v2,
-                           pdptr, p, Flags);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemHostGetDevicePointer))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemHostGetDevicePointer,
-                           pdptr, p, Flags);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuMemHostGetDevicePointer_v2(CUdeviceptr *pdptr, void *p, unsigned int Flags) {
-  return _cuMemHostGetDevicePointer(pdptr, p, Flags);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemHostGetDevicePointer_v2, pdptr, p, Flags);
 }
 
-CUresult cuMemHostGetDevicePointer(CUdeviceptr *pdptr, void *p, unsigned int Flags) {
-  return _cuMemHostGetDevicePointer(pdptr, p, Flags);
+CUresult cuMemHostGetDevicePointer(CUdeviceptr_v1 *pdptr, void *p, unsigned int Flags) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemHostGetDevicePointer, pdptr, p, Flags);
 }
 
 CUresult cuMemHostGetFlags(unsigned int *pFlags, void *p) {
@@ -353,25 +299,14 @@ CUresult cuMemcpyHtoD_v2_ptds(CUdeviceptr dstDevice, const void *srcHost,
                          srcHost, ByteCount);
 }
 
-CUresult _cuMemcpyHtoD(CUdeviceptr dstDevice, const void *srcHost, size_t ByteCount) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTDS(cuMemcpyHtoD_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTDS(cuMemcpyHtoD_v2),
-                           dstDevice, srcHost, ByteCount);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemcpyHtoD))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyHtoD, dstDevice, srcHost, ByteCount);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void *srcHost, size_t ByteCount) {
-  return _cuMemcpyHtoD(dstDevice, srcHost, ByteCount);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyHtoD_v2,
+                         dstDevice, srcHost, ByteCount);
 }
 
-CUresult cuMemcpyHtoD(CUdeviceptr dstDevice, const void *srcHost, size_t ByteCount) {
-  return _cuMemcpyHtoD(dstDevice, srcHost, ByteCount);
+CUresult cuMemcpyHtoD(CUdeviceptr_v1 dstDevice, const void *srcHost, unsigned int ByteCount) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyHtoD, dstDevice, srcHost, ByteCount);
 }
 
 CUresult cuMemcpyHtoDAsync_v2_ptsz(CUdeviceptr dstDevice, const void *srcHost,
@@ -380,29 +315,14 @@ CUresult cuMemcpyHtoDAsync_v2_ptsz(CUdeviceptr dstDevice, const void *srcHost,
                          dstDevice, srcHost, ByteCount, hStream);
 }
 
-CUresult _cuMemcpyHtoDAsync(CUdeviceptr dstDevice, const void *srcHost,
-                           size_t ByteCount, CUstream hStream) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTSZ(cuMemcpyHtoDAsync_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuMemcpyHtoDAsync_v2),
-                           dstDevice, srcHost, ByteCount, hStream);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemcpyHtoDAsync))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyHtoDAsync,
-                           dstDevice, srcHost, ByteCount, hStream);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr dstDevice, const void *srcHost,
                               size_t ByteCount, CUstream hStream) {
-  return _cuMemcpyHtoDAsync(dstDevice, srcHost, ByteCount, hStream);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyHtoDAsync_v2, dstDevice, srcHost, ByteCount, hStream);
 }
 
-CUresult cuMemcpyHtoDAsync(CUdeviceptr dstDevice, const void *srcHost,
-                           size_t ByteCount, CUstream hStream) {
-  return _cuMemcpyHtoDAsync(dstDevice, srcHost, ByteCount, hStream);
+CUresult cuMemcpyHtoDAsync(CUdeviceptr_v1 dstDevice, const void *srcHost, unsigned int ByteCount, CUstream hStream) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyHtoDAsync, dstDevice, srcHost, ByteCount, hStream);
 }
 
 CUresult cuMemcpyDtoH_v2_ptds(void *dstHost, CUdeviceptr srcDevice,
@@ -411,27 +331,15 @@ CUresult cuMemcpyDtoH_v2_ptds(void *dstHost, CUdeviceptr srcDevice,
                          srcDevice, ByteCount);
 }
 
-CUresult _cuMemcpyDtoH(void *dstHost, CUdeviceptr srcDevice, size_t ByteCount) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTDS(cuMemcpyDtoH_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTDS(cuMemcpyDtoH_v2),
-                                       dstHost, srcDevice, ByteCount);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemcpyDtoH))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyDtoH, dstHost,
-                                                srcDevice, ByteCount);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 
 CUresult cuMemcpyDtoH_v2(void *dstHost, CUdeviceptr srcDevice, size_t ByteCount) {
-  return _cuMemcpyDtoH(dstHost, srcDevice, ByteCount);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyDtoH_v2,
+                         dstHost, srcDevice, ByteCount);
 }
 
-CUresult cuMemcpyDtoH(void *dstHost, CUdeviceptr srcDevice, size_t ByteCount) {
-  return _cuMemcpyDtoH(dstHost, srcDevice, ByteCount);
+CUresult cuMemcpyDtoH(void *dstHost, CUdeviceptr_v1 srcDevice, unsigned int ByteCount) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyDtoH, dstHost, srcDevice, ByteCount);
 }
 
 CUresult cuMemcpyDtoHAsync_v2_ptsz(void *dstHost, CUdeviceptr srcDevice,
@@ -440,29 +348,14 @@ CUresult cuMemcpyDtoHAsync_v2_ptsz(void *dstHost, CUdeviceptr srcDevice,
                          srcDevice, ByteCount, hStream);
 }
 
-CUresult _cuMemcpyDtoHAsync(void *dstHost, CUdeviceptr srcDevice,
-                           size_t ByteCount, CUstream hStream) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTSZ(cuMemcpyDtoHAsync_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuMemcpyDtoHAsync_v2), dstHost,
-                                              srcDevice, ByteCount, hStream);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemcpyDtoHAsync))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyDtoHAsync, dstHost,
-                                              srcDevice, ByteCount, hStream);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuMemcpyDtoHAsync_v2(void *dstHost, CUdeviceptr srcDevice,
                               size_t ByteCount, CUstream hStream) {
-  return _cuMemcpyDtoHAsync(dstHost, srcDevice, ByteCount, hStream);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyDtoHAsync_v2, dstHost, srcDevice, ByteCount, hStream);
 }
 
-CUresult cuMemcpyDtoHAsync(void *dstHost, CUdeviceptr srcDevice,
-                           size_t ByteCount, CUstream hStream) {
-  return _cuMemcpyDtoHAsync(dstHost, srcDevice, ByteCount, hStream);
+CUresult cuMemcpyDtoHAsync(void *dstHost, CUdeviceptr_v1 srcDevice, unsigned int ByteCount, CUstream hStream) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyDtoHAsync, dstHost, srcDevice, ByteCount, hStream);
 }
 
 CUresult cuMemcpyDtoD_v2_ptds(CUdeviceptr dstDevice, CUdeviceptr srcDevice,
@@ -471,30 +364,15 @@ CUresult cuMemcpyDtoD_v2_ptds(CUdeviceptr dstDevice, CUdeviceptr srcDevice,
                          srcDevice, ByteCount);
 }
 
-CUresult _cuMemcpyDtoD(CUdeviceptr dstDevice, CUdeviceptr srcDevice,
-                      size_t ByteCount) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTDS(cuMemcpyDtoD_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTDS(cuMemcpyDtoD_v2),
-                           dstDevice, srcDevice, ByteCount);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemcpyDtoD))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyDtoD,
-                           dstDevice, srcDevice, ByteCount);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 
 CUresult cuMemcpyDtoD_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice,
                          size_t ByteCount) {
-  return _cuMemcpyDtoD(dstDevice, srcDevice, ByteCount);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyDtoD_v2, dstDevice, srcDevice, ByteCount);
 }
 
-CUresult cuMemcpyDtoD(CUdeviceptr dstDevice, CUdeviceptr srcDevice,
-                      size_t ByteCount) {
-  return _cuMemcpyDtoD(dstDevice, srcDevice, ByteCount);
+CUresult cuMemcpyDtoD(CUdeviceptr_v1 dstDevice, CUdeviceptr_v1 srcDevice, unsigned int ByteCount) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyDtoD, dstDevice, srcDevice, ByteCount);
 }
 
 CUresult cuMemcpyDtoDAsync_v2_ptsz(CUdeviceptr dstDevice, CUdeviceptr srcDevice,
@@ -503,29 +381,15 @@ CUresult cuMemcpyDtoDAsync_v2_ptsz(CUdeviceptr dstDevice, CUdeviceptr srcDevice,
                          dstDevice, srcDevice, ByteCount, hStream);
 }
 
-CUresult _cuMemcpyDtoDAsync(CUdeviceptr dstDevice, CUdeviceptr srcDevice,
-                           size_t ByteCount, CUstream hStream) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTSZ(cuMemcpyDtoDAsync_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuMemcpyDtoDAsync_v2),
-                                  dstDevice, srcDevice, ByteCount, hStream);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemcpyDtoDAsync))){
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyDtoDAsync, dstDevice,
-                                             srcDevice, ByteCount, hStream);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice,
                               size_t ByteCount, CUstream hStream) {
-  return _cuMemcpyDtoDAsync(dstDevice, srcDevice, ByteCount, hStream);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyDtoDAsync_v2, dstDevice, srcDevice, ByteCount, hStream);
 }
 
-CUresult cuMemcpyDtoDAsync(CUdeviceptr dstDevice, CUdeviceptr srcDevice,
-                           size_t ByteCount, CUstream hStream) {
-  return _cuMemcpyDtoDAsync(dstDevice, srcDevice, ByteCount, hStream);
+CUresult cuMemcpyDtoDAsync(CUdeviceptr_v1 dstDevice, CUdeviceptr_v1 srcDevice, unsigned int ByteCount, CUstream hStream) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyDtoDAsync,
+                         dstDevice, srcDevice, ByteCount, hStream);
 }
 
 CUresult cuMemcpy2DUnaligned_v2_ptds(const CUDA_MEMCPY2D *pCopy) {
@@ -533,24 +397,13 @@ CUresult cuMemcpy2DUnaligned_v2_ptds(const CUDA_MEMCPY2D *pCopy) {
                          pCopy);
 }
 
-CUresult _cuMemcpy2DUnaligned(const CUDA_MEMCPY2D *pCopy) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTDS(cuMemcpy2DUnaligned_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTDS(cuMemcpy2DUnaligned_v2), pCopy);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemcpy2DUnaligned))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpy2DUnaligned, pCopy);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuMemcpy2DUnaligned_v2(const CUDA_MEMCPY2D *pCopy) {
-  return _cuMemcpy2DUnaligned(pCopy);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpy2DUnaligned_v2, pCopy);
 }
 
-CUresult cuMemcpy2DUnaligned(const CUDA_MEMCPY2D *pCopy) {
-  return _cuMemcpy2DUnaligned(pCopy);
+CUresult cuMemcpy2DUnaligned(const CUDA_MEMCPY2D_v1 *pCopy) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpy2DUnaligned, pCopy);
 }
 
 CUresult cuMemcpy2DAsync_v2_ptsz(const CUDA_MEMCPY2D *pCopy, CUstream hStream) {
@@ -558,48 +411,26 @@ CUresult cuMemcpy2DAsync_v2_ptsz(const CUDA_MEMCPY2D *pCopy, CUstream hStream) {
                          hStream);
 }
 
-CUresult _cuMemcpy2DAsync(const CUDA_MEMCPY2D *pCopy, CUstream hStream) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTSZ(cuMemcpy2DAsync_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuMemcpy2DAsync_v2), pCopy, hStream);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemcpy2DAsync))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpy2DAsync, pCopy, hStream);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuMemcpy2DAsync_v2(const CUDA_MEMCPY2D *pCopy, CUstream hStream) {
-  return _cuMemcpy2DAsync(pCopy, hStream);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpy2DAsync_v2, pCopy, hStream);
 }
 
-CUresult cuMemcpy2DAsync(const CUDA_MEMCPY2D *pCopy, CUstream hStream) {
-  return _cuMemcpy2DAsync(pCopy, hStream);
+CUresult cuMemcpy2DAsync(const CUDA_MEMCPY2D_v1 *pCopy, CUstream hStream) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpy2DAsync, pCopy, hStream);
 }
 
 CUresult cuMemcpy3D_v2_ptds(const CUDA_MEMCPY3D *pCopy) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpy3D_v2_ptds, pCopy);
 }
 
-CUresult _cuMemcpy3D(const CUDA_MEMCPY3D *pCopy) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTDS(cuMemcpy3D_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTDS(cuMemcpy3D_v2), pCopy);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemcpy3D))){
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpy3D, pCopy);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuMemcpy3D_v2(const CUDA_MEMCPY3D *pCopy) {
-  return _cuMemcpy3D(pCopy);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpy3D_v2, pCopy);
 }
 
-CUresult cuMemcpy3D(const CUDA_MEMCPY3D *pCopy) {
-  return _cuMemcpy3D(pCopy);
+CUresult cuMemcpy3D(const CUDA_MEMCPY3D_v1 *pCopy) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpy3D, pCopy);
 }
 
 CUresult cuMemcpy3DAsync_v2_ptsz(const CUDA_MEMCPY3D *pCopy, CUstream hStream) {
@@ -607,25 +438,14 @@ CUresult cuMemcpy3DAsync_v2_ptsz(const CUDA_MEMCPY3D *pCopy, CUstream hStream) {
                          hStream);
 }
 
-CUresult _cuMemcpy3DAsync(const CUDA_MEMCPY3D *pCopy, CUstream hStream) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTSZ(cuMemcpy3DAsync_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuMemcpy3DAsync_v2), pCopy, hStream);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemcpy3DAsync))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpy3DAsync, pCopy, hStream);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 
 CUresult cuMemcpy3DAsync_v2(const CUDA_MEMCPY3D *pCopy, CUstream hStream) {
-  return _cuMemcpy3DAsync(pCopy, hStream);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpy3DAsync_v2, pCopy, hStream);
 }
 
-CUresult cuMemcpy3DAsync(const CUDA_MEMCPY3D *pCopy, CUstream hStream) {
-  return _cuMemcpy3DAsync(pCopy, hStream);
+CUresult cuMemcpy3DAsync(const CUDA_MEMCPY3D_v1 *pCopy, CUstream hStream) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpy3DAsync, pCopy, hStream);
 }
 
 CUresult cuMemcpy3DPeer_ptds(const CUDA_MEMCPY3D_PEER *pCopy) {
@@ -652,24 +472,13 @@ CUresult cuMemsetD8_v2_ptds(CUdeviceptr dstDevice, unsigned char uc, size_t N) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemsetD8_v2_ptds, dstDevice, uc, N);
 }
 
-CUresult _cuMemsetD8(CUdeviceptr dstDevice, unsigned char uc, size_t N) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTDS(cuMemsetD8_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTDS(cuMemsetD8_v2), dstDevice, uc, N);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemsetD8))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemsetD8, dstDevice, uc, N);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuMemsetD8_v2(CUdeviceptr dstDevice, unsigned char uc, size_t N) {
-  return _cuMemsetD8(dstDevice, uc, N);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemsetD8_v2, dstDevice, uc, N);
 }
 
-CUresult cuMemsetD8(CUdeviceptr dstDevice, unsigned char uc, size_t N) {
-  return _cuMemsetD8(dstDevice, uc, N);
+CUresult cuMemsetD8(CUdeviceptr_v1 dstDevice, unsigned char uc, unsigned int N) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemsetD8, dstDevice, uc, N);
 }
 
 CUresult cuMemsetD8Async_ptsz(CUdeviceptr dstDevice, unsigned char uc, size_t N,
@@ -690,30 +499,15 @@ CUresult cuMemsetD2D8_v2_ptds(CUdeviceptr dstDevice, size_t dstPitch,
                          dstPitch, uc, Width, Height);
 }
 
-CUresult _cuMemsetD2D8(CUdeviceptr dstDevice, size_t dstPitch,
-                       unsigned char uc, size_t Width, size_t Height) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTDS(cuMemsetD2D8_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTDS(cuMemsetD2D8_v2),
-                                 dstDevice, dstPitch, uc, Width, Height);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemsetD2D8))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemsetD2D8, dstDevice,
-                                            dstPitch, uc, Width, Height);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 
 CUresult cuMemsetD2D8_v2(CUdeviceptr dstDevice, size_t dstPitch,
                          unsigned char uc, size_t Width, size_t Height) {
-  return _cuMemsetD2D8(dstDevice, dstPitch, uc, Width, Height);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemsetD2D8_v2, dstDevice, dstPitch, uc, Width, Height);
 }
 
-CUresult cuMemsetD2D8(CUdeviceptr dstDevice, size_t dstPitch,
-                      unsigned char uc, size_t Width, size_t Height) {
-  return _cuMemsetD2D8(dstDevice, dstPitch, uc, Width, Height);
+CUresult cuMemsetD2D8(CUdeviceptr_v1 dstDevice, unsigned int dstPitch, unsigned char uc, unsigned int Width, unsigned int Height) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemsetD2D8, dstDevice, dstPitch, uc, Width, Height);
 }
 
 CUresult cuMemsetD2D8Async_ptsz(CUdeviceptr dstDevice, size_t dstPitch,
@@ -746,55 +540,25 @@ CUresult cuFuncGetAttribute(int *pi, CUfunction_attribute attrib,
                          hfunc);
 }
 
-CUresult _cuArrayGetDescriptor(CUDA_ARRAY_DESCRIPTOR *pArrayDescriptor,
-                              CUarray hArray) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuArrayGetDescriptor_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry,cuArrayGetDescriptor_v2,
-                                            pArrayDescriptor, hArray);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuArrayGetDescriptor))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuArrayGetDescriptor,
-                                            pArrayDescriptor, hArray);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuArrayGetDescriptor_v2(CUDA_ARRAY_DESCRIPTOR *pArrayDescriptor,
                                  CUarray hArray) {
-  return _cuArrayGetDescriptor(pArrayDescriptor, hArray);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuArrayGetDescriptor_v2, pArrayDescriptor, hArray);
 }
 
-CUresult cuArrayGetDescriptor(CUDA_ARRAY_DESCRIPTOR *pArrayDescriptor,
-                              CUarray hArray) {
-  return _cuArrayGetDescriptor(pArrayDescriptor, hArray);
+CUresult cuArrayGetDescriptor(CUDA_ARRAY_DESCRIPTOR_v1 *pArrayDescriptor, CUarray hArray) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuArrayGetDescriptor, pArrayDescriptor, hArray);
 }
 
-CUresult _cuArray3DGetDescriptor(CUDA_ARRAY3D_DESCRIPTOR *pArrayDescriptor,
-                                CUarray hArray) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuArray3DGetDescriptor_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry,cuArray3DGetDescriptor_v2,
-                                              pArrayDescriptor, hArray);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuArray3DGetDescriptor))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuArray3DGetDescriptor,
-                                              pArrayDescriptor, hArray);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 
 CUresult cuArray3DGetDescriptor_v2(CUDA_ARRAY3D_DESCRIPTOR *pArrayDescriptor,
                                    CUarray hArray) {
-  return _cuArray3DGetDescriptor(pArrayDescriptor, hArray);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuArray3DGetDescriptor_v2, pArrayDescriptor, hArray);
 }
 
-CUresult cuArray3DGetDescriptor(CUDA_ARRAY3D_DESCRIPTOR *pArrayDescriptor,
-                                CUarray hArray) {
-  return _cuArray3DGetDescriptor(pArrayDescriptor, hArray);
+CUresult cuArray3DGetDescriptor(CUDA_ARRAY3D_DESCRIPTOR_v1 *pArrayDescriptor, CUarray hArray) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuArray3DGetDescriptor, pArrayDescriptor, hArray);
 }
 
 CUresult cuArrayDestroy(CUarray hArray) {
@@ -834,67 +598,32 @@ CUresult cuTexRefSetMipmappedArray(CUtexref hTexRef,
                          hMipmappedArray, Flags);
 }
 
-CUresult _cuTexRefSetAddress(size_t *ByteOffset, CUtexref hTexRef,
-                             CUdeviceptr dptr, size_t bytes) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuTexRefSetAddress_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry,cuTexRefSetAddress_v2,
-                                  ByteOffset, hTexRef, dptr, bytes);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuTexRefSetAddress))){
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuTexRefSetAddress, ByteOffset,
-                                                hTexRef, dptr, bytes);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 
 CUresult cuTexRefSetAddress_v2(size_t *ByteOffset, CUtexref hTexRef,
                                CUdeviceptr dptr, size_t bytes) {
-  return _cuTexRefSetAddress(ByteOffset, hTexRef, dptr, bytes);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuTexRefSetAddress_v2, ByteOffset, hTexRef, dptr, bytes);
 }
 
-CUresult cuTexRefSetAddress(size_t *ByteOffset, CUtexref hTexRef,
-                            CUdeviceptr dptr, size_t bytes) {
-  return _cuTexRefSetAddress(ByteOffset, hTexRef, dptr, bytes);
+CUresult cuTexRefSetAddress(unsigned int *ByteOffset, CUtexref hTexRef, CUdeviceptr_v1 dptr, unsigned int bytes) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuTexRefSetAddress, ByteOffset, hTexRef, dptr, bytes);
 }
 
-CUresult _cuTexRefSetAddress2D(CUtexref hTexRef,
-                              const CUDA_ARRAY_DESCRIPTOR *desc,
-                              CUdeviceptr dptr, size_t Pitch) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuTexRefSetAddress2D_v3))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuTexRefSetAddress2D_v3,
-                                        hTexRef, desc, dptr, Pitch);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuTexRefSetAddress2D_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuTexRefSetAddress2D_v2, 
-                                        hTexRef, desc, dptr, Pitch);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuTexRefSetAddress2D))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuTexRefSetAddress2D, 
-                                        hTexRef, desc, dptr, Pitch);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuTexRefSetAddress2D_v3(CUtexref hTexRef,
                                  const CUDA_ARRAY_DESCRIPTOR *desc,
                                  CUdeviceptr dptr, size_t Pitch) {
-  return _cuTexRefSetAddress2D(hTexRef, desc, dptr, Pitch);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuTexRefSetAddress2D_v3, hTexRef, desc, dptr, Pitch);
 }
 
 CUresult cuTexRefSetAddress2D_v2(CUtexref hTexRef,
                                  const CUDA_ARRAY_DESCRIPTOR *desc,
                                  CUdeviceptr dptr, size_t Pitch) {
-  return _cuTexRefSetAddress2D(hTexRef, desc, dptr, Pitch);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuTexRefSetAddress2D_v2, hTexRef, desc, dptr, Pitch);
 }
 
-CUresult cuTexRefSetAddress2D(CUtexref hTexRef,
-                              const CUDA_ARRAY_DESCRIPTOR *desc,
-                              CUdeviceptr dptr, size_t Pitch) {
-  return _cuTexRefSetAddress2D(hTexRef, desc, dptr, Pitch);
+CUresult cuTexRefSetAddress2D(CUtexref hTexRef, const CUDA_ARRAY_DESCRIPTOR_v1 *desc, CUdeviceptr_v1 dptr, unsigned int Pitch) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuTexRefSetAddress2D, hTexRef, desc, dptr, Pitch);
 }
 
 CUresult cuTexRefSetFormat(CUtexref hTexRef, CUarray_format fmt,
@@ -1036,162 +765,76 @@ CUresult cuEventElapsedTime(float *pMilliseconds, CUevent hStart,
                          hStart, hEnd);
 }
 
-CUresult _cuStreamWaitValue32(CUstream stream, CUdeviceptr addr,
-                             cuuint32_t value, unsigned int flags) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTSZ(cuStreamWaitValue32_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuStreamWaitValue32_v2),
-                                           stream, addr, value, flags);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTSZ(cuStreamWaitValue32)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuStreamWaitValue32),
-                                           stream, addr, value, flags);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
-CUresult  cuStreamWaitValue32_v2(CUstream stream, CUdeviceptr addr,
-                                 cuuint32_t value, unsigned int flags){
-  return _cuStreamWaitValue32(stream, addr, value, flags);
+CUresult cuStreamWaitValue32_v2(CUstream stream, CUdeviceptr addr,
+                                 cuuint32_t value, unsigned int flags) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamWaitValue32_v2, stream, addr, value, flags);
 }
 
 CUresult cuStreamWaitValue32(CUstream stream, CUdeviceptr addr,
                              cuuint32_t value, unsigned int flags) {
-  return _cuStreamWaitValue32(stream, addr, value, flags);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamWaitValue32, stream, addr, value, flags);
 }
 
-CUresult _cuStreamWaitValue32_ptsz(CUstream stream, CUdeviceptr addr,
-                                  cuuint32_t value, unsigned int flags) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuStreamWaitValue32_v2_ptsz))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamWaitValue32_v2_ptsz,
-                                           stream, addr, value, flags);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuStreamWaitValue32_ptsz))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamWaitValue32_ptsz,
-                                           stream, addr, value, flags);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuStreamWaitValue32_v2_ptsz(CUstream stream, CUdeviceptr addr,
-                                 cuuint32_t value, unsigned int flags){
-  return _cuStreamWaitValue32_ptsz(stream, addr, value, flags);
+                                 cuuint32_t value, unsigned int flags) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamWaitValue32_v2_ptsz, stream, addr, value, flags);
 }
 
 CUresult cuStreamWaitValue32_ptsz(CUstream stream, CUdeviceptr addr,
                                   cuuint32_t value, unsigned int flags) {
-  return _cuStreamWaitValue32_ptsz(stream, addr, value, flags);
-}
-
-CUresult _cuStreamWriteValue32(CUstream stream, CUdeviceptr addr,
-                              cuuint32_t value, unsigned int flags) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTSZ(cuStreamWriteValue32_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuStreamWriteValue32_v2),
-                                        stream, addr, value, flags);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTSZ(cuStreamWriteValue32)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuStreamWriteValue32),
-                                        stream, addr, value, flags);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamWaitValue32_ptsz, stream, addr, value, flags);
 }
 
 
-CUresult  cuStreamWriteValue32_v2(CUstream stream, CUdeviceptr addr,
-                                  cuuint32_t value, unsigned int flags){
-  return _cuStreamWriteValue32(stream, addr, value, flags);
+
+CUresult cuStreamWriteValue32_v2(CUstream stream, CUdeviceptr addr,
+                                  cuuint32_t value, unsigned int flags) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamWriteValue32_v2, stream, addr, value, flags);
 }
 
 CUresult cuStreamWriteValue32(CUstream stream, CUdeviceptr addr,
                               cuuint32_t value, unsigned int flags) {
-  return _cuStreamWriteValue32(stream, addr, value, flags);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamWriteValue32, stream, addr, value, flags);
 }
 
-CUresult _cuStreamWriteValue32_ptsz(CUstream stream, CUdeviceptr addr,
-                                   cuuint32_t value, unsigned int flags) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuStreamWriteValue32_v2_ptsz))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamWriteValue32_v2_ptsz,
-                                        stream, addr, value, flags);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuStreamWriteValue32_ptsz))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamWriteValue32_ptsz,
-                                        stream, addr, value, flags);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuStreamWriteValue32_v2_ptsz(CUstream stream, CUdeviceptr addr,
                                    cuuint32_t value, unsigned int flags) {
-  return _cuStreamWriteValue32_ptsz(stream, addr, value, flags);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamWriteValue32_v2_ptsz, stream, addr, value, flags);
 }
 
 
 CUresult cuStreamWriteValue32_ptsz(CUstream stream, CUdeviceptr addr,
                                    cuuint32_t value, unsigned int flags) {
-  return _cuStreamWriteValue32_ptsz(stream, addr, value, flags);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamWriteValue32_ptsz, stream, addr, value, flags);
 }
 
-CUresult _cuStreamBatchMemOp(CUstream stream, unsigned int count,
-                            CUstreamBatchMemOpParams *paramArray,
-                            unsigned int flags) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTSZ(cuStreamBatchMemOp_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuStreamBatchMemOp_v2),
-                                    stream, count, paramArray, flags);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTSZ(cuStreamBatchMemOp)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuStreamBatchMemOp),
-                                stream, count, paramArray, flags);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuStreamBatchMemOp_v2(CUstream stream, unsigned int count,
                                CUstreamBatchMemOpParams *paramArray,
-                               unsigned int flags){
-  return _cuStreamBatchMemOp(stream, count, paramArray, flags);
+                               unsigned int flags) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamBatchMemOp_v2, stream, count, paramArray, flags);
 }
 
 CUresult cuStreamBatchMemOp(CUstream stream, unsigned int count,
                             CUstreamBatchMemOpParams *paramArray,
                             unsigned int flags) {
-  return _cuStreamBatchMemOp(stream, count, paramArray, flags);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamBatchMemOp, stream, count, paramArray, flags);
 }
 
-CUresult _cuStreamBatchMemOp_ptsz(CUstream stream, unsigned int count,
-                                 CUstreamBatchMemOpParams *paramArray,
-                                 unsigned int flags) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuStreamBatchMemOp_v2_ptsz))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamBatchMemOp_v2_ptsz,
-                                    stream, count, paramArray, flags);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuStreamBatchMemOp_ptsz))){
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamBatchMemOp_ptsz,
-                                stream, count, paramArray, flags);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuStreamBatchMemOp_v2_ptsz(CUstream stream, unsigned int count,
                                  CUstreamBatchMemOpParams *paramArray,
                                  unsigned int flags) {
-  return _cuStreamBatchMemOp_ptsz(stream, count, paramArray, flags);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamBatchMemOp_v2_ptsz, stream, count, paramArray, flags);
 }
 
 CUresult cuStreamBatchMemOp_ptsz(CUstream stream, unsigned int count,
                                  CUstreamBatchMemOpParams *paramArray,
                                  unsigned int flags) {
-  return _cuStreamBatchMemOp_ptsz(stream, count, paramArray, flags);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamBatchMemOp_ptsz, stream, count, paramArray, flags);
 }
 
 CUresult cuStreamCreate(CUstream *phStream, unsigned int Flags) {
@@ -1223,20 +866,6 @@ CUresult cuStreamGetFlags_ptsz(CUstream hStream, unsigned int *flags) {
                          flags);
 }
 
-CUresult _cuStreamDestroy(CUstream hStream) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuStreamDestroy_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry,  cuStreamDestroy_v2, hStream);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuStreamDestroy))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamDestroy, hStream);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
-
-/* cuStreamDestroy, cuStreamDestroy_v2: public symbols now provided by the hook in
- * cuda_hook.c, which retires the charges of a capture destroyed with its stream. */
 
 CUresult cuStreamWaitEvent(CUstream hStream, CUevent hEvent, unsigned int Flags) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuStreamWaitEvent),
@@ -1313,83 +942,44 @@ CUresult cuIpcGetMemHandle(CUipcMemHandle *pHandle, CUdeviceptr dptr) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuIpcGetMemHandle, pHandle, dptr);
 }
 
-CUresult _cuIpcOpenMemHandle(CUdeviceptr *pdptr, CUipcMemHandle handle,
-                            unsigned int Flags) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuIpcOpenMemHandle_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuIpcOpenMemHandle_v2, pdptr, handle, Flags);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuIpcOpenMemHandle))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuIpcOpenMemHandle, pdptr, handle, Flags);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuIpcOpenMemHandle_v2(CUdeviceptr *pdptr, CUipcMemHandle handle,
                                unsigned int Flags) {
-  return _cuIpcOpenMemHandle(pdptr, handle, Flags);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuIpcOpenMemHandle_v2, pdptr, handle, Flags);
 }
 
 
 CUresult cuIpcOpenMemHandle(CUdeviceptr *pdptr, CUipcMemHandle handle,
                             unsigned int Flags) {
-  return _cuIpcOpenMemHandle(pdptr, handle, Flags);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuIpcOpenMemHandle, pdptr, handle, Flags);
 }
 
 CUresult cuIpcCloseMemHandle(CUdeviceptr dptr) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuIpcCloseMemHandle, dptr);
 }
 
-CUresult _cuGLCtxCreate(CUcontext *pCtx, unsigned int Flags, CUdevice device) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuGLCtxCreate_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGLCtxCreate_v2, pCtx, Flags, device);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuGLCtxCreate))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGLCtxCreate, pCtx, Flags, device);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuGLCtxCreate_v2(CUcontext *pCtx, unsigned int Flags, CUdevice device) {
-  return _cuGLCtxCreate(pCtx, Flags, device);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuGLCtxCreate_v2, pCtx, Flags, device);
 }
 
 CUresult cuGLCtxCreate(CUcontext *pCtx, unsigned int Flags, CUdevice device) {
-  return _cuGLCtxCreate(pCtx, Flags, device);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuGLCtxCreate, pCtx, Flags, device);
 }
 
 CUresult cuGLInit(void) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuGLInit);
 }
 
-CUresult _cuGLGetDevices(unsigned int *pCudaDeviceCount, CUdevice *pCudaDevices,
-                         unsigned int cudaDeviceCount, CUGLDeviceList deviceList) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuGLGetDevices_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry,  cuGLGetDevices_v2, pCudaDeviceCount,
-                                     pCudaDevices, cudaDeviceCount, deviceList);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuGLGetDevices))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGLGetDevices, pCudaDeviceCount,
-                                     pCudaDevices, cudaDeviceCount, deviceList);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuGLGetDevices_v2(unsigned int *pCudaDeviceCount, CUdevice *pCudaDevices,
                            unsigned int cudaDeviceCount, CUGLDeviceList deviceList) {
-  return _cuGLGetDevices(pCudaDeviceCount, pCudaDevices, cudaDeviceCount,
-                         deviceList);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuGLGetDevices_v2, pCudaDeviceCount, pCudaDevices, cudaDeviceCount, deviceList);
 }
 
 CUresult cuGLGetDevices(unsigned int *pCudaDeviceCount, CUdevice *pCudaDevices,
                         unsigned int cudaDeviceCount, CUGLDeviceList deviceList) {
-  return _cuGLGetDevices(pCudaDeviceCount, pCudaDevices, cudaDeviceCount,
-                         deviceList);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuGLGetDevices, pCudaDeviceCount, pCudaDevices, cudaDeviceCount, deviceList);
 }
 
 CUresult cuGLRegisterBufferObject(GLuint buffer) {
@@ -1402,26 +992,14 @@ CUresult cuGLMapBufferObject_v2_ptds(CUdeviceptr *dptr, size_t *size,
                          size, buffer);
 }
 
-CUresult _cuGLMapBufferObject(CUdeviceptr *dptr, size_t *size, GLuint buffer) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTDS(cuGLMapBufferObject_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTDS(cuGLMapBufferObject_v2),
-                           dptr, size, buffer);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuGLMapBufferObject))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGLMapBufferObject,
-                           dptr, size, buffer);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
+
+CUresult cuGLMapBufferObject_v2(CUdeviceptr *dptr, size_t *size,  GLuint buffer) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuGLMapBufferObject_v2,
+                         dptr, size, buffer);
 }
 
-CUresult cuGLMapBufferObject_v2(CUdeviceptr *dptr, size_t *size, GLuint buffer) {
-  return _cuGLMapBufferObject(dptr, size, buffer);
-}
-
-CUresult cuGLMapBufferObject(CUdeviceptr *dptr, size_t *size, GLuint buffer) {
-  return _cuGLMapBufferObject(dptr, size, buffer);
+CUresult cuGLMapBufferObject(CUdeviceptr_v1 *dptr, unsigned int *size,  GLuint buffer) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuGLMapBufferObject, dptr, size, buffer);
 }
 
 CUresult cuGLMapBufferObjectAsync_v2_ptsz(CUdeviceptr *dptr, size_t *size,
@@ -1430,28 +1008,14 @@ CUresult cuGLMapBufferObjectAsync_v2_ptsz(CUdeviceptr *dptr, size_t *size,
                          dptr, size, buffer, hStream);
 }
 
-CUresult _cuGLMapBufferObjectAsync(CUdeviceptr *dptr, size_t *size,
-                                   GLuint buffer, CUstream hStream) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTSZ(cuGLMapBufferObjectAsync_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuGLMapBufferObjectAsync_v2), dptr,
-                                               size, buffer, hStream);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuGLMapBufferObjectAsync))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGLMapBufferObjectAsync, dptr, size, buffer, hStream);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
+
+CUresult cuGLMapBufferObjectAsync_v2(CUdeviceptr *dptr, size_t *size,  GLuint buffer, CUstream hStream) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuGLMapBufferObjectAsync_v2,
+                         dptr, size, buffer, hStream);
 }
 
-CUresult cuGLMapBufferObjectAsync_v2(CUdeviceptr *dptr, size_t *size,
-                                     GLuint buffer, CUstream hStream) {
-  return _cuGLMapBufferObjectAsync(dptr, size, buffer, hStream);
-}
-
-CUresult cuGLMapBufferObjectAsync(CUdeviceptr *dptr, size_t *size,
-                                  GLuint buffer, CUstream hStream) {
-  return _cuGLMapBufferObjectAsync(dptr, size, buffer, hStream);
+CUresult cuGLMapBufferObjectAsync(CUdeviceptr_v1 *dptr, unsigned int *size,  GLuint buffer, CUstream hStream) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuGLMapBufferObjectAsync, dptr, size, buffer, hStream);
 }
 
 CUresult cuGLUnmapBufferObject(GLuint buffer) {
@@ -1519,24 +1083,13 @@ CUresult cuGraphicsUnmapResources(unsigned int count,
                          resources, hStream);
 }
 
-CUresult _cuGraphicsResourceSetMapFlags(CUgraphicsResource resource, unsigned int flags) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuGraphicsResourceSetMapFlags_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphicsResourceSetMapFlags_v2, resource, flags);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuGraphicsResourceSetMapFlags))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphicsResourceSetMapFlags, resource, flags);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuGraphicsResourceSetMapFlags_v2(CUgraphicsResource resource, unsigned int flags) {
-  return _cuGraphicsResourceSetMapFlags(resource, flags);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphicsResourceSetMapFlags_v2, resource, flags);
 }
 
 CUresult cuGraphicsResourceSetMapFlags(CUgraphicsResource resource, unsigned int flags) {
-  return _cuGraphicsResourceSetMapFlags(resource, flags);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphicsResourceSetMapFlags, resource, flags);
 }
 
 CUresult cuGraphicsSubResourceGetMappedArray(CUarray *pArray, CUgraphicsResource resource,
@@ -1551,29 +1104,15 @@ CUresult cuGraphicsResourceGetMappedMipmappedArray(CUmipmappedArray *pMipmappedA
                          pMipmappedArray, resource);
 }
 
-CUresult _cuGraphicsResourceGetMappedPointer(CUdeviceptr *pDevPtr, size_t *pSize,
-                                            CUgraphicsResource resource) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuGraphicsResourceGetMappedPointer_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphicsResourceGetMappedPointer_v2,
-                                                         pDevPtr, pSize, resource);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuGraphicsResourceGetMappedPointer))){
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphicsResourceGetMappedPointer,
-                                                         pDevPtr, pSize, resource);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuGraphicsResourceGetMappedPointer_v2(CUdeviceptr *pDevPtr, size_t *pSize,
                                                CUgraphicsResource resource) {
-  return _cuGraphicsResourceGetMappedPointer(pDevPtr, pSize, resource);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphicsResourceGetMappedPointer_v2, pDevPtr, pSize, resource);
 }
 
-CUresult cuGraphicsResourceGetMappedPointer(CUdeviceptr *pDevPtr, size_t *pSize,
-                                            CUgraphicsResource resource) {
-  return _cuGraphicsResourceGetMappedPointer(pDevPtr, pSize, resource);
+CUresult cuGraphicsResourceGetMappedPointer(CUdeviceptr_v1 *pDevPtr, unsigned int *pSize, CUgraphicsResource resource) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphicsResourceGetMappedPointer,
+                         pDevPtr, pSize, resource);
 }
 
 CUresult cuProfilerInitialize(const char *configFile, const char *outputFile,
@@ -1596,32 +1135,16 @@ CUresult cuVDPAUGetDevice(CUdevice *pDevice, VdpDevice vdpDevice,
                          vdpDevice, vdpGetProcAddress);
 }
 
-CUresult _cuVDPAUCtxCreate(CUcontext *pCtx, unsigned int flags,
-                          CUdevice device, VdpDevice vdpDevice,
-                          VdpGetProcAddress *vdpGetProcAddress) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuVDPAUCtxCreate_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuVDPAUCtxCreate_v2, pCtx, flags,
-                                           device, vdpDevice, vdpGetProcAddress);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuVDPAUCtxCreate))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuVDPAUCtxCreate, pCtx, flags,
-                                        device, vdpDevice, vdpGetProcAddress);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuVDPAUCtxCreate_v2(CUcontext *pCtx, unsigned int flags,
                              CUdevice device, VdpDevice vdpDevice,
                              VdpGetProcAddress *vdpGetProcAddress) {
-  return _cuVDPAUCtxCreate(pCtx, flags, device, vdpDevice, vdpGetProcAddress);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuVDPAUCtxCreate_v2, pCtx, flags, device, vdpDevice, vdpGetProcAddress);
 }
 
-CUresult cuVDPAUCtxCreate(CUcontext *pCtx, unsigned int flags,
-                          CUdevice device, VdpDevice vdpDevice,
-                          VdpGetProcAddress *vdpGetProcAddress) {
-  return _cuVDPAUCtxCreate(pCtx, flags, device, vdpDevice, vdpGetProcAddress);
+CUresult cuVDPAUCtxCreate(CUcontext *pCtx, unsigned int flags, CUdevice device, VdpDevice vdpDevice, VdpGetProcAddress *vdpGetProcAddress) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuVDPAUCtxCreate,
+                         pCtx, flags, device, vdpDevice, vdpGetProcAddress);
 }
 
 CUresult cuGraphicsVDPAURegisterVideoSurface(CUgraphicsResource *pCudaResource,
@@ -1722,11 +1245,11 @@ CUresult _cuCtxPopCurrent(CUcontext *pctx) {
 }
 
 CUresult cuCtxPopCurrent_v2(CUcontext *pctx) {
-  return _cuCtxPopCurrent(pctx);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxPopCurrent_v2, pctx);
 }
 
 CUresult cuCtxPopCurrent(CUcontext *pctx) {
-  return _cuCtxPopCurrent(pctx);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxPopCurrent, pctx);
 }
 
 CUresult _cuCtxPushCurrent(CUcontext ctx) {
@@ -1742,11 +1265,11 @@ CUresult _cuCtxPushCurrent(CUcontext ctx) {
 }
 
 CUresult cuCtxPushCurrent_v2(CUcontext ctx) {
-  return _cuCtxPushCurrent(ctx);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxPushCurrent_v2, ctx);
 }
 
 CUresult cuCtxPushCurrent(CUcontext ctx) {
-  return _cuCtxPushCurrent(ctx);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxPushCurrent, ctx);
 }
 
 void cudbgApiInit(uint32_t arg) {
@@ -1903,41 +1426,19 @@ CUresult cuGraphicsResourceGetMappedEglFrame(CUeglFrame *eglFrame,
 //                         numDevices, flags);
 //}
 
-CUresult _cuMemAllocHost(void **pp, size_t bytesize) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemAllocHost_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemAllocHost_v2, pp, bytesize);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemAllocHost))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemAllocHost, pp, bytesize);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 
 CUresult cuMemAllocHost_v2(void **pp, size_t bytesize) {
-  return _cuMemAllocHost(pp, bytesize);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemAllocHost_v2, pp, bytesize);
 }
 
-CUresult cuMemAllocHost(void **pp, size_t bytesize) {
-  return _cuMemAllocHost(pp, bytesize);
+CUresult cuMemAllocHost(void **pp, unsigned int bytesize) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemAllocHost, pp, bytesize);
 }
 
-CUresult _cuMemcpy2D(const CUDA_MEMCPY2D *pCopy) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTDS(cuMemcpy2D_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTDS(cuMemcpy2D_v2), pCopy);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemcpy2D))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpy2D, pCopy);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuMemcpy2D_v2(const CUDA_MEMCPY2D *pCopy) {
-  return _cuMemcpy2D(pCopy);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpy2D_v2, pCopy);
 }
 
 /* Per-thread default stream variant. Registered in cuda_library_entry[] and
@@ -1947,8 +1448,8 @@ CUresult cuMemcpy2D_v2_ptds(const CUDA_MEMCPY2D *pCopy) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpy2D_v2_ptds, pCopy);
 }
 
-CUresult cuMemcpy2D(const CUDA_MEMCPY2D *pCopy) {
-  return _cuMemcpy2D(pCopy);
+CUresult cuMemcpy2D(const CUDA_MEMCPY2D_v1 *pCopy) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpy2D, pCopy);
 }
 
 CUresult cuMemcpyAtoA_v2_ptds(CUarray dstArray, size_t dstOffset,
@@ -1958,55 +1459,26 @@ CUresult cuMemcpyAtoA_v2_ptds(CUarray dstArray, size_t dstOffset,
                          dstOffset, srcArray, srcOffset, ByteCount);
 }
 
-CUresult _cuMemcpyAtoA(CUarray dstArray, size_t dstOffset, CUarray srcArray,
-                       size_t srcOffset, size_t ByteCount) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTDS(cuMemcpyAtoA_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTDS(cuMemcpyAtoA_v2), dstArray,
-                               dstOffset, srcArray, srcOffset, ByteCount);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemcpyAtoA))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyAtoA, dstArray,
-                               dstOffset, srcArray, srcOffset, ByteCount);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 
 CUresult cuMemcpyAtoA_v2(CUarray dstArray, size_t dstOffset, CUarray srcArray,
                          size_t srcOffset, size_t ByteCount) {
-  return _cuMemcpyAtoA(dstArray, dstOffset, srcArray, srcOffset, ByteCount);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyAtoA_v2, dstArray, dstOffset, srcArray, srcOffset, ByteCount);
 }
 
-CUresult cuMemcpyAtoA(CUarray dstArray, size_t dstOffset, CUarray srcArray,
-                      size_t srcOffset, size_t ByteCount) {
-  return _cuMemcpyAtoA(dstArray, dstOffset, srcArray, srcOffset, ByteCount);
+CUresult cuMemcpyAtoA(CUarray dstArray, unsigned int dstOffset, CUarray srcArray, unsigned int srcOffset, unsigned int ByteCount) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyAtoA,
+                         dstArray, dstOffset, srcArray, srcOffset, ByteCount);
 }
 
-CUresult _cuMemcpyAtoD(CUdeviceptr dstDevice, CUarray srcArray,
-                      size_t srcOffset, size_t ByteCount) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTDS(cuMemcpyAtoD_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTDS(cuMemcpyAtoD_v2), dstDevice, srcArray,
-                                                   srcOffset, ByteCount);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemcpyAtoD))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyAtoD, dstDevice, srcArray,
-                                                   srcOffset, ByteCount);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuMemcpyAtoD_v2(CUdeviceptr dstDevice, CUarray srcArray,
                          size_t srcOffset, size_t ByteCount) {
-  return _cuMemcpyAtoD(dstDevice, srcArray, srcOffset, ByteCount);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyAtoD_v2, dstDevice, srcArray, srcOffset, ByteCount);
 }
 
-CUresult cuMemcpyAtoD(CUdeviceptr dstDevice, CUarray srcArray,
-                      size_t srcOffset, size_t ByteCount) {
-  return _cuMemcpyAtoD(dstDevice, srcArray, srcOffset, ByteCount);
+CUresult cuMemcpyAtoD(CUdeviceptr_v1 dstDevice, CUarray srcArray, unsigned int srcOffset, unsigned int ByteCount) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyAtoD, dstDevice, srcArray, srcOffset, ByteCount);
 }
 
 
@@ -2022,29 +1494,14 @@ CUresult cuMemcpyAtoH_v2_ptds(void *dstHost, CUarray srcArray, size_t srcOffset,
                          srcArray, srcOffset, ByteCount);
 }
 
-CUresult _cuMemcpyAtoH(void *dstHost, CUarray srcArray, size_t srcOffset,
-                      size_t ByteCount) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTDS(cuMemcpyAtoH_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTDS(cuMemcpyAtoH_v2), dstHost, srcArray,
-                                                    srcOffset, ByteCount);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemcpyAtoH))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyAtoH, dstHost, srcArray,
-                                                    srcOffset, ByteCount);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuMemcpyAtoH_v2(void *dstHost, CUarray srcArray, size_t srcOffset,
                          size_t ByteCount) {
-  return _cuMemcpyAtoH(dstHost, srcArray, srcOffset, ByteCount);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyAtoH_v2, dstHost, srcArray, srcOffset, ByteCount);
 }
 
-CUresult cuMemcpyAtoH(void *dstHost, CUarray srcArray, size_t srcOffset,
-                      size_t ByteCount) {
-  return _cuMemcpyAtoH(dstHost, srcArray, srcOffset, ByteCount);
+CUresult cuMemcpyAtoH(void *dstHost, CUarray srcArray, unsigned int srcOffset, unsigned int ByteCount) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyAtoH, dstHost, srcArray, srcOffset, ByteCount);
 }
 
 CUresult cuMemcpyAtoHAsync_v2_ptsz(void *dstHost, CUarray srcArray,
@@ -2054,29 +1511,15 @@ CUresult cuMemcpyAtoHAsync_v2_ptsz(void *dstHost, CUarray srcArray,
                          srcArray, srcOffset, ByteCount, hStream);
 }
 
-CUresult _cuMemcpyAtoHAsync(void *dstHost, CUarray srcArray, size_t srcOffset,
-                           size_t ByteCount, CUstream hStream) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTSZ(cuMemcpyAtoHAsync_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuMemcpyAtoHAsync_v2), dstHost,
-                                     srcArray, srcOffset, ByteCount, hStream);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemcpyAtoHAsync))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry,  cuMemcpyAtoHAsync, dstHost,
-                                   srcArray, srcOffset, ByteCount, hStream);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuMemcpyAtoHAsync_v2(void *dstHost, CUarray srcArray, size_t srcOffset,
                               size_t ByteCount, CUstream hStream) {
-  return _cuMemcpyAtoHAsync(dstHost, srcArray, srcOffset, ByteCount, hStream);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyAtoHAsync_v2, dstHost, srcArray, srcOffset, ByteCount, hStream);
 }
 
-CUresult cuMemcpyAtoHAsync(void *dstHost, CUarray srcArray, size_t srcOffset,
-                           size_t ByteCount, CUstream hStream) {
-  return _cuMemcpyAtoHAsync(dstHost, srcArray, srcOffset, ByteCount, hStream);
+CUresult cuMemcpyAtoHAsync(void *dstHost, CUarray srcArray, unsigned int srcOffset, unsigned int ByteCount, CUstream hStream) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyAtoHAsync,
+                         dstHost, srcArray, srcOffset, ByteCount, hStream);
 }
 
 CUresult cuMemcpyDtoA_v2_ptds(CUarray dstArray, size_t dstOffset,
@@ -2085,29 +1528,14 @@ CUresult cuMemcpyDtoA_v2_ptds(CUarray dstArray, size_t dstOffset,
                          dstOffset, srcDevice, ByteCount);
 }
 
-CUresult _cuMemcpyDtoA(CUarray dstArray, size_t dstOffset, CUdeviceptr srcDevice,
-                      size_t ByteCount) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTDS(cuMemcpyDtoA_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTDS(cuMemcpyDtoA_v2), dstArray,
-                                               dstOffset, srcDevice, ByteCount);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemcpyDtoA))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyDtoA, dstArray, dstOffset,
-                                                           srcDevice, ByteCount);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuMemcpyDtoA_v2(CUarray dstArray, size_t dstOffset,
                          CUdeviceptr srcDevice, size_t ByteCount) {
-  return _cuMemcpyDtoA(dstArray, dstOffset, srcDevice, ByteCount);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyDtoA_v2, dstArray, dstOffset, srcDevice, ByteCount);
 }
 
-CUresult cuMemcpyDtoA(CUarray dstArray, size_t dstOffset, CUdeviceptr srcDevice,
-                      size_t ByteCount) {
-  return _cuMemcpyDtoA(dstArray, dstOffset, srcDevice, ByteCount);
+CUresult cuMemcpyDtoA(CUarray dstArray, unsigned int dstOffset, CUdeviceptr_v1 srcDevice, unsigned int ByteCount) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyDtoA, dstArray, dstOffset, srcDevice, ByteCount);
 }
 
 CUresult cuMemcpyHtoA_v2_ptds(CUarray dstArray, size_t dstOffset,
@@ -2116,30 +1544,15 @@ CUresult cuMemcpyHtoA_v2_ptds(CUarray dstArray, size_t dstOffset,
                          dstOffset, srcHost, ByteCount);
 }
 
-CUresult _cuMemcpyHtoA(CUarray dstArray, size_t dstOffset, const void *srcHost,
-                      size_t ByteCount) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTDS(cuMemcpyHtoA_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTDS(cuMemcpyHtoA_v2), dstArray,
-                                            dstOffset, srcHost, ByteCount);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemcpyHtoA))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyHtoA, dstArray, dstOffset,
-                                                       srcHost, ByteCount);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 
 CUresult cuMemcpyHtoA_v2(CUarray dstArray, size_t dstOffset,
                          const void *srcHost, size_t ByteCount) {
-  return _cuMemcpyHtoA(dstArray, dstOffset, srcHost, ByteCount);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyHtoA_v2, dstArray, dstOffset, srcHost, ByteCount);
 }
 
-CUresult cuMemcpyHtoA(CUarray dstArray, size_t dstOffset, const void *srcHost,
-                      size_t ByteCount) {
-  return _cuMemcpyHtoA(dstArray, dstOffset, srcHost, ByteCount);
+CUresult cuMemcpyHtoA(CUarray dstArray, unsigned int dstOffset, const void *srcHost, unsigned int ByteCount) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyHtoA, dstArray, dstOffset, srcHost, ByteCount);
 }
 
 CUresult cuMemcpyHtoAAsync_v2_ptsz(CUarray dstArray, size_t dstOffset,
@@ -2149,33 +1562,17 @@ CUresult cuMemcpyHtoAAsync_v2_ptsz(CUarray dstArray, size_t dstOffset,
                          dstArray, dstOffset, srcHost, ByteCount, hStream);
 }
 
-CUresult _cuMemcpyHtoAAsync(CUarray dstArray, size_t dstOffset,
-                           const void *srcHost, size_t ByteCount,
-                           CUstream hStream) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTSZ(cuMemcpyHtoAAsync_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuMemcpyHtoAAsync_v2), dstArray,
-                                       dstOffset, srcHost, ByteCount, hStream);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemcpyHtoAAsync))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyHtoAAsync, dstArray,
-                                    dstOffset, srcHost, ByteCount, hStream);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 
 CUresult cuMemcpyHtoAAsync_v2(CUarray dstArray, size_t dstOffset,
                               const void *srcHost, size_t ByteCount,
                               CUstream hStream) {
-  return _cuMemcpyHtoAAsync(dstArray, dstOffset, srcHost, ByteCount, hStream);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyHtoAAsync_v2, dstArray, dstOffset, srcHost, ByteCount, hStream);
 }
 
-CUresult cuMemcpyHtoAAsync(CUarray dstArray, size_t dstOffset,
-                           const void *srcHost, size_t ByteCount,
-                           CUstream hStream) {
-  return _cuMemcpyHtoAAsync(dstArray, dstOffset, srcHost, ByteCount, hStream);
+CUresult cuMemcpyHtoAAsync(CUarray dstArray, unsigned int dstOffset, const void *srcHost, unsigned int ByteCount, CUstream hStream) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemcpyHtoAAsync,
+                         dstArray, dstOffset, srcHost, ByteCount, hStream);
 }
 
 CUresult cuMemsetD16_v2_ptds(CUdeviceptr dstDevice, unsigned short us,
@@ -2184,24 +1581,13 @@ CUresult cuMemsetD16_v2_ptds(CUdeviceptr dstDevice, unsigned short us,
                          N);
 }
 
-CUresult _cuMemsetD16(CUdeviceptr dstDevice, unsigned short us, size_t N) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTDS(cuMemsetD16_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTDS(cuMemsetD16_v2), dstDevice, us, N);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemsetD16))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemsetD16, dstDevice, us, N);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuMemsetD16_v2(CUdeviceptr dstDevice, unsigned short us, size_t N) {
-  return _cuMemsetD16(dstDevice, us, N);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemsetD16_v2, dstDevice, us, N);
 }
 
-CUresult cuMemsetD16(CUdeviceptr dstDevice, unsigned short us, size_t N) {
-  return _cuMemsetD16(dstDevice, us, N);
+CUresult cuMemsetD16(CUdeviceptr_v1 dstDevice, unsigned short us, unsigned int N) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemsetD16, dstDevice, us, N);
 }
 
 CUresult cuMemsetD16Async_ptsz(CUdeviceptr dstDevice, unsigned short us,
@@ -2222,29 +1608,14 @@ CUresult cuMemsetD2D16_v2_ptds(CUdeviceptr dstDevice, size_t dstPitch,
                          dstPitch, us, Width, Height);
 }
 
-CUresult _cuMemsetD2D16(CUdeviceptr dstDevice, size_t dstPitch,
-                       unsigned short us, size_t Width, size_t Height) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTDS(cuMemsetD2D16_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTDS(cuMemsetD2D16_v2), dstDevice,
-                                             dstPitch, us, Width, Height);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemsetD2D16))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemsetD2D16, dstDevice,
-                                             dstPitch, us, Width, Height);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuMemsetD2D16_v2(CUdeviceptr dstDevice, size_t dstPitch,
                           unsigned short us, size_t Width, size_t Height) {
-  return _cuMemsetD2D16(dstDevice, dstPitch, us, Width, Height);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemsetD2D16_v2, dstDevice, dstPitch, us, Width, Height);
 }
 
-CUresult cuMemsetD2D16(CUdeviceptr dstDevice, size_t dstPitch,
-                       unsigned short us, size_t Width, size_t Height) {
-  return _cuMemsetD2D16(dstDevice, dstPitch, us, Width, Height);
+CUresult cuMemsetD2D16(CUdeviceptr_v1 dstDevice, unsigned int dstPitch, unsigned short us, unsigned int Width, unsigned int Height) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemsetD2D16, dstDevice, dstPitch, us, Width, Height);
 }
 
 CUresult cuMemsetD2D16Async_ptsz(CUdeviceptr dstDevice, size_t dstPitch,
@@ -2267,29 +1638,14 @@ CUresult cuMemsetD2D32_v2_ptds(CUdeviceptr dstDevice, size_t dstPitch,
                          dstPitch, ui, Width, Height);
 }
 
-CUresult _cuMemsetD2D32(CUdeviceptr dstDevice, size_t dstPitch,
-                       unsigned int ui, size_t Width, size_t Height) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTDS(cuMemsetD2D32_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTDS(cuMemsetD2D32_v2), dstDevice,
-                                               dstPitch, ui, Width, Height);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemsetD2D32))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemsetD2D32, dstDevice,
-                                               dstPitch, ui, Width, Height);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuMemsetD2D32_v2(CUdeviceptr dstDevice, size_t dstPitch,
                           unsigned int ui, size_t Width, size_t Height) {
-  return _cuMemsetD2D32(dstDevice, dstPitch, ui, Width, Height);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemsetD2D32_v2, dstDevice, dstPitch, ui, Width, Height);
 }
 
-CUresult cuMemsetD2D32(CUdeviceptr dstDevice, size_t dstPitch,
-                       unsigned int ui, size_t Width, size_t Height) {
-  return _cuMemsetD2D32(dstDevice, dstPitch, ui, Width, Height);
+CUresult cuMemsetD2D32(CUdeviceptr_v1 dstDevice, unsigned int dstPitch, unsigned int ui, unsigned int Width, unsigned int Height) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemsetD2D32, dstDevice, dstPitch, ui, Width, Height);
 }
 
 CUresult cuMemsetD2D32Async_ptsz(CUdeviceptr dstDevice, size_t dstPitch,
@@ -2310,24 +1666,13 @@ CUresult cuMemsetD32_v2_ptds(CUdeviceptr dstDevice, unsigned int ui, size_t N) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemsetD32_v2_ptds, dstDevice, ui, N);
 }
 
-CUresult _cuMemsetD32(CUdeviceptr dstDevice, unsigned int ui, size_t N) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTDS(cuMemsetD32_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTDS(cuMemsetD32_v2), dstDevice, ui, N);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemsetD32))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemsetD32, dstDevice, ui, N);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuMemsetD32_v2(CUdeviceptr dstDevice, unsigned int ui, size_t N) {
-  return _cuMemsetD32(dstDevice, ui, N);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemsetD32_v2, dstDevice, ui, N);
 }
 
-CUresult cuMemsetD32(CUdeviceptr dstDevice, unsigned int ui, size_t N) {
-  return _cuMemsetD32(dstDevice, ui, N);
+CUresult cuMemsetD32(CUdeviceptr_v1 dstDevice, unsigned int ui, unsigned int N) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemsetD32, dstDevice, ui, N);
 }
 
 CUresult cuMemsetD32Async_ptsz(CUdeviceptr dstDevice, unsigned int ui, size_t N,
@@ -2410,104 +1755,48 @@ CUresult cuPointerSetAttribute(const void *value, CUpointer_attribute attribute,
                          attribute, ptr);
 }
 
-CUresult _cuStreamWaitValue64(CUstream stream, CUdeviceptr addr,
-                             cuuint64_t value, unsigned int flags) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTSZ(cuStreamWaitValue64_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuStreamWaitValue64_v2),
-                                           stream, addr, value, flags);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTSZ(cuStreamWaitValue64)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuStreamWaitValue64),
-                                        stream, addr, value, flags);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuStreamWaitValue64_v2(CUstream stream, CUdeviceptr addr,
-                                 cuuint64_t value, unsigned int flags){
-  return _cuStreamWaitValue64(stream, addr, value, flags);
+                                 cuuint64_t value, unsigned int flags) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamWaitValue64_v2, stream, addr, value, flags);
 }
 
 CUresult cuStreamWaitValue64(CUstream stream, CUdeviceptr addr,
                              cuuint64_t value, unsigned int flags) {
-  return _cuStreamWaitValue64(stream, addr, value, flags);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamWaitValue64, stream, addr, value, flags);
 }
 
-CUresult _cuStreamWaitValue64_ptsz(CUstream stream, CUdeviceptr addr,
-                                  cuuint64_t value, unsigned int flags) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuStreamWaitValue64_v2_ptsz))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamWaitValue64_v2_ptsz,
-                                           stream, addr, value, flags);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuStreamWaitValue64_ptsz))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamWaitValue64_ptsz,
-                                           stream, addr, value, flags);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuStreamWaitValue64_v2_ptsz(CUstream stream, CUdeviceptr addr,
                                   cuuint64_t value, unsigned int flags) {
-  return _cuStreamWaitValue64_ptsz(stream, addr, value, flags);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamWaitValue64_v2_ptsz, stream, addr, value, flags);
 }
 
 CUresult cuStreamWaitValue64_ptsz(CUstream stream, CUdeviceptr addr,
                                   cuuint64_t value, unsigned int flags) {
-  return _cuStreamWaitValue64_ptsz(stream, addr, value, flags);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamWaitValue64_ptsz, stream, addr, value, flags);
 }
 
-CUresult _cuStreamWriteValue64(CUstream stream, CUdeviceptr addr,
-                                cuuint64_t value, unsigned int flags){
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTSZ(cuStreamWriteValue64_v2)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuStreamWriteValue64_v2),
-                                           stream, addr, value, flags);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, __CUDA_API_PTSZ(cuStreamWriteValue64)))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuStreamWriteValue64),
-                                           stream, addr, value, flags);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuStreamWriteValue64_v2(CUstream stream, CUdeviceptr addr,
-                                  cuuint64_t value, unsigned int flags){
-  return _cuStreamWriteValue64(stream, addr, value, flags);
+                                  cuuint64_t value, unsigned int flags) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamWriteValue64_v2, stream, addr, value, flags);
 }
 
 CUresult cuStreamWriteValue64(CUstream stream, CUdeviceptr addr,
                               cuuint64_t value, unsigned int flags) {
-  return _cuStreamWriteValue64(stream, addr, value, flags);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamWriteValue64, stream, addr, value, flags);
 }
 
-CUresult _cuStreamWriteValue64_ptsz(CUstream stream, CUdeviceptr addr,
-                                   cuuint64_t value, unsigned int flags) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuStreamWriteValue64_v2_ptsz))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamWriteValue64_v2_ptsz,
-                                           stream, addr, value, flags);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuStreamWriteValue64_ptsz))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamWriteValue64_ptsz,
-                                           stream, addr, value, flags);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuStreamWriteValue64_v2_ptsz(CUstream stream, CUdeviceptr addr,
                                    cuuint64_t value, unsigned int flags) {
-  return _cuStreamWriteValue64_ptsz(stream, addr, value, flags);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamWriteValue64_v2_ptsz, stream, addr, value, flags);
 }
 
 CUresult cuStreamWriteValue64_ptsz(CUstream stream, CUdeviceptr addr,
                                    cuuint64_t value, unsigned int flags) {
-  return _cuStreamWriteValue64_ptsz(stream, addr, value, flags);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamWriteValue64_ptsz, stream, addr, value, flags);
 }
 
 CUresult cuSurfRefGetArray(CUarray *phArray, CUsurfref hSurfRef) {
@@ -2515,24 +1804,13 @@ CUresult cuSurfRefGetArray(CUarray *phArray, CUsurfref hSurfRef) {
                          hSurfRef);
 }
 
-CUresult _cuTexRefGetAddress(CUdeviceptr *pdptr, CUtexref hTexRef) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuTexRefGetAddress_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuTexRefGetAddress_v2, pdptr, hTexRef);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuTexRefGetAddress))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuTexRefGetAddress, pdptr, hTexRef);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuTexRefGetAddress_v2(CUdeviceptr *pdptr, CUtexref hTexRef) {
-  return _cuTexRefGetAddress(pdptr, hTexRef);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuTexRefGetAddress_v2, pdptr, hTexRef);
 }
 
-CUresult cuTexRefGetAddress(CUdeviceptr *pdptr, CUtexref hTexRef) {
-  return _cuTexRefGetAddress(pdptr, hTexRef);
+CUresult cuTexRefGetAddress(CUdeviceptr_v1 *pdptr, CUtexref hTexRef) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuTexRefGetAddress, pdptr, hTexRef);
 }
 
 CUresult cuTexRefGetAddressMode(CUaddress_mode *pam, CUtexref hTexRef,
@@ -2601,24 +1879,13 @@ CUresult cuDestroyExternalSemaphore(CUexternalSemaphore extSem) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuDestroyExternalSemaphore, extSem);
 }
 
-CUresult _cuDeviceGetUuid(CUuuid *uuid, CUdevice dev) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetUuid_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuDeviceGetUuid_v2, uuid, dev);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetUuid))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuDeviceGetUuid,uuid, dev);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
 
 CUresult cuDeviceGetUuid_v2(CUuuid *uuid, CUdevice dev) {
-  return _cuDeviceGetUuid(uuid, dev);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuDeviceGetUuid_v2, uuid, dev);
 }
 
 CUresult cuDeviceGetUuid(CUuuid *uuid, CUdevice dev) {
-  return _cuDeviceGetUuid(uuid, dev);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuDeviceGetUuid, uuid, dev);
 }
 
 CUresult cuExternalMemoryGetMappedBuffer(CUdeviceptr *devPtr, CUexternalMemory extMem,
@@ -2776,37 +2043,6 @@ CUresult cuGraphHostNodeSetParams(CUgraphNode hNode,
                          nodeParams);
 }
 
-CUresult _cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph,
-                            CUgraphNode *phErrorNode, char *logBuffer,
-                            size_t bufferSize) {
-  CUresult ret;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuGraphInstantiate_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphInstantiate_v2, phGraphExec,
-                                       hGraph, phErrorNode, logBuffer, bufferSize);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuGraphInstantiate))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphInstantiate, phGraphExec,
-                                    hGraph, phErrorNode, logBuffer, bufferSize);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
-  return ret;
-}
-
-/* cuGraphInstantiate / _v2: public symbols now provided by the cost-capturing
- * hooks in cuda_hook.c (P2 CUDA Graph throttling). Both hooks reuse the
- * internal _cuGraphInstantiate dispatcher above for the v2-prefer-v1 logic. */
-//CUresult cuGraphInstantiate_v2(CUgraphExec *phGraphExec, CUgraph hGraph,
-//                               CUgraphNode *phErrorNode, char *logBuffer,
-//                               size_t bufferSize) {
-//  return _cuGraphInstantiate(phGraphExec, hGraph, phErrorNode, logBuffer, bufferSize);
-//}
-//
-//
-//CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph,
-//                            CUgraphNode *phErrorNode, char *logBuffer,
-//                            size_t bufferSize) {
-//  return _cuGraphInstantiate(phGraphExec, hGraph, phErrorNode, logBuffer, bufferSize);
-//}
 
 /* Internal only: for OUR callers, which allocate the _v2 form and zero it
  * (see the graph walk in cuda_hook.c). Preferring the _v2 entry is right for

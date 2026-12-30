@@ -20,6 +20,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -716,27 +717,27 @@ CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion,
 CUresult cuMemAllocManaged(CUdeviceptr *dptr, size_t bytesize,
                            unsigned int flags);
 CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize);
-CUresult cuMemAlloc(CUdeviceptr *dptr, size_t bytesize);
+CUresult cuMemAlloc(CUdeviceptr_v1 *dptr, unsigned int bytesize);
 CUresult cuMemAllocPitch_v2(CUdeviceptr *dptr, size_t *pPitch,
                             size_t WidthInBytes, size_t Height,
                             unsigned int ElementSizeBytes);
-CUresult cuMemAllocPitch(CUdeviceptr *dptr, size_t *pPitch, size_t WidthInBytes,
-                         size_t Height, unsigned int ElementSizeBytes);
+CUresult cuMemAllocPitch(CUdeviceptr_v1 *dptr, unsigned int *pPitch, unsigned int WidthInBytes,
+                         unsigned int Height, unsigned int ElementSizeBytes);
 CUresult cuArrayCreate_v2(CUarray *pHandle,
                           const CUDA_ARRAY_DESCRIPTOR *pAllocateArray);
 CUresult cuArrayCreate(CUarray *pHandle,
-                       const CUDA_ARRAY_DESCRIPTOR *pAllocateArray);
+                       const CUDA_ARRAY_DESCRIPTOR_v1 *pAllocateArray);
 CUresult cuArray3DCreate_v2(CUarray *pHandle,
                             const CUDA_ARRAY3D_DESCRIPTOR *pAllocateArray);
 CUresult cuArray3DCreate(CUarray *pHandle,
-                         const CUDA_ARRAY3D_DESCRIPTOR *pAllocateArray);
+                         const CUDA_ARRAY3D_DESCRIPTOR_v1 *pAllocateArray);
 CUresult cuMipmappedArrayCreate(CUmipmappedArray *pHandle,
                        const CUDA_ARRAY3D_DESCRIPTOR *pMipmappedArrayDesc,
                        unsigned int numMipmapLevels);
 CUresult cuDeviceTotalMem_v2(size_t *bytes, CUdevice dev);
-CUresult cuDeviceTotalMem(size_t *bytes, CUdevice dev);
+CUresult cuDeviceTotalMem(unsigned int *bytes, CUdevice dev);
 CUresult cuMemGetInfo_v2(size_t *free, size_t *total);
-CUresult cuMemGetInfo(size_t *free, size_t *total);
+CUresult cuMemGetInfo(unsigned int *free, unsigned int *total);
 CUresult cuLaunchKernel_ptsz(CUfunction f, unsigned int gridDimX,
                         unsigned int gridDimY, unsigned int gridDimZ,
                         unsigned int blockDimX, unsigned int blockDimY,
@@ -843,7 +844,7 @@ CUresult cuGraphAddMemAllocNode(CUgraphNode *phGraphNode, CUgraph hGraph,
                                 const CUgraphNode *dependencies, size_t numDependencies,
                                 CUDA_MEM_ALLOC_NODE_PARAMS *nodeParams);
 CUresult cuMemFree_v2(CUdeviceptr dptr);
-CUresult cuMemFree(CUdeviceptr dptr);
+CUresult cuMemFree(CUdeviceptr_v1 dptr);
 CUresult cuMemFreeAsync(CUdeviceptr dptr, CUstream hStream);
 CUresult cuMemFreeAsync_ptsz(CUdeviceptr dptr, CUstream hStream);
 CUresult cuStreamEndCapture(CUstream hStream, CUgraph *phGraph);
@@ -4222,38 +4223,9 @@ CUresult cuGetProcAddress(const char *symbol, void **pfn, int cudaVersion,
       goto DONE;
     }
 
-    /* Name-based fallback: the driver didn't hand back a pointer we
-     * recognised, because it picked a different version, a flag selected a
-     * variant, or the pointer just isn't in our table. The name alone can't
-     * tell us the ABI here, so the more cautious rules below decide.
-     *
-     * ABI-conflict defense (must run before the lib_control/hooks_entry
-     * substitution below). Real libcuda has already written an ABI-correct
-     * pointer to *pfn based on cudaVersion (e.g. cuCtxCreate_v4 vs _v2).
-     * Overwriting it with whatever we export under the unversioned base name
-     * would bind a CUDA 13 caller to our 3-arg v2 wrapper (or vice versa),
-     * misaligning the parameter frame on the next call. Keep the real pointer
-     * if exact routing could not identify its ABI. */
-    if (is_abi_conflict_base(symbol)) {
-      LOGGER(VERBOSE, "cuGetProcAddress: keep libcuda pointer for ABI-conflict "
-                      "family %s (cudaVersion=%d)", symbol, cudaVersion);
-      goto DONE;
-    }
-
-    /* Version-aware substitution: cuGraphExecUpdate has two ABIs (4-arg v1
-     * pre-12.0, 3-arg _v2 from 12.0+). We must substitute the hook matching
-     * cudaVersion so the frame the caller pushes lines up with what our hook
-     * pops -- the wrong ABI would corrupt the stack on the next call. Unlike
-     * is_abi_conflict_base() we still want interception here, just routed to
-     * the right hook. */
-    if (strcmp(symbol, "cuGraphExecUpdate") == 0) {
-      *pfn = (cudaVersion >= 12000)
-               ? (void *)cuGraphExecUpdate_v2
-               : (void *)cuGraphExecUpdate;
-      LOGGER(VERBOSE, "cuGetProcAddress: cuGraphExecUpdate -> %s hook "
-                      "(cudaVersion=%d)",
-                      (cudaVersion >= 12000) ? "v2(3-arg)" : "v1(4-arg)",
-                      cudaVersion);
+    /* The driver's pointer is authoritative for a versioned family. */
+    if (cuda_symbol_needs_exact_route(symbol)) {
+      note_unhooked_symbol(symbol);
       goto DONE;
     }
 
@@ -4326,27 +4298,9 @@ CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion,
       goto DONE;
     }
 
-    /* Same ABI-conflict defense as in cuGetProcAddress above - must run
-     * BEFORE the lib_control / hooks_entry substitution. See the comment
-     * there for the full rationale. */
-    if (is_abi_conflict_base(symbol)) {
-      LOGGER(VERBOSE, "cuGetProcAddress_v2: keep libcuda pointer for "
-                      "ABI-conflict family %s (cudaVersion=%d)", symbol, cudaVersion);
-      goto DONE;
-    }
-
-    /* Same version-aware substitution as in cuGetProcAddress above -- see
-     * the comment there for the full rationale. cuGraphExecUpdate's v1/v2
-     * ABIs differ in arity (4 vs 3), so the substituted hook must match
-     * the variant the real cuGetProcAddress_v2 selected by cudaVersion. */
-    if (strcmp(symbol, "cuGraphExecUpdate") == 0) {
-      *pfn = (cudaVersion >= 12000)
-               ? (void *)cuGraphExecUpdate_v2
-               : (void *)cuGraphExecUpdate;
-      LOGGER(VERBOSE, "cuGetProcAddress_v2: cuGraphExecUpdate -> %s hook "
-                      "(cudaVersion=%d)",
-                      (cudaVersion >= 12000) ? "v2(3-arg)" : "v1(4-arg)",
-                      cudaVersion);
+    /* The driver's pointer is authoritative for a versioned family. */
+    if (cuda_symbol_needs_exact_route(symbol)) {
+      note_unhooked_symbol(symbol);
       goto DONE;
     }
 
@@ -4543,7 +4497,10 @@ static void uva_apply_residency_hint(CUdeviceptr ptr, size_t bytes,
   }
 }
 
-CUresult _cuMemAlloc(CUdeviceptr *dptr, size_t bytesize) {
+static CUresult _cuMemAlloc(void *dptr, size_t bytesize, cuda_entry_enum_t entry) {
+  /* Managed allocations return a full-width pointer, which the old ABI cannot expose. */
+  const int wide_pointer = entry != CUDA_ENTRY_ENUM(cuMemAlloc);
+  CUdeviceptr *modern_ptr = dptr;
   size_t hint_bytes = 0;   /* non-zero => advise after unlocking */
   CUresult ret;
   CUdevice device;
@@ -4551,7 +4508,7 @@ CUresult _cuMemAlloc(CUdeviceptr *dptr, size_t bytesize) {
   int host_index = -1;
   size_t request_size = bytesize;
   memory_path_t path;
-  /* NULL-arg fast path. Already structurally safe either way (the *dptr
+  /* NULL-arg fast path. Already structurally safe either way (the *modern_ptr
    * deref via malloc_gpu_virt_memory is gated on ret==SUCCESS, which the
    * driver won't return for a NULL dptr), but forwarding immediately skips
    * the budget check and lock acquisition for what's always a probe,
@@ -4563,7 +4520,7 @@ CUresult _cuMemAlloc(CUdeviceptr *dptr, size_t bytesize) {
   if (unlikely(ret != CUDA_SUCCESS)) {
     goto DONE;
   }
-  path = prepare_memory_allocation(device, request_size, 1, &host_index, &lock);
+  path = prepare_memory_allocation(device, request_size, wide_pointer, &host_index, &lock);
   if (path == MEMORY_PATH_OOM) {
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     ret = CUDA_ERROR_OUT_OF_MEMORY;
@@ -4573,16 +4530,14 @@ CUresult _cuMemAlloc(CUdeviceptr *dptr, size_t bytesize) {
     goto ALLOCATED_TO_UVA;
   }
 ALLOCATED_TO_GPU:
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemAlloc_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemAlloc_v2, dptr, bytesize);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemAlloc))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemAlloc, dptr, bytesize);
+  if (wide_pointer) {
+    ret = CUDA_ENTRY_CHECK_SELECTED(cuda_library_entry, entry, modern_ptr, bytesize);
   } else {
-    ret = CUDA_ERROR_NOT_FOUND;
+    ret = CUDA_ENTRY_CHECK_SELECTED(cuda_library_entry, entry, (CUdeviceptr_v1 *)dptr, (unsigned int)bytesize);
   }
   if (unlikely(ret == CUDA_ERROR_OUT_OF_MEMORY)) {
     metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
-    if (host_index >= 0 && get_device_flag(host_index, memory_oversold)) {
+    if (wide_pointer && host_index >= 0 && get_device_flag(host_index, memory_oversold)) {
       metrics_record_uva_fallback(host_index);
       LOGGER(VERBOSE, "cuMemAlloc OOM, try using unified memory allocation (oversold), size: %zu, ret: %d, str: %s",
                        request_size, ret, CUDA_ERROR(cuda_library_entry, ret));
@@ -4593,11 +4548,11 @@ ALLOCATED_TO_GPU:
     goto DONE;
   }
 ALLOCATED_TO_UVA:
-  ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemAllocManaged, dptr, bytesize, CU_MEM_ATTACH_GLOBAL);
+  ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemAllocManaged, modern_ptr, bytesize, CU_MEM_ATTACH_GLOBAL);
   LOGGER(VERBOSE, "cuMemAllocManaged to allocate unified memory (oversold), size: %zu, ret: %d, str: %s",
                    request_size, ret, CUDA_ERROR(cuda_library_entry, ret));
   if (likely(ret == CUDA_SUCCESS)) {
-    malloc_gpu_virt_memory(*dptr, bytesize, MEMORY_TYPE_UVA_SYNC, host_index);
+    malloc_gpu_virt_memory(*modern_ptr, bytesize, MEMORY_TYPE_UVA_SYNC, host_index);
     /* Deferred past the unlock below: cuMemAdvise is a driver call, and
      * holding the cross-process per-device lock across it would make every
      * other allocator in the container wait on it for no reason. */
@@ -4608,31 +4563,34 @@ ALLOCATED_TO_UVA:
 DONE:
   unlock_gpu_device(&lock);
   if (hint_bytes) {
-    uva_apply_residency_hint(*dptr, hint_bytes, device, host_index);
+    uva_apply_residency_hint(*modern_ptr, hint_bytes, device, host_index);
   }
   return ret;
 }
 
 CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {
-  return _cuMemAlloc(dptr, bytesize);
+  return _cuMemAlloc(dptr, bytesize, CUDA_ENTRY_ENUM(cuMemAlloc_v2));
 }
 
-CUresult cuMemAlloc(CUdeviceptr *dptr, size_t bytesize) {
-  return _cuMemAlloc(dptr, bytesize);
+CUresult cuMemAlloc(CUdeviceptr_v1 *dptr, unsigned int bytesize) {
+  return _cuMemAlloc(dptr, bytesize, CUDA_ENTRY_ENUM(cuMemAlloc));
 }
 
 static CUresult real_mem_free(CUdeviceptr dptr) {
   if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemFree_v2))) {
     return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemFree_v2, dptr);
   }
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemFree))) {
-    return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemFree, dptr);
+  if (dptr <= UINT_MAX && likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemFree))) {
+    return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemFree, (CUdeviceptr_v1)dptr);
   }
   return CUDA_ERROR_NOT_FOUND;
 }
 
-CUresult _cuMemAllocPitch(CUdeviceptr *dptr, size_t *pPitch, size_t WidthInBytes,
-                          size_t Height, unsigned int ElementSizeBytes) {
+static CUresult _cuMemAllocPitch(void *dptr, void *pPitch, size_t WidthInBytes,
+                          size_t Height, unsigned int ElementSizeBytes, cuda_entry_enum_t entry) {
+  const int wide_pointer = entry != CUDA_ENTRY_ENUM(cuMemAllocPitch);
+  CUdeviceptr *modern_ptr = dptr;
+  size_t *modern_pitch = pPitch;
   size_t hint_bytes = 0;   /* non-zero => advise after unlocking */
   CUresult ret;
   CUdevice device;
@@ -4655,7 +4613,7 @@ CUresult _cuMemAllocPitch(CUdeviceptr *dptr, size_t *pPitch, size_t WidthInBytes
   if (unlikely(ret != CUDA_SUCCESS)) {
     goto DONE;
   }
-  path = prepare_allocation(device, request_size, 1, 0, NULL, 0, &host_index, &lock, &headroom, 0);
+  path = prepare_allocation(device, request_size, wide_pointer, 0, NULL, 0, &host_index, &lock, &headroom, 0);
   if (path == MEMORY_PATH_OOM) {
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     ret = CUDA_ERROR_OUT_OF_MEMORY;
@@ -4665,14 +4623,16 @@ CUresult _cuMemAllocPitch(CUdeviceptr *dptr, size_t *pPitch, size_t WidthInBytes
     goto ALLOCATED_TO_UVA;
   }
 ALLOCATED_TO_GPU:
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemAllocPitch_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemAllocPitch_v2, dptr, pPitch, WidthInBytes, Height, ElementSizeBytes);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemAllocPitch))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemAllocPitch, dptr, pPitch, WidthInBytes, Height, ElementSizeBytes);
+  if (wide_pointer) {
+    ret = CUDA_ENTRY_CHECK_SELECTED(cuda_library_entry, entry, modern_ptr, modern_pitch,
+                                    WidthInBytes, Height, ElementSizeBytes);
   } else {
-    ret = CUDA_ERROR_NOT_FOUND;
+    ret = CUDA_ENTRY_CHECK_SELECTED(cuda_library_entry, entry, (CUdeviceptr_v1 *)dptr,
+                                    (unsigned int *)pPitch, (unsigned int)WidthInBytes,
+                                    (unsigned int)Height, ElementSizeBytes);
   }
-  if (ret == CUDA_SUCCESS && headroom != SIZE_MAX && *pPitch > headroom / Height) {
+  if (ret == CUDA_SUCCESS && headroom != SIZE_MAX &&
+      (wide_pointer ? *modern_pitch : *(unsigned int *)pPitch) > headroom / Height) {
     /* The driver's free can wait on device work. Drop the device lock before
      * rolling back, keeping cancellation deferred until the rollback ends. */
     int cancel_state;
@@ -4682,10 +4642,17 @@ ALLOCATED_TO_GPU:
       lock.cancel_state = PTHREAD_CANCEL_DISABLE;
     }
     unlock_gpu_device(&lock);
-    CUresult undone = real_mem_free(*dptr);
+    CUresult undone = wide_pointer
+        ? real_mem_free(*modern_ptr)
+        : CUDA_ENTRY_CHECK(cuda_library_entry, cuMemFree, *(CUdeviceptr_v1 *)dptr);
     if (undone == CUDA_SUCCESS) {
-      *dptr = 0;
-      *pPitch = 0;
+      if (wide_pointer) {
+        *modern_ptr = 0;
+        *modern_pitch = 0;
+      } else {
+        *(CUdeviceptr_v1 *)dptr = 0;
+        *(unsigned int *)pPitch = 0;
+      }
       metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
       ret = CUDA_ERROR_OUT_OF_MEMORY;
     } else {
@@ -4696,7 +4663,7 @@ ALLOCATED_TO_GPU:
   }
   if (unlikely(ret == CUDA_ERROR_OUT_OF_MEMORY)) {
     metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
-    if (host_index >= 0 && get_device_flag(host_index, memory_oversold)) {
+    if (wide_pointer && host_index >= 0 && get_device_flag(host_index, memory_oversold)) {
       metrics_record_uva_fallback(host_index);
       LOGGER(VERBOSE, "cuMemAllocPitch OOM, try using unified memory allocation (oversold), size: %zu, ret: %d, str: %s",
                        request_size, ret, CUDA_ERROR(cuda_library_entry, ret));
@@ -4707,12 +4674,12 @@ ALLOCATED_TO_GPU:
     goto DONE;
   }
 ALLOCATED_TO_UVA:
-  ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemAllocManaged, dptr, request_size, CU_MEM_ATTACH_GLOBAL);
+  ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemAllocManaged, modern_ptr, request_size, CU_MEM_ATTACH_GLOBAL);
   LOGGER(VERBOSE, "cuMemAllocManaged to allocate unified memory (oversold), size: %zu, ret: %d, str: %s",
                   request_size, ret, CUDA_ERROR(cuda_library_entry, ret));
   if (likely(ret == CUDA_SUCCESS)) {
-    *pPitch = guess_pitch;
-    malloc_gpu_virt_memory(*dptr, request_size, MEMORY_TYPE_UVA_SYNC, host_index);
+    *modern_pitch = guess_pitch;
+    malloc_gpu_virt_memory(*modern_ptr, request_size, MEMORY_TYPE_UVA_SYNC, host_index);
     /* Deferred past the unlock below: cuMemAdvise is a driver call, and
      * holding the cross-process per-device lock across it would make every
      * other allocator in the container wait on it for no reason. */
@@ -4723,7 +4690,7 @@ ALLOCATED_TO_UVA:
 DONE:
   unlock_gpu_device(&lock);
   if (hint_bytes) {
-    uva_apply_residency_hint(*dptr, hint_bytes, device, host_index);
+    uva_apply_residency_hint(*modern_ptr, hint_bytes, device, host_index);
   }
   return ret;
 }
@@ -4731,12 +4698,12 @@ DONE:
 
 CUresult cuMemAllocPitch_v2(CUdeviceptr *dptr, size_t *pPitch, size_t WidthInBytes,
                             size_t Height, unsigned int ElementSizeBytes) {
-  return _cuMemAllocPitch(dptr, pPitch, WidthInBytes, Height, ElementSizeBytes);
+  return _cuMemAllocPitch(dptr, pPitch, WidthInBytes, Height, ElementSizeBytes, CUDA_ENTRY_ENUM(cuMemAllocPitch_v2));
 }
 
-CUresult cuMemAllocPitch(CUdeviceptr *dptr, size_t *pPitch, size_t WidthInBytes,
-                         size_t Height, unsigned int ElementSizeBytes) {
-  return _cuMemAllocPitch(dptr, pPitch, WidthInBytes, Height, ElementSizeBytes);
+CUresult cuMemAllocPitch(CUdeviceptr_v1 *dptr, unsigned int *pPitch, unsigned int WidthInBytes,
+                         unsigned int Height, unsigned int ElementSizeBytes) {
+  return _cuMemAllocPitch(dptr, pPitch, WidthInBytes, Height, ElementSizeBytes, CUDA_ENTRY_ENUM(cuMemAllocPitch));
 }
 
 CUresult cuMemAllocAsync(CUdeviceptr *dptr, size_t bytesize, CUstream hStream) {
@@ -4913,7 +4880,7 @@ static CUresult array_create_finish(CUresult ret, CUarray *handle, CUdevice devi
   return ret;
 }
 
-CUresult _cuArrayCreate(CUarray *pHandle, const CUDA_ARRAY_DESCRIPTOR *pAllocateArray) {
+static CUresult _cuArrayCreate(CUarray *pHandle, const CUDA_ARRAY_DESCRIPTOR *pAllocateArray, const void *driver_desc, cuda_entry_enum_t entry) {
   CUresult ret;
   CUdevice device = -1;
   gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
@@ -4955,13 +4922,7 @@ CUresult _cuArrayCreate(CUarray *pHandle, const CUDA_ARRAY_DESCRIPTOR *pAllocate
     goto DONE;
   }
 CALL:
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuArrayCreate_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuArrayCreate_v2, pHandle, pAllocateArray);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuArrayCreate))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuArrayCreate, pHandle, pAllocateArray);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
+  ret = CUDA_ENTRY_CHECK_SELECTED(cuda_library_entry, entry, pHandle, driver_desc);
   ret = array_create_finish(ret, pHandle, device, host_index, &lock);
 DONE:
   unlock_gpu_device(&lock);
@@ -4969,14 +4930,24 @@ DONE:
 }
 
 CUresult cuArrayCreate_v2(CUarray *pHandle, const CUDA_ARRAY_DESCRIPTOR *pAllocateArray) {
-  return _cuArrayCreate(pHandle, pAllocateArray);
+  return _cuArrayCreate(pHandle, pAllocateArray, pAllocateArray, CUDA_ENTRY_ENUM(cuArrayCreate_v2));
 }
 
-CUresult cuArrayCreate(CUarray *pHandle, const CUDA_ARRAY_DESCRIPTOR *pAllocateArray) {
-  return _cuArrayCreate(pHandle, pAllocateArray);
+CUresult cuArrayCreate(CUarray *pHandle, const CUDA_ARRAY_DESCRIPTOR_v1 *pAllocateArray) {
+  CUDA_ARRAY_DESCRIPTOR desc;
+  if (pAllocateArray != NULL) {
+    desc = (CUDA_ARRAY_DESCRIPTOR){
+        .Width = pAllocateArray->Width,
+        .Height = pAllocateArray->Height,
+        .Format = pAllocateArray->Format,
+        .NumChannels = pAllocateArray->NumChannels,
+    };
+  }
+  return _cuArrayCreate(pHandle, pAllocateArray == NULL ? NULL : &desc, pAllocateArray,
+                     CUDA_ENTRY_ENUM(cuArrayCreate));
 }
 
-CUresult _cuArray3DCreate(CUarray *pHandle, const CUDA_ARRAY3D_DESCRIPTOR *pAllocateArray) {
+static CUresult _cuArray3DCreate(CUarray *pHandle, const CUDA_ARRAY3D_DESCRIPTOR *pAllocateArray, const void *driver_desc, cuda_entry_enum_t entry) {
   CUresult ret;
   CUdevice device = -1;
   gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
@@ -5007,13 +4978,7 @@ CUresult _cuArray3DCreate(CUarray *pHandle, const CUDA_ARRAY3D_DESCRIPTOR *pAllo
     goto DONE;
   }
 CALL:
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuArray3DCreate_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuArray3DCreate_v2, pHandle, pAllocateArray);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuArray3DCreate))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuArray3DCreate, pHandle, pAllocateArray);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
+  ret = CUDA_ENTRY_CHECK_SELECTED(cuda_library_entry, entry, pHandle, driver_desc);
   if (pAllocateArray != NULL &&
       !(pAllocateArray->Flags & (CUDA_ARRAY3D_SPARSE | CUDA_ARRAY3D_DEFERRED_MAPPING))) {
     ret = array_create_finish(ret, pHandle, device, host_index, &lock);
@@ -5026,11 +4991,23 @@ DONE:
 }
 
 CUresult cuArray3DCreate_v2(CUarray *pHandle, const CUDA_ARRAY3D_DESCRIPTOR *pAllocateArray) {
-  return _cuArray3DCreate(pHandle, pAllocateArray);
+  return _cuArray3DCreate(pHandle, pAllocateArray, pAllocateArray, CUDA_ENTRY_ENUM(cuArray3DCreate_v2));
 }
 
-CUresult cuArray3DCreate(CUarray *pHandle, const CUDA_ARRAY3D_DESCRIPTOR *pAllocateArray) {
-  return _cuArray3DCreate(pHandle, pAllocateArray);
+CUresult cuArray3DCreate(CUarray *pHandle, const CUDA_ARRAY3D_DESCRIPTOR_v1 *pAllocateArray) {
+  CUDA_ARRAY3D_DESCRIPTOR desc;
+  if (pAllocateArray != NULL) {
+    desc = (CUDA_ARRAY3D_DESCRIPTOR){
+        .Width = pAllocateArray->Width,
+        .Height = pAllocateArray->Height,
+        .Depth = pAllocateArray->Depth,
+        .Format = pAllocateArray->Format,
+        .NumChannels = pAllocateArray->NumChannels,
+        .Flags = pAllocateArray->Flags,
+    };
+  }
+  return _cuArray3DCreate(pHandle, pAllocateArray == NULL ? NULL : &desc, pAllocateArray,
+                     CUDA_ENTRY_ENUM(cuArray3DCreate));
 }
 
 CUresult cuMipmappedArrayCreate(CUmipmappedArray *pHandle,
@@ -5180,17 +5157,25 @@ CUresult cuMemRelease(CUmemGenericAllocationHandle handle) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemRelease, handle);
 }
 
-CUresult _cuDeviceTotalMem(size_t *bytes, CUdevice dev) {
-  CUresult ret = CUDA_ERROR_NOT_FOUND;
+/* This auxiliary query uses storage and a driver entry of the same width. */
+static size_t get_native_total_memory(cuda_entry_enum_t entry) {
+  if (entry != CUDA_ENTRY_ENUM(cuMemGetInfo)) {
+    size_t free_unused = 0, total = 0;
+    CUresult ret = CUDA_ENTRY_CHECK_SELECTED(cuda_library_entry, entry, &free_unused, &total);
+    return ret == CUDA_SUCCESS ? total : 0;
+  }
+  unsigned int free_unused = 0, total = 0;
+  CUresult ret = CUDA_ENTRY_CHECK_SELECTED(cuda_library_entry, entry, &free_unused, &total);
+  return ret == CUDA_SUCCESS ? total : 0;
+}
+
+static CUresult _cuDeviceTotalMem(void *bytes, CUdevice dev, cuda_entry_enum_t entry) {
+  const int legacy_width = entry == CUDA_ENTRY_ENUM(cuDeviceTotalMem);
   /* Ask the driver first, with the caller's own pointer: a NULL `bytes` is
    * then handled by whatever policy the driver has, and a device the driver
    * would refuse (lost, not initialised) produces the driver's error instead
    * of us reporting a configured size for a device that isn't answering. */
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceTotalMem_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuDeviceTotalMem_v2, bytes, dev);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceTotalMem))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuDeviceTotalMem, bytes, dev);
-  }
+  CUresult ret = CUDA_ENTRY_CHECK_SELECTED(cuda_library_entry, entry, bytes, dev);
   if (unlikely(ret != CUDA_SUCCESS)) {
     return ret;
   }
@@ -5207,44 +5192,34 @@ CUresult _cuDeviceTotalMem(size_t *bytes, CUdevice dev) {
   device_t dsnap = get_device_snapshot(host_index);
   if (dsnap.memory_limit && bytes != NULL) {
     size_t configured = dsnap.total_memory;
-    if (dsnap.memory_oversold) {
-      *bytes = configured;
-    } else {
-      CUresult sub = CUDA_ERROR_NOT_FOUND;
-      size_t real_total = 0, real_free_unused = 0;
-      if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemGetInfo_v2))) {
-        sub = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemGetInfo_v2, &real_free_unused, &real_total);
-      } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemGetInfo))) {
-        sub = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemGetInfo, &real_free_unused, &real_total);
-      }
-      *bytes = (sub == CUDA_SUCCESS && real_total > 0 && real_total < configured) ? real_total : configured;
+    if (!dsnap.memory_oversold) {
+      size_t real_total = get_native_total_memory(legacy_width
+          ? CUDA_ENTRY_ENUM(cuMemGetInfo) : CUDA_ENTRY_ENUM(cuMemGetInfo_v2));
+      if (real_total > 0 && real_total < configured) configured = real_total;
     }
+    if (!legacy_width) *(size_t *)bytes = configured;
+    else *(unsigned int *)bytes = configured > UINT_MAX ? UINT_MAX : (unsigned int)configured;
   }
   return ret;
 }
 
 CUresult cuDeviceTotalMem_v2(size_t *bytes, CUdevice dev) {
-  return _cuDeviceTotalMem(bytes, dev);
+return _cuDeviceTotalMem(bytes, dev, CUDA_ENTRY_ENUM(cuDeviceTotalMem_v2));
 }
 
-CUresult cuDeviceTotalMem(size_t *bytes, CUdevice dev) {
-  return _cuDeviceTotalMem(bytes, dev);
+CUresult cuDeviceTotalMem(unsigned int *bytes, CUdevice dev) {
+return _cuDeviceTotalMem(bytes, dev, CUDA_ENTRY_ENUM(cuDeviceTotalMem));
 }
 
-CUresult _cuMemGetInfo(size_t *free, size_t *total) {
+static CUresult _cuMemGetInfo(void *free, void *total, cuda_entry_enum_t entry) {
+  const int legacy_width = entry == CUDA_ENTRY_ENUM(cuMemGetInfo);
   CUdevice device;
   gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
   CUresult ret = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device);
   if (unlikely(ret != CUDA_SUCCESS)) {
     goto DONE;
   }
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemGetInfo_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemGetInfo_v2, free, total);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemGetInfo))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemGetInfo, free, total);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
+  ret = CUDA_ENTRY_CHECK_SELECTED(cuda_library_entry, entry, free, total);
   if (unlikely(ret != CUDA_SUCCESS)) {
     goto DONE;
   }
@@ -5265,21 +5240,21 @@ CUresult _cuMemGetInfo(size_t *free, size_t *total) {
       actual_free  = (used + vmem_used) >= actual_total ? 0 : (actual_total - used - vmem_used);
     } else {
       if (total != NULL) {
-        actual_total = (*total > 0 && *total < configured) ? *total : configured;
+        size_t native_total = legacy_width ? *(unsigned int *)total : *(size_t *)total;
+        actual_total = (native_total > 0 && native_total < configured) ? native_total : configured;
       } else if (free != NULL) {
-        CUresult sub = CUDA_ERROR_NOT_FOUND;
-        size_t real_total = 0, real_free_unused = 0;
-        if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemGetInfo_v2))) {
-          sub = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemGetInfo_v2, &real_free_unused, &real_total);
-        } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemGetInfo))) {
-          sub = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemGetInfo, &real_free_unused, &real_total);
-        }
-        actual_total = (sub == CUDA_SUCCESS && real_total > 0 && real_total < configured) ? real_total : configured;
+        size_t native_total = get_native_total_memory(entry);
+        actual_total = (native_total > 0 && native_total < configured) ? native_total : configured;
       }
       actual_free  = (used + vmem_used) >= actual_total ? 0 : (actual_total - used - vmem_used);
     }
-    if (total != NULL) *total = actual_total;
-    if (free != NULL) *free = actual_free;
+    if (!legacy_width) {
+      if (total != NULL) *(size_t *)total = actual_total;
+      if (free != NULL) *(size_t *)free = actual_free;
+    } else {
+      if (total != NULL) *(unsigned int *)total = actual_total > UINT_MAX ? UINT_MAX : (unsigned int)actual_total;
+      if (free != NULL) *(unsigned int *)free = actual_free > UINT_MAX ? UINT_MAX : (unsigned int)actual_free;
+    }
   }
 DONE:
   unlock_gpu_device(&lock);
@@ -5287,11 +5262,11 @@ DONE:
 }
 
 CUresult cuMemGetInfo_v2(size_t *free, size_t *total) {
-  return _cuMemGetInfo(free, total);
+return _cuMemGetInfo(free, total, CUDA_ENTRY_ENUM(cuMemGetInfo_v2));
 }
 
-CUresult cuMemGetInfo(size_t *free, size_t *total) {
-  return _cuMemGetInfo(free, total);
+CUresult cuMemGetInfo(unsigned int *free, unsigned int *total) {
+return _cuMemGetInfo(free, total, CUDA_ENTRY_ENUM(cuMemGetInfo));
 }
 
 typedef struct {
@@ -7091,9 +7066,6 @@ static graph_run_ticket_t *graph_run_ticket(graph_run_ticket_t *t, const graph_m
  * capture the graph cost on success. We keep two distinct exported symbols
  * because the dynamic linker treats them as separate dlsym targets -- a
  * framework calling either name has to be intercepted on the right symbol. */
-extern CUresult _cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph,
-                                    CUgraphNode *phErrorNode, char *logBuffer,
-                                    size_t bufferSize);
 
 /* A conditional node's body graphs are created by the driver inside
  * cuGraphAddNode and returned through nodeParams->conditional.phGraph_out.
@@ -7538,14 +7510,13 @@ static CUresult graph_stack_abort_refused(graph_stack_check_t *check,
 
 static CUresult instantiate_and_capture(CUgraphExec *phGraphExec, CUgraph hGraph,
                                         CUgraphNode *phErrorNode, char *logBuffer,
-                                        size_t bufferSize) {
+                                        size_t bufferSize, cuda_entry_enum_t entry) {
   graph_stack_check_t check = {.lock = GPU_DEVICE_LOCK_INITIALIZER};
   if (phGraphExec != NULL) graph_stack_prepare(&check, hGraph);
   CUresult refused = graph_stack_refused(&check, phGraphExec, NULL);
   if (refused != CUDA_SUCCESS) return graph_stack_abort_refused(&check, phGraphExec, refused);
   graph_stack_begin(&check);
-  CUresult ret = _cuGraphInstantiate(phGraphExec, hGraph, phErrorNode,
-                                     logBuffer, bufferSize);
+  CUresult ret = CUDA_ENTRY_CHECK_SELECTED(cuda_library_entry, entry, phGraphExec, hGraph, phErrorNode, logBuffer, bufferSize);
   ret = graph_stack_finish(&check, phGraphExec, ret);
   if (ret == CUDA_SUCCESS && phGraphExec) {
     capture_graph_cost(*phGraphExec, hGraph, 0);
@@ -7557,14 +7528,14 @@ CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph,
                             CUgraphNode *phErrorNode, char *logBuffer,
                             size_t bufferSize) {
   return instantiate_and_capture(phGraphExec, hGraph, phErrorNode,
-                                 logBuffer, bufferSize);
+                                 logBuffer, bufferSize, CUDA_ENTRY_ENUM(cuGraphInstantiate));
 }
 
 CUresult cuGraphInstantiate_v2(CUgraphExec *phGraphExec, CUgraph hGraph,
                                CUgraphNode *phErrorNode, char *logBuffer,
                                size_t bufferSize) {
   return instantiate_and_capture(phGraphExec, hGraph, phErrorNode,
-                                 logBuffer, bufferSize);
+                                 logBuffer, bufferSize, CUDA_ENTRY_ENUM(cuGraphInstantiate_v2));
 }
 
 CUresult cuGraphInstantiateWithFlags(CUgraphExec *phGraphExec, CUgraph hGraph,
@@ -8072,14 +8043,18 @@ DONE:
   return ret;
 }
 
-static CUresult mem_free_with_sequence(CUdeviceptr dptr, uint64_t sequence) {
+static CUresult mem_free_with_sequence(CUdeviceptr dptr, uint64_t sequence, cuda_entry_enum_t entry) {
   CUresult ret;
   CUdevice device;
   ret = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device);
   if (unlikely(ret != CUDA_SUCCESS)) {
     goto DONE;
   }
-  ret = real_mem_free(dptr);
+  if (entry == CUDA_ENTRY_ENUM(cuMemFree)) {
+    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemFree, (CUdeviceptr_v1)dptr);
+  } else {
+    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemFree_v2, dptr);
+  }
   if (likely(ret == CUDA_SUCCESS)) {
     free_gpu_virt_memory(dptr, sequence);
     graph_held_release(dptr);
@@ -8088,18 +8063,18 @@ DONE:
   return ret;
 }
 
-static CUresult _cuMemFree(CUdeviceptr dptr) {
+static CUresult _cuMemFree(CUdeviceptr dptr, cuda_entry_enum_t entry) {
   uint64_t sequence;
   get_gpu_virt_memory_type(dptr, &sequence);
-  return mem_free_with_sequence(dptr, sequence);
+  return mem_free_with_sequence(dptr, sequence, entry);
 }
 
 CUresult cuMemFree_v2(CUdeviceptr dptr) {
-  return _cuMemFree(dptr);
+  return _cuMemFree(dptr, CUDA_ENTRY_ENUM(cuMemFree_v2));
 }
 
-CUresult cuMemFree(CUdeviceptr dptr) {
-  return _cuMemFree(dptr);
+CUresult cuMemFree(CUdeviceptr_v1 dptr) {
+  return _cuMemFree(dptr, CUDA_ENTRY_ENUM(cuMemFree));
 }
 
 /* Release a pointer that the oversold UVA fallback allocated with
@@ -8139,7 +8114,7 @@ static CUresult free_virt_memory_uva_on_stream(CUdeviceptr dptr, CUstream hStrea
   }
   LOGGER(VERBOSE, "cuMemFreeAsync on unified memory (oversold), dptr %lld, "
                   "falling back to cuMemFree", dptr);
-  return mem_free_with_sequence(dptr, sequence);
+  return mem_free_with_sequence(dptr, sequence, CUDA_ENTRY_ENUM(cuMemFree_v2));
 }
 
 CUresult cuMemFreeAsync(CUdeviceptr dptr, CUstream hStream) {
@@ -8314,14 +8289,13 @@ CUresult cuStreamEndCapture_ptsz(CUstream hStream, CUgraph *phGraph) {
  * V100, driver 580) and nothing can end that capture any more, so its charges go
  * here. Only the origin stream, which is what the registry holds: a stream merely
  * joined to a capture leaves it running. */
-extern CUresult _cuStreamDestroy(CUstream hStream);
 
-static CUresult stream_destroy_and_discharge(CUstream hStream) {
+static CUresult stream_destroy_and_discharge(CUstream hStream, cuda_entry_enum_t entry) {
   CUgraph capturing = capture_reg_graph(hStream, 0);
   /* Before the handle is given up: once it is, another thread's new stream can get the
    * same address, and its record would be the one forgotten. */
   if (hStream != NULL) graph_use_forget_stream(hStream);
-  CUresult ret = _cuStreamDestroy(hStream);
+  CUresult ret = CUDA_ENTRY_CHECK_SELECTED(cuda_library_entry, entry, hStream);
   if (ret == CUDA_SUCCESS && capturing != NULL) {
     free_gpu_virt_memory_by_graph(capturing);
     capture_reg_forget(capturing, NULL);
@@ -8330,11 +8304,11 @@ static CUresult stream_destroy_and_discharge(CUstream hStream) {
 }
 
 CUresult cuStreamDestroy_v2(CUstream hStream) {
-  return stream_destroy_and_discharge(hStream);
+  return stream_destroy_and_discharge(hStream, CUDA_ENTRY_ENUM(cuStreamDestroy_v2));
 }
 
 CUresult cuStreamDestroy(CUstream hStream) {
-  return stream_destroy_and_discharge(hStream);
+  return stream_destroy_and_discharge(hStream, CUDA_ENTRY_ENUM(cuStreamDestroy));
 }
 
 /* Before a synchronize: the launches that had returned by then, as a count (0: no record
@@ -8498,18 +8472,13 @@ static CUcontext primary_ctx_handle(CUdevice dev) {
   return ctx;
 }
 
-CUresult _cuCtxDestroy(CUcontext ctx) {
-  CUresult ret = CUDA_ERROR_NOT_FOUND;
+static CUresult _cuCtxDestroy(CUcontext ctx, cuda_entry_enum_t entry) {
   /* Before the driver frees its events: an event of ctx destroyed after that could be a
    * new one of the application's at the same address. Should the destroy fail, the
    * records are lost and their events leak, both harmless. */
   graph_use_forget_ctx(ctx);
   uint64_t through = gpu_virt_memory_sequence();
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuCtxDestroy_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxDestroy_v2, ctx);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuCtxDestroy))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxDestroy, ctx);
-  }
+  CUresult ret = CUDA_ENTRY_CHECK_SELECTED(cuda_library_entry, entry, ctx);
   if (ret == CUDA_SUCCESS) {
     free_gpu_virt_memory_by_ctx(ctx, through, 1);
     launch_stack_debt_forget(ctx);
@@ -8522,11 +8491,11 @@ CUresult _cuCtxDestroy(CUcontext ctx) {
 }
 
 CUresult cuCtxDestroy_v2(CUcontext ctx) {
-  return _cuCtxDestroy(ctx);
+  return _cuCtxDestroy(ctx, CUDA_ENTRY_ENUM(cuCtxDestroy_v2));
 }
 
 CUresult cuCtxDestroy(CUcontext ctx) {
-  return _cuCtxDestroy(ctx);
+  return _cuCtxDestroy(ctx, CUDA_ENTRY_ENUM(cuCtxDestroy));
 }
 
 CUresult cuCtxDetach(CUcontext ctx) {
@@ -8586,16 +8555,11 @@ static void primary_ctx_unlock(int host_index) {
 /* The handle is looked up BEFORE the call: the primary context reads as
  * inactive right after a reset or the last release (RTX 3080, driver 595),
  * and an inactive one is never looked up -- retaining it would create it. */
-CUresult _cuDevicePrimaryCtxRelease(CUdevice dev) {
+static CUresult _cuDevicePrimaryCtxRelease(CUdevice dev, cuda_entry_enum_t entry) {
   int host_index = primary_ctx_lock(dev);
   CUcontext ctx = primary_ctx_handle(dev);
   uint64_t through = ctx != NULL ? gpu_virt_memory_sequence() : 0;
-  CUresult ret = CUDA_ERROR_NOT_FOUND;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuDevicePrimaryCtxRelease_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuDevicePrimaryCtxRelease_v2, dev);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuDevicePrimaryCtxRelease))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuDevicePrimaryCtxRelease, dev);
-  }
+  CUresult ret = CUDA_ENTRY_CHECK_SELECTED(cuda_library_entry, entry, dev);
   if (ret == CUDA_SUCCESS && ctx != NULL && primary_ctx_active(dev) == 0) {
     free_gpu_virt_memory_by_ctx(ctx, through, 1);
     launch_stack_debt_forget(ctx);
@@ -8613,24 +8577,19 @@ CUresult _cuDevicePrimaryCtxRelease(CUdevice dev) {
  * automatically reset once the last reference to it is released"); any other
  * release leaves it, and its captures, alive. */
 CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev) {
-  return _cuDevicePrimaryCtxRelease(dev);
+  return _cuDevicePrimaryCtxRelease(dev, CUDA_ENTRY_ENUM(cuDevicePrimaryCtxRelease_v2));
 }
 
 CUresult cuDevicePrimaryCtxRelease(CUdevice dev) {
-  return _cuDevicePrimaryCtxRelease(dev);
+  return _cuDevicePrimaryCtxRelease(dev, CUDA_ENTRY_ENUM(cuDevicePrimaryCtxRelease));
 }
 
-CUresult _cuDevicePrimaryCtxReset(CUdevice dev) {
+static CUresult _cuDevicePrimaryCtxReset(CUdevice dev, cuda_entry_enum_t entry) {
   int host_index = primary_ctx_lock(dev);
   CUcontext ctx = primary_ctx_handle(dev);
-  CUresult ret = CUDA_ERROR_NOT_FOUND;
   graph_use_forget_ctx(ctx);   /* before its events go: see _cuCtxDestroy() */
   uint64_t through = ctx != NULL ? gpu_virt_memory_sequence() : 0;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuDevicePrimaryCtxReset_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuDevicePrimaryCtxReset_v2, dev);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuDevicePrimaryCtxReset))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuDevicePrimaryCtxReset, dev);
-  }
+  CUresult ret = CUDA_ENTRY_CHECK_SELECTED(cuda_library_entry, entry, dev);
   if (ret == CUDA_SUCCESS && ctx != NULL) {
     free_gpu_virt_memory_by_ctx(ctx, through, 1);
     launch_stack_debt_forget(ctx);
@@ -8644,11 +8603,11 @@ CUresult _cuDevicePrimaryCtxReset(CUdevice dev) {
 }
 
 CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
-  return _cuDevicePrimaryCtxReset(dev);
+  return _cuDevicePrimaryCtxReset(dev, CUDA_ENTRY_ENUM(cuDevicePrimaryCtxReset_v2));
 }
 
 CUresult cuDevicePrimaryCtxReset(CUdevice dev) {
-  return _cuDevicePrimaryCtxReset(dev);
+  return _cuDevicePrimaryCtxReset(dev, CUDA_ENTRY_ENUM(cuDevicePrimaryCtxReset));
 }
 
 /* Lazy CUDA libraries load their module data into a context on the first call
@@ -8984,26 +8943,20 @@ static CUresult ctx_created(const driver_growth_t *g, CUcontext *pctx, CUresult 
   return CUDA_ERROR_OUT_OF_MEMORY;
 }
 
-CUresult _cuCtxCreate(CUcontext *pctx, unsigned int flags, CUdevice dev) {
+static CUresult _cuCtxCreate(CUcontext *pctx, unsigned int flags, CUdevice dev, cuda_entry_enum_t entry) {
   CUresult ret;
   driver_growth_t g;
   driver_growth_begin(&g, dev);
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuCtxCreate_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxCreate_v2, pctx, flags, dev);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuCtxCreate))){
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxCreate, pctx, flags, dev);
-  } else {
-    ret = CUDA_ERROR_NOT_FOUND;
-  }
+  ret = CUDA_ENTRY_CHECK_SELECTED(cuda_library_entry, entry, pctx, flags, dev);
   return ctx_created(&g, pctx, ret);
 }
 
 CUresult cuCtxCreate_v2(CUcontext *pctx, unsigned int flags, CUdevice dev) {
-  return _cuCtxCreate(pctx, flags, dev);
+  return _cuCtxCreate(pctx, flags, dev, CUDA_ENTRY_ENUM(cuCtxCreate_v2));
 }
 
 CUresult cuCtxCreate(CUcontext *pctx, unsigned int flags, CUdevice dev) {
-  return _cuCtxCreate(pctx, flags, dev);
+  return _cuCtxCreate(pctx, flags, dev, CUDA_ENTRY_ENUM(cuCtxCreate));
 }
 
 CUresult cuCtxCreate_v3(CUcontext *pctx, CUexecAffinityParam *paramsArray,
@@ -9555,15 +9508,10 @@ static void launch_stack_end(launch_stack_t *stack, CUresult result) {
   pthread_mutex_unlock(&g_ctx_limit_lock[stack->host_index]);
 }
 
-CUresult _cuMemHostRegister(void *p, size_t bytesize, unsigned int Flags) {
+static CUresult _cuMemHostRegister(void *p, size_t bytesize, unsigned int Flags, cuda_entry_enum_t entry) {
   driver_growth_t g;
   driver_growth_begin_current(&g);
-  CUresult ret = CUDA_ERROR_NOT_FOUND;
-  if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemHostRegister_v2))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemHostRegister_v2, p, bytesize, Flags);
-  } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuMemHostRegister))) {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemHostRegister, p, bytesize, Flags);
-  }
+  CUresult ret = CUDA_ENTRY_CHECK_SELECTED(cuda_library_entry, entry, p, bytesize, Flags);
   if (ret == CUDA_SUCCESS && driver_growth_refused(&g)) {
     CUresult undo = CUDA_INTERNAL_CHECK(cuda_library_entry, cuMemHostUnregister, p);
     if (undo == CUDA_SUCCESS) return CUDA_ERROR_OUT_OF_MEMORY;
@@ -9573,11 +9521,11 @@ CUresult _cuMemHostRegister(void *p, size_t bytesize, unsigned int Flags) {
 }
 
 CUresult cuMemHostRegister_v2(void *p, size_t bytesize, unsigned int Flags) {
-  return _cuMemHostRegister(p, bytesize, Flags);
+  return _cuMemHostRegister(p, bytesize, Flags, CUDA_ENTRY_ENUM(cuMemHostRegister_v2));
 }
 
 CUresult cuMemHostRegister(void *p, size_t bytesize, unsigned int Flags) {
-  return _cuMemHostRegister(p, bytesize, Flags);
+  return _cuMemHostRegister(p, bytesize, Flags, CUDA_ENTRY_ENUM(cuMemHostRegister));
 }
 
 CUresult cuMemHostAlloc(void **pp, size_t bytesize, unsigned int Flags) {

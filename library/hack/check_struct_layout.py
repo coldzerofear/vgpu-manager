@@ -60,10 +60,22 @@ def set_root(root: Path) -> None:
 
 set_root(ROOT)
 
+REAL_CUDA_HEADER = "#define __CUDA_API_VERSION_INTERNAL\n#include <cuda.h>"
+
 # Hand-curated offsetof audits for ABI-conflict families. These are the
 # structs whose field ORDER matters for CUDA 11/12 <-> CUDA 13 calling
 # convention, so a size-only check is not enough.
 ABI_CONFLICT_OFFSET_CHECKS = [
+    ("CUDA_ARRAY_DESCRIPTOR_v1", ["Width", "Height", "Format", "NumChannels"]),
+    ("CUDA_ARRAY3D_DESCRIPTOR_v1", ["Width", "Height", "Depth", "Format", "NumChannels", "Flags"]),
+    ("CUDA_MEMCPY2D_v1", ["srcXInBytes", "srcY", "srcMemoryType", "srcHost", "srcDevice",
+                         "srcArray", "srcPitch", "dstXInBytes", "dstY", "dstMemoryType",
+                         "dstHost", "dstDevice", "dstArray", "dstPitch", "WidthInBytes", "Height"]),
+    ("CUDA_MEMCPY3D_v1", ["srcXInBytes", "srcY", "srcZ", "srcLOD", "srcMemoryType", "srcHost",
+                         "srcDevice", "srcArray", "reserved0", "srcPitch", "srcHeight",
+                         "dstXInBytes", "dstY", "dstZ", "dstLOD", "dstMemoryType", "dstHost",
+                         "dstDevice", "dstArray", "reserved1", "dstPitch", "dstHeight",
+                         "WidthInBytes", "Height", "Depth"]),
     ("CUlaunchConfig", ["gridDimX", "gridDimY", "gridDimZ", "blockDimX", "blockDimY",
                         "blockDimZ", "sharedMemBytes", "hStream", "attrs", "numAttrs"]),
     ("CUctxCreateParams", ["execAffinityParams", "numExecAffinityParams", "cigParams"]),
@@ -186,7 +198,7 @@ def filter_real_structs(workdir: Path, cuda_include: Path,
     survivors: list[StructDecl] = []
     for sd in candidates:
         src = (
-            "#include <cuda.h>\n"
+            f"{REAL_CUDA_HEADER}\n"
             "#include <stddef.h>\n"
             f"static char _probe[sizeof({sd.public})];\n"
             "int main(void) { return (int)sizeof(_probe); }\n"
@@ -223,7 +235,7 @@ def filter_real_fields(workdir: Path, cuda_include: Path,
         present: list[str] = []
         for f in fields:
             src = (
-                "#include <cuda.h>\n"
+                f"{REAL_CUDA_HEADER}\n"
                 "#include <stddef.h>\n"
                 f"static char _probe[offsetof({name}, {f}) + 1];\n"
                 "int main(void) { return (int)sizeof(_probe); }\n"
@@ -242,9 +254,9 @@ def filter_real_fields(workdir: Path, cuda_include: Path,
     return kept, dropped
 
 
-def build_size_probe(header_include: str, structs: list[StructDecl]) -> str:
+def build_size_probe(header: str, structs: list[StructDecl]) -> str:
     lines = [
-        f"#include {header_include}",
+        header,
         "#include <stdio.h>",
         "#include <stddef.h>",
         "int main(void) {",
@@ -258,10 +270,10 @@ def build_size_probe(header_include: str, structs: list[StructDecl]) -> str:
     return "\n".join(lines)
 
 
-def build_offset_probe(header_include: str,
+def build_offset_probe(header: str,
                        items: list[tuple[str, list[str]]]) -> str:
     lines = [
-        f"#include {header_include}",
+        header,
         "#include <stdio.h>",
         "#include <stddef.h>",
         "int main(void) {",
@@ -349,8 +361,8 @@ def main() -> int:
               f"({len(only_ours)} only in our subset)")
 
         # Phase 2: compare sizes.
-        our_probe = build_size_probe('"include/cuda-subset.h"', shared)
-        real_probe = build_size_probe("<cuda.h>", shared)
+        our_probe = build_size_probe('#include "include/cuda-subset.h"', shared)
+        real_probe = build_size_probe(REAL_CUDA_HEADER, shared)
 
         our_exe, err = build_exe(tmp_path, "our_size.c", our_probe, [ROOT])
         if our_exe is None:
@@ -389,8 +401,8 @@ def main() -> int:
                       f"absent from this <cuda.h>, skipped: "
                       f"{', '.join(dropped_fields)}")
         if offset_items:
-            our_probe = build_offset_probe('"include/cuda-subset.h"', offset_items)
-            real_probe = build_offset_probe("<cuda.h>", offset_items)
+            our_probe = build_offset_probe('#include "include/cuda-subset.h"', offset_items)
+            real_probe = build_offset_probe(REAL_CUDA_HEADER, offset_items)
             our_exe, err = build_exe(tmp_path, "our_off.c", our_probe, [ROOT])
             if our_exe is None:
                 errors.append(f"[OFFSET] our-side probe failed:\n{err}")

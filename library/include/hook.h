@@ -975,6 +975,7 @@ static inline int get_logger_print_level(void) {
  *                                 Fall back to name-based substitution.
  */
 void* lookup_cuda_hook_ptr(void *real_fn, const char *symbol, const char **name);
+int cuda_symbol_needs_exact_route(const char *symbol);
 
 /**
  * Record, once per symbol and at VERBOSE level, a driver symbol that went
