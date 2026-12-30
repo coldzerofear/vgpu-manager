@@ -190,6 +190,7 @@ spec:
           imagePullPolicy: IfNotPresent
           command: [bash, -c]
           args:
+            # bash -c makes the first operand after the script $0, which "$@" excludes: the "kubelet-plugin" item after the script is that $0 placeholder.
             - |-
               # Conditionally mask the params file to prevent this container from
               # recreating any missing GPU device nodes. This is necessary, for
@@ -201,6 +202,7 @@ spec:
                 mount --bind root/gpu-params /proc/driver/nvidia/params
               fi
               exec kubelet-plugin "$@"
+            - kubelet-plugin
             - --domain=nvidia.com
             - --kube-api-qps=20
             - --kube-api-burst=30
