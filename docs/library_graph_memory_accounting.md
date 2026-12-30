@@ -3354,3 +3354,15 @@ GTX 1050 Ti、580.196.07、CUDA 12.9、1536 MiB 非超卖配置，测试库 SHA2
 768 MiB 加 320 MiB filler 的四组合旧红新绿通过。旧库在过额设定时返回成功，候选返回 OOM 且保持原值、实占、余量。释放 filler 后同 context 重试成功，普通/Graph 读回 73，未越限。驻留后同值 setter 保留原生 `CUDA_ERROR_INVALID_VALUE`。EAGER/LAZY 均覆盖。脚本和日志 `/var/tmp/vgpu-heap-ledger.iBdE8S/`（最终运行 `final-check.sh`）。
 
 这不是默认支持范围。其他驱动和显式大尺寸、同 PID 多 context 并行、CUDA/Vulkan 混合活动、跨 UID 或 namespace、异常退出遗留、primary reset、未覆盖入口和文件 I/O 故障均未验证。尤其未确认当其他未被锁约束的操作也改变同一 PID 实占时，可以用采样差值冲销。生产部署前须建立适用范围内的归属和恢复合同，不能只凭实验开关扩大范围。
+
+### 多 context、异常退出及跨进程 CUDA/Vulkan
+
+实验记录改为 `heap-reservation-v2-<slot>`，按配额域下的设备和 context 独立记账，最多 32 个待结算项。属主使用 PID namespace、PID、`/proc/<pid>/stat` 启动 tick 和 CUDA context ID。账本读取时，在同一个设备锁下回收已确认不存在、已退出或 PID 已复用的记录；无法确认存活状态时保留。缺少 procfs 条目需要再确认 `ESRCH`。v1 实验文件没有在线迁移，测试使用私有锁目录。诚实范围仍是单可见 GTX 1050 Ti、580.196.07、CUDA 12.9、非超卖、每 heap 明确设为 512 MiB 以及原有两个提交入口。
+
+实验分支下的普通 CUDA `cuMemFree` 与普通 context 销毁改用同一个设备锁。销毁前取得 context ID，成功后只删除其记录；单卡下也覆盖销毁非当前 context。失样未确认时，同 PID 的后续普通 launch 或 Graph 实例化拒绝继续采样，普通释放或 peer 销毁会使先前失样对应的 PID 基线失效。该状态保守关闭预算，直到所涉 context 退出，避免用不再可归因的采样冲销。
+
+同一实验库 SHA256 `6dd363260ac20bbee1a25e1cd40235fb25e0fff419255a4bc96c8c5a4ade0424`，GTX 1050 Ti 节点。1536 MiB 配置下，8 条同 PID 并发中，两个 context 分别预留 514 MiB，两线程从 barrier 提交。仅使用一个或两个均使用时，真实增长分别为 514 或 1028 MiB，替换对应预留后共享余量不变。反序销毁逐个恢复正确的余量，覆盖另一个 context 当前及无当前 context。另 4 条注入失样用例验证 peer 销毁后无法错误冲销，目标销毁后恢复。
+
+8 条异常退出用例涵盖预留态及 backing 已驻留、结算仍待确认两阶段，均以 `SIGKILL` 结束属主。在剩余进程重新观察及申请时，余量恢复，申请成功。原 16 条双进程交错、失样恢复和未使用回收复跑通过；768 MiB 紧额仍为 4 条旧红和 4 条新绿。普通 launch/Graph 实例化以及 EAGER/LAZY 均覆盖。
+
+4 条独立 Vulkan 进程对照通过。Vulkan 在 CUDA 预留可见时按同一预算拒绝大分配；CUDA 正处在发布窗口时，Vulkan 释放自己的 16 MiB。CUDA 属主 PID 样本保持可归因，发布后余量只增加独立释放的 16 MiB，大请求仍拒绝，小请求成功。日志与运行脚本在 `/var/tmp/vgpu-heap-ledger-multi.vFS4iZ/`。支持证据覆盖上述 CUDA 多 context 入口、同 UID/PID namespace 的异常退出回收以及不同 PID 的 Vulkan 活动；同 PID CUDA/Vulkan 混合、异步释放、primary reset、其他驱动/尺寸/API、跨 namespace 和存储故障仍未验证。默认构建继续关闭实验。

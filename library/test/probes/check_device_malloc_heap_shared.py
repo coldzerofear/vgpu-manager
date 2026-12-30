@@ -9,6 +9,7 @@ import queue
 import re
 import subprocess
 import threading
+import time
 from contextlib import ExitStack
 
 
@@ -105,6 +106,8 @@ def main():
     parser.add_argument("--graph", action="store_true")
     parser.add_argument("--unused", action="store_true")
     parser.add_argument("--real-ledger", action="store_true", help="exercise the experimental library ledger")
+    parser.add_argument("--kill-owner", choices=("reserved", "uncertain"))
+    parser.add_argument("--vulkan-peer", help="path to vk_free_lock_probe")
     parser.add_argument("--heap-bytes", type=int)
     parser.add_argument("--max-backing-overhead-bytes", type=int)
     parser.add_argument(
@@ -136,6 +139,13 @@ def main():
         args.pause_handoff or not args.interleave_backing_bytes or not args.reservation_bytes
     ):
         parser.error("sample loss needs an interleaved allocation and reservation without a publish pause")
+    if args.kill_owner and (
+        not args.real_ledger or not args.reservation_bytes or
+        (args.kill_owner == "uncertain" and not args.lose_backing_sample)
+    ):
+        parser.error("owner death needs the experimental ledger and an active reservation")
+    if args.vulkan_peer and not (args.real_ledger and args.pause_handoff):
+        parser.error("the Vulkan peer needs a paused real-ledger handoff")
 
     env = os.environ.copy()
     for name in (
@@ -158,6 +168,11 @@ def main():
     common = [args.probe, args.cubin]
     initial = "before setter"
     with ExitStack() as stack:
+        vulkan = None
+        if args.vulkan_peer:
+            vulkan = Probe([args.vulkan_peer, "-", "mixed"], env, "vulkan")
+            stack.callback(vulkan.close)
+            vulkan.until("mixed: ready")
         observer = Probe(common + ["unused", args.uuid, "within"], observer_env, "observer")
         stack.callback(observer.close)
         observer.checkpoint(initial)
@@ -183,6 +198,18 @@ def main():
             equal(label, observer.allocate(size), expected)
             equal(f"{label} restored observer view", observer.view(initial), before)
 
+        def kill_and_recover():
+            target.process.kill()
+            deadline = time.monotonic() + 5
+            while True:
+                restored = observer.view(initial)[1]
+                if restored == idle_room or time.monotonic() >= deadline:
+                    equal("headroom recovered after owner SIGKILL", restored, idle_room)
+                    break
+                time.sleep(0.01)
+            equal("owner killed without context teardown", target.process.wait(timeout=5), -9)
+            check_admission("allocation after owner death", idle_room - (32 << 20), 0)
+
         base, room, _ = shared_view(initial)
         equal("second process charge", idle_room - room, base)
         target.command("next")
@@ -193,9 +220,13 @@ def main():
         effective = int(limit[1])
         equal("setter real growth", after_set, base)
         equal("setter reservation", room - set_room, args.reservation_bytes)
+        if args.kill_owner == "reserved":
+            kill_and_recover()
+            return
         target.command("next")
         before_use, use_room, _ = shared_view("before first use")
         equal("module and capture charge", set_room - use_room, before_use - after_set)
+        external_release = 0
         if args.interleave_backing_bytes is not None:
             # Keep a margin for the competing allocation's own driver overhead.
             margin = 32 << 20
@@ -208,9 +239,16 @@ def main():
             if abs(use_room - larger) < margin:
                 raise RuntimeError("pre-use reservation is too close to the competing admission boundary")
             check_admission("competing large allocation before use", larger, 0 if larger < use_room else 2)
+            if vulkan:
+                vulkan.command(f"deny {larger}")
+                vulkan.until("mixed: rejected")
         target.command("next")
         if args.pause_handoff:
             target.until("handoff: driver returned")
+            if vulkan:
+                vulkan.command("free")
+                vulkan.until("mixed: released")
+                external_release = 16 << 20
             waiting_size = larger if args.pause_handoff == "large" else smaller
             observer.command(f"alloc {waiting_size}")
             observer.until("admission: entering" if args.real_ledger else "handoff: allocation waiting")
@@ -248,8 +286,11 @@ def main():
         if args.real_ledger and args.lose_backing_sample:
             equal("uncertain ledger reports no available room", backed_room, 0)
         else:
-            equal("first-use net charge", use_room - backed_room, growth - consumed)
+            equal("first-use net charge", use_room - backed_room, growth - consumed - external_release)
         if args.lose_backing_sample:
+            if args.kill_owner == "uncertain":
+                kill_and_recover()
+                return
             target.command("retry sample")
             target.until("retry complete")
             recovered_used, recovered_room, _ = shared_view("after first use", already_paused=True)
@@ -266,14 +307,16 @@ def main():
         target.command("next")
         target.checkpoint("after context destroy")
         _, restored, _ = observer.view(initial)
-        equal("headroom after target context destroy", restored, idle_room)
+        equal("headroom after target context destroy", restored, idle_room + external_release)
         target.finish()
         _, restored, _ = observer.view(initial)
-        equal("headroom after target exit", restored, idle_room)
+        equal("headroom after target exit", restored, idle_room + external_release)
         for stage in ("after setter", "before first use", "after first use", "after context destroy"):
             observer.command("next")
             observer.checkpoint(stage)
         observer.finish()
+        if vulkan:
+            vulkan.finish()
 
 
 if __name__ == "__main__":

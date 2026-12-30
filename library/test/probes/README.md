@@ -301,6 +301,25 @@ This scope is the GTX 1050 Ti fixture on 580.196.07, with a 512 MiB
 explicit heap, ordinary default-stream launch and Graph instantiate
 with flags zero. The runtime switch requires the experimental build.
 
+For independent reservations inside one PID, run
+`probe_heap_context_concurrency CUBIN GPU_UUID direct|graph one|both`
+under the same private 1536 MiB configuration. Two CUDA threads submit
+at a barrier, with either one or both heaps used. The probe checks
+two charges, unchanged headroom as backing replaces those charges,
+and refunds when the two contexts are destroyed out of order.
+Use `loss` with `VGPU_TEST_HEAP_HANDOFF_SAMPLE_LOSS=1` to test that peer
+teardown invalidates the pending sample and that owner teardown restores
+headroom. The Python controller's `--kill-owner reserved|uncertain`
+asserts recovery from SIGKILL. The uncertain case requires
+`--lose-backing-sample` and the interleave backing size.
+
+For the mixed-process fixture, activate the actual vGPU Vulkan layer
+and supply `--vulkan-peer /path/to/vk_free_lock_probe` with
+`--real-ledger --pause-handoff large`. A separate Vulkan process holds
+16 MiB, attempts a large allocation while CUDA holds a reservation, then
+releases its 16 MiB before CUDA publishes the handoff. The controller
+checks that only the independent Vulkan release increases headroom.
+
 An optional build with `-DVGPU_PROBE_HEAP_CUPTI`, the local CUPTI headers,
 and `libcupti.so.12` records MEMORY2 activity and context IDs. Use only
 the headers paired with the local CUPTI library. The ordinary build

@@ -37,10 +37,41 @@ static void *run_release(void *arg) {
   return NULL;
 }
 
+static int mixed_peer(probe_vk_t *vk, const probe_nvml_t *nvml, int type) {
+  unsigned long long base = graphics_used(nvml);
+  VkDeviceMemory held;
+  VKCHECK(probe_vk_alloc(vk, type, 16 * MIB, NULL, &held));
+  if (graphics_used(nvml) != base + 16 * MIB) DIE("unexpected Vulkan peer growth");
+  puts("mixed: ready");
+  fflush(stdout);
+  char line[64];
+  while (fgets(line, sizeof(line), stdin)) {
+    unsigned long long requested;
+    if (sscanf(line, "deny %llu", &requested) == 1) {
+      VkDeviceMemory rejected = VK_NULL_HANDLE;
+      VkResult result = probe_vk_alloc(vk, type, requested, NULL, &rejected);
+      if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY || rejected != VK_NULL_HANDLE)
+        DIE("Vulkan allocation ignored the CUDA reservation");
+      puts("mixed: rejected");
+    } else if (!strcmp(line, "free\n") && held != VK_NULL_HANDLE) {
+      vk->vkFreeMemory(vk->device, held, NULL);
+      held = VK_NULL_HANDLE;
+      if (graphics_used(nvml) != base) DIE("Vulkan peer did not release its memory");
+      puts("mixed: released");
+    } else if (!strcmp(line, "next\n") && held == VK_NULL_HANDLE) {
+      return 0;
+    } else {
+      DIE("unexpected mixed peer command");
+    }
+    fflush(stdout);
+  }
+  return 1;
+}
+
 int main(int argc, char **argv) {
-  if (argc < 2 || argc > 3 || (argc == 3 && strcmp(argv[2], "wait")))
-    DIE("usage: %s device-lock-path [wait]", argv[0]);
-  int wait_for_unlock = argc == 3;
+  if (argc < 2 || argc > 3 || (argc == 3 && strcmp(argv[2], "wait") && strcmp(argv[2], "mixed")))
+    DIE("usage: %s device-lock-path [wait|mixed]", argv[0]);
+  int wait_for_unlock = argc == 3 && !strcmp(argv[2], "wait");
   probe_vk_t vk = {0};
   probe_nvml_t nvml;
   probe_vk_load(&vk);
@@ -52,6 +83,11 @@ int main(int argc, char **argv) {
   uint32_t heap = vk.mem.memoryTypes[type].heapIndex;
   if (vk.mem.memoryHeaps[heap].size != 1536 * MIB)
     DIE("expected the active 1536 MiB Vulkan limit");
+  if (argc == 3 && !strcmp(argv[2], "mixed")) {
+    int result = mixed_peer(&vk, &nvml, type);
+    probe_vk_close(&vk);
+    return result;
+  }
   unsigned long long base = graphics_used(&nvml);
   VkDeviceSize bytes = (getenv("VGPU_PROBE_HEAP_PEER_MATCH") ? 514 : 64) * MIB;
   VkDeviceMemory memory;
