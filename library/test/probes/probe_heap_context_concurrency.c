@@ -15,6 +15,8 @@
 #define MIB ((size_t)1 << 20)
 #define BACKING (514 * MIB)
 
+extern CUresult CUDAAPI cuMemFreeAsync_ptsz(CUdeviceptr ptr, CUstream stream);
+
 typedef struct {
   CUcontext context;
   CUmodule module;
@@ -162,7 +164,12 @@ static void CUDA_CB block_stream(void *arg) {
 }
 
 static int verify_async(CUcontext observer, nvmlDevice_t gpu, const char *cubin, bool graph,
-                        size_t idle_room, size_t idle_used) {
+                        const char *mode, size_t idle_room, size_t idle_used) {
+  bool legacy = !strcmp(mode, "async-legacy");
+  bool per_thread = !strcmp(mode, "async-ptds");
+  bool foreign = !strcmp(mode, "async-foreign");
+  bool retired = !strcmp(mode, "async-retired");
+  bool needs_owner_sync = legacy || per_thread || retired;
   int pools;
   CHECK_DRV_API(cuDeviceGetAttribute(&pools, CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED, 0));
   if (!pools) {
@@ -178,7 +185,9 @@ static int verify_async(CUcontext observer, nvmlDevice_t gpu, const char *cubin,
   CUdeviceptr ptr;
   CUmemoryPool pool;
   CHECK_DRV_API(CUCTX_CREATE(&peer, 0, 0));
-  CHECK_DRV_API(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING));
+  if (legacy) stream = CU_STREAM_LEGACY;
+  else if (per_thread) stream = CU_STREAM_PER_THREAD;
+  else CHECK_DRV_API(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING));
   CHECK_DRV_API(cuEventCreate(&completed, CU_EVENT_DISABLE_TIMING));
   CHECK_DRV_API(cuDeviceGetDefaultMemPool(&pool, 0));
   CHECK_DRV_API(cuMemAllocAsync(&ptr, 64 * MIB, stream));
@@ -189,8 +198,12 @@ static int verify_async(CUcontext observer, nvmlDevice_t gpu, const char *cubin,
   pthread_barrier_t gate;
   if (pthread_barrier_init(&gate, NULL, 2)) return 1;
   CHECK_DRV_API(cuLaunchHostFunc(stream, block_stream, &gate));
-  CUresult freed = cuMemFreeAsync(ptr, stream);
+  if (foreign) CHECK_DRV_API(cuCtxSetCurrent(target.context));
+  CUresult freed = per_thread ? cuMemFreeAsync_ptsz(ptr, NULL) :
+                               cuMemFreeAsync(ptr, legacy ? NULL : stream);
+  CHECK_DRV_API(cuCtxSetCurrent(peer));
   CUresult recorded = freed == CUDA_SUCCESS ? cuEventRecord(completed, stream) : freed;
+  CUresult destroyed = retired && recorded == CUDA_SUCCESS ? cuStreamDestroy(stream) : recorded;
   CUresult queued = recorded == CUDA_SUCCESS ? cuEventQuery(completed) : recorded;
   size_t pending_room = 0, pending_used = 0;
   int pending_ok = !view(observer, gpu, &pending_room, &pending_used) &&
@@ -199,8 +212,12 @@ static int verify_async(CUcontext observer, nvmlDevice_t gpu, const char *cubin,
   if (pending_ok && cuCtxSetCurrent(target.context) == CUDA_SUCCESS) denied = submit_result(&target);
   pthread_barrier_wait(&gate);
   pthread_barrier_destroy(&gate);
-  if (freed != CUDA_SUCCESS || recorded != CUDA_SUCCESS || queued != CUDA_ERROR_NOT_READY ||
-      !pending_ok || denied != CUDA_ERROR_OUT_OF_MEMORY) return 1;
+  if (freed != CUDA_SUCCESS || recorded != CUDA_SUCCESS || destroyed != CUDA_SUCCESS ||
+      queued != CUDA_ERROR_NOT_READY || !pending_ok || denied != CUDA_ERROR_OUT_OF_MEMORY) {
+    fprintf(stderr, "%s: free=%d record=%d destroy=%d event=%d quota=%d submit=%d\n",
+            mode, freed, recorded, destroyed, queued, pending_ok, denied);
+    return 1;
+  }
   puts("async free returned before the stream completed the release");
   CHECK_DRV_API(cuCtxSetCurrent(peer));
   struct timespec sleep = {.tv_nsec = 1000000};
@@ -211,10 +228,29 @@ static int verify_async(CUcontext observer, nvmlDevice_t gpu, const char *cubin,
   }
   CHECK_DRV_API(completed_rc);
   size_t completed_room, completed_used;
-  if (view(observer, gpu, &completed_room, &completed_used) ||
-      completed_room - pending_room != pending_used - completed_used) return 1;
+  /* Retiring an active stream can release driver storage between the two
+   * sequential readings in view(). Compare the quota and raw counters only
+   * once their deltas agree. */
+  for (int retry = 0; ; retry++) {
+    if (view(observer, gpu, &completed_room, &completed_used) ||
+        completed_room < pending_room || completed_used > pending_used) return 1;
+    if (completed_room - pending_room == pending_used - completed_used) break;
+    if (retry == 99) return 1;
+    nanosleep(&sleep, NULL);
+  }
   printf("event completed: PID residency=%zu, headroom=%zu\n",
          completed_used, completed_room);
+  if (needs_owner_sync) {
+    CHECK_DRV_API(cuCtxSetCurrent(target.context));
+    CHECK_DRV_API(cuCtxSynchronize());
+    if (submit_result(&target) != CUDA_ERROR_OUT_OF_MEMORY) {
+      fputs("synchronizing the wrong context lifted the release fence\n", stderr);
+      return 1;
+    }
+    CHECK_DRV_API(cuCtxSetCurrent(peer));
+    CHECK_DRV_API(cuCtxSynchronize());
+    puts("only the owning context synchronization cleared the pending free");
+  }
   CHECK_DRV_API(cuCtxSetCurrent(peer));
   CHECK_DRV_API(cuMemPoolTrimTo(pool, 0));
   size_t trimmed_room, trimmed_used;
@@ -230,7 +266,7 @@ static int verify_async(CUcontext observer, nvmlDevice_t gpu, const char *cubin,
       backed_used - trimmed_used != BACKING) return 1;
   CHECK_DRV_API(cuCtxSetCurrent(peer));
   CHECK_DRV_API(cuEventDestroy(completed));
-  CHECK_DRV_API(cuStreamDestroy(stream));
+  if (!legacy && !per_thread && !retired) CHECK_DRV_API(cuStreamDestroy(stream));
   CHECK_DRV_API(cuCtxDestroy(peer));
   size_t room, used;
   if (view(observer, gpu, &room, &used) || backed_used <= used ||
@@ -298,8 +334,12 @@ int main(int argc, char **argv) {
   if (argc != 5 || (strcmp(argv[3], "direct") && strcmp(argv[3], "graph")) ||
       (strcmp(argv[4], "one") && strcmp(argv[4], "both") && strcmp(argv[4], "loss") &&
        strcmp(argv[4], "primary-reserved") && strcmp(argv[4], "primary-backed") &&
-       strcmp(argv[4], "primary-loss") && strcmp(argv[4], "async") && strcmp(argv[4], "async-capture"))) {
-    fprintf(stderr, "usage: %s cubin GPU-uuid direct|graph one|both|loss|primary-reserved|primary-backed|primary-loss|async|async-capture\n",
+       strcmp(argv[4], "primary-loss") && strcmp(argv[4], "async") && strcmp(argv[4], "async-capture") &&
+       strcmp(argv[4], "async-legacy") && strcmp(argv[4], "async-ptds") &&
+       strcmp(argv[4], "async-foreign") && strcmp(argv[4], "async-retired"))) {
+    fprintf(stderr, "usage: %s cubin GPU-uuid direct|graph "
+            "one|both|loss|primary-reserved|primary-backed|primary-loss|"
+            "async|async-capture|async-legacy|async-ptds|async-foreign|async-retired\n",
             argv[0]);
     return 2;
   }
@@ -317,9 +357,10 @@ int main(int argc, char **argv) {
   if (view(observer, gpu, &idle_room, &idle_used)) return 1;
   if (!strncmp(argv[4], "primary-", 8))
     return verify_primary(observer, gpu, argv[1], graph, argv[4], idle_room, idle_used);
-  if (!strcmp(argv[4], "async")) return verify_async(observer, gpu, argv[1], graph, idle_room, idle_used);
   if (!strcmp(argv[4], "async-capture"))
     return verify_captured_async(observer, gpu, argv[1], graph, idle_room, idle_used);
+  if (!strncmp(argv[4], "async", 5))
+    return verify_async(observer, gpu, argv[1], graph, argv[4], idle_room, idle_used);
   worker_t work[2] = {0};
   if (setup(&work[0], argv[1], true, graph) || setup(&work[1], argv[1], both, graph)) return 1;
   size_t room, used, reserved_room, backed_room, backed_used;

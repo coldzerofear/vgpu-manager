@@ -3388,3 +3388,13 @@ GTX 1050 Ti、驱动 580.196.07、CUDA 12.9；1536 MiB 同额、非超卖。实�
 四条 capture 对照验证了 global capture 中原生异步分配和释放仍形成恰好的两个节点，图可以实例化并执行。实验没有注入内部 event 或查询被捕获的 stream，也没有借该图的释放结果冲销 heap。context 销毁后，可用额度已经准确反映驱动留存的 64 MiB Graph pool，不存在遗留预留；夹具显式执行 Graph memory trim 后恢复初始实占和余量。未覆盖 capture 释放完成后的自动冲销、应用未销毁的已退休 stream、隐式流及异设备 stream。
 
 日志在 `/var/tmp/vgpu-heap-async-fence.DlD6Nh/`。实验库 SHA256 `cc9ec82eee8999051cb5f059baf87f533bd717ceb532cef3dd8423e7e7513ca3`。同 PID Vulkan 正常及失样、跨 PID Vulkan、primary reset、同 PID 双 context、SIGKILL、16 条原双进程交错与失样、以及 4 条旧红和 4 条新绿均复跑。默认构建不包含实验账本，CUDA 和 Vulkan 三组回归通过。
+
+### 隐式流、异 context 流与提前销毁流
+
+同一设备上的显式流按流的实际 context ID 登记，调用线程当前的 context 可以不同。仍存活的显式流以非阻塞查询确认完成。legacy、PTDS 和已经销毁的流以应用成功调用属主 context 的 `cuCtxSynchronize` 为完成依据。同步开始前记录提交序号，保留同期新提交的记录。其他 context 的同步不能清除这些记录。实验库自身不执行同步，也不在 capture 中插入 event 或节点。
+
+四类新用例均在回调阻塞时验证释放提交已返回、额度与 NVML 实占未变、目标 heap 首用被拒绝。专用应用 event 证明释放已过执行点。对需要属主同步的用例，测试先同步错误的 context 并再次验证拒绝，再同步属主。提前销毁流的驱动存储可能在两次独立采样之间回收，探针等待配额和 NVML 差值一致。后续还断言 pool trim 按实际下降字节恢复额度、目标 heap 进入实占时只结算一次，以及销毁后回到初始额度。例如普通 launch 的 EAGER 用例中，提前销毁流后回收 32 MiB，随后 trim 再返还 64 MiB。异 context 流的对应对照中，event 完成和 trim 均未降低实占，额度也没有增加。capture 对照保留原有的 alloc/free 两个节点。
+
+四类新用例覆盖 EAGER/LAZY、普通 launch 和 Graph 实例化，共 16 条。上一实验库 `c2c30b43` 的 16 条都在释放完成后仍无法恢复 heap 首用，候选全部通过。这 16 条连同同进程清理、CUDA/Vulkan、异步释放及 capture 等对照共 68 条。另复跑 16 条双进程交错和失样，以及 768 MiB 紧额的 4 条旧红及 4 条新绿。归档为 `/var/tmp/vgpu-heap-stream-owner.J3Zc0W/`。
+
+适用范围仍为单张可见 GTX 1050 Ti、驱动 580.196.07、CUDA 12.9、非超卖、显式 512 MiB heap、普通默认流 `cuLaunchKernel` 或 `cuGraphInstantiateWithFlags(flags=0)`。没有属主 `cuCtxSynchronize` 的隐式流和已销毁流继续保守阻止该进程的待结算 heap 首用。capture 中的异步释放继续按未知处理。其他硬件、heap 尺寸、跨设备异步流和其他同步入口没有完成同等验证，实验构建仍需显式启用。

@@ -332,17 +332,28 @@ instead releases after the missing sample and verifies that the reserve
 cannot be settled from the now-ambiguous PID delta.
 
 The context concurrency probe also accepts `primary-reserved`,
-`primary-backed`, `primary-loss`, `async`, and `async-capture`. Use the
-sample-loss switch for `primary-loss`. The `async` case uses a
-user-recorded event behind a blocked callback as an independent witness.
-It verifies refusal before completion, successful retry after
-completion, and credit only when NVML sees memory returned, even if the
-pool keeps freed bytes after that event. The experimental library only
-queries the explicit stream and inserts no event. The `async-capture`
-case verifies the captured graph has exactly the allocation and free
-nodes, can execute unchanged, and does not become evidence for a heap
-settlement. Use `VGPU_TEST_HEAP_ASYNC_TRACE=1` in the test build for the
-pending/completed/untracked markers.
+`primary-backed`, and `primary-loss`. Use the sample-loss switch for
+`primary-loss`.
+
+Run `async`, `async-legacy`, `async-ptds`, `async-foreign`, and
+`async-retired` with a 1536 MiB quota, both `direct` and `graph`, and
+both CUDA module-loading modes. An application event behind a blocked
+callback witnesses completion independently of the ledger. The foreign
+case submits from a different current context on the same device. The
+retired case destroys the stream while the callback is still blocked.
+The legacy and PTDS cases pass a null stream to their respective ABI
+entry points. Both implicit streams and the retired stream require a
+successful application `cuCtxSynchronize` on the owning context. The
+probe checks that synchronizing the other context leaves the fence in
+place. A live explicit stream can complete through a nonblocking query.
+The probe compares restored quota byte for byte with actual NVML
+reclamation, including any storage kept by the pool until trim.
+
+`async-capture` verifies that the captured graph still contains exactly
+the allocation and free nodes, can execute unchanged, and provides no
+evidence for a heap settlement. The library adds no capture nodes and
+forces no synchronization. Use `VGPU_TEST_HEAP_ASYNC_TRACE=1` in the
+test build to see the stream classification and completion markers.
 
 An optional build with `-DVGPU_PROBE_HEAP_CUPTI`, the local CUPTI headers,
 and `libcupti.so.12` records MEMORY2 activity and context IDs. Use only
