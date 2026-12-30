@@ -2067,7 +2067,7 @@ static CUgraphExec devices_graph(const CUdevice *devs, const size_t *sizes, int 
  * stream, with that device's headroom taken: refused. Only the first device was counted.
  * Contexts are made and headroom taken before parking: either takes long enough to make
  * the next launch one after an idle gap (see keep_busy). */
-static int other_context_count(CUcontext ctx, CUstream s1, CUstream s2) {
+static int other_context_count(CUcontext ctx, CUstream s1, CUstream s2, int failed_destroy) {
   int failed = 0;
   trim_pool();
   size_t x = headroom() / 4, one[1] = {x};
@@ -2076,6 +2076,13 @@ static int other_context_count(CUcontext ctx, CUstream s1, CUstream s2) {
   CUcontext other = NULL;
   CHECK_DRV_API(CUCTX_CREATE(&other, 0, g_dev));
   cuCtxSetCurrent(ctx);
+  if (failed_destroy) {
+    /* The running-pool tracker starts recording events after a second stream
+     * uses the device. This isolated case has no earlier Graph launches. */
+    CHECK_DRV_API(cuGraphLaunch(b, s2));
+    CHECK_DRV_API(cuStreamSynchronize(s2));
+    trim_pool();
+  }
   CUdeviceptr filler = fill_leaving(x * 3 / 2);   /* a's x, then half of b's */
   keep_busy();
   hold(s1);
@@ -2083,6 +2090,16 @@ static int other_context_count(CUcontext ctx, CUstream s1, CUstream s2) {
   double t0 = now_s();
   CUresult ra = cuGraphLaunch(a, s1);
   double took = now_s() - t0;
+  CUresult destroy = CUDA_SUCCESS;
+  if (failed_destroy) {
+    CUresult (*legacy_destroy)(CUcontext) = dlsym(RTLD_DEFAULT, "cuCtxDestroy");
+    destroy = legacy_destroy == NULL ? CUDA_ERROR_NOT_FOUND : legacy_destroy(ctx);
+    if (destroy != CUDA_ERROR_INVALID_CONTEXT) {
+      g_release = 1;
+      printf("  FAIL: legacy destroy of a non-current context returned %d\n", destroy);
+      return 1;
+    }
+  }
   cuCtxSetCurrent(ctx);
   CUresult rb = cuGraphLaunch(b, s2);
   g_release = 1;
@@ -2099,6 +2116,7 @@ static int other_context_count(CUcontext ctx, CUstream s1, CUstream s2) {
     printf("  FAIL: expected it refused, the graph on S1 counted\n");
     failed++;
   }
+  if (failed_destroy && ra != CUDA_SUCCESS) failed++;
   cuCtxDestroy(other);
   cuCtxSetCurrent(ctx);
   cuGraphExecDestroy(a);
@@ -2111,7 +2129,7 @@ static int other_context_and_device_count(CUcontext ctx, int dual_only) {
   CUstream s1 = NULL, s2 = NULL;
   CHECK_DRV_API(cuStreamCreate(&s1, CU_STREAM_NON_BLOCKING));
   CHECK_DRV_API(cuStreamCreate(&s2, CU_STREAM_NON_BLOCKING));
-  int failed = dual_only ? 0 : other_context_count(ctx, s1, s2);
+  int failed = dual_only ? 0 : other_context_count(ctx, s1, s2, 0);
   int count = 0;
   cuDeviceGetCount(&count);
   if (count < 2) {
@@ -2173,9 +2191,10 @@ int main(int argc, char **argv) {
   int explicit_sync_only = argc == 2 && strcmp(argv[1], "--explicit-sync") == 0;
   int instantiate_upload_only = argc == 2 && strcmp(argv[1], "--instantiate-upload") == 0;
   int mixed_only = argc == 2 && strcmp(argv[1], "--mixed") == 0;
+  int failed_destroy_only = argc == 2 && strcmp(argv[1], "--failed-legacy-destroy") == 0;
   if (argc != 1 && !context_free_only && !dual_only && !explicit_sync_only &&
-      !instantiate_upload_only && !mixed_only) {
-    fprintf(stderr, "Usage: %s [--context-free|--dual|--explicit-sync|--instantiate-upload|--mixed]\n", argv[0]);
+      !instantiate_upload_only && !mixed_only && !failed_destroy_only) {
+    fprintf(stderr, "Usage: %s [--context-free|--dual|--explicit-sync|--instantiate-upload|--mixed|--failed-legacy-destroy]\n", argv[0]);
     return 1;
   }
   if (!preloaded()) {
@@ -2195,6 +2214,15 @@ int main(int argc, char **argv) {
   CUcontext ctx;
   CHECK_DRV_API(CUCTX_CREATE(&ctx, 0, g_dev));
   CHECK_DRV_API(cuStreamCreate(&g_stream, CU_STREAM_NON_BLOCKING));
+  if (failed_destroy_only) {
+    CUstream peer_stream;
+    CHECK_DRV_API(cuStreamCreate(&peer_stream, CU_STREAM_NON_BLOCKING));
+    int failed = other_context_count(ctx, g_stream, peer_stream, 1);
+    CHECK_DRV_API(cuStreamDestroy(peer_stream));
+    CHECK_DRV_API(cuStreamDestroy(g_stream));
+    CHECK_DRV_API(cuCtxDestroy(ctx));
+    return vgpu_test_verdict(failed, 0);
+  }
   if (instantiate_upload_only || mixed_only) {
     int failed = mixed_only ? mixed_graph_admission() : instantiate_upload_admission();
     CHECK_DRV_API(cuStreamDestroy(g_stream));

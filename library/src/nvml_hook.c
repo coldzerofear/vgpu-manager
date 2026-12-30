@@ -192,10 +192,9 @@ nvmlReturn_t nvmlDeviceGetPersistenceMode(nvmlDevice_t device, nvmlEnableState_t
  * NVML_INTERNAL_CALL / nvml_library_entry, i.e. the real driver functions, so
  * these hooks cannot recurse into themselves via init_devices_mapping(). */
 
-/* A handle the caller obtained by any route is ours to serve only if it maps
- * back to an activated device in this session's config. */
+
 static int device_is_visible(nvmlDevice_t device) {
-  return config_visible_index_of(g_vgpu_config, get_host_device_index_by_nvml_device(device)) >= 0;
+  return get_host_device_index_by_nvml_device(device) >= 0;
 }
 
 static nvmlReturn_t device_get_count(unsigned int *deviceCount, nvml_entry_enum_t entry) {
@@ -234,19 +233,24 @@ static nvmlReturn_t device_get_handle_by_index(unsigned int index, nvmlDevice_t 
       return NVML_ERROR_INVALID_ARGUMENT;
     }
     if (entry == NVML_ENTRY_ENUM(nvmlDeviceGetHandleByIndex)) {
-      /* Legacy enumeration can omit devices that v2 includes. Resolve the
-       * session slot by identity before publishing a legacy handle. */
+      /* Legacy enumeration can omit devices that v2 includes. Compare UUIDs
+       * without consulting or updating the cache indexed by v2 enumeration. */
+      const device_t expected = get_device_snapshot(host_index);
       unsigned int count = 0;
       nvmlReturn_t ret = NVML_ENTRY_CHECK(nvml_library_entry, nvmlDeviceGetCount, &count);
       if (ret != NVML_SUCCESS) return ret;
       for (unsigned int candidate = 0; candidate < count; candidate++) {
         nvmlDevice_t handle = NULL;
         ret = NVML_ENTRY_CHECK_SELECTED(nvml_library_entry, entry, candidate, &handle);
-        if (ret == NVML_SUCCESS && get_host_device_index_by_nvml_device(handle) == host_index) {
+        if (ret == NVML_ERROR_FUNCTION_NOT_FOUND) return ret;
+        if (ret != NVML_SUCCESS || handle == NULL) continue;
+        char uuid[UUID_BUFFER_SIZE] = {0};
+        ret = NVML_INTERNAL_CALL(nvml_library_entry, nvmlDeviceGetUUID, handle, uuid, sizeof(uuid));
+        if (ret == NVML_ERROR_FUNCTION_NOT_FOUND) return ret;
+        if (ret == NVML_SUCCESS && strncmp(uuid, expected.uuid, sizeof(uuid)) == 0) {
           *device = handle;
           return NVML_SUCCESS;
         }
-        if (ret == NVML_ERROR_FUNCTION_NOT_FOUND) return ret;
       }
       return NVML_ERROR_NOT_FOUND;
     }

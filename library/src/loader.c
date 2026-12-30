@@ -2190,7 +2190,7 @@ void get_host_device_index_by_uuid(char *uuid, int *host_index) {
   }
 }
 
-int get_host_device_index_by_nvml_device(nvmlDevice_t device) {
+static int get_cached_host_index_by_nvml_device(nvmlDevice_t device) {
   int nvml_index;
   nvmlReturn_t ret = NVML_INTERNAL_CHECK(nvml_library_entry, nvmlDeviceGetIndex, device, &nvml_index);
   if (unlikely(ret)) {
@@ -2223,6 +2223,18 @@ int get_host_device_index_by_nvml_device(nvmlDevice_t device) {
   }
 DONE:
   pthread_mutex_unlock(&device_index_mutex);
+  return host_index;
+}
+
+int get_host_device_index_by_nvml_device(nvmlDevice_t device) {
+  if (!session_enabled()) return get_cached_host_index_by_nvml_device(device);
+  /* A session can supply handles from different native index namespaces. */
+  char uuid[UUID_BUFFER_SIZE] = {0};
+  int host_index = -1;
+  if (NVML_INTERNAL_CALL(nvml_library_entry, nvmlDeviceGetUUID, device, uuid, sizeof(uuid)) == NVML_SUCCESS) {
+    uuid[sizeof(uuid) - 1] = '\0';
+    get_host_device_index_by_uuid(uuid, &host_index);
+  }
   return host_index;
 }
 
@@ -2822,10 +2834,13 @@ void init_nvml_to_host_device_index() {
   }
 
   unsigned int device_count;
-  if (likely(NVML_FIND_ENTRY(nvml_library_entry, nvmlDeviceGetCount))) {
-    rt = NVML_INTERNAL_CALL(nvml_library_entry, nvmlDeviceGetCount, &device_count);
-  } else if (likely(NVML_FIND_ENTRY(nvml_library_entry, nvmlDeviceGetCount_v2))) {
+  int v2_enumeration = NVML_FIND_ENTRY(nvml_library_entry, nvmlDeviceGetCount_v2) &&
+                       NVML_FIND_ENTRY(nvml_library_entry, nvmlDeviceGetHandleByIndex_v2);
+  if (likely(v2_enumeration)) {
     rt = NVML_INTERNAL_CALL(nvml_library_entry, nvmlDeviceGetCount_v2, &device_count);
+  } else if (likely(NVML_FIND_ENTRY(nvml_library_entry, nvmlDeviceGetCount) &&
+                    NVML_FIND_ENTRY(nvml_library_entry, nvmlDeviceGetHandleByIndex))) {
+    rt = NVML_INTERNAL_CALL(nvml_library_entry, nvmlDeviceGetCount, &device_count);
   } else {
     rt = NVML_ERROR_FUNCTION_NOT_FOUND;
   }
@@ -2838,13 +2853,15 @@ void init_nvml_to_host_device_index() {
    * nvmlDeviceGetCount variant was found, and the else branch sets rt, on
    * which LOGGER(FATAL) exits the process before this loop. */
   for (int device_index = 0; device_index < device_count; device_index++) {
-    rt = _nvmlDeviceGetHandleByIndex(device_index, &device);
+    rt = v2_enumeration
+        ? NVML_INTERNAL_CALL(nvml_library_entry, nvmlDeviceGetHandleByIndex_v2, device_index, &device)
+        : NVML_INTERNAL_CALL(nvml_library_entry, nvmlDeviceGetHandleByIndex, device_index, &device);
     if (unlikely(rt)) {
       LOGGER(ERROR, "nvmlDeviceGetHandleByIndex call failed, nvml device: %d, return: %d, str: %s",
                      device_index, rt, NVML_ERROR(nvml_library_entry, rt));
       continue;
     }
-    get_host_device_index_by_nvml_device(device);
+    get_cached_host_index_by_nvml_device(device);
   }
 }
 

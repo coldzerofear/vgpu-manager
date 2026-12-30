@@ -5204,11 +5204,11 @@ static CUresult _cuDeviceTotalMem(void *bytes, CUdevice dev, cuda_entry_enum_t e
 }
 
 CUresult cuDeviceTotalMem_v2(size_t *bytes, CUdevice dev) {
-return _cuDeviceTotalMem(bytes, dev, CUDA_ENTRY_ENUM(cuDeviceTotalMem_v2));
+  return _cuDeviceTotalMem(bytes, dev, CUDA_ENTRY_ENUM(cuDeviceTotalMem_v2));
 }
 
 CUresult cuDeviceTotalMem(unsigned int *bytes, CUdevice dev) {
-return _cuDeviceTotalMem(bytes, dev, CUDA_ENTRY_ENUM(cuDeviceTotalMem));
+  return _cuDeviceTotalMem(bytes, dev, CUDA_ENTRY_ENUM(cuDeviceTotalMem));
 }
 
 static CUresult _cuMemGetInfo(void *free, void *total, cuda_entry_enum_t entry) {
@@ -5262,11 +5262,11 @@ DONE:
 }
 
 CUresult cuMemGetInfo_v2(size_t *free, size_t *total) {
-return _cuMemGetInfo(free, total, CUDA_ENTRY_ENUM(cuMemGetInfo_v2));
+  return _cuMemGetInfo(free, total, CUDA_ENTRY_ENUM(cuMemGetInfo_v2));
 }
 
 CUresult cuMemGetInfo(unsigned int *free, unsigned int *total) {
-return _cuMemGetInfo(free, total, CUDA_ENTRY_ENUM(cuMemGetInfo));
+  return _cuMemGetInfo(free, total, CUDA_ENTRY_ENUM(cuMemGetInfo));
 }
 
 typedef struct {
@@ -6464,8 +6464,10 @@ static pthread_mutex_t g_graph_use_lock = PTHREAD_MUTEX_INITIALIZER;
  * destroy, so a launch giving an event back never waits for an unrelated one, only a
  * context being destroyed does. Taken before g_graph_use_lock. */
 static pthread_rwlock_t g_graph_ev_lock = PTHREAD_RWLOCK_INITIALIZER;
-/* Bumped whenever a context's records are forgotten, under both locks. */
+/* Event destruction is disabled across native teardown. The generation also
+ * invalidates event tickets that were detached before a teardown began. */
 static uint64_t g_graph_ctx_gen;
+static unsigned int g_graph_ctx_teardowns;
 /* Numbers threads for their per-thread default stream. Never reused, unlike thread ids,
  * so a thread that exits leaves a record no new thread can be taken for. */
 static uint64_t g_graph_threads;
@@ -6580,13 +6582,41 @@ static int graph_running_of_ctx(void *cell, void *arg) {
   return r->ctx == (CUcontext)arg || (r->h.key2 != 0 && r->h.key == (uintptr_t)arg);
 }
 
-/* The context's events went with it: forgotten, not destroyed. Its held blocks did not. */
-static void graph_use_forget_ctx(CUcontext ctx) {
+typedef struct {
+  CUcontext ctx;
+  uint64_t through;
+} graph_ctx_retirement_t;
+
+static int graph_running_retired_ctx(void *cell, void *arg) {
+  const graph_running_t *r = cell;
+  const graph_ctx_retirement_t *retirement = arg;
+  return r->seq <= retirement->through && graph_running_of_ctx(cell, retirement->ctx);
+}
+
+/* Invalidate detached events before the native call, without holding a graph
+ * lock across a driver operation that may wait for device work. */
+static uint64_t graph_ctx_teardown_begin(CUcontext ctx) {
+  if (ctx == NULL) return 0;
+  pthread_rwlock_wrlock(&g_graph_ev_lock);
+  pthread_mutex_lock(&g_graph_use_lock);
+  uint64_t through = g_graph_running_seq;
+  g_graph_ctx_teardowns++;
+  g_graph_ctx_gen++;
+  pthread_mutex_unlock(&g_graph_use_lock);
+  pthread_rwlock_unlock(&g_graph_ev_lock);
+  return through;
+}
+
+static void graph_ctx_teardown_end(CUcontext ctx, uint64_t through, int destroyed) {
   if (ctx == NULL) return;
   pthread_rwlock_wrlock(&g_graph_ev_lock);
   pthread_mutex_lock(&g_graph_use_lock);
-  slot_table_retire_if(&g_graph_running, graph_running_of_ctx, ctx);
-  graph_running_count_locked();
+  if (destroyed) {
+    graph_ctx_retirement_t retirement = {ctx, through};
+    slot_table_retire_if(&g_graph_running, graph_running_retired_ctx, &retirement);
+    graph_running_count_locked();
+  }
+  g_graph_ctx_teardowns--;
   g_graph_ctx_gen++;
   pthread_mutex_unlock(&g_graph_use_lock);
   pthread_rwlock_unlock(&g_graph_ev_lock);
@@ -6627,6 +6657,7 @@ static void graph_use_reset_after_fork(void) {
   memset(g_graph_streams, 0, sizeof(g_graph_streams));
   g_graph_held_count = 0;
   g_graph_running_count = 0;
+  g_graph_ctx_teardowns = 0;
   pthread_mutex_init(&g_graph_use_lock, NULL);
   pthread_rwlock_init(&g_graph_ev_lock, NULL);
 }
@@ -6652,6 +6683,7 @@ static CUresult graph_event_query_relaxed(CUevent ev) {
 static int graph_running_busy_locked(graph_running_t *r, int quiet) {
   if (r->active == GRAPH_RUN_PENDING) return 1;
   if (r->active != GRAPH_RUN_EVENT) return 0;
+  if (g_graph_ctx_teardowns != 0) return 1;
   CUresult q = quiet ? graph_event_query_relaxed(r->ev)
                      : CUDA_INTERNAL_CALL(cuda_library_entry, cuEventQuery, r->ev);
   if (q == CUDA_ERROR_NOT_READY) return 1;
@@ -6768,7 +6800,7 @@ static void graph_running_claim_locked(const graph_mem_t *mem, const graph_skey_
 static void graph_event_destroy(CUevent ev, uint64_t gen) {
   if (ev == NULL) return;
   pthread_rwlock_rdlock(&g_graph_ev_lock);
-  if (g_graph_ctx_gen == gen) {
+  if (g_graph_ctx_teardowns == 0 && g_graph_ctx_gen == gen) {
     if (CUDA_FIND_ENTRY(cuda_library_entry, cuEventDestroy_v2)) {
       CUDA_INTERNAL_CALL(cuda_library_entry, cuEventDestroy_v2, ev);
     } else {
@@ -8043,17 +8075,20 @@ DONE:
   return ret;
 }
 
-static CUresult mem_free_with_sequence(CUdeviceptr dptr, uint64_t sequence, cuda_entry_enum_t entry) {
+static CUresult mem_free_with_sequence(CUdeviceptr dptr, uint64_t sequence, int entry) {
   CUresult ret;
   CUdevice device;
   ret = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device);
   if (unlikely(ret != CUDA_SUCCESS)) {
     goto DONE;
   }
-  if (entry == CUDA_ENTRY_ENUM(cuMemFree)) {
+  if (entry < 0) {
+    /* The stream-ordered UVA fallback is an internal free of our allocation. */
+    ret = real_mem_free(dptr);
+  } else if (entry == CUDA_ENTRY_ENUM(cuMemFree)) {
     ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemFree, (CUdeviceptr_v1)dptr);
   } else {
-    ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemFree_v2, dptr);
+    ret = CUDA_ENTRY_CHECK_SELECTED(cuda_library_entry, entry, dptr);
   }
   if (likely(ret == CUDA_SUCCESS)) {
     free_gpu_virt_memory(dptr, sequence);
@@ -8114,7 +8149,7 @@ static CUresult free_virt_memory_uva_on_stream(CUdeviceptr dptr, CUstream hStrea
   }
   LOGGER(VERBOSE, "cuMemFreeAsync on unified memory (oversold), dptr %lld, "
                   "falling back to cuMemFree", dptr);
-  return mem_free_with_sequence(dptr, sequence, CUDA_ENTRY_ENUM(cuMemFree_v2));
+  return mem_free_with_sequence(dptr, sequence, -1);
 }
 
 CUresult cuMemFreeAsync(CUdeviceptr dptr, CUstream hStream) {
@@ -8473,12 +8508,10 @@ static CUcontext primary_ctx_handle(CUdevice dev) {
 }
 
 static CUresult _cuCtxDestroy(CUcontext ctx, cuda_entry_enum_t entry) {
-  /* Before the driver frees its events: an event of ctx destroyed after that could be a
-   * new one of the application's at the same address. Should the destroy fail, the
-   * records are lost and their events leak, both harmless. */
-  graph_use_forget_ctx(ctx);
+  uint64_t graph_through = graph_ctx_teardown_begin(ctx);
   uint64_t through = gpu_virt_memory_sequence();
   CUresult ret = CUDA_ENTRY_CHECK_SELECTED(cuda_library_entry, entry, ctx);
+  graph_ctx_teardown_end(ctx, graph_through, ret == CUDA_SUCCESS);
   if (ret == CUDA_SUCCESS) {
     free_gpu_virt_memory_by_ctx(ctx, through, 1);
     launch_stack_debt_forget(ctx);
@@ -8559,14 +8592,16 @@ static CUresult _cuDevicePrimaryCtxRelease(CUdevice dev, cuda_entry_enum_t entry
   int host_index = primary_ctx_lock(dev);
   CUcontext ctx = primary_ctx_handle(dev);
   uint64_t through = ctx != NULL ? gpu_virt_memory_sequence() : 0;
+  uint64_t graph_through = graph_ctx_teardown_begin(ctx);
   CUresult ret = CUDA_ENTRY_CHECK_SELECTED(cuda_library_entry, entry, dev);
-  if (ret == CUDA_SUCCESS && ctx != NULL && primary_ctx_active(dev) == 0) {
+  int destroyed = ret == CUDA_SUCCESS && ctx != NULL && primary_ctx_active(dev) == 0;
+  graph_ctx_teardown_end(ctx, graph_through, destroyed);
+  if (destroyed) {
     free_gpu_virt_memory_by_ctx(ctx, through, 1);
     launch_stack_debt_forget(ctx);
     capture_reg_forget(NULL, ctx);
     graph_cost_forget_ctx(ctx);
     graph_cond_forget_ctx(ctx);
-    graph_use_forget_ctx(ctx);
     library_resident_forget_ctx(ctx);
   }
   primary_ctx_unlock(host_index);
@@ -8587,9 +8622,10 @@ CUresult cuDevicePrimaryCtxRelease(CUdevice dev) {
 static CUresult _cuDevicePrimaryCtxReset(CUdevice dev, cuda_entry_enum_t entry) {
   int host_index = primary_ctx_lock(dev);
   CUcontext ctx = primary_ctx_handle(dev);
-  graph_use_forget_ctx(ctx);   /* before its events go: see _cuCtxDestroy() */
+  uint64_t graph_through = graph_ctx_teardown_begin(ctx);
   uint64_t through = ctx != NULL ? gpu_virt_memory_sequence() : 0;
   CUresult ret = CUDA_ENTRY_CHECK_SELECTED(cuda_library_entry, entry, dev);
+  graph_ctx_teardown_end(ctx, graph_through, ret == CUDA_SUCCESS);
   if (ret == CUDA_SUCCESS && ctx != NULL) {
     free_gpu_virt_memory_by_ctx(ctx, through, 1);
     launch_stack_debt_forget(ctx);

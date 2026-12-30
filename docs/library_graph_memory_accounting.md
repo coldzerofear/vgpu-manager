@@ -3217,3 +3217,11 @@ Release 链接命令含 `-pthread` 和 `-ldl`，单独运行该目标通过 1,61
 用 GTX 1050 Ti、驱动 580.196.07、CUDA 12.9 比较原生、基线 3218a789 与候选。四个 context 导出每种模式各三轮，共 36 条。非当前 context 的旧 destroy 在基线预加载时成功，候选与原生都返回 201，且目标可同步。两次 retain 后 reset，重建并释放，再额外 release 两次，旧 reset 在基线返回 0/0，候选和原生为 0/201。两个 v2 对照保持原生行为。Driver API 过程查询与 context/module/limit 56 项通过。Heap setter 预检的 EAGER/LAZY、普通 launch/Graph、使用/未使用组合在基线和候选各通过 8 条，均验证紧额拒绝和释放后重试、读回 73。
 
 Release 无 GPU 与 Vulkan mock 合计 50 项全部通过。无 GPU 驱动桩 Release 及 ASan/UBSan 各 1643 项通过。CUDA ABI 检查覆盖 87 家族，导出和动态依赖检查通过。新增四个 32 位描述符的大小及字段偏移与 CUDA 12.9 一致。全布局检查仍报告基线已有的四个 Graph 结构大小差异。Graph 准入套件在独立 3072 MiB 配置下，基线和候选的普通/PTSZ 都在三种 capture 模式的空闲池用例 L 报同一失败，其他已执行断言未报错。最终 Release 库 SHA256 为 423e4efae8548487cadec0163e508887ff8a3fd2bd6e41065071a32c722b7246。归档目录为 /var/tmp/vgpu-exact-version-dispatch/verify.RWM6We/，GPU 日志在 gpu-test/ 下。
+
+#### 派发自审后的定向回归
+
+自审发现旧 destroy 返回 201 时，先前的清理仍会移除活 context 的 Graph 在途记录。修订后驱动失败保留记录，成功再按提交序号清理。驱动 teardown 期间 Graph 事件保守计为在途，Graph 锁不跨驱动调用。内部 UVA 异步降级释放继续使用内部同步释放路径，公开的旧版和新版 free 各调用对应的精确符号。
+
+旧 NVML 索引以原生旧枚举扫描，按 UUID 与目标会话槽位比对。句柄回读和配额归属按 UUID，内部枚举的 count 和 handle 选用同一版本。桩让两个不同 UUID 的句柄返回相同物理索引，57951245 在旧句柄查找、会话索引回读两条断言失败，修订后两条均通过。Release 与 ASan/UBSan 各 1648 项断言通过。
+
+本地 GPU 在另一 context 当前时用旧入口销毁带在途 Graph 的 context，驱动返回 201，再尝试提交同设备第二个 Graph。57951245 下普通和 PTSZ 两路都错误放行，修订后两路均返回 2。原生与候选的四个销毁和 reset 入口结果逐条一致，过程查询、context/module/limit、heap 预检复跑通过。完整 Graph 套件的三组基线失败在普通和 PTSZ 复跑中一致。日志在 /var/tmp/vgpu-exact-version-dispatch/verify.RWM6We/，修订库 SHA256 为 29d323729207c0d9df5a75b3c8caac3f82f5fe22e3ac469a7dc0c36cd2cc6774。

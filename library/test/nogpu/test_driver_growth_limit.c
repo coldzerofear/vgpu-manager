@@ -36,6 +36,8 @@ extern entry_t nvml_library_entry[];
 extern resource_data_t *g_vgpu_config;
 nvmlReturn_t nvmlDeviceGetCount(unsigned int *count);
 nvmlReturn_t nvmlDeviceGetCount_v2(unsigned int *count);
+nvmlReturn_t nvmlDeviceGetHandleByIndex(unsigned int index, nvmlDevice_t *device);
+nvmlReturn_t nvmlDeviceGetIndex(nvmlDevice_t device, unsigned int *index);
 void formatUuid(CUuuid uuid, char *uuid_str, int len);
 void init_devices_mapping(void);
 
@@ -3271,6 +3273,38 @@ static CUresult drv_modern_copy(CUdeviceptr dst, const void *src, size_t bytes) 
       ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
 }
 
+static nvmlReturn_t legacy_other_device(unsigned int index, nvmlDevice_t *device) {
+  if (index != 0) return NVML_ERROR_INVALID_ARGUMENT;
+  *device = (nvmlDevice_t)(uintptr_t)2;
+  return NVML_SUCCESS;
+}
+
+static nvmlReturn_t session_device_uuid(nvmlDevice_t device, char *uuid, unsigned int size) {
+  if (device == (nvmlDevice_t)(uintptr_t)1) return fake_uuid(device, uuid, size);
+  snprintf(uuid, size, "%s", FAKE_GPU_UUID);
+  return NVML_SUCCESS;
+}
+
+static void legacy_nvml_session_index(void) {
+  REQUIRE(session_enabled(), "test requires a session");
+  /* Both handles report physical index 0, whose cache already names the
+   * configured device. Only one of the handles has the configured UUID. */
+  NVML_FAKE(nvmlDeviceGetUUID, session_device_uuid);
+  NVML_FAKE(nvmlDeviceGetHandleByIndex, legacy_other_device);
+  nvmlDevice_t handle = NULL;
+  CHECK(nvmlDeviceGetHandleByIndex(0, &handle) == NVML_ERROR_NOT_FOUND && handle == NULL,
+        "legacy lookup matched a different GPU through the v2 index cache");
+  unsigned int index = 17;
+  CHECK(nvmlDeviceGetIndex((nvmlDevice_t)(uintptr_t)2, &index) == NVML_ERROR_NOT_FOUND && index == 17,
+        "an unmapped UUID received an index through the v2 cache");
+  NVML_FAKE(nvmlDeviceGetHandleByIndex, fake_handle);
+  CHECK(nvmlDeviceGetHandleByIndex(0, &handle) == NVML_SUCCESS && handle == (nvmlDevice_t)(uintptr_t)1,
+        "matching legacy handle did not resolve");
+  CHECK(nvmlDeviceGetIndex(handle, &index) == NVML_SUCCESS && index == 0,
+        "matching legacy handle did not round-trip to the session index");
+  NVML_FAKE(nvmlDeviceGetUUID, fake_uuid);
+}
+
 static void exact_version_dispatch(void) {
   CHECK(cuCtxDestroy(CTX_B) == CUDA_ERROR_NOT_FOUND, "missing legacy destroy selected v2");
   CHECK(cuDevicePrimaryCtxReset(0) == CUDA_ERROR_NOT_FOUND, "missing legacy reset selected v2");
@@ -3619,5 +3653,6 @@ int main(void) {
   locality_admission();
   core_limit_env();
   exact_version_dispatch();
+  legacy_nvml_session_index();
   return test_report("test_driver_growth_limit");
 }
