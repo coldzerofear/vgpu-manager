@@ -3378,3 +3378,13 @@ GTX 1050 Ti、驱动 580.196.07、CUDA 12.9；1536 MiB 同额、非超卖。实�
 - **异步 4 条。** 本卡支持 CUDA 内存池。用流中被阻塞的 host callback 固定顺序，确认 `cuMemFreeAsync` 返回时，排在它之后的完成 event 仍为 `CUDA_ERROR_NOT_READY`。因此同步预算锁无法覆盖延迟执行的物理变化。实验库保持原异步释放返回和执行，另将该进程标为不能继续安全归因；普通 launch 与 Graph instantiate 后续均拒绝触发新的待预留 backing。正常 drain、trim 和销毁后无残留预留。该结果是保守拒绝验证，不是异步释放可精确冲销的证据。
 
 复跑双进程交错、失样恢复和未消费清理共 16 条，768 MiB 的 4 条旧红和 4 条新绿均符合预期。现有同 PID 并发及失样清理、SIGKILL 回收也复跑通过。已验证范围增加同 PID 普通 Vulkan 释放及单卡 primary reset，仍限已测驱动和 512 MiB 显式 heap。CUDA 异步释放不能与该实验中的待结算 heap 一起用于精确限额。其他环节如设备组、导入/导出、其他驱动和入口、跨 PID namespace 仍未覆盖。
+
+### 非 capture 的异步释放完成跟踪
+
+同一 GTX 1050 Ti、580.196.07、CUDA 12.9 和 1536 MiB 非超卖额度。显式非默认 stream 属于当前 context、无 capture 交叠时，实验库在设备锁内登记成功提交的 `cuMemFreeAsync`，首用或失样复查前使用非阻塞 `cuStreamQuery`。查询受 capture 门保护，不插入 event，不调用同步函数。返回完成可证明同一 stream 先前提交的释放已执行；能否返还设备额度仍由实际 NVML 记账决定。活动 capture、无法确认归属的 stream、默认流或在未确认完成前销毁的 stream 不用于精确冲销。提前销毁 stream 的已登记记录由属主 context 清理。该阶段仍限单卡、显式 512 MiB heap、普通默认流 launch 或 flags=0 的 Graph 实例化。
+
+四条 EAGER/LAZY × 普通/Graph 对照在 peer stream 上用阻塞的 host callback 固定释放顺序。随后由应用记录的 event 显示未完成，实验库的 stream 查询也显示 pending；此时 PID 实占与余量都未变化，目标 backing 准入得到 OOM。解除 callback 后只轮询 event，没有强制同步。event 完成后，实占仍为 224395264 字节，余量仍为 842579968 字节，应用调用 pool trim 在该夹具也没有降低实占。目标随后重试成功，514 MiB backing 替换预留，余量仍相同。销毁 peer 后，余量随真实实占下降准确恢复；销毁目标后回到基线。流完成后可重试准入，配额余量仅按实际实占变化更新。
+
+四条 capture 对照验证了 global capture 中原生异步分配和释放仍形成恰好的两个节点，图可以实例化并执行。实验没有注入内部 event 或查询被捕获的 stream，也没有借该图的释放结果冲销 heap。context 销毁后，可用额度已经准确反映驱动留存的 64 MiB Graph pool，不存在遗留预留；夹具显式执行 Graph memory trim 后恢复初始实占和余量。未覆盖 capture 释放完成后的自动冲销、应用未销毁的已退休 stream、隐式流及异设备 stream。
+
+日志在 `/var/tmp/vgpu-heap-async-fence.DlD6Nh/`。实验库 SHA256 `cc9ec82eee8999051cb5f059baf87f533bd717ceb532cef3dd8423e7e7513ca3`。同 PID Vulkan 正常及失样、跨 PID Vulkan、primary reset、同 PID 双 context、SIGKILL、16 条原双进程交错与失样、以及 4 条旧红和 4 条新绿均复跑。默认构建不包含实验账本，CUDA 和 Vulkan 三组回归通过。

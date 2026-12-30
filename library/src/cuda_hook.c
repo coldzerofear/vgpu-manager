@@ -2542,11 +2542,17 @@ static int g_capture_open_pub;
 static pthread_rwlock_t g_capture_gate = CAPTURE_GATE_INITIALIZER;
 /* Captures between capture_announce() and capture_settled(). */
 static int g_capture_beginning;
+#ifdef VGPU_EXPERIMENTAL_HEAP_LEDGER
+static uint64_t g_heap_capture_epoch;
+#endif
 
 /* Before the driver begins a capture: from here on capture_reg_any() is 1, and any event
  * call made under the gate before it has returned. */
 static void capture_announce(void) {
   pthread_rwlock_wrlock(&g_capture_gate);
+#ifdef VGPU_EXPERIMENTAL_HEAP_LEDGER
+  __atomic_add_fetch(&g_heap_capture_epoch, 1, __ATOMIC_RELEASE);
+#endif
   __atomic_add_fetch(&g_capture_beginning, 1, __ATOMIC_RELAXED);
   pthread_rwlock_unlock(&g_capture_gate);
 }
@@ -3873,9 +3879,27 @@ typedef struct {
 
 static uint64_t g_heap_unfenced_epoch;
 static unsigned int g_heap_unfenced_active;
-/* A stream can execute a queued free outside the quota lock. The current
- * experiment cannot prove that every queued free or captured free drained. */
-static int g_heap_async_release;
+/* Captured and otherwise untracked queued releases cannot be fenced. */
+static int g_heap_async_untracked;
+static void heap_ledger_release(const gpu_device_lock_t *lock, unsigned long long destroyed_id);
+
+#define HEAP_ASYNC_STREAMS 32
+typedef struct {
+  CUstream stream;
+  unsigned long long context_id;
+  int retired;
+} heap_async_stream_t;
+
+/* Entries are process-local and protected by the corresponding device lock. */
+static heap_async_stream_t g_heap_async_streams[MAX_DEVICE_COUNT][HEAP_ASYNC_STREAMS];
+
+#ifdef VGPU_TEST_HEAP_LEDGER
+static void heap_async_test_status(const char *status) {
+  if (getenv("VGPU_TEST_HEAP_ASYNC_TRACE")) printf("heap async: %s\n", status);
+}
+#else
+#define heap_async_test_status(status) ((void)0)
+#endif
 
 #ifdef VGPU_TEST_HEAP_LEDGER
 extern int vgpu_test_heap_mixed_publish(void) __attribute__((weak));
@@ -4003,6 +4027,91 @@ static unsigned long long heap_ledger_current_id(void) {
   return heap_ledger_context_id(ctx);
 }
 
+/* A successful query proves every previously enqueued operation in this
+ * explicit stream has completed. It says nothing about pool residency. */
+static int heap_async_ready(const gpu_device_lock_t *lock) {
+  if (__atomic_load_n(&g_heap_async_untracked, __ATOMIC_ACQUIRE)) return 0;
+  heap_async_stream_t *entries = g_heap_async_streams[lock->device_index];
+  int pending = 0;
+  for (int i = 0; i < HEAP_ASYNC_STREAMS; i++) pending |= entries[i].stream != NULL;
+  if (!pending) return 1;
+  if (pthread_rwlock_tryrdlock(&g_capture_gate) != 0) return 0;
+  int ready = !capture_maybe_open();
+  if (ready) {
+    for (int i = 0; i < HEAP_ASYNC_STREAMS; i++) {
+      heap_async_stream_t *entry = &entries[i];
+      if (!entry->stream) continue;
+      if (!entry->retired &&
+          CUDA_INTERNAL_CHECK(cuda_library_entry, cuStreamQuery, entry->stream) == CUDA_SUCCESS) {
+        *entry = (heap_async_stream_t){0};
+        heap_async_test_status("stream completed");
+      } else {
+        ready = 0;
+        heap_async_test_status("stream pending");
+      }
+    }
+  }
+  pthread_rwlock_unlock(&g_capture_gate);
+  return ready;
+}
+
+typedef struct {
+  gpu_device_lock_t lock;
+  heap_async_stream_t *slot;
+  unsigned long long context_id;
+  uint64_t capture_epoch;
+} heap_async_free_t;
+
+static void heap_async_begin(heap_async_free_t *pending, CUdeviceptr ptr, CUstream stream, int ptsz) {
+  if (!ptr || !heap_ledger_enabled()) return;
+  pending->capture_epoch = __atomic_load_n(&g_heap_capture_epoch, __ATOMIC_ACQUIRE);
+  CUdevice device = -1;
+  if (stream && stream != CU_STREAM_LEGACY && stream != CU_STREAM_PER_THREAD &&
+      pthread_rwlock_tryrdlock(&g_capture_gate) == 0) {
+    CUcontext ctx = NULL;
+    if (!capture_maybe_open() && !stream_is_capturing(stream, ptsz) &&
+        CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetCurrent, &ctx) == CUDA_SUCCESS &&
+        ctx && stream_context(stream, ptsz) == ctx &&
+        (pending->context_id = heap_ledger_context_id(ctx)) != 0) {
+      if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device) != CUDA_SUCCESS) device = -1;
+    }
+    pthread_rwlock_unlock(&g_capture_gate);
+  }
+  int host = device < 0 ? -1 : get_host_device_index_by_cuda_device(device);
+  if (host >= 0 && lock_gpu_budget(&pending->lock, host)) {
+    heap_async_stream_t *entries = g_heap_async_streams[host];
+    for (int i = 0; i < HEAP_ASYNC_STREAMS; i++) {
+      if (entries[i].stream == stream && !entries[i].retired &&
+          entries[i].context_id == pending->context_id) {
+        pending->slot = &entries[i];
+        break;
+      }
+      if (!entries[i].stream && !pending->slot) pending->slot = &entries[i];
+    }
+    if (pending->slot) return;
+  }
+  /* Captured frees and streams whose lifetime cannot be tracked may run
+   * after any later sample. Preserve their native behavior and refuse to
+   * infer first backing from process deltas in this process. */
+  __atomic_store_n(&g_heap_async_untracked, 1, __ATOMIC_RELEASE);
+  heap_async_test_status("untracked release");
+}
+
+static void heap_async_finish(heap_async_free_t *pending, CUstream stream, CUresult result) {
+  if (pending->slot && result == CUDA_SUCCESS) {
+    if (!capture_maybe_open() &&
+        pending->capture_epoch == __atomic_load_n(&g_heap_capture_epoch, __ATOMIC_ACQUIRE)) {
+      *pending->slot = (heap_async_stream_t){.stream = stream, .context_id = pending->context_id};
+      heap_ledger_release(&pending->lock, 0);
+      heap_async_test_status("queued");
+    } else {
+      __atomic_store_n(&g_heap_async_untracked, 1, __ATOMIC_RELEASE);
+      heap_async_test_status("untracked release");
+    }
+  }
+  unlock_gpu_device(&pending->lock);
+}
+
 static int heap_ledger_profile(int host) {
   if (!heap_ledger_enabled() || get_device_snapshot(host).memory_oversold) return 0;
   int devices;
@@ -4050,8 +4159,8 @@ static CUresult heap_ledger_set(int host, size_t value) {
     rc = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxSetLimit, CU_LIMIT_MALLOC_HEAP_SIZE, value);
     goto out;
   }
-  if (__atomic_load_n(&g_heap_async_release, __ATOMIC_ACQUIRE)) {
-    rc = CUDA_ERROR_NOT_SUPPORTED;
+  if (!heap_async_ready(&lock)) {
+    if (__atomic_load_n(&g_heap_async_untracked, __ATOMIC_ACQUIRE)) rc = CUDA_ERROR_NOT_SUPPORTED;
     goto out;
   }
   size_t used, vmem;
@@ -4100,10 +4209,10 @@ static int heap_ledger_transition(const gpu_device_lock_t *lock, int before) {
     }
     if (entry.phase == HEAP_LEDGER_RESERVED) {
       uint64_t epoch = __atomic_load_n(&g_heap_unfenced_epoch, __ATOMIC_ACQUIRE);
-      ready = !__atomic_load_n(&g_heap_async_release, __ATOMIC_ACQUIRE) &&
+      ready = heap_async_ready(lock) &&
               !__atomic_load_n(&g_heap_unfenced_active, __ATOMIC_ACQUIRE) &&
               sample_gpu_budget_complete(host, NULL, &used, &self_used) &&
-              !__atomic_load_n(&g_heap_async_release, __ATOMIC_ACQUIRE) &&
+              !__atomic_load_n(&g_heap_async_untracked, __ATOMIC_ACQUIRE) &&
               epoch == __atomic_load_n(&g_heap_unfenced_epoch, __ATOMIC_ACQUIRE);
       if (!ready) goto out;
       entry.before_self = self_used;
@@ -4129,10 +4238,10 @@ static int heap_ledger_transition(const gpu_device_lock_t *lock, int before) {
     entry.phase = HEAP_LEDGER_RESERVED;
     (void)heap_ledger_write(fd, view.owned, &entry);
   } else if (signal == CUDA_ERROR_INVALID_VALUE &&
-             !__atomic_load_n(&g_heap_async_release, __ATOMIC_ACQUIRE) &&
+             heap_async_ready(lock) &&
              !__atomic_load_n(&g_heap_unfenced_active, __ATOMIC_ACQUIRE) &&
              sample_gpu_budget_complete(host, NULL, &used, &self_used) &&
-             !__atomic_load_n(&g_heap_async_release, __ATOMIC_ACQUIRE) &&
+             !__atomic_load_n(&g_heap_async_untracked, __ATOMIC_ACQUIRE) &&
              entry.memory_epoch == __atomic_load_n(&g_heap_unfenced_epoch, __ATOMIC_ACQUIRE) &&
              self_used >= entry.before_self && self_used - entry.before_self == HEAP_LEDGER_BACKING) {
 #ifdef VGPU_TEST_HEAP_LEDGER
@@ -4185,6 +4294,12 @@ static int heap_ledger_destroy_host(void) {
 static void heap_ledger_release(const gpu_device_lock_t *lock, unsigned long long destroyed_id) {
   if (lock->fd < 0) return;
   int host = lock->device_index;
+  if (destroyed_id) {
+    for (int i = 0; i < HEAP_ASYNC_STREAMS; i++) {
+      heap_async_stream_t *entry = &g_heap_async_streams[host][i];
+      if (entry->context_id == destroyed_id) *entry = (heap_async_stream_t){0};
+    }
+  }
   int fd = heap_ledger_open(host, 0);
   if (fd >= 0) {
     heap_ledger_view_t view;
@@ -8659,54 +8774,41 @@ static CUresult free_virt_memory_uva_on_stream(CUdeviceptr dptr, CUstream hStrea
   return mem_free_with_sequence(dptr, sequence);
 }
 
-CUresult cuMemFreeAsync(CUdeviceptr dptr, CUstream hStream) {
-#ifdef VGPU_EXPERIMENTAL_HEAP_LEDGER
-  if (dptr && heap_ledger_enabled()) __atomic_store_n(&g_heap_async_release, 1, __ATOMIC_RELEASE);
-#endif
+static CUresult mem_free_async(CUdeviceptr dptr, CUstream stream, int ptsz) {
   CUresult ret;
   uint64_t sequence;
   int type = get_gpu_virt_memory_type(dptr, &sequence);
   if (type == MEMORY_TYPE_UVA_ASYNC) {
-    // If the memory type is asynchronous UVA memory record, go this branch
-    return free_virt_memory_uva_on_stream(dptr, hStream, __CUDA_API_IS_PTSZ, sequence);
+    return free_virt_memory_uva_on_stream(dptr, stream, ptsz, sequence);
   }
-  ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuMemFreeAsync), dptr, hStream);
+#ifdef VGPU_EXPERIMENTAL_HEAP_LEDGER
+  heap_async_free_t pending = {.lock = GPU_DEVICE_LOCK_INITIALIZER};
+  heap_async_begin(&pending, dptr, stream, ptsz);
+#endif
+  ret = ptsz ? CUDA_ENTRY_CHECK(cuda_library_entry, cuMemFreeAsync_ptsz, dptr, stream)
+             : CUDA_ENTRY_CHECK(cuda_library_entry, cuMemFreeAsync, dptr, stream);
   if (likely(ret == CUDA_SUCCESS)) {
     if (type != 0) {
       free_gpu_virt_memory(dptr, sequence);
     }
     /* In a capture it becomes a free node, which gives the block back when its graph runs. */
     if (unlikely(__atomic_load_n(&g_graph_held_count, __ATOMIC_RELAXED) != 0) &&
-        !stream_is_capturing(hStream, __CUDA_API_IS_PTSZ)) {
+        !stream_is_capturing(stream, ptsz)) {
       graph_held_release(dptr);
     }
   }
+#ifdef VGPU_EXPERIMENTAL_HEAP_LEDGER
+  heap_async_finish(&pending, stream, ret);
+#endif
   return ret;
 }
 
+CUresult cuMemFreeAsync(CUdeviceptr dptr, CUstream hStream) {
+  return mem_free_async(dptr, hStream, __CUDA_API_IS_PTSZ);
+}
+
 CUresult cuMemFreeAsync_ptsz(CUdeviceptr dptr, CUstream hStream) {
-#ifdef VGPU_EXPERIMENTAL_HEAP_LEDGER
-  if (dptr && heap_ledger_enabled()) __atomic_store_n(&g_heap_async_release, 1, __ATOMIC_RELEASE);
-#endif
-  CUresult ret;
-  uint64_t sequence;
-  int type = get_gpu_virt_memory_type(dptr, &sequence);
-  if (type == MEMORY_TYPE_UVA_ASYNC) {
-    // If the memory type is asynchronous UVA memory record, go this branch
-    return free_virt_memory_uva_on_stream(dptr, hStream, 1, sequence);
-  }
-  ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemFreeAsync_ptsz, dptr, hStream);
-  if (likely(ret == CUDA_SUCCESS)) {
-    if (type != 0) {
-      free_gpu_virt_memory(dptr, sequence);
-    }
-    /* In a capture it becomes a free node, which gives the block back when its graph runs. */
-    if (unlikely(__atomic_load_n(&g_graph_held_count, __ATOMIC_RELAXED) != 0) &&
-        !stream_is_capturing(hStream, 1)) {
-      graph_held_release(dptr);
-    }
-  }
-  return ret;
+  return mem_free_async(dptr, hStream, 1);
 }
 
 /* Beginning a capture records its graph (capture_reg_begin), which is the
@@ -8840,6 +8942,22 @@ CUresult cuStreamEndCapture_ptsz(CUstream hStream, CUgraph *phGraph) {
 extern CUresult _cuStreamDestroy(CUstream hStream);
 
 static CUresult stream_destroy_and_discharge(CUstream hStream) {
+#ifdef VGPU_EXPERIMENTAL_HEAP_LEDGER
+  if (hStream && heap_ledger_enabled()) {
+    int host = heap_ledger_destroy_host();
+    gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
+    if (host >= 0 && lock_gpu_budget(&lock, host)) {
+      (void)heap_async_ready(&lock);
+      for (int i = 0; i < HEAP_ASYNC_STREAMS; i++) {
+        heap_async_stream_t *entry = &g_heap_async_streams[host][i];
+        if (entry->stream == hStream) entry->retired = 1;
+      }
+      unlock_gpu_device(&lock);
+    } else {
+      __atomic_store_n(&g_heap_async_untracked, 1, __ATOMIC_RELEASE);
+    }
+  }
+#endif
   CUgraph capturing = capture_reg_graph(hStream, 0);
   /* Before the handle is given up: once it is, another thread's new stream can get the
    * same address, and its record would be the one forgotten. */
@@ -9870,6 +9988,13 @@ static void ctx_limit_after_fork(void) {
   pthread_mutex_init(&g_launch_stack_debt_lock, NULL);
   slot_table_abandon(&g_launch_stack_debts);
   g_launch_stack_debt_count = 0;
+#ifdef VGPU_EXPERIMENTAL_HEAP_LEDGER
+  memset(g_heap_async_streams, 0, sizeof(g_heap_async_streams));
+  g_heap_capture_epoch = 0;
+  g_heap_async_untracked = 0;
+  g_heap_unfenced_active = 0;
+  g_heap_unfenced_epoch = 0;
+#endif
   for (int i = 0; i < MAX_DEVICE_COUNT; i++) {
     pthread_mutex_init(&g_ctx_limit_lock[i], NULL);
   }

@@ -332,11 +332,17 @@ instead releases after the missing sample and verifies that the reserve
 cannot be settled from the now-ambiguous PID delta.
 
 The context concurrency probe also accepts `primary-reserved`,
-`primary-backed`, `primary-loss`, and `async`. Use the sample-loss
-switch for `primary-loss`. These cases cover a primary context reset and
-an async pool release queued behind a stream callback. Async release is
-outside the settlement profile: the experimental process will not
-authorize new heap backing once such a release is attempted.
+`primary-backed`, `primary-loss`, `async`, and `async-capture`. Use the
+sample-loss switch for `primary-loss`. The `async` case uses a
+user-recorded event behind a blocked callback as an independent witness.
+It verifies refusal before completion, successful retry after
+completion, and credit only when NVML sees memory returned, even if the
+pool keeps freed bytes after that event. The experimental library only
+queries the explicit stream and inserts no event. The `async-capture`
+case verifies the captured graph has exactly the allocation and free
+nodes, can execute unchanged, and does not become evidence for a heap
+settlement. Use `VGPU_TEST_HEAP_ASYNC_TRACE=1` in the test build for the
+pending/completed/untracked markers.
 
 An optional build with `-DVGPU_PROBE_HEAP_CUPTI`, the local CUPTI headers,
 and `libcupti.so.12` records MEMORY2 activity and context IDs. Use only
