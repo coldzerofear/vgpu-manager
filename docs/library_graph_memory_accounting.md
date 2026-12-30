@@ -3342,3 +3342,15 @@ Vulkan 用 `VGPU_TEST_HEAP_VULKAN_FREE_LOCK` 单独编译真实隐式层。只�
 GTX 1050 Ti、580.196.07、CUDA 12.9、1536 MiB 非超卖配置，测试库 SHA256 `0755ca1d66e28df702498f884819ce3dd88bcc5c3f76d35da2548d058df76b2a`。EAGER/LAZY × 普通/Graph × 两次重复共 8 条通过。每次以 514 MiB 夹具预留开始，锁内完整样本确认真实驻留增加 514 MiB；回调在发布前触发同 PID peer 的等量 `cuMemFree`。它在 200 ms 的断言窗口无返回，实占保持 1184890880 字节。发布将夹具文件置零，正常解锁后 peer 释放使实占降为 645922816 字节。无再入超时，目标均读回 73。脚本和日志在 `/var/tmp/vgpu-heap-real-token.SWmMAm/`。
 
 该结果验证了采样与发布的具体锁位置，并覆盖测试 interposer 中串行化的 peer 普通释放。夹具记录没有写入真实 heap 账本或参与准入；真实接入仍需确定驱动适用范围、首次驻留上界及 context 归属，并覆盖未参与该窗口的活动。生产账本的双进程交错、失样恢复和旧红新绿未在本轮执行。
+
+### 启用实际共享账本的窄范围实验
+
+`VGPU_EXPERIMENTAL_HEAP_LEDGER` 编译和同名环境开关共同启用。共享记录和真实设备锁同目录，按配额域及物理设备槽位区分。每个设备只允许一个未冲销的预留，以 PID 与 driver context ID 确认属主。GTX 1050 Ti、580.196.07、CUDA 12.9 测试配置下，限额开启且未超卖，显式上调到 512 MiB 时占 514 MiB。应用保持一个进程一个 CUDA context、相同 UID 和共享锁目录。首次驻留走普通默认流 `cuLaunchKernel` 或 `cuGraphInstantiateWithFlags(flags=0)`，其前后没有进程内其他显存变化。
+
+设备锁覆盖账本转换。共享预算入口把已预留量计入余量与准入。首次可能驻留时，记录先进入待确认状态；取得完整样本、确认当前 context 同值 setter 的状态变化并核对属主 PID 实占增量后，在同一 token 内冲销 514 MiB。样本不完整或不相符时，待确认状态使该额度暂不可用于新分配，而不是放行或报告双扣后的差额。正常 `cuCtxSynchronize` 后可用完整样本重试；重复重试不再增加余量。普通 context 销毁成功后删除其未冲销记录。选择的 514 MiB 仅为该已测请求和环境的实验预算。
+
+实验库 SHA256 `d0637bc36adb6adfa3774dee5df39f231bbbf5b0a9f92334366e27eca1fed01b`。仅预加载实际修改后的库，不叠加旧测试 interposer。1536 MiB 双进程同额下 16 条通过，涵盖 8 条在发布前排队、4 条失样恢复、4 条预留未消费即销毁。发布后大请求正确拒绝、小请求成功，余量只扣一次；失样时余量为零并拒绝两种申请，同 context 重试后恢复到实占对应值，第二次重试不变。未使用预留在目标进程仍存活、context 销毁后即恢复。
+
+768 MiB 加 320 MiB filler 的四组合旧红新绿通过。旧库在过额设定时返回成功，候选返回 OOM 且保持原值、实占、余量。释放 filler 后同 context 重试成功，普通/Graph 读回 73，未越限。驻留后同值 setter 保留原生 `CUDA_ERROR_INVALID_VALUE`。EAGER/LAZY 均覆盖。脚本和日志 `/var/tmp/vgpu-heap-ledger.iBdE8S/`（最终运行 `final-check.sh`）。
+
+这不是默认支持范围。其他驱动和显式大尺寸、同 PID 多 context 并行、CUDA/Vulkan 混合活动、跨 UID 或 namespace、异常退出遗留、primary reset、未覆盖入口和文件 I/O 故障均未验证。尤其未确认当其他未被锁约束的操作也改变同一 PID 实占时，可以用采样差值冲销。生产部署前须建立适用范围内的归属和恢复合同，不能只凭实验开关扩大范围。

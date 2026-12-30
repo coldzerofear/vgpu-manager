@@ -3835,7 +3835,7 @@ static memory_sample_t sample_gpu_budget_once(int index, nvmlDevice_t device, si
   return sample;
 }
 
-int sample_gpu_budget_usage(int host_index, nvmlDevice_t device, size_t *used, size_t *self_used) {
+static int sample_gpu_budget_complete(int host_index, nvmlDevice_t device, size_t *used, size_t *self_used) {
   int index = device == NULL ? get_nvml_device_index_by_host_index(host_index) : -1;
   if (device == NULL && index < 0) {
     *used = 0;
@@ -3851,6 +3851,230 @@ int sample_gpu_budget_usage(int host_index, nvmlDevice_t device, size_t *used, s
     if (self_used) *self_used = first_self;
   }
   return 0;
+}
+
+#ifdef VGPU_EXPERIMENTAL_HEAP_LEDGER
+/* A single outstanding promise per device in the opt-in, one-context-per-
+ * process Pascal fixture. All accesses require the real device lock. */
+enum { HEAP_LEDGER_RESERVED = 1, HEAP_LEDGER_UNCERTAIN = 2 };
+#define HEAP_LEDGER_LIMIT (512ULL << 20)
+#define HEAP_LEDGER_BACKING (514ULL << 20)
+
+typedef struct {
+  uint64_t context_id;
+  uint64_t before_self;
+  pid_t pid;
+  uint32_t phase;
+} heap_ledger_entry_t;
+
+static int heap_ledger_enabled(void) {
+  const char *value = getenv("VGPU_EXPERIMENTAL_HEAP_LEDGER");
+  return value && strcmp(value, "1") == 0;
+}
+
+static int heap_ledger_open(int host, int create) {
+  char path[PATH_MAX];
+  int count = snprintf(path, sizeof(path), "%s/heap-reservation-v1-%d", session_path(SESSION_LOCK_DIR), host);
+  if (count < 0 || (size_t)count >= sizeof(path)) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
+  return open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW | (create ? O_CREAT : 0), 0600);
+}
+
+static int heap_ledger_read(int fd, heap_ledger_entry_t *entry) {
+  ssize_t bytes = pread(fd, entry, sizeof(*entry), 0);
+  if (bytes == 0) {
+    *entry = (heap_ledger_entry_t){0};
+    return 1;
+  }
+  return bytes == sizeof(*entry) && entry->phase <= HEAP_LEDGER_UNCERTAIN;
+}
+
+static int heap_ledger_write(int fd, const heap_ledger_entry_t *entry) {
+  return pwrite(fd, entry, sizeof(*entry), 0) == sizeof(*entry);
+}
+
+static unsigned long long heap_ledger_context_id(CUcontext ctx) {
+  unsigned long long id = 0;
+  if (ctx && CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetId, ctx, &id) == CUDA_SUCCESS) return id;
+  return 0;
+}
+
+static unsigned long long heap_ledger_current_id(void) {
+  CUcontext ctx = NULL;
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetCurrent, &ctx) != CUDA_SUCCESS) return 0;
+  return heap_ledger_context_id(ctx);
+}
+
+static int heap_ledger_owns(const heap_ledger_entry_t *entry, unsigned long long id) {
+  return id != 0 && entry->phase != 0 && entry->pid == getpid() && entry->context_id == id;
+}
+
+static int heap_ledger_profile(int host) {
+  if (!heap_ledger_enabled() || get_device_snapshot(host).memory_oversold) return 0;
+  nvmlDevice_t device;
+  char name[96], driver[NVML_SYSTEM_DRIVER_VERSION_BUFFER_SIZE];
+  int index = get_nvml_device_index_by_host_index(host);
+  return index >= 0 && _nvmlDeviceGetHandleByIndex(index, &device) == NVML_SUCCESS &&
+         NVML_INTERNAL_CALL(nvml_library_entry, nvmlDeviceGetName, device, name, sizeof(name)) == NVML_SUCCESS &&
+         NVML_INTERNAL_CALL(nvml_library_entry, nvmlSystemGetDriverVersion, driver, sizeof(driver)) == NVML_SUCCESS &&
+         strcmp(name, "NVIDIA GeForce GTX 1050 Ti") == 0 && strcmp(driver, "580.196.07") == 0;
+}
+
+static CUresult heap_ledger_set(int host, size_t value) {
+  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
+  if (!lock_gpu_budget(&lock, host)) return CUDA_ERROR_OUT_OF_MEMORY;
+  int fd = heap_ledger_open(host, 1);
+  CUresult rc = CUDA_ERROR_OUT_OF_MEMORY;
+  unsigned long long id = heap_ledger_current_id();
+  heap_ledger_entry_t entry;
+  if (fd < 0 || !id || !heap_ledger_read(fd, &entry)) goto out;
+  if (entry.phase && !heap_ledger_owns(&entry, id)) goto out;
+  if (value > (8ULL << 20) && value != HEAP_LEDGER_LIMIT) {
+    rc = CUDA_ERROR_NOT_SUPPORTED;
+    goto out;
+  }
+  if (value != HEAP_LEDGER_LIMIT || entry.phase) {
+    rc = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxSetLimit, CU_LIMIT_MALLOC_HEAP_SIZE, value);
+    if (rc == CUDA_SUCCESS && entry.phase && value < HEAP_LEDGER_LIMIT) {
+      size_t readback;
+      if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetLimit, &readback,
+                              CU_LIMIT_MALLOC_HEAP_SIZE) == CUDA_SUCCESS && readback < HEAP_LEDGER_LIMIT &&
+          entry.phase == HEAP_LEDGER_RESERVED)
+        (void)heap_ledger_write(fd, &(heap_ledger_entry_t){0});
+    }
+    goto out;
+  }
+  size_t old;
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetLimit, &old,
+                          CU_LIMIT_MALLOC_HEAP_SIZE) != CUDA_SUCCESS) goto out;
+  if (old >= value) {
+    /* The limit is already set. Preserve the driver's result, including
+     * INVALID_VALUE once backing exists, without reserving it again. */
+    rc = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxSetLimit, CU_LIMIT_MALLOC_HEAP_SIZE, value);
+    goto out;
+  }
+  size_t used, vmem;
+  if (!sample_gpu_budget_complete(host, NULL, &used, NULL)) goto out;
+  get_used_gpu_virt_memory(&vmem, host);
+  size_t total = get_device_snapshot(host).total_memory;
+  if ((__uint128_t)used + vmem + HEAP_LEDGER_BACKING > total) goto out;
+  entry = (heap_ledger_entry_t){.context_id = id, .pid = getpid(), .phase = HEAP_LEDGER_RESERVED};
+  if (!heap_ledger_write(fd, &entry)) goto out;
+  rc = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxSetLimit, CU_LIMIT_MALLOC_HEAP_SIZE, value);
+  if (rc != CUDA_SUCCESS) {
+    (void)heap_ledger_write(fd, &(heap_ledger_entry_t){0});
+  } else {
+    size_t actual;
+    if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetLimit, &actual,
+                            CU_LIMIT_MALLOC_HEAP_SIZE) != CUDA_SUCCESS || actual != value) {
+      entry.before_self = UINT64_MAX;
+      entry.phase = HEAP_LEDGER_UNCERTAIN;
+      (void)heap_ledger_write(fd, &entry);
+    }
+  }
+out:
+  if (fd >= 0) close(fd);
+  unlock_gpu_device(&lock);
+  return rc;
+}
+
+static void heap_ledger_transition(const gpu_device_lock_t *lock, int before) {
+  if (lock->fd < 0 || !heap_ledger_enabled()) return;
+  int host = lock->device_index;
+  int fd = heap_ledger_open(host, 0);
+  if (fd < 0) return;
+  heap_ledger_entry_t entry;
+  if (!heap_ledger_read(fd, &entry) || !heap_ledger_owns(&entry, heap_ledger_current_id())) goto out;
+  size_t used, self_used;
+  if (before > 0) {
+    if (entry.phase == HEAP_LEDGER_RESERVED) {
+      entry.before_self = sample_gpu_budget_complete(host, NULL, &used, &self_used) ? self_used : UINT64_MAX;
+      entry.phase = HEAP_LEDGER_UNCERTAIN;
+      (void)heap_ledger_write(fd, &entry);
+    }
+    goto out;
+  }
+  if (entry.phase != HEAP_LEDGER_UNCERTAIN) goto out;
+#ifdef VGPU_TEST_HEAP_LEDGER
+  if (before == 0 && getenv("VGPU_TEST_HEAP_HANDOFF_SAMPLE_LOSS")) {
+    puts("handoff: backing sample unavailable");
+    fflush(stdout);
+    goto out;
+  }
+#endif
+  size_t limit;
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetLimit, &limit, CU_LIMIT_MALLOC_HEAP_SIZE) != CUDA_SUCCESS ||
+      limit != HEAP_LEDGER_LIMIT) goto out;
+  CUresult signal = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxSetLimit, CU_LIMIT_MALLOC_HEAP_SIZE, limit);
+  if (signal == CUDA_SUCCESS) {
+    entry.phase = HEAP_LEDGER_RESERVED;
+    (void)heap_ledger_write(fd, &entry);
+  } else if (signal == CUDA_ERROR_INVALID_VALUE &&
+             sample_gpu_budget_complete(host, NULL, &used, &self_used) &&
+             self_used >= entry.before_self && self_used - entry.before_self == HEAP_LEDGER_BACKING) {
+#ifdef VGPU_TEST_HEAP_LEDGER
+    int pause = getenv("VGPU_TEST_HEAP_HANDOFF_PAUSE") != NULL;
+    if (pause) {
+      puts("handoff: driver returned");
+      fflush(stdout);
+      char command[16];
+      if (!fgets(command, sizeof(command), stdin) || strcmp(command, "publish\n"))
+        LOGGER(FATAL, "heap ledger test did not receive publish command");
+    }
+#endif
+    if (!heap_ledger_write(fd, &(heap_ledger_entry_t){0}))
+      LOGGER(ERROR, "could not settle heap reservation on device %d", host);
+#ifdef VGPU_TEST_HEAP_LEDGER
+    if (pause) {
+      puts("handoff: published");
+      fflush(stdout);
+    }
+#endif
+  }
+out:
+  close(fd);
+}
+
+static int heap_ledger_current_host(void) {
+  CUdevice device;
+  if (!heap_ledger_enabled() ||
+      CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device) != CUDA_SUCCESS) return -1;
+  return get_host_device_index_by_cuda_device(device);
+}
+
+static void heap_ledger_forget(int host, unsigned long long id) {
+  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
+  if (host < 0 || !id || !lock_gpu_budget(&lock, host)) return;
+  int fd = heap_ledger_open(host, 0);
+  if (fd >= 0) {
+    heap_ledger_entry_t entry;
+    if (heap_ledger_read(fd, &entry) && heap_ledger_owns(&entry, id) &&
+        !heap_ledger_write(fd, &(heap_ledger_entry_t){0}))
+      LOGGER(ERROR, "could not remove destroyed context heap reservation on device %d", host);
+    close(fd);
+  }
+  unlock_gpu_device(&lock);
+}
+#endif
+
+int sample_gpu_budget_usage(int host_index, nvmlDevice_t device, size_t *used, size_t *self_used) {
+  int complete = sample_gpu_budget_complete(host_index, device, used, self_used);
+#ifdef VGPU_EXPERIMENTAL_HEAP_LEDGER
+  if (complete && heap_ledger_enabled()) {
+    int fd = heap_ledger_open(host_index, 0);
+    if (fd < 0) return errno == ENOENT;
+    heap_ledger_entry_t entry;
+    complete = heap_ledger_read(fd, &entry) && entry.phase != HEAP_LEDGER_UNCERTAIN;
+    close(fd);
+    if (complete && entry.phase == HEAP_LEDGER_RESERVED) {
+      if (*used > SIZE_MAX - HEAP_LEDGER_BACKING) return 0;
+      *used += HEAP_LEDGER_BACKING;
+    }
+  }
+#endif
+  return complete;
 }
 
 #ifdef VGPU_TEST_HEAP_TOKEN
@@ -5502,6 +5726,19 @@ CUresult cuLaunchKernel(CUfunction f, unsigned int gridDimX,
   ret = launch_stack_begin(&stack, f, &config, __CUDA_API_IS_PTSZ, 0, kernelParams, extra);
   if (ret != CUDA_SUCCESS) return ret;
   int gap = gap_begin(host_index, hStream, __CUDA_API_IS_PTSZ);
+#ifdef VGPU_EXPERIMENTAL_HEAP_LEDGER
+  gpu_device_lock_t heap_lock = GPU_DEVICE_LOCK_INITIALIZER;
+  if (hStream == NULL && host_index >= 0 && heap_ledger_enabled()) {
+    if (!lock_gpu_budget(&heap_lock, host_index)) {
+      ret = CUDA_ERROR_OUT_OF_MEMORY;
+      launch_stack_end(&stack, ret);
+      if (gap) gap_end(host_index, hStream, __CUDA_API_IS_PTSZ, ret);
+      launch_stack_restore_cancel(&stack);
+      return ret;
+    }
+    heap_ledger_transition(&heap_lock, 1);
+  }
+#endif
 #ifdef VGPU_TEST_HEAP_TOKEN
   gpu_device_lock_t heap_test_lock = GPU_DEVICE_LOCK_INITIALIZER;
   heap_token_test_t heap_test = {.state = -1};
@@ -5515,6 +5752,10 @@ CUresult cuLaunchKernel(CUfunction f, unsigned int gridDimX,
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuLaunchKernel), f, gridDimX,
                          gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ,
                          sharedMemBytes, hStream, kernelParams, extra);
+#ifdef VGPU_EXPERIMENTAL_HEAP_LEDGER
+  heap_ledger_transition(&heap_lock, 0);
+  unlock_gpu_device(&heap_lock);
+#endif
 #ifdef VGPU_TEST_HEAP_TOKEN
   heap_token_test_finish(&heap_test, &heap_test_lock, ret);
   unlock_gpu_device(&heap_test_lock);
@@ -7653,6 +7894,13 @@ CUresult cuGraphInstantiateWithFlags(CUgraphExec *phGraphExec, CUgraph hGraph,
   CUresult refused = graph_stack_refused(&check, phGraphExec, NULL);
   if (refused != CUDA_SUCCESS) return graph_stack_abort_refused(&check, phGraphExec, refused);
   graph_stack_begin(&check);
+#ifdef VGPU_EXPERIMENTAL_HEAP_LEDGER
+  if (heap_ledger_enabled() && flags == 0 && check.limit_slots) {
+    if (check.lock.fd < 0)
+      return graph_stack_abort_refused(&check, phGraphExec, CUDA_ERROR_OUT_OF_MEMORY);
+    heap_ledger_transition(&check.lock, 1);
+  }
+#endif
 #ifdef VGPU_TEST_HEAP_TOKEN
   heap_token_test_t heap_test = {.state = -1};
   const char *heap_test_path = getenv("VGPU_TEST_HEAP_TOKEN_FILE");
@@ -7660,6 +7908,9 @@ CUresult cuGraphInstantiateWithFlags(CUgraphExec *phGraphExec, CUgraph hGraph,
 #endif
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphInstantiateWithFlags,
                                   phGraphExec, hGraph, flags);
+#ifdef VGPU_EXPERIMENTAL_HEAP_LEDGER
+  if (flags == 0) heap_ledger_transition(&check.lock, 0);
+#endif
 #ifdef VGPU_TEST_HEAP_TOKEN
   heap_token_test_finish(&heap_test, &check.lock, ret);
 #endif
@@ -8483,6 +8734,14 @@ CUresult cuCtxSynchronize(void) {
   uint64_t snap = graph_sync_snapshot();
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxSynchronize);
   if (ret == CUDA_SUCCESS) graph_running_synced(NULL, 0, 1, NULL, snap);
+#ifdef VGPU_EXPERIMENTAL_HEAP_LEDGER
+  if (ret == CUDA_SUCCESS) {
+    int host = heap_ledger_current_host();
+    gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
+    if (host >= 0 && lock_gpu_budget(&lock, host)) heap_ledger_transition(&lock, -1);
+    unlock_gpu_device(&lock);
+  }
+#endif
   return ret;
 }
 
@@ -8587,6 +8846,10 @@ static CUcontext primary_ctx_handle(CUdevice dev) {
 
 CUresult _cuCtxDestroy(CUcontext ctx) {
   CUresult ret = CUDA_ERROR_NOT_FOUND;
+#ifdef VGPU_EXPERIMENTAL_HEAP_LEDGER
+  int heap_host = heap_ledger_current_host();
+  unsigned long long heap_id = heap_host >= 0 ? heap_ledger_context_id(ctx) : 0;
+#endif
   /* Before the driver frees its events: an event of ctx destroyed after that could be a
    * new one of the application's at the same address. Should the destroy fail, the
    * records are lost and their events leak, both harmless. */
@@ -8598,6 +8861,9 @@ CUresult _cuCtxDestroy(CUcontext ctx) {
     ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxDestroy, ctx);
   }
   if (ret == CUDA_SUCCESS) {
+#ifdef VGPU_EXPERIMENTAL_HEAP_LEDGER
+    heap_ledger_forget(heap_host, heap_id);
+#endif
     free_gpu_virt_memory_by_ctx(ctx, through, 1);
     launch_stack_debt_forget(ctx);
     capture_reg_forget(NULL, ctx);
@@ -9408,6 +9674,15 @@ CUresult cuCtxSetLimit(CUlimit limit, size_t value) {
   pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
   CUcontext ctx = NULL;
   size_t refused_limit;
+#ifdef VGPU_EXPERIMENTAL_HEAP_LEDGER
+  if (limit == CU_LIMIT_MALLOC_HEAP_SIZE && heap_ledger_enabled()) {
+    CUresult result = heap_ledger_profile(host_index) ? heap_ledger_set(host_index, value)
+                                                     : CUDA_ERROR_NOT_SUPPORTED;
+    pthread_mutex_unlock(&g_ctx_limit_lock[host_index]);
+    pthread_setcancelstate(cancel_state, NULL);
+    return result;
+  }
+#endif
   if (limit == CU_LIMIT_STACK_SIZE &&
       __atomic_load_n(&g_launch_stack_debt_count, __ATOMIC_ACQUIRE) &&
       CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetCurrent, &ctx) == CUDA_SUCCESS &&

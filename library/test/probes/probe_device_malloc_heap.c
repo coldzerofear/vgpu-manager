@@ -378,6 +378,8 @@ static int checkpoint(const char *stage, nvmlDevice_t gpu) {
       if (errno || end == command + 6 || strcmp(end, "\n") || !bytes || bytes > (size_t)-1)
         break;
       CUdeviceptr ptr;
+      puts("admission: entering");
+      fflush(stdout);
       CUresult rc = cuMemAlloc(&ptr, (size_t)bytes);
       printf("allocation: bytes=%llu rc=%d\n", bytes, rc);
       if (rc == CUDA_SUCCESS) {

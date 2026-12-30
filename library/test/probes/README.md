@@ -289,6 +289,18 @@ callback inside the hook, verifies it is still waiting, then confirms
 publication and the peer's 514 MiB release. The record is fixture state
 and is independent of the production quota view.
 
+For the actual shared ledger experiment, build the library with
+`-DVGPU_EXPERIMENTAL_HEAP_LEDGER -DVGPU_TEST_HEAP_LEDGER` in
+`CMAKE_C_FLAGS` and set `VGPU_EXPERIMENTAL_HEAP_LEDGER=1` for both
+probe processes. Preload only that library. Use a fresh private
+1536 MiB fixture with the same UID and one CUDA context per process.
+Pass `--real-ledger --reservation-bytes 538968064` to the Python
+controller. The `--pause-handoff`, `--lose-backing-sample`, and
+`--unused` cases check publication, recovery, and teardown respectively.
+This scope is the GTX 1050 Ti fixture on 580.196.07, with a 512 MiB
+explicit heap, ordinary default-stream launch and Graph instantiate
+with flags zero. The runtime switch requires the experimental build.
+
 An optional build with `-DVGPU_PROBE_HEAP_CUPTI`, the local CUPTI headers,
 and `libcupti.so.12` records MEMORY2 activity and context IDs. Use only
 the headers paired with the local CUPTI library. The ordinary build
