@@ -247,14 +247,17 @@ def main():
             target.until("handoff: driver returned")
             if vulkan:
                 vulkan.command("free")
-                vulkan.until("mixed: released")
-                external_release = 16 << 20
+                vulkan.until("mixed: entering release")
+                vulkan.expect_blocked()
             waiting_size = larger if args.pause_handoff == "large" else smaller
             observer.command(f"alloc {waiting_size}")
             observer.until("admission: entering" if args.real_ledger else "handoff: allocation waiting")
             observer.expect_blocked()
             target.command("publish")
             target.until("handoff: published")
+            if vulkan:
+                vulkan.until("mixed: released")
+                external_release = 16 << 20
             equal(
                 f"queued {args.pause_handoff} allocation after publication",
                 observer.allocation_result(waiting_size),

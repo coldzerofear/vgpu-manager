@@ -1049,6 +1049,11 @@ static inline int lock_gpu_budget(gpu_device_lock_t *lock, int host_index) {
   return lock->fd >= 0 || lock_gpu_device(lock, host_index) >= 0;
 }
 
+#ifdef VGPU_EXPERIMENTAL_HEAP_LEDGER
+int vgpu_heap_vulkan_release_begin(int host, gpu_device_lock_t *lock);
+void vgpu_heap_vulkan_release_end(gpu_device_lock_t *lock, int mode);
+#endif
+
 typedef struct {
   pthread_mutex_t *guard;
   unsigned long generation;

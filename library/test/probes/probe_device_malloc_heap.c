@@ -16,7 +16,12 @@
 #include <unistd.h>
 #include "test_utils.h"
 
+#ifdef VGPU_PROBE_HEAP_VULKAN
+#define PROBE_TOOLKIT_NVML
+#include "probe_vk.h"
+#else
 #define MIB ((size_t)1 << 20)
+#endif
 
 #ifdef VGPU_PROBE_HEAP_CUPTI
 #include <cupti.h>
@@ -136,6 +141,63 @@ static int timed_peer_join(pthread_t thread, long milliseconds) {
   }
   return pthread_timedjoin_np(thread, NULL, &deadline);
 }
+
+#ifdef VGPU_PROBE_HEAP_VULKAN
+static probe_vk_t mixed_vk;
+static probe_nvml_t mixed_nvml;
+static VkDeviceMemory mixed_memory;
+static pthread_t mixed_thread;
+static pthread_barrier_t mixed_ready;
+static unsigned long long mixed_held;
+
+static unsigned long long mixed_graphics_bytes(void) {
+  nvmlProcessInfo_t entries[PROBE_MAX_PIDS];
+  unsigned count = PROBE_MAX_PIDS;
+  if (mixed_nvml.graphics(mixed_nvml.dev, &count, entries) != NVML_SUCCESS || count > PROBE_MAX_PIDS)
+    return PROBE_NA;
+  return probe_used(entries, count, getpid(), NULL);
+}
+
+static void *mixed_release(void *unused) {
+  (void)unused;
+  pthread_barrier_wait(&mixed_ready);
+  mixed_vk.vkFreeMemory(mixed_vk.device, mixed_memory, NULL);
+  return NULL;
+}
+
+int vgpu_test_heap_mixed_publish(void) {
+  mixed_held = mixed_graphics_bytes();
+  if (mixed_held == PROBE_NA || pthread_barrier_init(&mixed_ready, NULL, 2) ||
+      pthread_create(&mixed_thread, NULL, mixed_release, NULL)) return 1;
+  pthread_barrier_wait(&mixed_ready);
+  if (timed_peer_join(mixed_thread, 200) != ETIMEDOUT || mixed_graphics_bytes() != mixed_held) return 1;
+  puts("same-PID Vulkan free waited during heap publication");
+  return 0;
+}
+
+static int verify_mixed_release(size_t room_before_use) {
+  int joined = timed_peer_join(mixed_thread, 3000);
+  if (joined || mixed_held < 514 * MIB || mixed_graphics_bytes() != mixed_held - 514 * MIB) return 1;
+  pthread_barrier_destroy(&mixed_ready);
+  size_t room, total;
+  CHECK_DRV_API(cuMemGetInfo(&room, &total));
+  if (total != 1536 * MIB || room != room_before_use + 514 * MIB) return 1;
+  puts("same-PID Vulkan freed 514 MiB after heap publication");
+  return 0;
+}
+
+static int verify_mixed_loss(void) {
+  unsigned long long before = mixed_graphics_bytes();
+  mixed_vk.vkFreeMemory(mixed_vk.device, mixed_memory, NULL);
+  if (before == PROBE_NA || before < 514 * MIB || mixed_graphics_bytes() != before - 514 * MIB) return 1;
+  CHECK_DRV_API(cuCtxSynchronize());
+  size_t room, total;
+  CHECK_DRV_API(cuMemGetInfo(&room, &total));
+  if (room != 0 || total != 1536 * MIB) return 1;
+  puts("same-PID Vulkan release left lost backing unresolved");
+  return 0;
+}
+#endif
 
 /* Resolved from the executable only in the test build of the actual hooks. */
 static peer_lock_operation_t token_peer;
@@ -468,6 +530,20 @@ int main(int argc, char **argv) {
     requested_limit = (size_t)bytes;
   }
   CHECK_DRV_API(cuInit(0));
+#ifdef VGPU_PROBE_HEAP_VULKAN
+  bool mixed = getenv("VGPU_TEST_HEAP_MIXED") != NULL;
+  bool mixed_loss = mixed && getenv("VGPU_TEST_HEAP_HANDOFF_SAMPLE_LOSS") != NULL;
+  if (mixed) {
+    probe_vk_load(&mixed_vk);
+    probe_vk_instance(&mixed_vk);
+    probe_vk_device(&mixed_vk, 0, NULL, 0);
+    probe_nvml_open(&mixed_nvml, mixed_vk.gpu_uuid);
+    int type = probe_vk_vram_type(&mixed_vk);
+    uint32_t heap = mixed_vk.mem.memoryTypes[type].heapIndex;
+    if (mixed_vk.mem.memoryHeaps[heap].size != 1536 * MIB) return 1;
+    VKCHECK(probe_vk_alloc(&mixed_vk, type, 514 * MIB, NULL, &mixed_memory));
+  }
+#endif
 #ifdef VGPU_PROBE_HEAP_CUPTI
   if (activity_start()) return 1;
 #endif
@@ -568,6 +644,9 @@ int main(int argc, char **argv) {
     CUresult instantiated = cuGraphInstantiateWithFlags(&exec, graph, 0);
     if (report_locked_call(call_lock, lock_start, instantiated)) return 1;
     CHECK_DRV_API(instantiated);
+#ifdef VGPU_PROBE_HEAP_VULKAN
+    if (mixed && (mixed_loss ? verify_mixed_loss() : verify_mixed_release(room_before_use))) return 1;
+#endif
 #ifdef VGPU_PROBE_HEAP_CUPTI
     if (activity_stage("after instantiate")) return 1;
 #endif
@@ -599,6 +678,9 @@ int main(int argc, char **argv) {
     CUresult launched_rc = cuLaunchKernel(fn, 1, 1, 1, 1, 1, 1, 0, NULL, params, NULL);
     if (report_locked_call(call_lock, lock_start, launched_rc)) return 1;
     CHECK_DRV_API(launched_rc);
+#ifdef VGPU_PROBE_HEAP_VULKAN
+    if (mixed && (mixed_loss ? verify_mixed_loss() : verify_mixed_release(room_before_use))) return 1;
+#endif
 #ifdef VGPU_PROBE_HEAP_CUPTI
     if (activity_stage("after launch")) return 1;
 #endif
@@ -655,6 +737,9 @@ int main(int argc, char **argv) {
   if (activity_stage("after destroy")) return 1;
 #endif
   if (checkpoint("after context destroy", gpu)) return 1;
+#ifdef VGPU_PROBE_HEAP_VULKAN
+  if (mixed) probe_vk_close(&mixed_vk);
+#endif
   if (sample(gpu, "after destroy", &destroyed) || nvmlShutdown() != NVML_SUCCESS) return 1;
   if (argc == 5 && exceeded != (strcmp(argv[4], "over") == 0)) {
     fprintf(stderr, "expected residency %s quota, observed %zu bytes against %zu bytes\n",

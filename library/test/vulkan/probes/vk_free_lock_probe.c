@@ -54,6 +54,8 @@ static int mixed_peer(probe_vk_t *vk, const probe_nvml_t *nvml, int type) {
         DIE("Vulkan allocation ignored the CUDA reservation");
       puts("mixed: rejected");
     } else if (!strcmp(line, "free\n") && held != VK_NULL_HANDLE) {
+      puts("mixed: entering release");
+      fflush(stdout);
       vk->vkFreeMemory(vk->device, held, NULL);
       held = VK_NULL_HANDLE;
       if (graphics_used(nvml) != base) DIE("Vulkan peer did not release its memory");

@@ -3366,3 +3366,15 @@ GTX 1050 Ti、580.196.07、CUDA 12.9、1536 MiB 非超卖配置，测试库 SHA2
 8 条异常退出用例涵盖预留态及 backing 已驻留、结算仍待确认两阶段，均以 `SIGKILL` 结束属主。在剩余进程重新观察及申请时，余量恢复，申请成功。原 16 条双进程交错、失样恢复和未使用回收复跑通过；768 MiB 紧额仍为 4 条旧红和 4 条新绿。普通 launch/Graph 实例化以及 EAGER/LAZY 均覆盖。
 
 4 条独立 Vulkan 进程对照通过。Vulkan 在 CUDA 预留可见时按同一预算拒绝大分配；CUDA 正处在发布窗口时，Vulkan 释放自己的 16 MiB。CUDA 属主 PID 样本保持可归因，发布后余量只增加独立释放的 16 MiB，大请求仍拒绝，小请求成功。日志与运行脚本在 `/var/tmp/vgpu-heap-ledger-multi.vFS4iZ/`。支持证据覆盖上述 CUDA 多 context 入口、同 UID/PID namespace 的异常退出回收以及不同 PID 的 Vulkan 活动；同 PID CUDA/Vulkan 混合、异步释放、primary reset、其他驱动/尺寸/API、跨 namespace 和存储故障仍未验证。默认构建继续关闭实验。
+
+### 同 PID Vulkan、异步释放和 primary reset
+
+实验账本 v3 在单成员 Vulkan 设备上让普通非空 `vkFreeMemory` 复用共享设备锁。锁覆盖释放及相关本地状态的更新。void 释放入口若无法获取锁，仍调用原有释放，并使重叠的同 PID 样本失效；当前未注入该锁失败。primary reset 和最后一次 release 使用 primary context 锁再取设备锁，只有原生操作成功且实际 reset 或最后引用释放时，才清除对应 context 的预留。
+
+GTX 1050 Ti、驱动 580.196.07、CUDA 12.9；1536 MiB 同额、非超卖。实验库 SHA256 `0338718f9924a417f46162592ff9c8ff8faf649f9f66fef42875c8162b71a34d`，原始脚本和日志在 `/var/tmp/vgpu-heap-expanded-life.iomdXw/`。
+
+- **同 PID CUDA/Vulkan 8 条。** 普通 launch 和 Graph 实例化各在 EAGER、LAZY 下跑正常及失样。正常样本中，同 PID 的 514 MiB Vulkan free 在发布前等待，发布后回收，余量只增加 Vulkan 释放的 514 MiB。失样时，随后等量 Vulkan 释放会污染原 PID 差值；重试保持额度不可用，直至 CUDA context 销毁。不同 PID 的 Vulkan 队列对照另 4 条通过。
+- **Primary reset 12 条。** 预留未使用、已驻留、首次驻留失样三种状态，在两种加载方式和两条入口上验证。释放额外的非最后引用时，余量及驻留不变。reset 清除 primary 的预留或驻留，保留同 PID 另一普通 context 的独立预留；后者销毁后余量回到初值。
+- **异步 4 条。** 本卡支持 CUDA 内存池。用流中被阻塞的 host callback 固定顺序，确认 `cuMemFreeAsync` 返回时，排在它之后的完成 event 仍为 `CUDA_ERROR_NOT_READY`。因此同步预算锁无法覆盖延迟执行的物理变化。实验库保持原异步释放返回和执行，另将该进程标为不能继续安全归因；普通 launch 与 Graph instantiate 后续均拒绝触发新的待预留 backing。正常 drain、trim 和销毁后无残留预留。该结果是保守拒绝验证，不是异步释放可精确冲销的证据。
+
+复跑双进程交错、失样恢复和未消费清理共 16 条，768 MiB 的 4 条旧红和 4 条新绿均符合预期。现有同 PID 并发及失样清理、SIGKILL 回收也复跑通过。已验证范围增加同 PID 普通 Vulkan 释放及单卡 primary reset，仍限已测驱动和 512 MiB 显式 heap。CUDA 异步释放不能与该实验中的待结算 heap 一起用于精确限额。其他环节如设备组、导入/导出、其他驱动和入口、跨 PID namespace 仍未覆盖。

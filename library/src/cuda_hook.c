@@ -3864,11 +3864,22 @@ enum { HEAP_LEDGER_RESERVED = 1, HEAP_LEDGER_UNCERTAIN = 2 };
 typedef struct {
   uint64_t context_id;
   uint64_t before_self;
+  uint64_t memory_epoch;
   uint64_t start_ticks;
   uint64_t pid_namespace;
   pid_t pid;
   uint32_t phase;
 } heap_ledger_entry_t;
+
+static uint64_t g_heap_unfenced_epoch;
+static unsigned int g_heap_unfenced_active;
+/* A stream can execute a queued free outside the quota lock. The current
+ * experiment cannot prove that every queued free or captured free drained. */
+static int g_heap_async_release;
+
+#ifdef VGPU_TEST_HEAP_LEDGER
+extern int vgpu_test_heap_mixed_publish(void) __attribute__((weak));
+#endif
 
 static int heap_ledger_enabled(void) {
   const char *value = getenv("VGPU_EXPERIMENTAL_HEAP_LEDGER");
@@ -3877,7 +3888,7 @@ static int heap_ledger_enabled(void) {
 
 static int heap_ledger_open(int host, int create) {
   char path[PATH_MAX];
-  int count = snprintf(path, sizeof(path), "%s/heap-reservation-v2-%d", session_path(SESSION_LOCK_DIR), host);
+  int count = snprintf(path, sizeof(path), "%s/heap-reservation-v3-%d", session_path(SESSION_LOCK_DIR), host);
   if (count < 0 || (size_t)count >= sizeof(path)) {
     errno = ENAMETOOLONG;
     return -1;
@@ -4039,6 +4050,10 @@ static CUresult heap_ledger_set(int host, size_t value) {
     rc = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxSetLimit, CU_LIMIT_MALLOC_HEAP_SIZE, value);
     goto out;
   }
+  if (__atomic_load_n(&g_heap_async_release, __ATOMIC_ACQUIRE)) {
+    rc = CUDA_ERROR_NOT_SUPPORTED;
+    goto out;
+  }
   size_t used, vmem;
   if (view.empty < 0 || view.uncertain || !sample_gpu_budget_complete(host, NULL, &used, NULL)) goto out;
   get_used_gpu_virt_memory(&vmem, host);
@@ -4084,9 +4099,15 @@ static int heap_ledger_transition(const gpu_device_lock_t *lock, int before) {
       goto out;
     }
     if (entry.phase == HEAP_LEDGER_RESERVED) {
-      ready = sample_gpu_budget_complete(host, NULL, &used, &self_used);
+      uint64_t epoch = __atomic_load_n(&g_heap_unfenced_epoch, __ATOMIC_ACQUIRE);
+      ready = !__atomic_load_n(&g_heap_async_release, __ATOMIC_ACQUIRE) &&
+              !__atomic_load_n(&g_heap_unfenced_active, __ATOMIC_ACQUIRE) &&
+              sample_gpu_budget_complete(host, NULL, &used, &self_used) &&
+              !__atomic_load_n(&g_heap_async_release, __ATOMIC_ACQUIRE) &&
+              epoch == __atomic_load_n(&g_heap_unfenced_epoch, __ATOMIC_ACQUIRE);
       if (!ready) goto out;
       entry.before_self = self_used;
+      entry.memory_epoch = epoch;
       entry.phase = HEAP_LEDGER_UNCERTAIN;
       ready = heap_ledger_write(fd, view.owned, &entry);
     }
@@ -4108,9 +4129,17 @@ static int heap_ledger_transition(const gpu_device_lock_t *lock, int before) {
     entry.phase = HEAP_LEDGER_RESERVED;
     (void)heap_ledger_write(fd, view.owned, &entry);
   } else if (signal == CUDA_ERROR_INVALID_VALUE &&
+             !__atomic_load_n(&g_heap_async_release, __ATOMIC_ACQUIRE) &&
+             !__atomic_load_n(&g_heap_unfenced_active, __ATOMIC_ACQUIRE) &&
              sample_gpu_budget_complete(host, NULL, &used, &self_used) &&
+             !__atomic_load_n(&g_heap_async_release, __ATOMIC_ACQUIRE) &&
+             entry.memory_epoch == __atomic_load_n(&g_heap_unfenced_epoch, __ATOMIC_ACQUIRE) &&
              self_used >= entry.before_self && self_used - entry.before_self == HEAP_LEDGER_BACKING) {
 #ifdef VGPU_TEST_HEAP_LEDGER
+    if (getenv("VGPU_TEST_HEAP_MIXED") &&
+        (!vgpu_test_heap_mixed_publish || vgpu_test_heap_mixed_publish() != 0)) {
+      LOGGER(FATAL, "same-PID Vulkan peer did not wait for heap publication");
+    }
     int pause = getenv("VGPU_TEST_HEAP_HANDOFF_PAUSE") != NULL;
     if (pause) {
       puts("handoff: driver returned");
@@ -4175,6 +4204,26 @@ static void heap_ledger_release(const gpu_device_lock_t *lock, unsigned long lon
       }
     }
     close(fd);
+  }
+}
+
+int vgpu_heap_vulkan_release_begin(int host, gpu_device_lock_t *lock) {
+  if (!heap_ledger_enabled()) return 0;
+  if (host >= 0 && lock_gpu_budget(lock, host)) return 1;
+  /* vkFreeMemory cannot return an error to the caller. Preserve its
+   * release and invalidate affected in-process samples if the wait fails. */
+  __atomic_add_fetch(&g_heap_unfenced_active, 1, __ATOMIC_ACQ_REL);
+  __atomic_add_fetch(&g_heap_unfenced_epoch, 1, __ATOMIC_ACQ_REL);
+  return 2;
+}
+
+void vgpu_heap_vulkan_release_end(gpu_device_lock_t *lock, int mode) {
+  if (mode == 1) {
+    heap_ledger_release(lock, 0);
+    unlock_gpu_device(lock);
+  } else if (mode == 2) {
+    __atomic_add_fetch(&g_heap_unfenced_epoch, 1, __ATOMIC_ACQ_REL);
+    __atomic_sub_fetch(&g_heap_unfenced_active, 1, __ATOMIC_ACQ_REL);
   }
 }
 #endif
@@ -8611,6 +8660,9 @@ static CUresult free_virt_memory_uva_on_stream(CUdeviceptr dptr, CUstream hStrea
 }
 
 CUresult cuMemFreeAsync(CUdeviceptr dptr, CUstream hStream) {
+#ifdef VGPU_EXPERIMENTAL_HEAP_LEDGER
+  if (dptr && heap_ledger_enabled()) __atomic_store_n(&g_heap_async_release, 1, __ATOMIC_RELEASE);
+#endif
   CUresult ret;
   uint64_t sequence;
   int type = get_gpu_virt_memory_type(dptr, &sequence);
@@ -8633,6 +8685,9 @@ CUresult cuMemFreeAsync(CUdeviceptr dptr, CUstream hStream) {
 }
 
 CUresult cuMemFreeAsync_ptsz(CUdeviceptr dptr, CUstream hStream) {
+#ifdef VGPU_EXPERIMENTAL_HEAP_LEDGER
+  if (dptr && heap_ledger_enabled()) __atomic_store_n(&g_heap_async_release, 1, __ATOMIC_RELEASE);
+#endif
   CUresult ret;
   uint64_t sequence;
   int type = get_gpu_virt_memory_type(dptr, &sequence);
@@ -9079,12 +9134,23 @@ CUresult _cuDevicePrimaryCtxRelease(CUdevice dev) {
   CUcontext ctx = primary_ctx_handle(dev);
   uint64_t through = ctx != NULL ? gpu_virt_memory_sequence() : 0;
   CUresult ret = CUDA_ERROR_NOT_FOUND;
+#ifdef VGPU_EXPERIMENTAL_HEAP_LEDGER
+  gpu_device_lock_t heap_lock = GPU_DEVICE_LOCK_INITIALIZER;
+  unsigned long long heap_id = heap_ledger_enabled() ? heap_ledger_context_id(ctx) : 0;
+  if (heap_id && host_index >= 0 && !lock_gpu_budget(&heap_lock, host_index)) {
+    primary_ctx_unlock(host_index);
+    return CUDA_ERROR_UNKNOWN;
+  }
+#endif
   if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuDevicePrimaryCtxRelease_v2))) {
     ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuDevicePrimaryCtxRelease_v2, dev);
   } else if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuDevicePrimaryCtxRelease))) {
     ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuDevicePrimaryCtxRelease, dev);
   }
   if (ret == CUDA_SUCCESS && ctx != NULL && primary_ctx_active(dev) == 0) {
+#ifdef VGPU_EXPERIMENTAL_HEAP_LEDGER
+    heap_ledger_release(&heap_lock, heap_id);
+#endif
     free_gpu_virt_memory_by_ctx(ctx, through, 1);
     launch_stack_debt_forget(ctx);
     capture_reg_forget(NULL, ctx);
@@ -9093,6 +9159,9 @@ CUresult _cuDevicePrimaryCtxRelease(CUdevice dev) {
     graph_use_forget_ctx(ctx);
     library_resident_forget_ctx(ctx);
   }
+#ifdef VGPU_EXPERIMENTAL_HEAP_LEDGER
+  unlock_gpu_device(&heap_lock);
+#endif
   primary_ctx_unlock(host_index);
   return ret;
 }
@@ -9112,6 +9181,14 @@ CUresult _cuDevicePrimaryCtxReset(CUdevice dev) {
   int host_index = primary_ctx_lock(dev);
   CUcontext ctx = primary_ctx_handle(dev);
   CUresult ret = CUDA_ERROR_NOT_FOUND;
+#ifdef VGPU_EXPERIMENTAL_HEAP_LEDGER
+  gpu_device_lock_t heap_lock = GPU_DEVICE_LOCK_INITIALIZER;
+  unsigned long long heap_id = heap_ledger_enabled() ? heap_ledger_context_id(ctx) : 0;
+  if (heap_id && host_index >= 0 && !lock_gpu_budget(&heap_lock, host_index)) {
+    primary_ctx_unlock(host_index);
+    return CUDA_ERROR_UNKNOWN;
+  }
+#endif
   graph_use_forget_ctx(ctx);   /* before its events go: see _cuCtxDestroy() */
   uint64_t through = ctx != NULL ? gpu_virt_memory_sequence() : 0;
   if (likely(CUDA_FIND_ENTRY(cuda_library_entry, cuDevicePrimaryCtxReset_v2))) {
@@ -9120,6 +9197,9 @@ CUresult _cuDevicePrimaryCtxReset(CUdevice dev) {
     ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuDevicePrimaryCtxReset, dev);
   }
   if (ret == CUDA_SUCCESS && ctx != NULL) {
+#ifdef VGPU_EXPERIMENTAL_HEAP_LEDGER
+    heap_ledger_release(&heap_lock, heap_id);
+#endif
     free_gpu_virt_memory_by_ctx(ctx, through, 1);
     launch_stack_debt_forget(ctx);
     capture_reg_forget(NULL, ctx);
@@ -9127,6 +9207,9 @@ CUresult _cuDevicePrimaryCtxReset(CUdevice dev) {
     graph_cond_forget_ctx(ctx);
     library_resident_forget_ctx(ctx);
   }
+#ifdef VGPU_EXPERIMENTAL_HEAP_LEDGER
+  unlock_gpu_device(&heap_lock);
+#endif
   primary_ctx_unlock(host_index);
   return ret;
 }

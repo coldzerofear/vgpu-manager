@@ -317,8 +317,26 @@ For the mixed-process fixture, activate the actual vGPU Vulkan layer
 and supply `--vulkan-peer /path/to/vk_free_lock_probe` with
 `--real-ledger --pause-handoff large`. A separate Vulkan process holds
 16 MiB, attempts a large allocation while CUDA holds a reservation, then
-releases its 16 MiB before CUDA publishes the handoff. The controller
-checks that only the independent Vulkan release increases headroom.
+queues its release before publication. The release waits for the device
+lock. The controller checks that only that Vulkan release increases
+headroom.
+
+To run the same-PID Vulkan fixture, compile
+`probe_device_malloc_heap.c` with `-DVGPU_PROBE_HEAP_VULKAN -rdynamic`,
+the repository Vulkan probe headers, and `-ldl`. With the actual
+experimental vGPU layer active, set `VGPU_TEST_HEAP_MIXED=1` and run
+`used64` in the 1536 MiB configuration. The test allocates 514 MiB
+in Vulkan and queues its free from the library's test callback while CUDA
+holds the device lock. With `VGPU_TEST_HEAP_HANDOFF_SAMPLE_LOSS=1` it
+instead releases after the missing sample and verifies that the reserve
+cannot be settled from the now-ambiguous PID delta.
+
+The context concurrency probe also accepts `primary-reserved`,
+`primary-backed`, `primary-loss`, and `async`. Use the sample-loss
+switch for `primary-loss`. These cases cover a primary context reset and
+an async pool release queued behind a stream callback. Async release is
+outside the settlement profile: the experimental process will not
+authorize new heap backing once such a release is attempted.
 
 An optional build with `-DVGPU_PROBE_HEAP_CUPTI`, the local CUPTI headers,
 and `libcupti.so.12` records MEMORY2 activity and context IDs. Use only

@@ -189,7 +189,14 @@ VKAPI_ATTR void VKAPI_CALL vgpu_vk_FreeMemory(VkDevice device, VkDeviceMemory me
     LOGGER(ERROR, "vkFreeMemory: unknown device %p", (void *)device);
     return;
   }
-#ifdef VGPU_TEST_HEAP_VULKAN_FREE_LOCK
+#if defined(VGPU_EXPERIMENTAL_HEAP_LEDGER)
+  gpu_device_lock_t heap_lock = GPU_DEVICE_LOCK_INITIALIZER;
+  int heap_mode = 0;
+  if (memory != VK_NULL_HANDLE) {
+    int slot = d.member_count == 1 ? vgpu_vk_physdev_host_index(d.members[0]) : -1;
+    heap_mode = vgpu_heap_vulkan_release_begin(slot, &heap_lock);
+  }
+#elif defined(VGPU_TEST_HEAP_VULKAN_FREE_LOCK)
   /* Experiment only. This fixture has one known device and no imported
    * allocations. Do not deploy this build as a release library. */
   gpu_device_lock_t test_lock = GPU_DEVICE_LOCK_INITIALIZER;
@@ -209,7 +216,9 @@ VKAPI_ATTR void VKAPI_CALL vgpu_vk_FreeMemory(VkDevice device, VkDeviceMemory me
     orphan_track_released(ORPHAN_KIND_VULKAN, (uint64_t)(uintptr_t)memory);
   }
   d.next_free(device, memory, allocator);
-#ifdef VGPU_TEST_HEAP_VULKAN_FREE_LOCK
+#if defined(VGPU_EXPERIMENTAL_HEAP_LEDGER)
+  vgpu_heap_vulkan_release_end(&heap_lock, heap_mode);
+#elif defined(VGPU_TEST_HEAP_VULKAN_FREE_LOCK)
   unlock_gpu_device(&test_lock);
 #endif
 }
