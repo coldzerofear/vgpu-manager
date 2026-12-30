@@ -607,11 +607,10 @@ static int load_limited_memory_view(CUdevice device,
     return 0;
   }
 
-  if (lock->fd < 0) lock_gpu_device(lock, *host_index);   /* cuCtxSetLimit holds it already */
+  if (lock->fd < 0) lock_gpu_device(lock, *host_index);
   memory_sample_t sample = get_used_gpu_memory(used, device);
-  /* Only mipmap's post-create check verifies the sample. A second snapshot
-   * can recover a transient error, but two partial snapshots must not be
-   * added together: the same process may appear in both. */
+  /* A second snapshot can recover a transient error. Two partial snapshots
+   * cannot be added together: the same process may appear in both. */
   if (verify && sample == MEMORY_SAMPLE_INCOMPLETE) {
     size_t retry_used;
     sample = get_used_gpu_memory(&retry_used, device);
@@ -9305,6 +9304,21 @@ static void ctx_limit_after_fork(void) {
   }
 }
 
+/* The heap can be backed after the setter returns. Reject requests that
+ * already exceed the quota, without reserving memory or trimming pools.
+ * An incomplete or unlocked view leaves the existing driver check in charge. */
+static int heap_limit_exceeds_quota(CUdevice device, size_t value) {
+  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
+  int host_index;
+  size_t used, vmem_used;
+  int view = load_limited_memory_view(device, &host_index, &lock, &used, &vmem_used, 1);
+  int exceeds = view > 0 && lock.fd >= 0 &&
+                (__uint128_t)used + vmem_used + value > get_device_snapshot(host_index).total_memory;
+  if (exceeds) metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
+  unlock_gpu_device(&lock);
+  return exceeds;
+}
+
 CUresult cuCtxSetLimit(CUlimit limit, size_t value) {
   driver_growth_t g = {0};
   CUdevice device;
@@ -9333,8 +9347,13 @@ CUresult cuCtxSetLimit(CUlimit limit, size_t value) {
   }
   CUresult known = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetLimit, &old, limit);
   raised = known == CUDA_SUCCESS && value > old;
+  CUresult ret;
+  if (raised && limit == CU_LIMIT_MALLOC_HEAP_SIZE && heap_limit_exceeds_quota(device, value)) {
+    ret = CUDA_ERROR_OUT_OF_MEMORY;
+    goto done;
+  }
   if (raised) driver_growth_begin(&g, device);
-  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxSetLimit, limit, value);
+  ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxSetLimit, limit, value);
   if (ret == CUDA_SUCCESS && raised && driver_growth_refused(&g)) {
     LOGGER(VERBOSE, "context limit %d refused: device %d is past its memory limit at %zu", limit, device, value);
     CUresult undone = CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxSetLimit, limit, old);
@@ -9344,6 +9363,7 @@ CUresult cuCtxSetLimit(CUlimit limit, size_t value) {
       ret = CUDA_ERROR_OUT_OF_MEMORY;
     }
   }
+done:
   pthread_mutex_unlock(&g_ctx_limit_lock[host_index]);
   pthread_setcancelstate(cancel_state, NULL);
   return ret;

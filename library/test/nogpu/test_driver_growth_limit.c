@@ -122,6 +122,8 @@ static pthread_cond_t g_limit_test_cond = PTHREAD_COND_INITIALIZER;
 static int g_limit_test_hold, g_limit_test_entered, g_limit_test_release;
 static int g_hold_graph, g_graph_entered, g_graph_release, g_probe_done;
 static size_t g_stack = 1024;       /* 1 KiB of device memory per byte of stack */
+static size_t g_heap;
+static int g_heap_sets;
 static unsigned long long g_pool;   /* idle graph pool, part of g_used */
 static CUresult g_pitch_free_ret;
 static int g_pitch_alloc_calls, g_pitch_free_calls;
@@ -656,11 +658,22 @@ static CUresult drv_unload(CUmodule module) {
   return undo();
 }
 static CUresult drv_get_limit(size_t *value, CUlimit limit) {
+  if (limit == CU_LIMIT_MALLOC_HEAP_SIZE) {
+    *value = g_heap;
+    return CUDA_SUCCESS;
+  }
   if (limit != CU_LIMIT_STACK_SIZE) return CUDA_ERROR_UNSUPPORTED_LIMIT;
   *value = g_stack;
   return CUDA_SUCCESS;
 }
 static CUresult drv_set_limit(CUlimit limit, size_t value) {
+  if (limit == CU_LIMIT_MALLOC_HEAP_SIZE) {
+    g_heap_sets++;
+    g_lock_free_in_call = device_lock_free();
+    if (g_driver_ret != CUDA_SUCCESS) return g_driver_ret;
+    g_heap = value;  /* The heap is backed later, on its first use. */
+    return CUDA_SUCCESS;
+  }
   if (limit != CU_LIMIT_STACK_SIZE) return CUDA_ERROR_UNSUPPORTED_LIMIT;
   g_sets++;
   if (g_sets == 2) {
@@ -1116,6 +1129,52 @@ static void limits(void) {
   r = cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 256 * 1024);
   CHECK(r == CUDA_SUCCESS && g_nvml_calls == 0 && g_lock_free_in_call == 1,
         "without a limit: ret %d nvml %d lock_free %d", r, g_nvml_calls, g_lock_free_in_call);
+  g_config.devices[0].memory_limit = 1;
+}
+
+static void heap_limits(void) {
+  const size_t request = 64 * MIB;
+  state(LIMIT - request + 1, 0);
+  g_heap = 8 * MIB;
+  g_heap_sets = 0;
+  CUresult ret = cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, request);
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && g_heap_sets == 0 && g_heap == 8 * MIB &&
+        g_used == LIMIT - request + 1 && device_lock_free(),
+        "heap preflight must reject one byte short before setting the limit: ret %d sets %d", ret, g_heap_sets);
+
+  g_used = LIMIT - request;
+  ret = cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, request);
+  CHECK(ret == CUDA_SUCCESS && g_heap_sets == 1 && g_heap == request &&
+        g_used == LIMIT - request && g_lock_free_in_call == 1,
+        "heap raise must fit exactly after releasing one byte: ret %d sets %d", ret, g_heap_sets);
+
+  g_used = LIMIT;
+  ret = cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, request);
+  CHECK(ret == CUDA_SUCCESS && g_heap == request, "same heap limit returned %d", ret);
+  ret = cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 8 * MIB);
+  CHECK(ret == CUDA_SUCCESS && g_heap == 8 * MIB, "lowering the heap limit returned %d", ret);
+  int sets = g_heap_sets;
+  ret = cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, SIZE_MAX);
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && g_heap_sets == sets && g_heap == 8 * MIB,
+        "overflow-sized heap raise returned %d", ret);
+
+  state(LIMIT - request + 1, 0);
+  g_nvml_handle_fail_mask = 3;
+  ret = cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, request);
+  CHECK(ret == CUDA_SUCCESS && g_nvml_failures == 2 && g_heap == request,
+        "an unavailable preflight sample must preserve the driver path: ret %d failures %d", ret, g_nvml_failures);
+
+  state(LIMIT - 2 * request, 0);
+  g_driver_ret = CUDA_ERROR_INVALID_VALUE;
+  ret = cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 2 * request);
+  CHECK(ret == CUDA_ERROR_INVALID_VALUE && g_heap == request, "native heap setter failure returned %d", ret);
+
+  g_driver_ret = CUDA_SUCCESS;
+  g_config.devices[0].memory_limit = 0;
+  g_nvml_calls = 0;
+  ret = cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, SIZE_MAX);
+  CHECK(ret == CUDA_SUCCESS && g_heap == SIZE_MAX && g_nvml_calls == 0,
+        "heap raise on an unlimited device: ret %d nvml %d", ret, g_nvml_calls);
   g_config.devices[0].memory_limit = 1;
 }
 
@@ -3459,6 +3518,7 @@ int main(void) {
   active_primary_context();
   primary_serialization();
   limits();
+  heap_limits();
   limit_serialization();
   launch_preflight_restore_failure();
   launch_limit_serialization(0);

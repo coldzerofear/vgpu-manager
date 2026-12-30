@@ -2409,12 +2409,22 @@ Context 创建、模块加载和调高 context 上限都可能在驱动内部占
 
 | 调用 | 撤销方式 | 设备锁 |
 |---|---|---|
-| `cuCtxSetLimit`（仅调高时检查） | 恢复旧值 | 设定调用由每设备 mutex 串行；设备锁仅在调用后复查和恢复时持有 |
+| `cuCtxSetLimit`（仅调高时检查） | heap 预检拒绝时保留旧值；后置检查拒绝时恢复旧值 | 设定调用由每设备 mutex 串行；设备锁用于 heap 预检及调用后复查 |
 | `cuCtxCreate`、`_v2`、`_v3`、`_v4` | 销毁新 context | 仅检查时持有 |
 | `cuDevicePrimaryCtxRetain`（仅 context 尚未激活时检查） | 释放这次引用 | 仅检查时持有 |
 | `cuModuleLoad`、`LoadData`、`LoadDataEx`、`LoadFatBinary` | 卸载新模块 | 仅检查时持有 |
 
-- `cuCtxSetLimit` 的读旧值、设定和恢复由每设备 mutex 串行，两个线程同时设置时不会把对方刚设好的值恢复成旧值。驱动调用本身不持设备锁：驱动可能为 `CU_LIMIT_STACK_SIZE` 等待该 context 的已有工作，持设备锁会把等待扩大到整张卡。设备锁只在调用后读取用量、判断增长和恢复时持有。
+- `cuCtxSetLimit` 的读旧值、设定和恢复由每设备 mutex 串行，两个线程同时设置时不会把对方刚设好的值恢复成旧值。设定与恢复均在设备锁外调用驱动，因为驱动可能为 `CU_LIMIT_STACK_SIZE` 等待该 context 的已有工作。显式调高 `CU_LIMIT_MALLOC_HEAP_SIZE` 时，在驱动设定前也短暂持设备锁读取配额视图。
+
+#### Device malloc heap 预检
+
+仅在启用显存限额、能读取旧值且请求显式上调时执行。持设备锁读取 NVML 归属用量和虚拟显存账目，将二者与完整请求字节数相加后和逻辑配额比较。明显放不下时，返回 `CUDA_ERROR_OUT_OF_MEMORY`，驱动未收到 setter。采样持续不完整或取锁失败时沿用原有驱动调用和后置检查。调低、同值和其他 limit 沿原路径。预检不 trim 内存池、不预留配额，也不提前触发 heap 驻留。
+
+成功设置与首次驻留之间，其他分配仍可使用余量。预检使用应用请求字节数；驱动舍入和额外开销会在 NVML 观测到实际增长后进入后续准入判断。它不覆盖未显式调高的默认 heap，也没有保证首次驻留时一定在配额内。
+
+同一套桩测试在 main 基线发现 4 条失败，包含只差 1 字节时仍调用驱动和大请求溢出边界。候选为 1633 项检查、0 失败。桩验证等额重试、同值和调低、采样失败时沿原路径、驱动原始错误和无限额设备。GTX 1050 Ti、580.196.07、CUDA 12.9 的 1536 MiB 配额下，`probe_device_malloc_heap` 用 `preflight` 和 `preflight-graph` 分别覆盖普通 launch 与 Graph 实例化，EAGER/LAZY 共 4 条。主线在紧额时仍接受 512 MiB，候选拒绝且旧值和实占保持，释放填充后同一 context 重试成功，执行读回 73。3072 MiB 下原 `test_ctx_module_limit` 的 56 项检查通过。
+
+双进程同配额夹具以零预留为预期，EAGER/LAZY 和两条提交路径共 4 条全部通过。setter 后观察进程仍看到原余量，首次驻留后只看到实际增长，目标 context 销毁后观察进程恢复到初始余量。40 项无 GPU 测试、10 项 Vulkan 测试及 hook 一致性、ABI 签名、会话路径、cppcheck、导出和依赖检查通过。ASan/UBSan 复跑增长桩同为 1633 项检查、0 失败。CUDA 12.9 的结构布局检查在 main 基线与候选均报告相同的 4 项差异。日志在本地 GPU 节点的 `/var/tmp/vgpu-heap-preflight.5XyaNt/`。
 - `cuDevicePrimaryCtxRetain`、`_cuDevicePrimaryCtxRelease` 与 `_cuDevicePrimaryCtxReset` 共用每设备 primary 生命周期 mutex，覆盖活跃状态检查、释放/重置时获取句柄的临时 retain/release、驱动调用、retain 的增长检查和撤销以及清理。没有它时，另一线程的 retain 可能在创建者刚返回、增长检查尚未拒绝时读到 `active=1`，跳过准入并让超限的 primary context 保持活跃；release/reset 也可能插入 retain 的活跃检查和探测句柄之间，把 primary 重置后由 retain 无检查地重建。该 mutex 不是设备锁：驱动调用可能等待，但不会阻塞其它 context 的分配；设备锁只在增长检查内持有。`child_after_fork` 重置所有设备的 primary 与 limit mutex。
 - 模块加载可能包含较长的 PTX 编译，设备锁的等待上限是 10 s，因此不在驱动调用期间持锁。检查在锁内进行已经足够：并发的分配与这次调用，后做检查的一方能看到双方的用量。
 - 要求"用量比调用前更多"，是因为超限可能由别的原因造成。没有新占显存的调用不应被拒绝，拒绝它也腾不出显存。
