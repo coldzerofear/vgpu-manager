@@ -2650,9 +2650,7 @@ static void capture_reg_key(CUstream stream, int ptsz, uintptr_t *key, uintptr_t
 static void capture_reg_begin(CUstream stream, int ptsz, CUgraph supplied_graph,
                               const capture_origin_t *origin) {
   cuuint64_t capture_id = 0;
-  int per_thread = stream == CU_STREAM_PER_THREAD || (stream == NULL && ptsz);
-  CUgraph queried_graph = (supplied_graph == NULL || per_thread)
-      ? stream_capture_graph(stream, ptsz, &capture_id) : NULL;
+  CUgraph queried_graph = stream_capture_graph(stream, ptsz, &capture_id);
   CUgraph graph = supplied_graph != NULL ? supplied_graph : queried_graph;
   if (graph == NULL) {
     __atomic_store_n(&g_capture_untracked, 1, __ATOMIC_RELAXED);
@@ -2666,11 +2664,14 @@ static void capture_reg_begin(CUstream stream, int ptsz, CUgraph supplied_graph,
   capture_reg_key(stream, ptsz, &key, &key2);
   if (key2 != 0) capture_arm_thread_exit();
   int created;
-  CUgraph displaced = NULL;
+  capture_reg_t displaced = {0};
   pthread_mutex_lock(&g_capture_reg_lock);
   capture_reg_t *e = (capture_reg_t *)slot_table_insert(&g_capture_reg, key, key2, &created);
   if (e != NULL) {
-    if (!created && e->graph != graph) displaced = e->graph;
+    if (!created && (e->graph != graph ||
+        (e->has_capture_id && queried_graph == graph && e->capture_id != capture_id))) {
+      displaced = *e;
+    }
     e->graph = graph;
     e->capture_id = capture_id;
     e->has_capture_id = queried_graph == graph;
@@ -2684,19 +2685,62 @@ static void capture_reg_begin(CUstream stream, int ptsz, CUgraph supplied_graph,
   }
   __atomic_store_n(&g_capture_open_pub, g_capture_reg.count, __ATOMIC_RELEASE);
   pthread_mutex_unlock(&g_capture_reg_lock);
-  free_gpu_virt_memory_by_graph(displaced);   /* NULL is a no-op */
+  if (displaced.has_capture_id) free_gpu_virt_memory_by_capture(displaced.graph, displaced.capture_id);
+  else free_gpu_virt_memory_by_graph(displaced.graph, UINT64_MAX);
 }
 
-/* The graph stream's capture began with, or NULL if it was not recorded. */
-static CUgraph capture_reg_graph(CUstream stream, int ptsz) {
-  CUgraph graph = NULL;
+/* Never retain a table pointer across a driver call or a registry resize. */
+static capture_reg_t capture_snapshot(CUstream stream, int ptsz) {
+  capture_reg_t snapshot = {0};
   uintptr_t key, key2;
   capture_reg_key(stream, ptsz, &key, &key2);
   pthread_mutex_lock(&g_capture_reg_lock);
-  const capture_reg_t *e = (const capture_reg_t *)slot_table_find(&g_capture_reg, key, key2);
-  if (e != NULL) graph = e->graph;
+  const capture_reg_t *e = slot_table_find(&g_capture_reg, key, key2);
+  if (e != NULL) snapshot = *e;
   pthread_mutex_unlock(&g_capture_reg_lock);
-  return graph;
+  return snapshot;
+}
+
+static void capture_discharge(const capture_reg_t *e) {
+  if (e->has_capture_id) free_gpu_virt_memory_by_capture(e->graph, e->capture_id);
+  else free_gpu_virt_memory_by_graph(e->graph, UINT64_MAX);
+}
+
+/* Snapshot before dispatch. End or destroy may return while allocation is
+ * still in the driver. Joined streams have no origin record of their own. */
+typedef struct {
+  capture_reg_t origin;
+  uint64_t through;
+} capture_alloc_t;
+
+static capture_alloc_t capture_before_alloc(CUstream stream, int ptsz, int locked) {
+  capture_alloc_t alloc = {0};
+  if (!locked || !stream_is_capturing(stream, ptsz)) return alloc;
+  alloc.through = gpu_virt_memory_sequence();
+  alloc.origin = capture_snapshot(stream, ptsz);
+  if (!alloc.origin.has_capture_id) {
+    alloc.origin.graph = stream_capture_graph(stream, ptsz, &alloc.origin.capture_id);
+    alloc.origin.has_capture_id = alloc.origin.graph != NULL;
+  }
+  return alloc;
+}
+
+static void capture_charge(CUstream stream, int ptsz, const capture_alloc_t *alloc,
+                           CUdeviceptr ptr, size_t bytes, int host_index) {
+  const capture_reg_t *prior = &alloc->origin;
+  if (!prior->has_capture_id) return;
+  malloc_gpu_virt_memory_captured(ptr, bytes, prior->graph, prior->capture_id, host_index, alloc->through);
+  /* If retirement won the race with publication, finish its sweep. */
+  if (prior->h.key != 0) {
+    capture_reg_t live = capture_snapshot(stream, ptsz);
+    if (live.graph != prior->graph || (live.has_capture_id && live.capture_id != prior->capture_id))
+      capture_discharge(prior);
+  } else {
+    cuuint64_t id = 0;
+    CUgraph graph = stream_capture_graph(stream, ptsz, &id);
+    if ((graph && (graph != prior->graph || id != prior->capture_id)) ||
+        (!graph && !stream_is_capturing(stream, ptsz))) capture_discharge(prior);
+  }
 }
 
 /* Whether any capture may be open in the process. An untracked capture keeps
@@ -2827,7 +2871,10 @@ static void capture_reg_reset_after_fork(void) {
 }
 
 static int capture_reg_of_graph(void *cell, void *arg) {
-  return ((capture_reg_t *)cell)->graph == (CUgraph)arg;
+  const capture_reg_t *ended = arg;
+  const capture_reg_t *live = cell;
+  return live->graph == ended->graph && (!live->has_capture_id ||
+         (ended->has_capture_id && live->capture_id == ended->capture_id));
 }
 
 /* A batch of the records of a context going away, handing back their graphs: the
@@ -2835,27 +2882,27 @@ static int capture_reg_of_graph(void *cell, void *arg) {
 struct capture_reg_ctx_sweep {
   CUcontext ctx;
   size_t n;
-  CUgraph graphs[32];
+  capture_reg_t records[32];
 };
 
 static int capture_reg_of_ctx(void *cell, void *arg) {
   const capture_reg_t *e = (const capture_reg_t *)cell;
   struct capture_reg_ctx_sweep *s = (struct capture_reg_ctx_sweep *)arg;
-  if (s->n == sizeof(s->graphs) / sizeof(s->graphs[0])) return 0;
+  if (s->n == sizeof(s->records) / sizeof(s->records[0])) return 0;
   if ((e->stream_ctx != NULL ? e->stream_ctx : e->ctx) != s->ctx) return 0;
-  s->graphs[s->n++] = e->graph;
+  s->records[s->n++] = *e;
   return 1;
 }
 
-/* Forget captures by graph (ended) or, with graph NULL, by context (torn down).
+/* Forget captures by identity or, with ended NULL, by context (torn down).
  * The stream's context ends a capture, the one current at its beginning only stands
  * in when the stream's is unknown. The stream's may not be the one the charges were
  * recorded under, which free_gpu_virt_memory_by_ctx() goes by, so they go here by
  * graph too. */
-static void capture_reg_forget(CUgraph graph, CUcontext ctx) {
-  if (graph != NULL) {
+static void capture_reg_forget(capture_reg_t *ended, CUcontext ctx) {
+  if (ended != NULL) {
     pthread_mutex_lock(&g_capture_reg_lock);
-    slot_table_retire_if(&g_capture_reg, capture_reg_of_graph, graph);
+    slot_table_retire_if(&g_capture_reg, capture_reg_of_graph, ended);
     __atomic_store_n(&g_capture_open_pub, g_capture_reg.count, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_capture_reg_lock);
     return;
@@ -2869,8 +2916,8 @@ static void capture_reg_forget(CUgraph graph, CUcontext ctx) {
     slot_table_retire_if(&g_capture_reg, capture_reg_of_ctx, &sweep);
     __atomic_store_n(&g_capture_open_pub, g_capture_reg.count, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_capture_reg_lock);
-    for (size_t i = 0; i < sweep.n; i++) free_gpu_virt_memory_by_graph(sweep.graphs[i]);
-  } while (sweep.n == sizeof(sweep.graphs) / sizeof(sweep.graphs[0]));
+    for (size_t i = 0; i < sweep.n; i++) capture_discharge(&sweep.records[i]);
+  } while (sweep.n == sizeof(sweep.records) / sizeof(sweep.records[0]));
 }
 
 /* cuEventRecord through the entry point of the hook's family. `ptsz` follows
@@ -4778,6 +4825,7 @@ CUresult cuMemAllocPitch(CUdeviceptr_v1 *dptr, unsigned int *pPitch, unsigned in
 }
 
 CUresult cuMemAllocAsync(CUdeviceptr *dptr, size_t bytesize, CUstream hStream) {
+  capture_alloc_t prior;
   size_t hint_bytes = 0;   /* non-zero => advise after unlocking */
   CUresult ret;
   CUdevice device;
@@ -4804,6 +4852,7 @@ CUresult cuMemAllocAsync(CUdeviceptr *dptr, size_t bytesize, CUstream hStream) {
     goto ALLOCATED_TO_UVA;
   }
 ALLOCATED_TO_GPU:
+  prior = capture_before_alloc(hStream, __CUDA_API_IS_PTSZ, lock.fd >= 0);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuMemAllocAsync), dptr, bytesize, hStream);
   if (unlikely(ret == CUDA_ERROR_OUT_OF_MEMORY)) {
     metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
@@ -4816,18 +4865,7 @@ ALLOCATED_TO_GPU:
       goto DONE;
     }
   } else if (ret == CUDA_SUCCESS && lock.fd >= 0) {
-    /* Outside a capture nothing is charged: the driver has the memory by the time the
-     * call returns, however busy the stream, and NVML reports it (docs 6.16). */
-    if (stream_is_capturing(hStream, __CUDA_API_IS_PTSZ)) {
-      /* Charge the capture so that several allocations inside one capture
-       * accumulate against the limit. Chargeable only while the owning graph is
-       * known, because that is what lets cuStreamEndCapture retire it. */
-      cuuint64_t capture_id = 0;
-      CUgraph graph = stream_capture_graph(hStream, __CUDA_API_IS_PTSZ, &capture_id);
-      if (graph != NULL) {
-        malloc_gpu_virt_memory_captured(*dptr, bytesize, graph, capture_id, host_index);
-      }
-    }
+    capture_charge(hStream, __CUDA_API_IS_PTSZ, &prior, *dptr, bytesize, host_index);
     goto DONE;
   } else {
     goto DONE;
@@ -4854,6 +4892,7 @@ DONE:
 }
 
 CUresult cuMemAllocAsync_ptsz(CUdeviceptr *dptr, size_t bytesize, CUstream hStream) {
+  capture_alloc_t prior;
   size_t hint_bytes = 0;   /* non-zero => advise after unlocking */
   CUresult ret;
   CUdevice device;
@@ -4879,6 +4918,7 @@ CUresult cuMemAllocAsync_ptsz(CUdeviceptr *dptr, size_t bytesize, CUstream hStre
     goto ALLOCATED_TO_UVA;
   }
 ALLOCATED_TO_GPU:
+  prior = capture_before_alloc(hStream, 1, lock.fd >= 0);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemAllocAsync_ptsz, dptr, bytesize, hStream);
   if (unlikely(ret == CUDA_ERROR_OUT_OF_MEMORY)) {
     metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
@@ -4891,18 +4931,7 @@ ALLOCATED_TO_GPU:
       goto DONE;
     }
   } else if (ret == CUDA_SUCCESS && lock.fd >= 0) {
-    /* Outside a capture nothing is charged: the driver has the memory by the time the
-     * call returns, however busy the stream, and NVML reports it (docs 6.16). */
-    if (stream_is_capturing(hStream, 1)) {
-      /* Charge the capture so that several allocations inside one capture
-       * accumulate against the limit. Chargeable only while the owning graph is
-       * known, because that is what lets cuStreamEndCapture retire it. */
-      cuuint64_t capture_id = 0;
-      CUgraph graph = stream_capture_graph(hStream, 1, &capture_id);
-      if (graph != NULL) {
-        malloc_gpu_virt_memory_captured(*dptr, bytesize, graph, capture_id, host_index);
-      }
-    }
+    capture_charge(hStream, 1, &prior, *dptr, bytesize, host_index);
     goto DONE;
   } else {
     goto DONE;
@@ -8074,6 +8103,7 @@ CUresult cuDeviceGetMemPool(CUmemoryPool *pool, CUdevice dev) {
 
 CUresult cuMemAllocFromPoolAsync(CUdeviceptr *dptr, size_t bytesize,
                                  CUmemoryPool pool, CUstream hStream) {
+  capture_alloc_t prior;
   CUresult ret;
   CUdevice device;
   gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
@@ -8097,20 +8127,10 @@ CUresult cuMemAllocFromPoolAsync(CUdeviceptr *dptr, size_t bytesize,
     goto DONE;
   }
 CALL:
+  prior = capture_before_alloc(hStream, __CUDA_API_IS_PTSZ, lock.fd >= 0);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuMemAllocFromPoolAsync), dptr, bytesize, pool, hStream);
   if (ret == CUDA_SUCCESS && lock.fd >= 0) {
-    /* Outside a capture nothing is charged: the driver has the memory by the time the
-     * call returns, however busy the stream, and NVML reports it (docs 6.16). */
-    if (stream_is_capturing(hStream, __CUDA_API_IS_PTSZ)) {
-      /* Charge the capture so that several allocations inside one capture
-       * accumulate against the limit. Chargeable only while the owning graph is
-       * known, because that is what lets cuStreamEndCapture retire it. */
-      cuuint64_t capture_id = 0;
-      CUgraph graph = stream_capture_graph(hStream, __CUDA_API_IS_PTSZ, &capture_id);
-      if (graph != NULL) {
-        malloc_gpu_virt_memory_captured(*dptr, bytesize, graph, capture_id, host_index);
-      }
-    }
+    capture_charge(hStream, __CUDA_API_IS_PTSZ, &prior, *dptr, bytesize, host_index);
   } else if (ret == CUDA_ERROR_OUT_OF_MEMORY) {
     metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
   }
@@ -8121,6 +8141,7 @@ DONE:
 
 CUresult cuMemAllocFromPoolAsync_ptsz(CUdeviceptr *dptr, size_t bytesize,
                                       CUmemoryPool pool, CUstream hStream) {
+  capture_alloc_t prior;
   CUresult ret;
   CUdevice device;
   gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
@@ -8144,21 +8165,11 @@ CUresult cuMemAllocFromPoolAsync_ptsz(CUdeviceptr *dptr, size_t bytesize,
     goto DONE;
   }
 CALL:
+  prior = capture_before_alloc(hStream, 1, lock.fd >= 0);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemAllocFromPoolAsync_ptsz, dptr, bytesize, pool, hStream);
   // Confirm successful locking and waive the cost of unopened containers
   if (ret == CUDA_SUCCESS && lock.fd >= 0) {
-    /* Outside a capture nothing is charged: the driver has the memory by the time the
-     * call returns, however busy the stream, and NVML reports it (docs 6.16). */
-    if (stream_is_capturing(hStream, 1)) {
-      /* Charge the capture so that several allocations inside one capture
-       * accumulate against the limit. Chargeable only while the owning graph is
-       * known, because that is what lets cuStreamEndCapture retire it. */
-      cuuint64_t capture_id = 0;
-      CUgraph graph = stream_capture_graph(hStream, 1, &capture_id);
-      if (graph != NULL) {
-        malloc_gpu_virt_memory_captured(*dptr, bytesize, graph, capture_id, host_index);
-      }
-    }
+    capture_charge(hStream, 1, &prior, *dptr, bytesize, host_index);
   } else if (ret == CUDA_ERROR_OUT_OF_MEMORY) {
     metrics_record_oom(host_index, METRICS_OOM_DRIVER_RETURN);
   }
@@ -8431,17 +8442,18 @@ CUresult cuStreamBeginCaptureToGraph_ptsz(CUstream hStream, CUgraph hGraph,
  * capture not over yet -- an end on a joined stream (UNMATCHED) leaves it for
  * the origin stream to end -- keeps its charges. */
 static CUresult end_capture_and_discharge(CUstream hStream, CUgraph *phGraph, int ptsz) {
-  CUgraph capturing = capture_reg_graph(hStream, ptsz);
-  if (capturing == NULL) {
-    capturing = stream_capture_graph(hStream, ptsz, NULL);
+  capture_reg_t capturing = capture_snapshot(hStream, ptsz);
+  if (capturing.graph == NULL) {
+    capturing.graph = stream_capture_graph(hStream, ptsz, &capturing.capture_id);
+    capturing.has_capture_id = capturing.graph != NULL;
   }
   CUresult ret = ptsz
       ? CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamEndCapture_ptsz, hStream, phGraph)
       : CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamEndCapture, hStream, phGraph);
   if (ret == CUDA_SUCCESS || ret == CUDA_ERROR_STREAM_CAPTURE_INVALIDATED ||
       !stream_is_capturing(hStream, ptsz)) {
-    free_gpu_virt_memory_by_graph(capturing);
-    capture_reg_forget(capturing, NULL);
+    capture_reg_forget(&capturing, NULL);
+    capture_discharge(&capturing);
   }
   return ret;
 }
@@ -8460,14 +8472,14 @@ CUresult cuStreamEndCapture_ptsz(CUstream hStream, CUgraph *phGraph) {
  * joined to a capture leaves it running. */
 
 static CUresult stream_destroy_and_discharge(CUstream hStream, cuda_entry_enum_t entry) {
-  CUgraph capturing = capture_reg_graph(hStream, 0);
+  capture_reg_t capturing = capture_snapshot(hStream, 0);
   /* Before the handle is given up: once it is, another thread's new stream can get the
    * same address, and its record would be the one forgotten. */
   if (hStream != NULL) graph_use_forget_stream(hStream);
   CUresult ret = CUDA_ENTRY_CHECK_SELECTED(cuda_library_entry, entry, hStream);
-  if (ret == CUDA_SUCCESS && capturing != NULL) {
-    free_gpu_virt_memory_by_graph(capturing);
-    capture_reg_forget(capturing, NULL);
+  if (ret == CUDA_SUCCESS && capturing.graph != NULL) {
+    capture_reg_forget(&capturing, NULL);
+    capture_discharge(&capturing);
   }
   return ret;
 }
@@ -8558,12 +8570,12 @@ CUresult cuCtxSynchronize_v2(CUcontext ctx) {
  * Capture retires the normal case, but an invalidated capture may not
  * report its graph, and CUDA offers no way to test whether a CUgraph handle
  * is still alive. Destruction is something the application tells us
- * directly. Safe to discharge here too: free_gpu_virt_memory_by_graph() is
- * idempotent, so this only ever fires for charges nothing else claimed. */
+ * directly. Limit the sweep to records present before giving up the handle. */
 CUresult cuGraphDestroy(CUgraph hGraph) {
+  uint64_t through = gpu_virt_memory_sequence();
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphDestroy, hGraph);
   if (ret == CUDA_SUCCESS) {
-    free_gpu_virt_memory_by_graph(hGraph);
+    free_gpu_virt_memory_by_graph(hGraph, through);
     graph_cond_forget_graph(hGraph);
   }
   return ret;

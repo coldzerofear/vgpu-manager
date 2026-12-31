@@ -3786,10 +3786,96 @@ static void locality_admission(void) {
   CUDA_FAKE(cuCtxGetDevice, drv_ctx_device);
 }
 
+CUresult cuStreamDestroy_v2(CUstream stream);
+CUresult cuMemAllocAsync(CUdeviceptr *ptr, size_t size, CUstream stream);
+static cuuint64_t reuse_id;
+static int reuse_fail, reuse_replace, reuse_finish;
+
+static CUresult reuse_info(CUstream stream, CUstreamCaptureStatus *status, cuuint64_t *id,
+                           CUgraph *graph, const CUgraphNode **deps, size_t *count) {
+  (void)deps; (void)count;
+  drv_launch_capture_status(stream, status);
+  *id = reuse_id;
+  *graph = GRAPH;
+  return CUDA_SUCCESS;
+}
+
+static CUresult reuse_end(CUstream stream, CUgraph *graph) {
+  if (reuse_fail) return CUDA_ERROR_INVALID_VALUE;
+  CUresult ret = drv_launch_capture_end(stream, graph);
+  if (reuse_replace) {
+    /* The driver has finished but the old wrapper has not yet retired its charges. */
+    reuse_id++;
+    CUresult begin;
+    start_launch_capture(&begin);
+    CHECK(begin == CUDA_SUCCESS, "replacement capture failed");
+    malloc_gpu_virt_memory_captured(reuse_finish ? 0x17003 : 0x17002, 2 * MIB, GRAPH, reuse_id, 0, UINT64_MAX);
+  }
+  return ret;
+}
+
+static CUresult reuse_destroy(CUstream stream) {
+  CUgraph graph;
+  return reuse_end(stream, &graph);
+}
+
+static CUresult reuse_alloc(CUdeviceptr *ptr, size_t size, CUstream stream) {
+  (void)size;
+  *ptr = 0x17003;
+  CUgraph graph;
+  CUresult ret = reuse_finish ? cuStreamDestroy_v2(stream) : cuStreamEndCapture(stream, &graph);
+  CHECK(ret == (reuse_fail ? CUDA_ERROR_INVALID_VALUE : CUDA_SUCCESS), "unexpected teardown %d", ret);
+  return CUDA_SUCCESS;
+}
+
+static CUresult reuse_graph_destroy(CUgraph graph) {
+  malloc_gpu_virt_memory_captured(0x17004, 2 * MIB, graph, ++reuse_id, 0, UINT64_MAX);
+  return CUDA_SUCCESS;
+}
+
+CUresult cuGraphDestroy(CUgraph graph);
+static void capture_interleaving(void) {
+  state(0, 0);
+  g_launch_capture_started = g_launch_capture_invalidated = 0;
+  CUDA_FAKE(cuStreamIsCapturing, drv_launch_capture_status);
+  CUDA_FAKE(cuStreamGetCaptureInfo_v2, reuse_info);
+  CUDA_FAKE(cuStreamBeginCaptureToGraph, drv_launch_capture_begin);
+  CUDA_FAKE(cuStreamEndCapture, reuse_end);
+  CUDA_FAKE(cuStreamDestroy_v2, reuse_destroy);
+  CUDA_FAKE(cuMemAllocAsync, reuse_alloc);
+  size_t base = get_captured_gpu_virt_memory(0);
+  CUDA_FAKE(cuGraphDestroy, reuse_graph_destroy);
+  malloc_gpu_virt_memory_captured(0x17001, MIB, GRAPH, ++reuse_id, 0, UINT64_MAX);
+  CHECK(cuGraphDestroy(GRAPH) == CUDA_SUCCESS && get_captured_gpu_virt_memory(0) == base + 2 * MIB,
+        "graph destruction removed the replacement generation");
+  free_gpu_virt_memory_by_graph(GRAPH, UINT64_MAX);
+  for (reuse_finish = 0; reuse_finish <= 1; ++reuse_finish) {
+    for (int fail = 0; fail <= 1; ++fail) {
+      CUresult begin;
+      reuse_id++;
+      start_launch_capture(&begin);
+      CHECK(begin == CUDA_SUCCESS, "initial capture failed");
+      malloc_gpu_virt_memory_captured(0x17001, MIB, GRAPH, reuse_id, 0, UINT64_MAX);
+      reuse_fail = fail;
+      reuse_replace = !fail;
+      CUdeviceptr ptr = 0;
+      CHECK(cuMemAllocAsync(&ptr, 3 * MIB, launch_capture_stream) == CUDA_SUCCESS && ptr == 0x17003,
+            "interleaved allocation failed");
+      CHECK(get_captured_gpu_virt_memory(0) == base + (fail ? 4 : 2) * MIB,
+            "destroy=%d fail=%d incorrect capture charge %zu", reuse_finish, fail,
+            get_captured_gpu_virt_memory(0) - base);
+      reuse_fail = reuse_replace = 0;
+      CHECK(cuStreamDestroy_v2(launch_capture_stream) == CUDA_SUCCESS &&
+            get_captured_gpu_virt_memory(0) == base, "replacement registry or charges lost");
+      free_gpu_virt_memory_by_graph(GRAPH, UINT64_MAX);
+    }
+  }
+}
+
 static void capture_charge_identity(void) {
   size_t baseline = get_captured_gpu_virt_memory(0);
-  malloc_gpu_virt_memory_captured(0x17001, MIB, GRAPH, 100, 0);
-  malloc_gpu_virt_memory_captured(0x17002, 2 * MIB, GRAPH, 101, 0);
+  malloc_gpu_virt_memory_captured(0x17001, MIB, GRAPH, 100, 0, UINT64_MAX);
+  malloc_gpu_virt_memory_captured(0x17002, 2 * MIB, GRAPH, 101, 0, UINT64_MAX);
   CHECK(get_captured_gpu_virt_memory(0) == baseline + 3 * MIB,
         "both capture generations should be charged before retirement");
   free_gpu_virt_memory_by_capture(GRAPH, 100);
@@ -3798,7 +3884,7 @@ static void capture_charge_identity(void) {
   free_gpu_virt_memory_by_capture(GRAPH, 100);
   CHECK(get_captured_gpu_virt_memory(0) == baseline + 2 * MIB,
         "repeated capture retirement must preserve the newer charge");
-  free_gpu_virt_memory_by_graph(GRAPH);
+  free_gpu_virt_memory_by_graph(GRAPH, UINT64_MAX);
   CHECK(get_captured_gpu_virt_memory(0) == baseline,
         "ordinary graph cleanup must retire the remaining charge");
 }
@@ -3852,5 +3938,6 @@ int main(void) {
   legacy_nvml_session_index();
   legacy_width_allocations();
   capture_charge_identity();
+  capture_interleaving();
   return test_report("test_driver_growth_limit");
 }

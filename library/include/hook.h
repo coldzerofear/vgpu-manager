@@ -1118,10 +1118,10 @@ void malloc_gpu_virt_memory(CUdeviceptr dptr, size_t bytes, int type, int device
 /**
  * Record a graph-capture allocation. Same as malloc_gpu_virt_memory() with
  * MEMORY_TYPE_CAPTURE, but ties the record to the capturing graph so
- * free_gpu_virt_memory_by_graph() can retire it at cuStreamEndCapture.
+ * its capture ID can retire it at cuStreamEndCapture.
  */
 void malloc_gpu_virt_memory_captured(CUdeviceptr dptr, size_t bytes, CUgraph graph,
-                                     cuuint64_t capture_id, int device_id);
+                                     cuuint64_t capture_id, int device_id, uint64_t through);
 
 void free_gpu_virt_memory(CUdeviceptr dptr, uint64_t sequence);
 
@@ -1131,7 +1131,7 @@ void free_gpu_virt_memory(CUdeviceptr dptr, uint64_t sequence);
  * Each record carries the device it was charged against, so this needs no
  * device argument and cannot be defeated by a missing current context.
  */
-void free_gpu_virt_memory_by_graph(CUgraph graph);
+void free_gpu_virt_memory_by_graph(CUgraph graph, uint64_t through);
 void free_gpu_virt_memory_by_capture(CUgraph graph, cuuint64_t capture_id);
 
 /**

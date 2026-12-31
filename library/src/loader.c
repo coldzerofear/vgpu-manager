@@ -2417,12 +2417,18 @@ static void vmem_publish_devices(uint32_t changed) {
 
 static void malloc_gpu_virt_memory_graph(CUdeviceptr dptr, size_t bytes, int type,
                                          CUgraph graph, cuuint64_t capture_id,
-                                         CUcontext ctx, int host_index) {
+                                         CUcontext ctx, int host_index, uint64_t through) {
   uint32_t changed = 0;
   int charged = (host_index >= 0 && host_index < MAX_DEVICE_COUNT) ? host_index : -1;
 
   pthread_mutex_lock(&g_memory_node_lock);
   memory_node_t *node = vmem_table_find(&g_vmem_table, dptr);
+  /* A later allocation already published the same address while this call
+   * was in the driver. Its record must survive the old capture's cleanup. */
+  if (node != NULL && node->sequence > through) {
+    pthread_mutex_unlock(&g_memory_node_lock);
+    return;
+  }
   if (node != NULL) {
     changed = vmem_adjust_total(node->host_index, node->bytes, 0);
   } else {
@@ -2453,11 +2459,11 @@ void malloc_gpu_virt_memory(CUdeviceptr dptr, size_t bytes, int type, int host_i
                           &ctx, CU_POINTER_ATTRIBUTE_CONTEXT, dptr) != CUDA_SUCCESS) {
     ctx = NULL;
   }
-  malloc_gpu_virt_memory_graph(dptr, bytes, type, NULL, 0, ctx, host_index);
+  malloc_gpu_virt_memory_graph(dptr, bytes, type, NULL, 0, ctx, host_index, UINT64_MAX);
 }
 
 void malloc_gpu_virt_memory_captured(CUdeviceptr dptr, size_t bytes,
-                                     CUgraph graph, cuuint64_t capture_id, int host_index) {
+                                     CUgraph graph, cuuint64_t capture_id, int host_index, uint64_t through) {
   /* The context the capture runs in, for free_gpu_virt_memory_by_ctx(). A
    * failed lookup leaves NULL, which no context teardown matches: the record
    * is still retired by graph. */
@@ -2465,7 +2471,7 @@ void malloc_gpu_virt_memory_captured(CUdeviceptr dptr, size_t bytes,
   if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetCurrent, &ctx) != CUDA_SUCCESS) {
     ctx = NULL;
   }
-  malloc_gpu_virt_memory_graph(dptr, bytes, MEMORY_TYPE_CAPTURE, graph, capture_id, ctx, host_index);
+  malloc_gpu_virt_memory_graph(dptr, bytes, MEMORY_TYPE_CAPTURE, graph, capture_id, ctx, host_index, through);
 }
 
 struct vmem_sweep {
@@ -2481,7 +2487,8 @@ struct vmem_sweep {
 static int retire_vmem_record(const memory_node_t *node, void *arg) {
   struct vmem_sweep *sweep = arg;
   if (sweep->graph != NULL) {
-    if (node->type != MEMORY_TYPE_CAPTURE || node->graph != sweep->graph) return 0;
+    if (node->type != MEMORY_TYPE_CAPTURE || node->graph != sweep->graph ||
+        node->sequence > sweep->through) return 0;
     if (sweep->match_capture_id && node->capture_id != sweep->capture_id) return 0;
   } else if (node->ctx != sweep->ctx || node->sequence > sweep->through ||
              (!sweep->include_capture && node->type == MEMORY_TYPE_CAPTURE)) {
@@ -2500,14 +2507,15 @@ static void retire_vmem_records(struct vmem_sweep *sweep) {
   vmem_publish_devices(sweep->changed);
 }
 
-void free_gpu_virt_memory_by_graph(CUgraph graph) {
-  if (graph == NULL) return;
-  struct vmem_sweep sweep = {.graph = graph};
+void free_gpu_virt_memory_by_graph(CUgraph graph, uint64_t through) {
+  if (graph == NULL || through == 0) return;
+  struct vmem_sweep sweep = {.graph = graph, .through = through};
   retire_vmem_records(&sweep);
 }
 
 void free_gpu_virt_memory_by_capture(CUgraph graph, cuuint64_t capture_id) {
-  struct vmem_sweep sweep = {.graph = graph, .capture_id = capture_id, .match_capture_id = 1};
+  struct vmem_sweep sweep = {.graph = graph, .capture_id = capture_id, .match_capture_id = 1,
+                             .through = UINT64_MAX};
   if (graph != NULL) retire_vmem_records(&sweep);
 }
 

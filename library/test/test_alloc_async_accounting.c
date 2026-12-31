@@ -1287,20 +1287,20 @@ static int capture_of_other_context_is_retired(CUdevice dev, CUcontext back) {
   return 0;
 }
 
-/* --------------------------------------------------------------------- [Y] --
- * A thread exiting with a capture open on its default stream, and later threads
- * doing the same under the same thread id: the record of the earlier one is
- * displaced, which must retire its charges, as nothing else ever could. */
-static CUcontext g_y_ctx;
-static size_t g_y_chunk;
-static int g_y_errors;
+/* [Y] Check the live charge and its retirement independently of thread ID reuse. */
+struct exit_probe {
+  CUcontext ctx;
+  size_t chunk;
+  long long during;
+};
+
 static void *open_capture_and_exit(void *arg) {
-  (void)arg;
-  cuCtxSetCurrent(g_y_ctx);
+  struct exit_probe *p = arg;
   CUdeviceptr dptr = 0;
-  if (cuStreamBeginCapture(CU_STREAM_PER_THREAD, CU_STREAM_CAPTURE_MODE_RELAXED) != CUDA_SUCCESS ||
-      cuMemAllocAsync(&dptr, g_y_chunk, CU_STREAM_PER_THREAD) != CUDA_SUCCESS) {
-    __atomic_add_fetch(&g_y_errors, 1, __ATOMIC_RELAXED);
+  if (cuCtxSetCurrent(p->ctx) == CUDA_SUCCESS &&
+      cuStreamBeginCapture(CU_STREAM_PER_THREAD, CU_STREAM_CAPTURE_MODE_RELAXED) == CUDA_SUCCESS &&
+      cuMemAllocAsync(&dptr, p->chunk, CU_STREAM_PER_THREAD) == CUDA_SUCCESS) {
+    p->during = ledger_used_self();
   }
   return NULL;
 }
@@ -1309,29 +1309,60 @@ static int thread_exit_mid_capture(CUcontext ctx) {
   { int _pre = can_assert(); if (_pre != 0) return _pre; }
   size_t freeb = 0;
   if (headroom(&freeb) != CUDA_SUCCESS) return 1;
-  g_y_ctx = ctx;
-  g_y_chunk = freeb / 4;
   long long before = ledger_used_self();
-  /* Five charges this size would not fit the limit if they added up. */
+  struct exit_probe probe = {ctx, freeb / 4, -1};
+  if (before < 0 || probe.chunk == 0) return 1;
   for (int i = 0; i < 20; i++) {
     pthread_t t;
-    pthread_create(&t, NULL, open_capture_and_exit, NULL);
-    pthread_join(t, NULL);
+    probe.during = -1;
+    if (pthread_create(&t, NULL, open_capture_and_exit, &probe) != 0) return 1;
+    if (pthread_join(t, NULL) != 0) abort();
+    long long after = ledger_used_self();
+    if (probe.during - before != (long long)probe.chunk || after != before) {
+      printf("  FAIL: thread %d before=%lld during=%lld after=%lld\n", i, before, probe.during, after);
+      return 1;
+    }
   }
-  long long after = ledger_used_self();
-  printf("  ledger after 20 threads: %.0f MiB (one capture of %.0f MiB still on record)\n",
-         MIB(after - before), MIB(g_y_chunk));
-  if (g_y_errors != 0) {
-    printf("  FAIL: %d threads could not capture\n", g_y_errors);
-    return 1;
-  }
-  if (after - before < (long long)g_y_chunk) {
-    printf("  FAIL: the capture on record was not charged\n");
-    return 1;
-  }
-  if (after - before > (long long)g_y_chunk) {
-    printf("  FAIL: %.0f MiB charged by captures whose threads are gone\n", MIB(after - before));
-    return 1;
+  printf("  ledger after 20 exits: baseline restored after each live charge\n");
+  return 0;
+}
+
+/* [AC] The driver chooses the VA layout. Check live bytes for every layout,
+ * including a live intervening allocation, then prove the graph can replay. */
+static int capture_address_reuse(CUstream stream) {
+  int pre = can_assert();
+  if (pre != 0) return pre;
+  const size_t a_size = 16u << 20;
+  for (int i = 0; i < 3; i++) {
+    const size_t b_size = i == 1 ? a_size / 2 : a_size;
+    const size_t held = i == 2 ? a_size : 0;
+    CUdeviceptr a, b, blocker = 0;
+    CUgraph graph;
+    CUgraphExec exec;
+    long long base = ledger_used_self();
+    CHECK_DRV_API(cuStreamBeginCapture(stream, CU_STREAM_CAPTURE_MODE_RELAXED));
+    CHECK_DRV_API(cuMemAllocAsync(&a, a_size, stream));
+    long long first = ledger_used_self();
+    CHECK_DRV_API(cuMemFreeAsync(a, stream));
+    long long released = ledger_used_self();
+    if (held) CHECK_DRV_API(cuMemAllocAsync(&blocker, held, stream));
+    CHECK_DRV_API(cuMemAllocAsync(&b, b_size, stream));
+    long long second = ledger_used_self();
+    CHECK_DRV_API(cuMemFreeAsync(b, stream));
+    if (held) CHECK_DRV_API(cuMemFreeAsync(blocker, stream));
+    CHECK_DRV_API(cuStreamEndCapture(stream, &graph));
+    long long end = ledger_used_self();
+    CHECK_DRV_API(cuGraphInstantiateWithFlags(&exec, graph, 0));
+    CHECK_DRV_API(cuGraphLaunch(exec, stream));
+    CHECK_DRV_API(cuStreamSynchronize(stream));
+    CHECK_DRV_API(cuGraphExecDestroy(exec));
+    CHECK_DRV_API(cuGraphDestroy(graph));
+    const char *layout = a == b && a_size == b_size ? "full" :
+        (a < b + b_size && b < a + a_size ? "partial" : "disjoint");
+    printf("  reuse case %d %s: %lld/%lld/%lld/%lld bytes above baseline\n", i, layout,
+           first - base, released - base, second - base, end - base);
+    if (base < 0 || first - base != (long long)a_size || released != base ||
+        second - base != (long long)(held + b_size) || end != base || ledger_used_self() != base) return 1;
   }
   return 0;
 }
@@ -1791,7 +1822,8 @@ int main(void) {
            abandoned_capture_retired_by_primary(device, ctx, 0));
   RUN_CASE("[X] a capture dies with its stream's context, current or not",
            capture_of_other_context_is_retired(device, ctx));
-  RUN_CASE("[Y] a capture left by an exited thread is retired when displaced",
+  RUN_CASE("[AC] capture address reuse and replay", capture_address_reuse(stream));
+  RUN_CASE("[Y] a per-thread capture is charged until thread exit",
            thread_exit_mid_capture(ctx));
   trim_graph_pool(device);
   #undef RUN_CASE
