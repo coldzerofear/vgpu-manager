@@ -476,6 +476,30 @@ static size_t graph_pool_absorbs(CUdevice device, int host_index, size_t request
   return wanted < lendable ? wanted : lendable;
 }
 
+/* A logical free need not release backing. Bound credit by both the target
+ * pool and the complete quota sample, even if another context frees memory.
+ * The caller holds the admission lock. Never wait for pending frees. */
+static size_t async_pool_reclaim(CUdevice device, CUmemoryPool pool, int current_pool,
+                                 size_t used, size_t shortfall) {
+  uint64_t before = 0, live = 0, after = 0;
+  size_t current = 0;
+  if (capture_reg_any()) return 0;
+  if (current_pool &&
+      CUDA_INTERNAL_CHECK(cuda_library_entry, cuDeviceGetMemPool, &pool, device) != CUDA_SUCCESS) return 0;
+  if (!pool ||
+      CUDA_INTERNAL_CHECK(cuda_library_entry, cuMemPoolGetAttribute, pool,
+                          CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT, &before) != CUDA_SUCCESS ||
+      CUDA_INTERNAL_CHECK(cuda_library_entry, cuMemPoolGetAttribute, pool,
+                          CU_MEMPOOL_ATTR_USED_MEM_CURRENT, &live) != CUDA_SUCCESS ||
+      live >= before || before - live < shortfall || capture_reg_any()) return 0;
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuMemPoolTrimTo, pool, 0) != CUDA_SUCCESS ||
+      CUDA_INTERNAL_CHECK(cuda_library_entry, cuMemPoolGetAttribute, pool,
+                          CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT, &after) != CUDA_SUCCESS ||
+      after >= before || get_used_gpu_memory(&current, device) != MEMORY_SAMPLE_COMPLETE ||
+      current >= used) return 0;
+  return before - after < used - current ? (size_t)(before - after) : used - current;
+}
+
 /* An allocation outside any graph, refused for want of shortfall bytes, while this
  * process's own graph pool sits idle: the pool is given back and what it shrank by
  * returned (0: not trimmed). The driver does the same unasked when a cuMemAlloc outgrows
@@ -487,7 +511,7 @@ static size_t graph_pool_absorbs(CUdevice device, int host_index, size_t request
  * The pool is read before and after; the difference is exact, while NVML, read again,
  * could still show the old pool. Called with the device lock held, so a launch that
  * would grow the pool waits; graph_pool_idle() only takes locks nothing blocks under. */
-static size_t graph_pool_trim(CUdevice device, size_t shortfall, int async_default_pool, size_t used) {
+static size_t graph_pool_trim(CUdevice device, size_t shortfall, int allow_capture_trim, size_t used) {
   if (!CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGraphMemTrim) ||
       !CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetGraphMemAttribute)) {
     return 0;
@@ -501,7 +525,7 @@ static size_t graph_pool_trim(CUdevice device, size_t shortfall, int async_defau
   int capturing = capture_reg_any();
   CUstreamCaptureMode mode = CU_STREAM_CAPTURE_MODE_RELAXED;
   if (capturing) {
-    if (!async_default_pool || device < 0 || device >= MAX_DEVICE_COUNT ||
+    if (!allow_capture_trim || device < 0 || device >= MAX_DEVICE_COUNT ||
         CUDA_INTERNAL_CHECK(cuda_library_entry, cuThreadExchangeStreamCaptureMode, &mode) != CUDA_SUCCESS) return 0;
     /* A legal trim does not make the subsequent allocation legal. In the
      * default mode it can invalidate another thread's GLOBAL capture. Never
@@ -546,7 +570,7 @@ static size_t graph_pool_trim(CUdevice device, size_t shortfall, int async_defau
  * it. Only an allocation outside any graph has the idle pool trimmed for it: one in a
  * graph is mapped from the pool, whose idle part graph_pool_absorbs() and
  * graph_pool_available() already count. */
-static memory_path_t prepare_allocation(CUdevice device,
+static memory_path_t prepare_allocation(CUdevice device, CUmemoryPool async_pool,
                                         size_t request_size,
                                         int allow_uva,
                                         int in_graph,
@@ -588,9 +612,15 @@ static memory_path_t prepare_allocation(CUdevice device,
     }
     if (wanted > d.total_memory && !graph_alloc) {
       __uint128_t shortfall = wanted - d.total_memory;
-      /* Only cuMemAllocAsync uses the default pool and allows UVA. */
-      int async_default_pool = in_graph == 2 && allow_uva && view > 0 && lock->fd >= 0;
-      size_t freed = shortfall <= SIZE_MAX ? graph_pool_trim(device, (size_t)shortfall, async_default_pool, used) : 0;
+      /* cuMemAllocAsync uses the current pool, which can be custom.
+       * This gate identifies the entry point, not the pool identity. */
+      int allow_capture_trim = in_graph == 2 && allow_uva && view > 0 && lock->fd >= 0;
+      size_t freed = shortfall <= SIZE_MAX ? graph_pool_trim(device, (size_t)shortfall, allow_capture_trim, used) : 0;
+      if (in_graph == 2 && view > 0 && lock->fd >= 0 && shortfall <= SIZE_MAX && freed < shortfall) {
+        size_t remaining = (size_t)shortfall - freed;
+        if (used > freed)
+          freed += async_pool_reclaim(device, async_pool, allow_uva, used - freed, remaining);
+      }
       if (freed > 0) {
         used = used > freed ? used - freed : 0;
         wanted = (__uint128_t)used + vmem_used + request_size;   /* absorbed is 0 outside a graph */
@@ -625,7 +655,7 @@ static memory_path_t prepare_memory_allocation(CUdevice device,
                                                int allow_uva,
                                                int *host_index,
                                                gpu_device_lock_t *lock) {
-  return prepare_allocation(device, request_size, allow_uva, 0, NULL, 0, host_index, lock, NULL, 0);
+  return prepare_allocation(device, NULL, request_size, allow_uva, 0, NULL, 0, host_index, lock, NULL, 0);
 }
 
 static int load_limited_memory_view(CUdevice device,
@@ -2889,9 +2919,9 @@ static CUresult async_alloc_device(CUstream stream, int ptsz, CUdevice *device) 
 }
 
 /* An allocation on a stream in capture comes out of the graph pool: graph_pool_absorbs(). */
-static memory_path_t prepare_async_allocation(CUdevice device, size_t request_size, int allow_uva,
+static memory_path_t prepare_async_allocation(CUdevice device, CUmemoryPool async_pool, size_t request_size, int allow_uva,
                                               CUstream stream, int ptsz, int *host_index, gpu_device_lock_t *lock) {
-  return prepare_allocation(device, request_size, allow_uva, 2, stream, ptsz, host_index, lock, NULL, 0);
+  return prepare_allocation(device, async_pool, request_size, allow_uva, 2, stream, ptsz, host_index, lock, NULL, 0);
 }
 
 static void capture_reg_reset_after_fork(void) {
@@ -4767,7 +4797,7 @@ static CUresult _cuMemAllocPitch(void *dptr, void *pPitch, size_t WidthInBytes,
   if (unlikely(ret != CUDA_SUCCESS)) {
     goto DONE;
   }
-  path = prepare_allocation(device, request_size, wide_pointer, 0, NULL, 0, &host_index, &lock, &headroom, 0);
+  path = prepare_allocation(device, NULL, request_size, wide_pointer, 0, NULL, 0, &host_index, &lock, &headroom, 0);
   if (path == MEMORY_PATH_OOM) {
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     ret = CUDA_ERROR_OUT_OF_MEMORY;
@@ -4877,7 +4907,7 @@ CUresult cuMemAllocAsync(CUdeviceptr *dptr, size_t bytesize, CUstream hStream) {
   if (unlikely(ret != CUDA_SUCCESS)) {
     goto DONE;
   }
-  path = prepare_async_allocation(device, request_size, 1, hStream, __CUDA_API_IS_PTSZ, &host_index, &lock);
+  path = prepare_async_allocation(device, NULL, request_size, 1, hStream, __CUDA_API_IS_PTSZ, &host_index, &lock);
   if (path == MEMORY_PATH_OOM) {
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     ret = CUDA_ERROR_OUT_OF_MEMORY;
@@ -4944,7 +4974,7 @@ CUresult cuMemAllocAsync_ptsz(CUdeviceptr *dptr, size_t bytesize, CUstream hStre
   if (unlikely(ret != CUDA_SUCCESS)) {
     goto DONE;
   }
-  path = prepare_async_allocation(device, request_size, 1, hStream, 1, &host_index, &lock);
+  path = prepare_async_allocation(device, NULL, request_size, 1, hStream, 1, &host_index, &lock);
   if (path == MEMORY_PATH_OOM) {
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     ret = CUDA_ERROR_OUT_OF_MEMORY;
@@ -5186,7 +5216,7 @@ CALL:
                          pMipmappedArrayDesc, numMipmapLevels);
   if (ret == CUDA_SUCCESS && pHandle != NULL && lock.fd >= 0 &&
       !(pMipmappedArrayDesc->Flags & (CUDA_ARRAY3D_SPARSE | CUDA_ARRAY3D_DEFERRED_MAPPING))) {
-    path = prepare_allocation(device, 0, 0, 0, NULL, 0, &host_index, &lock, NULL, 1);
+    path = prepare_allocation(device, NULL, 0, 0, 0, NULL, 0, &host_index, &lock, NULL, 1);
     if (path == MEMORY_PATH_GPU) goto DONE;
     /* The precheck only sized the base level. Compare the committed chain
      * before returning it, with the same rollback rules as a dense array. */
@@ -7274,7 +7304,7 @@ static CUresult graph_mem_admit_dev(const graph_mem_dev_t *d, const graph_mem_t 
   size_t available = graph_pool_available(d->dev, (size_t)reserved, k, exec, d->own_held, t, mem);
   size_t growth = d->need > available ? d->need - available : 0;
   if (growth == 0) return CUDA_SUCCESS;
-  if (prepare_allocation((CUdevice)d->dev, growth, 0, 3, NULL, 0, &host_index, lock, NULL, 0) == MEMORY_PATH_OOM) {
+  if (prepare_allocation((CUdevice)d->dev, NULL, growth, 0, 3, NULL, 0, &host_index, lock, NULL, 0) == MEMORY_PATH_OOM) {
     graph_running_cancel(t);
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     LOGGER(VERBOSE, "graph upload/launch refused: device %d pool would grow by %zu bytes",
@@ -8196,7 +8226,7 @@ CUresult cuMemAllocFromPoolAsync(CUdeviceptr *dptr, size_t bytesize,
   }
   if (device == POOL_HOST_NUMA) goto CALL;
   size_t request_size = bytesize;
-  path = prepare_async_allocation(device, request_size, 0, hStream, __CUDA_API_IS_PTSZ, &host_index, &lock);
+  path = prepare_async_allocation(device, pool, request_size, 0, hStream, __CUDA_API_IS_PTSZ, &host_index, &lock);
   if (path == MEMORY_PATH_OOM) {
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     ret = CUDA_ERROR_OUT_OF_MEMORY;
@@ -8234,7 +8264,7 @@ CUresult cuMemAllocFromPoolAsync_ptsz(CUdeviceptr *dptr, size_t bytesize,
   }
   if (device == POOL_HOST_NUMA) goto CALL;
   size_t request_size = bytesize;
-  path = prepare_async_allocation(device, request_size, 0, hStream, 1, &host_index, &lock);
+  path = prepare_async_allocation(device, pool, request_size, 0, hStream, 1, &host_index, &lock);
   if (path == MEMORY_PATH_OOM) {
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     ret = CUDA_ERROR_OUT_OF_MEMORY;
@@ -8279,7 +8309,7 @@ CUresult cuGraphAddMemAllocNode(CUgraphNode *phGraphNode, CUgraph hGraph,
   const CUmemLocation *location = &nodeParams->poolProps.location;
   if (location->type == CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN &&
       (phGraphNode == NULL || hGraph == NULL || !locality_domain_valid(location, device))) goto CALL;
-  path = prepare_allocation(device, nodeParams->bytesize, 0, 1, NULL, 0, &host_index, &lock, NULL, 0);
+  path = prepare_allocation(device, NULL, nodeParams->bytesize, 0, 1, NULL, 0, &host_index, &lock, NULL, 0);
   if (path == MEMORY_PATH_OOM) {
     metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
     ret = CUDA_ERROR_OUT_OF_MEMORY;
