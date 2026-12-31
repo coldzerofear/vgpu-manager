@@ -16,7 +16,7 @@ static CUcontext owner, peer;
 static CUdevice device;
 static CUdeviceptr external;
 static CUmemoryPool target, other;
-static int switch_pool, hits;
+static int switch_pool, hits, destroy_pool;
 
 /* Test-only callback after pool selection, before the driver trim. */
 void pool_probe_pause(void) {
@@ -31,6 +31,7 @@ static void *interleave(void *unused) {
   pthread_barrier_wait(&gate);
   if (switch_pool) {
     CHECK(cuDeviceSetMemPool(device, other));
+    if (destroy_pool) CHECK(cuMemPoolDestroy(target));
   } else {
     CHECK(cuMemFree(external));
   }
@@ -50,6 +51,7 @@ int main(int argc, char **argv) {
   (void)argv;
   alarm(30);
   switch_pool = getenv("SWITCH_POOL") != NULL;
+  destroy_pool = getenv("DESTROY_POOL") != NULL;
   CHECK(cuInit(0));
   CHECK(cuDeviceGet(&device, 0));
   CHECK(cuDevicePrimaryCtxRetain(&owner, device));
@@ -85,7 +87,24 @@ int main(int argc, char **argv) {
   pthread_t worker;
   REQUIRE(pthread_create(&worker, NULL, interleave, NULL) == 0);
   size_t request = available + 64 * MIB;
-  CHECK(cuMemAllocAsync(&ptr, request, stream));
+  CUresult result = cuMemAllocAsync(&ptr, request, stream);
+  if (destroy_pool) {
+    REQUIRE(pthread_join(worker, NULL) == 0 && hits == 1);
+    REQUIRE(result == CUDA_ERROR_OUT_OF_MEMORY);
+    CHECK(cuDeviceGetMemPool(&selected, device));
+    REQUIRE(selected == other && reserved(other) == 0);
+    CHECK(cuMemAllocAsync(&ptr, 8 * MIB, stream));
+    CHECK(cuMemFreeAsync(ptr, stream));
+    CHECK(cuStreamSynchronize(stream));
+    CHECK(cuDeviceSetMemPool(device, original));
+    CHECK(cuMemPoolDestroy(other));
+    CHECK(cuStreamDestroy(stream));
+    REQUIRE(pthread_barrier_destroy(&gate) == 0);
+    CHECK(cuDevicePrimaryCtxRelease(device));
+    puts("PASS switched pool destroyed before trim, retry succeeded");
+    return 0;
+  }
+  CHECK(result);
   REQUIRE(pthread_join(worker, NULL) == 0 && hits == 1);
   REQUIRE(pthread_barrier_destroy(&gate) == 0);
   CHECK(cuStreamSynchronize(stream));

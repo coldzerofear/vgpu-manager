@@ -17,9 +17,10 @@ for abi in std ptsz; do
   if [[ $abi == ptsz ]]; then flags+=(-DCUDA_API_PER_THREAD_DEFAULT_STREAM); fi
   bin=$(basename "$work")/probe-$abi
   cc -O2 -rdynamic -pthread "${flags[@]}" -I/usr/local/cuda/include "$src/test/probes/probe_pool_interleave.c" -o "$bin" -Wl,-l:libcuda.so.1
-  for mode in peer switch; do
-    unset SWITCH_POOL
-    if [[ $mode == switch ]]; then export SWITCH_POOL=1; fi
+  for mode in peer switch destroy; do
+    unset SWITCH_POOL DESTROY_POOL
+    if [[ $mode != peer ]]; then export SWITCH_POOL=1; fi
+    if [[ $mode == destroy ]]; then export DESTROY_POOL=1; fi
     unshare -m --propagation private bash "$launcher" "$bin" "$work/build/libvgpu-control.so"
   done
 done
