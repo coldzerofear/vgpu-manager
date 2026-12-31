@@ -543,6 +543,8 @@ if(BUILD_SM_NODE_TESTS)
         ${VGPU_NODRIVER_SRCS})
     target_include_directories(test_driver_growth_limit PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_options(test_driver_growth_limit PRIVATE -Wl,--wrap=load_necessary_data)
+    target_compile_definitions(test_driver_growth_limit PRIVATE VGPU_TEST_DRIVER_ROUTES)
     # libcuda that cannot be opened (a graphics,utility container): the real
     # loader, so the whole library the way test_session_pids_concurrency has it.
     add_executable(test_cuda_absent

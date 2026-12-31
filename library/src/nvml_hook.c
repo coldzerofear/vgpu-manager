@@ -77,12 +77,36 @@ nvmlReturn_t nvmlInit(void) {
   return NVML_ENTRY_CHECK(nvml_library_entry, nvmlInit);
 }
 
+/* Resolve before invoking the requested operation in a session, so an error
+ * cannot publish physical memory information or change device state. */
+static nvmlReturn_t session_device_slot(nvmlDevice_t device, int *host_index) {
+  load_necessary_data();
+  char uuid[UUID_BUFFER_SIZE] = {0};
+  nvmlReturn_t ret = NVML_ENTRY_CHECK(nvml_library_entry, nvmlDeviceGetUUID, device, uuid, sizeof(uuid));
+  if (ret != NVML_SUCCESS) return ret;
+  if (uuid[0] == '\0' || uuid[sizeof(uuid) - 1] != '\0') return NVML_ERROR_UNKNOWN;
+  int slots[MAX_DEVICE_COUNT];
+  int count = config_allowed_devices(g_vgpu_config, slots, MAX_DEVICE_COUNT);
+  for (int i = 0; i < count; i++) {
+    device_t configured = get_device_snapshot(slots[i]);
+    if (strncmp(uuid, configured.uuid, sizeof(uuid)) == 0) {
+      *host_index = slots[i];
+      return NVML_SUCCESS;
+    }
+  }
+  return NVML_ERROR_NOT_FOUND;
+}
+
 nvmlReturn_t nvmlDeviceGetMemoryInfo(nvmlDevice_t device, nvmlMemory_t *memory) {
-  /* Ask NVML first, then override. The previous form returned NVML_SUCCESS from
-   * the limited branch without ever calling NVML, so a device NVML would have
-   * refused was reported as healthy with a configured size. Calling first also
-   * hands NULL-argument policy back to NVML instead of us having to guess it.
-   * This is what _v2 below already did; v1 is now aligned with it. */
+  int session = session_enabled();
+  int host_index = -1;
+  if (session) {
+    if (memory == NULL) return NVML_ERROR_INVALID_ARGUMENT;
+    nvmlReturn_t identity = session_device_slot(device, &host_index);
+    if (identity != NVML_SUCCESS) return identity;
+  }
+  /* Outside a session the native call owns argument validation. In either
+   * mode preserve native errors before applying the configured memory view. */
   nvmlReturn_t ret = NVML_ENTRY_CHECK(nvml_library_entry, nvmlDeviceGetMemoryInfo, device, memory);
   if (unlikely(ret != NVML_SUCCESS)) {
     return ret;
@@ -91,8 +115,10 @@ nvmlReturn_t nvmlDeviceGetMemoryInfo(nvmlDevice_t device, nvmlMemory_t *memory) 
    * through to get_host_device_index_by_uuid on a cold cache, and that walks
    * g_vgpu_config->devices[] -- so the FIRST call is precisely the one that
    * would dereference it unset. Same ordering as the CUDA hooks. */
-  load_necessary_data();
-  int host_index = get_host_device_index_by_nvml_device(device);
+  if (!session) {
+    load_necessary_data();
+    host_index = get_host_device_index_by_nvml_device(device);
+  }
   if (host_index < 0) {
     return ret;
   }
@@ -116,6 +142,13 @@ nvmlReturn_t nvmlDeviceGetMemoryInfo(nvmlDevice_t device, nvmlMemory_t *memory) 
 }
 
 nvmlReturn_t nvmlDeviceGetMemoryInfo_v2(nvmlDevice_t device, nvmlMemory_v2_t *memory) {
+  int session = session_enabled();
+  int host_index = -1;
+  if (session) {
+    if (memory == NULL) return NVML_ERROR_INVALID_ARGUMENT;
+    nvmlReturn_t identity = session_device_slot(device, &host_index);
+    if (identity != NVML_SUCCESS) return identity;
+  }
   nvmlReturn_t ret = NVML_ENTRY_CHECK(nvml_library_entry, nvmlDeviceGetMemoryInfo_v2, device, memory);
   if (unlikely(ret != NVML_SUCCESS)) {
     return ret;
@@ -124,8 +157,10 @@ nvmlReturn_t nvmlDeviceGetMemoryInfo_v2(nvmlDevice_t device, nvmlMemory_v2_t *me
    * through to get_host_device_index_by_uuid on a cold cache, and that walks
    * g_vgpu_config->devices[] -- so the FIRST call is precisely the one that
    * would dereference it unset. Same ordering as the CUDA hooks. */
-  load_necessary_data();
-  int host_index = get_host_device_index_by_nvml_device(device);
+  if (!session) {
+    load_necessary_data();
+    host_index = get_host_device_index_by_nvml_device(device);
+  }
   if (host_index < 0) {
     return ret;
   }
@@ -153,20 +188,18 @@ nvmlReturn_t nvmlDeviceGetMemoryInfo_v2(nvmlDevice_t device, nvmlMemory_v2_t *me
 }
 
 nvmlReturn_t nvmlDeviceSetComputeMode(nvmlDevice_t device, nvmlComputeMode_t mode) {
-  nvmlReturn_t ret;
-  int host_index = get_host_device_index_by_nvml_device(device);
-  if (host_index < 0) {
-    goto CALL;
+  int host_index = -1;
+  if (session_enabled()) {
+    nvmlReturn_t identity = session_device_slot(device, &host_index);
+    if (identity != NVML_SUCCESS) return identity;
+  } else {
+    host_index = get_host_device_index_by_nvml_device(device);
   }
-  device_t dsnap = get_device_snapshot(host_index);
-  if (dsnap.memory_limit || dsnap.core_limit) {
-    ret = NVML_ERROR_NOT_SUPPORTED;
-    goto DONE;
+  if (host_index >= 0) {
+    device_t dsnap = get_device_snapshot(host_index);
+    if (dsnap.memory_limit || dsnap.core_limit) return NVML_ERROR_NOT_SUPPORTED;
   }
-CALL:
-  ret = NVML_ENTRY_CHECK(nvml_library_entry, nvmlDeviceSetComputeMode, device, mode);
-DONE:
-  return ret;
+  return NVML_ENTRY_CHECK(nvml_library_entry, nvmlDeviceSetComputeMode, device, mode);
 }
 
 nvmlReturn_t nvmlDeviceGetPersistenceMode(nvmlDevice_t device, nvmlEnableState_t *mode) {
@@ -239,20 +272,26 @@ static nvmlReturn_t device_get_handle_by_index(unsigned int index, nvmlDevice_t 
       unsigned int count = 0;
       nvmlReturn_t ret = NVML_ENTRY_CHECK(nvml_library_entry, nvmlDeviceGetCount, &count);
       if (ret != NVML_SUCCESS) return ret;
+      nvmlReturn_t first_error = NVML_SUCCESS;
       for (unsigned int candidate = 0; candidate < count; candidate++) {
         nvmlDevice_t handle = NULL;
         ret = NVML_ENTRY_CHECK_SELECTED(nvml_library_entry, entry, candidate, &handle);
         if (ret == NVML_ERROR_FUNCTION_NOT_FOUND) return ret;
-        if (ret != NVML_SUCCESS || handle == NULL) continue;
+        if (ret != NVML_SUCCESS || handle == NULL) {
+          if (first_error == NVML_SUCCESS) first_error = ret == NVML_SUCCESS ? NVML_ERROR_UNKNOWN : ret;
+          continue;
+        }
         char uuid[UUID_BUFFER_SIZE] = {0};
         ret = NVML_INTERNAL_CALL(nvml_library_entry, nvmlDeviceGetUUID, handle, uuid, sizeof(uuid));
         if (ret == NVML_ERROR_FUNCTION_NOT_FOUND) return ret;
+        if (ret == NVML_SUCCESS && (uuid[0] == '\0' || uuid[sizeof(uuid) - 1] != '\0')) ret = NVML_ERROR_UNKNOWN;
+        if (ret != NVML_SUCCESS && first_error == NVML_SUCCESS) first_error = ret;
         if (ret == NVML_SUCCESS && strncmp(uuid, expected.uuid, sizeof(uuid)) == 0) {
           *device = handle;
           return NVML_SUCCESS;
         }
       }
-      return NVML_ERROR_NOT_FOUND;
+      return first_error == NVML_SUCCESS ? NVML_ERROR_NOT_FOUND : first_error;
     }
     int nvml_index = get_nvml_device_index_by_host_index(host_index);
     if (nvml_index < 0) {

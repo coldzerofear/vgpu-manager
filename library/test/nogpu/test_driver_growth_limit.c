@@ -34,10 +34,16 @@
 extern entry_t cuda_library_entry[];
 extern entry_t nvml_library_entry[];
 extern resource_data_t *g_vgpu_config;
+/* The fixture installs its own configuration and CUDA/NVML tables. */
+void __wrap_load_necessary_data(void) {}
+void test_build_driver_routes(void);
 nvmlReturn_t nvmlDeviceGetCount(unsigned int *count);
 nvmlReturn_t nvmlDeviceGetCount_v2(unsigned int *count);
 nvmlReturn_t nvmlDeviceGetHandleByIndex(unsigned int index, nvmlDevice_t *device);
 nvmlReturn_t nvmlDeviceGetIndex(nvmlDevice_t device, unsigned int *index);
+nvmlReturn_t nvmlDeviceGetMemoryInfo(nvmlDevice_t device, nvmlMemory_t *memory);
+nvmlReturn_t nvmlDeviceGetMemoryInfo_v2(nvmlDevice_t device, nvmlMemory_v2_t *memory);
+nvmlReturn_t nvmlDeviceSetComputeMode(nvmlDevice_t device, nvmlComputeMode_t mode);
 void formatUuid(CUuuid uuid, char *uuid_str, int len);
 void init_devices_mapping(void);
 
@@ -76,6 +82,14 @@ CUresult cuLaunchKernel_ptsz(CUfunction f, unsigned int gx, unsigned int gy, uns
                              CUstream stream, void **params, void **extra);
 CUresult cuMemAllocPitch_v2(CUdeviceptr *ptr, size_t *pitch, size_t width, size_t height, unsigned int element);
 CUresult cuMemAlloc_v2(CUdeviceptr *ptr, size_t bytes);
+CUresult cuMemAlloc(CUdeviceptr_v1 *ptr, unsigned int bytes);
+CUresult cuMemAllocPitch(CUdeviceptr_v1 *ptr, unsigned int *pitch, unsigned int width,
+                        unsigned int height, unsigned int element);
+CUresult cuMemFree(CUdeviceptr_v1 ptr);
+CUresult cuMemFree_v2(CUdeviceptr ptr);
+CUresult cuDeviceTotalMem(unsigned int *bytes, CUdevice dev);
+CUresult cuArrayCreate(CUarray *array, const CUDA_ARRAY_DESCRIPTOR_v1 *desc);
+CUresult cuArray3DCreate(CUarray *array, const CUDA_ARRAY3D_DESCRIPTOR_v1 *desc);
 CUresult cuMemHostAlloc(void **ptr, size_t bytes, unsigned int flags);
 CUresult cuMemHostRegister_v2(void *ptr, size_t bytes, unsigned int flags);
 CUresult cuArrayCreate_v2(CUarray *array, const CUDA_ARRAY_DESCRIPTOR *desc);
@@ -3285,6 +3299,32 @@ static nvmlReturn_t session_device_uuid(nvmlDevice_t device, char *uuid, unsigne
   return NVML_SUCCESS;
 }
 
+static nvmlReturn_t unavailable_session_uuid(nvmlDevice_t device, char *uuid, unsigned int size) {
+  (void)device; (void)uuid; (void)size;
+  return NVML_ERROR_NO_PERMISSION;
+}
+
+static int session_native_calls;
+static nvmlReturn_t session_native_memory(nvmlDevice_t device, nvmlMemory_t *memory) {
+  (void)device;
+  session_native_calls++;
+  memory->total = 4096 * MIB;
+  return NVML_SUCCESS;
+}
+
+static nvmlReturn_t session_native_memory_v2(nvmlDevice_t device, nvmlMemory_v2_t *memory) {
+  (void)device;
+  session_native_calls++;
+  memory->total = 4096 * MIB;
+  return NVML_SUCCESS;
+}
+
+static nvmlReturn_t session_native_mode(nvmlDevice_t device, nvmlComputeMode_t mode) {
+  (void)device; (void)mode;
+  session_native_calls++;
+  return NVML_SUCCESS;
+}
+
 static void legacy_nvml_session_index(void) {
   REQUIRE(session_enabled(), "test requires a session");
   /* Both handles report physical index 0, whose cache already names the
@@ -3302,7 +3342,121 @@ static void legacy_nvml_session_index(void) {
         "matching legacy handle did not resolve");
   CHECK(nvmlDeviceGetIndex(handle, &index) == NVML_SUCCESS && index == 0,
         "matching legacy handle did not round-trip to the session index");
+  NVML_FAKE(nvmlDeviceGetMemoryInfo, session_native_memory);
+  NVML_FAKE(nvmlDeviceGetMemoryInfo_v2, session_native_memory_v2);
+  NVML_FAKE(nvmlDeviceSetComputeMode, session_native_mode);
+  nvmlMemory_t memory = {.total = 17};
+  nvmlMemory_v2_t memory_v2 = {.total = 23};
+  nvmlDevice_t other = (nvmlDevice_t)(uintptr_t)2;
+  CHECK(nvmlDeviceGetMemoryInfo(other, &memory) == NVML_ERROR_NOT_FOUND && memory.total == 17,
+        "unassigned UUID published physical memory");
+  CHECK(nvmlDeviceSetComputeMode(other, NVML_COMPUTEMODE_DEFAULT) == NVML_ERROR_NOT_FOUND,
+        "unassigned UUID reached the native setter");
+  NVML_FAKE(nvmlDeviceGetUUID, unavailable_session_uuid);
+  CHECK(nvmlDeviceGetMemoryInfo(handle, &memory) == NVML_ERROR_NO_PERMISSION && memory.total == 17,
+        "failed UUID query published physical memory");
+  CHECK(nvmlDeviceGetMemoryInfo_v2(handle, &memory_v2) == NVML_ERROR_NO_PERMISSION && memory_v2.total == 23,
+        "failed UUID query published physical memory v2");
+  CHECK(nvmlDeviceSetComputeMode(handle, NVML_COMPUTEMODE_DEFAULT) == NVML_ERROR_NO_PERMISSION && session_native_calls == 0,
+        "failed UUID query invoked a native operation");
+  handle = NULL;
+  CHECK(nvmlDeviceGetHandleByIndex(0, &handle) == NVML_ERROR_NO_PERMISSION && handle == NULL,
+        "legacy enumeration masked the native UUID error");
   NVML_FAKE(nvmlDeviceGetUUID, fake_uuid);
+  handle = (nvmlDevice_t)(uintptr_t)1;
+  CHECK(nvmlDeviceGetMemoryInfo(handle, &memory) == NVML_SUCCESS && memory.total == LIMIT,
+        "authorized device lost its quota view");
+}
+
+static CUresult legacy_alloc(CUdeviceptr_v1 *ptr, unsigned int bytes) {
+  if (!ptr || bytes != 4096) return CUDA_ERROR_INVALID_VALUE;
+  *ptr = 0x8000;
+  return CUDA_SUCCESS;
+}
+
+static CUresult legacy_pitch(CUdeviceptr_v1 *ptr, unsigned int *pitch, unsigned int width,
+                           unsigned int height, unsigned int element) {
+  CUdeviceptr full_ptr;
+  size_t full_pitch;
+  CUresult ret = drv_alloc_pitch(&full_ptr, &full_pitch, width, height, element);
+  if (ret == CUDA_SUCCESS) {
+    *ptr = (CUdeviceptr_v1)full_ptr;
+    *pitch = (unsigned int)full_pitch;
+  }
+  return ret;
+}
+
+static CUresult legacy_pitch_free(CUdeviceptr_v1 ptr) { return drv_free_pitch(ptr); }
+static CUresult legacy_free(CUdeviceptr_v1 ptr) { return ptr == 0x8000 ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE; }
+static CUresult modern_free(CUdeviceptr ptr) { return ptr == UINT64_C(0x100008000) ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE; }
+static CUresult legacy_total(unsigned int *total, CUdevice dev) {
+  if (!total || dev != 0) return CUDA_ERROR_INVALID_VALUE;
+  *total = UINT_MAX;
+  return CUDA_SUCCESS;
+}
+
+static CUresult legacy_array(CUarray *out, const CUDA_ARRAY_DESCRIPTOR_v1 *desc) {
+  if (!desc || desc->Width != 1024 || desc->Height != 1024 ||
+      desc->Format != CU_AD_FORMAT_UNSIGNED_INT8 || desc->NumChannels != 4) return CUDA_ERROR_INVALID_VALUE;
+  *out = (CUarray)0x500;
+  return CUDA_SUCCESS;
+}
+
+static CUresult legacy_array3d(CUarray *out, const CUDA_ARRAY3D_DESCRIPTOR_v1 *desc) {
+  if (!desc || desc->Width != 1024 || desc->Height != 1024 || desc->Depth != 2 ||
+      desc->Format != CU_AD_FORMAT_UNSIGNED_INT8 || desc->NumChannels != 4 ||
+      desc->Flags != CUDA_ARRAY3D_LAYERED) return CUDA_ERROR_INVALID_VALUE;
+  *out = (CUarray)0x500;
+  return CUDA_SUCCESS;
+}
+
+static void legacy_width_allocations(void) {
+  struct { unsigned int value, guard; } ptr = {0, 0xfeedface}, pitch = {0, 0xdecafbad};
+  state(16 * MIB, 0);
+  CUDA_FAKE(cuMemAlloc, legacy_alloc);
+  CHECK(cuMemAlloc(&ptr.value, 4096) == CUDA_SUCCESS && ptr.value == 0x8000 && ptr.guard == 0xfeedface,
+        "legacy allocation modified the guard or returned the wrong pointer");
+  CUDA_FAKE(cuMemFree, legacy_free);
+  CUDA_FAKE(cuMemFree_v2, modern_free);
+  CHECK(cuMemFree(ptr.value) == CUDA_SUCCESS && cuMemFree_v2(UINT64_C(0x100008000)) == CUDA_SUCCESS,
+        "free called a sibling entry or lost the high address bits");
+
+  CUDA_FAKE(cuMemAllocPitch, legacy_pitch);
+  CHECK(cuMemAllocPitch(&ptr.value, &pitch.value, 1, 32768, 4) == CUDA_SUCCESS &&
+        ptr.value == 0x8000 && pitch.value == 512 && ptr.guard == 0xfeedface && pitch.guard == 0xdecafbad,
+        "legacy pitched allocation did not preserve both output widths");
+  CUDA_FAKE(cuMemFree, legacy_pitch_free);
+  g_pitch_free_calls = 0;
+  g_pitch_free_ret = CUDA_SUCCESS;
+  state(LIMIT - 8 * MIB, 16 * MIB);
+  unsigned long long before = g_used;
+  CHECK(cuMemAllocPitch(&ptr.value, &pitch.value, 1, 32768, 4) == CUDA_ERROR_OUT_OF_MEMORY &&
+        ptr.value == 0 && pitch.value == 0 && ptr.guard == 0xfeedface && pitch.guard == 0xdecafbad &&
+        g_used == before && g_pitch_free_calls == 1,
+        "legacy pitch rollback missed the native free or damaged the outputs");
+
+  CUDA_FAKE(cuDeviceTotalMem, legacy_total);
+  g_config.devices[0].memory_oversold = 1;
+  g_config.devices[0].total_memory = 8192 * MIB;
+  CHECK(cuDeviceTotalMem(&ptr.value, 0) == CUDA_SUCCESS && ptr.value == UINT_MAX && ptr.guard == 0xfeedface,
+        "legacy total memory did not saturate at UINT_MAX");
+  g_config.devices[0].memory_oversold = 0;
+  g_config.devices[0].total_memory = LIMIT;
+
+  CUDA_FAKE(cuArrayCreate, legacy_array);
+  CUDA_FAKE(cuArray3DCreate, legacy_array3d);
+  CUDA_ARRAY_DESCRIPTOR_v1 desc = {1024, 1024, CU_AD_FORMAT_UNSIGNED_INT8, 4};
+  CUDA_ARRAY3D_DESCRIPTOR_v1 desc3 = {1024, 1024, 2, CU_AD_FORMAT_UNSIGNED_INT8, 4, CUDA_ARRAY3D_LAYERED};
+  CUarray array = NULL;
+  state(LIMIT - 6 * MIB, 0);
+  CHECK(cuArrayCreate(&array, &desc) == CUDA_SUCCESS && array == (CUarray)0x500,
+        "legacy 2D descriptor did not fit or reach the matching entry");
+  array = NULL;
+  CHECK(cuArray3DCreate(&array, &desc3) == CUDA_ERROR_OUT_OF_MEMORY && array == NULL,
+        "legacy 3D admission did not include depth");
+  state(16 * MIB, 0);
+  CHECK(cuArray3DCreate(&array, &desc3) == CUDA_SUCCESS && array == (CUarray)0x500,
+        "legacy 3D descriptor did not forward depth and flags");
 }
 
 static void exact_version_dispatch(void) {
@@ -3341,6 +3495,30 @@ static void exact_version_dispatch(void) {
   CUDA_FAKE(cuMemcpyHtoD, NULL);
   CHECK(cuMemcpyHtoD(73, source, sizeof(source)) == CUDA_ERROR_NOT_FOUND, "missing legacy copy selected v2");
   CUDA_FAKE(cuMemcpyHtoD_v2, NULL);
+}
+
+static void resolver_native_routes(void) {
+  void *saved = cuda_library_entry[CUDA_ENTRY_ENUM(cuMemAlloc_v2)].fn_ptr;
+  const char *resolved = NULL;
+  /* The shared native address still has two separately named exports. */
+  CUDA_FAKE(cuMemAlloc, legacy_alloc);
+  CUDA_FAKE(cuMemAlloc_v2, legacy_alloc);
+  test_build_driver_routes();
+  CHECK(lookup_cuda_hook_ptr((void *)legacy_alloc, "cuMemAlloc", &resolved) == (void *)cuMemAlloc &&
+        resolved && strcmp(resolved, "cuMemAlloc") == 0,
+        "same-address alias did not honor the base export");
+  CHECK(lookup_cuda_hook_ptr((void *)legacy_alloc, "cuMemAlloc_v2", &resolved) == (void *)cuMemAlloc_v2 &&
+        resolved && strcmp(resolved, "cuMemAlloc_v2") == 0,
+        "same-address alias did not honor the explicit version");
+  CHECK(lookup_cuda_hook_ptr((void *)legacy_total, "cuMemAlloc", &resolved) == NULL && resolved == NULL &&
+        cuda_symbol_needs_exact_route("cuMemAlloc"), "unidentified pointer could use a base-name substitution");
+  CUDA_FAKE(cuMemAlloc_v2, NULL);
+  test_build_driver_routes();
+  CHECK(lookup_cuda_hook_ptr((void *)legacy_alloc, "cuMemAlloc_v2", &resolved) == NULL && resolved == NULL &&
+        cuda_symbol_needs_exact_route("cuMemAlloc_v2"), "missing explicit version resolved to its sibling");
+  CUDA_FAKE(cuMemAlloc, NULL);
+  CUDA_FAKE(cuMemAlloc_v2, saved);
+  test_build_driver_routes();
 }
 
 static void explicit_context_abi(void) {
@@ -3653,6 +3831,8 @@ int main(void) {
   locality_admission();
   core_limit_env();
   exact_version_dispatch();
+  resolver_native_routes();
   legacy_nvml_session_index();
+  legacy_width_allocations();
   return test_report("test_driver_growth_limit");
 }

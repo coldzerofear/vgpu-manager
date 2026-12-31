@@ -1312,6 +1312,10 @@ static void build_driver_routes(void) {
   LOGGER(INFO, "driver route index built: %d entries", g_routes_n);
 }
 
+#ifdef VGPU_TEST_DRIVER_ROUTES
+void test_build_driver_routes(void) { build_driver_routes(); }
+#endif
+
 /* Split a CUDA symbol into the three parts its name is built from:
  *
  *   cuLaunchKernel_v2_ptsz  ->  base "cuLaunchKernel", version 2, suffix PTSZ
