@@ -1,5 +1,6 @@
 /* One process per case. The callback is only present in the test build. */
 #include <cuda.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -23,6 +24,42 @@ static CUdeviceptr external;
 static CUmemoryPool pool;
 static int armed, hits;
 static size_t release_bytes;
+static pthread_mutex_t sample = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t state = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t entered = PTHREAD_COND_INITIALIZER;
+static pthread_t worker;
+static int deferred, waiting, finished;
+
+/* Test only: one armed lookup and one ordinary peer release per process. */
+void probe_sample_begin(void) {
+  if (!armed || pool) return;
+  REQUIRE(pthread_mutex_lock(&sample) == 0);
+  deferred = 1;
+}
+
+/* Called inside cuMemFree_v2, before forwarding to the driver. */
+void probe_free_enter(CUdeviceptr ptr) {
+  if (ptr != external || !deferred) return;
+  REQUIRE(pthread_mutex_trylock(&sample) == EBUSY);
+  REQUIRE(pthread_mutex_lock(&state) == 0);
+  waiting = 1;
+  REQUIRE(pthread_cond_signal(&entered) == 0);
+  REQUIRE(pthread_mutex_unlock(&state) == 0);
+  REQUIRE(pthread_mutex_lock(&sample) == 0);
+  REQUIRE(finished);
+  REQUIRE(pthread_mutex_unlock(&sample) == 0);
+}
+
+/* Never join a blocked release while the sampling lock is held. */
+void probe_sample_end(void) {
+  if (!deferred) return;
+  REQUIRE(waiting && !finished);
+  finished = 1;
+  REQUIRE(pthread_mutex_unlock(&sample) == 0);
+  REQUIRE(pthread_join(worker, NULL) == 0);
+  deferred = 0;
+  puts("free-window waited=1 resumed=1");
+}
 
 static uint64_t reserved(void) {
   uint64_t value;
@@ -53,9 +90,14 @@ static void *release_peer(void *unused) {
 void probe_global_window(void) {
   if (!armed) return;
   armed = 0;
-  pthread_t thread;
-  REQUIRE(pthread_create(&thread, NULL, release_peer, NULL) == 0);
-  REQUIRE(pthread_join(thread, NULL) == 0);
+  REQUIRE(pthread_create(&worker, NULL, release_peer, NULL) == 0);
+  if (deferred) {
+    REQUIRE(pthread_mutex_lock(&state) == 0);
+    while (!waiting) REQUIRE(pthread_cond_wait(&entered, &state) == 0);
+    REQUIRE(pthread_mutex_unlock(&state) == 0);
+  } else {
+    REQUIRE(pthread_join(worker, NULL) == 0);
+  }
   ++hits;
 }
 
@@ -161,6 +203,7 @@ int main(int argc, char **argv) {
     CHECK(cuMemsetD8(a, 17, SIZE));
     CHECK(cuCtxSynchronize());
     size_t observed = available();
+    if (release && !multi) REQUIRE(initial == observed);
     if (multi) {
       CUdeviceptr extra;
       size_t extra_bytes;

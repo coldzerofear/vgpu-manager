@@ -14,7 +14,9 @@ case "${1-}" in
   '') ;;
   --lazy-symbol-floor) experiment=1 ;;
   --pool-delta) experiment=2 ;;
-  *) echo "Usage: $0 [--lazy-symbol-floor|--pool-delta]" >&2; exit 1 ;;
+  --free-window) experiment=3 ;;
+  --free-and-pool) experiment=4 ;;
+  *) echo "Usage: $0 [--lazy-symbol-floor|--pool-delta|--free-window|--free-and-pool]" >&2; exit 1 ;;
 esac
 if (( $# > 1 )); then exit 1; fi
 python3 - "$hook" "$experiment" <<'PY'
@@ -41,7 +43,7 @@ if sys.argv[2] == '1':
       probe_lazy_loading && probe_lazy_loading()) {
     library_cost_record(library, device, *reported);
   }''')
-if sys.argv[2] == '2':
+if sys.argv[2] in ('2', '4'):
     begin = '  CUresult ret = CUDA_ENTRY_CHECK('
     if part.count(begin) != 1:
         raise SystemExit('Unexpected library lookup path')
@@ -60,7 +62,28 @@ if sys.argv[2] == '2':
 part = part.replace(anchor, '''  extern void probe_global_window(void) __attribute__((weak));
   if (ret == CUDA_SUCCESS && probe_global_window) probe_global_window();
 ''' + anchor)
-p.write_text(s[:start] + part + s[end:])
+if sys.argv[2] in ('3', '4'):
+    # Arm only after admission, before the driver can materialize data.
+    begin = '  CUresult ret = CUDA_ENTRY_CHECK('
+    finish = '  library_call_finish(&c, ret);'
+    if part.count(begin) != 1 or part.count(finish) != 1:
+        raise SystemExit('Unexpected sampling boundaries')
+    part = part.replace(begin, '''  extern void probe_sample_begin(void) __attribute__((weak));
+  extern void probe_sample_end(void) __attribute__((weak));
+  if (probe_sample_begin) probe_sample_begin();
+''' + begin)
+    part = part.replace(finish, finish + '''
+  if (probe_sample_end) probe_sample_end();''')
+s = s[:start] + part + s[end:]
+if sys.argv[2] in ('3', '4'):
+    import re
+    s, count = re.subn(r'(?m)^CUresult\s+(?:CUDAAPI\s+)?cuMemFree_v2\(CUdeviceptr\s+(\w+)\)\s*\{',
+                       lambda m: m.group() + '''
+  extern void probe_free_enter(CUdeviceptr) __attribute__((weak));
+  if (probe_free_enter) probe_free_enter(''' + m.group(1) + ''');''', s)
+    if count != 1:
+        raise SystemExit('Unexpected cuMemFree_v2 definition')
+p.write_text(s)
 PY
 cmake -S "$work/library" -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DVGPU_RUN_HOOK_CHECKS=OFF
 cmake --build "$work/build" --target vgpu-control -j6
