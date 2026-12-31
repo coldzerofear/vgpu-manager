@@ -2345,7 +2345,117 @@ static int other_context_and_device_count(CUcontext ctx, int dual_only) {
   return failed;
 }
 
+typedef struct {
+  CUcontext ctx;
+  CUstream stream;
+  size_t request;
+  CUdeviceptr ptr;
+  cuuint64_t reserved, used, after;
+  int default_mode;
+  CUresult result;
+  int failed;
+} trim_probe_t;
+
+static int probe_pool(trim_probe_t *p) {
+  CHECK_DRV_API(cuDeviceGetGraphMemAttribute(g_dev, CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT, &p->reserved));
+  CHECK_DRV_API(cuDeviceGetGraphMemAttribute(g_dev, CU_GRAPH_MEM_ATTR_USED_MEM_CURRENT, &p->used));
+  CUstreamCaptureMode mode = CU_STREAM_CAPTURE_MODE_RELAXED;
+  CHECK_DRV_API(cuThreadExchangeStreamCaptureMode(&mode));
+  if (preloaded()) {
+    if (p->default_mode) CHECK_DRV_API(cuThreadExchangeStreamCaptureMode(&mode));
+    p->result = cuMemAllocAsync(&p->ptr, p->request, p->stream);
+    CUstreamCaptureMode check = CU_STREAM_CAPTURE_MODE_RELAXED;
+    CHECK_DRV_API(cuThreadExchangeStreamCaptureMode(&check));
+    if (check != (p->default_mode ? CU_STREAM_CAPTURE_MODE_GLOBAL : CU_STREAM_CAPTURE_MODE_RELAXED)) p->failed = 1;
+    if (p->default_mode) mode = check;
+  } else {
+    p->result = cuDeviceGraphMemTrim(g_dev);
+  }
+  CHECK_DRV_API(cuThreadExchangeStreamCaptureMode(&mode));
+  CHECK_DRV_API(cuDeviceGetGraphMemAttribute(g_dev, CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT, &p->after));
+  return 0;
+}
+
+static void *probe_other_thread(void *arg) {
+  trim_probe_t *p = arg;
+  if (cuCtxSetCurrent(p->ctx) != CUDA_SUCCESS || probe_pool(p)) p->failed = 1;
+  return NULL;
+}
+
+/* Exercise the driver directly without preload, and quota admission with it.
+ * No synchronization on the capture stream until its graph has been ended. */
+static int capture_trim_case(CUcontext ctx, CUstreamCaptureMode mode, int same, int pending, int default_mode) {
+  trim_pool();
+  const size_t bytes = 128u << 20;
+  CUgraph warm = captured_graph(bytes), graph = NULL;
+  CUgraphExec exec, replay;
+  if (!warm) return 1;
+  CHECK_DRV_API(cuGraphInstantiateWithFlags(&exec, warm, 0));
+  CHECK_DRV_API(cuGraphDestroy(warm));
+  CHECK_DRV_API(launch_and_wait(exec));
+  if (!pending) CHECK_DRV_API(cuGraphExecDestroy(exec));
+  trim_probe_t p = {.ctx = ctx, .default_mode = default_mode};
+  CHECK_DRV_API(cuStreamCreate(&p.stream, CU_STREAM_NON_BLOCKING));
+  CUstream cap;
+  CHECK_DRV_API(cuStreamCreate(&cap, CU_STREAM_NON_BLOCKING));
+  CUdeviceptr filler = preloaded() ? fill_leaving(32u << 20) : 0;
+  if (preloaded() && !filler) return 1;
+  p.request = 80u << 20;
+  if (pending) {
+    hold(g_stream);
+    CHECK_DRV_API(cuGraphLaunch(exec, g_stream));
+  }
+  CUdeviceptr tmp;
+  CHECK_DRV_API(cuStreamBeginCapture(cap, mode));
+  CHECK_DRV_API(cuMemAllocAsync(&tmp, 4u << 20, cap));
+  CHECK_DRV_API(cuMemsetD8Async(tmp, 7, 4u << 20, cap));
+  if (same) {
+    if (probe_pool(&p)) p.failed = 1;
+  } else {
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, probe_other_thread, &p) != 0 || pthread_join(thread, NULL) != 0) abort();
+  }
+  CHECK_DRV_API(cuMemFreeAsync(tmp, cap));
+  CHECK_DRV_API(cuStreamEndCapture(cap, &graph));
+  printf("trim mode=%d same=%d pending=%d default=%d reserved=%llu used=%llu after=%llu result=%d\n",
+         mode, same, pending, default_mode, (unsigned long long)p.reserved, (unsigned long long)p.used,
+         (unsigned long long)p.after, p.result);
+  int keep = preloaded() && (same || pending || default_mode);
+  int failed = p.failed || p.reserved < bytes || p.result != (keep ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS) ||
+               (keep ? p.after != p.reserved : p.after >= p.reserved);
+  if (pending) {
+    if (cuStreamQuery(g_stream) != CUDA_ERROR_NOT_READY) failed = 1;
+    release();
+    CHECK_DRV_API(cuGraphExecDestroy(exec));
+  }
+  if (p.ptr) CHECK_DRV_API(cuMemFreeAsync(p.ptr, p.stream));
+  CHECK_DRV_API(cuStreamSynchronize(p.stream));
+  if (filler) CHECK_DRV_API(cuMemFree(filler));
+  CHECK_DRV_API(cuGraphInstantiateWithFlags(&replay, graph, 0));
+  CHECK_DRV_API(launch_and_wait(replay));
+  CHECK_DRV_API(cuGraphExecDestroy(replay));
+  CHECK_DRV_API(cuGraphDestroy(graph));
+  CHECK_DRV_API(cuStreamDestroy(cap));
+  CHECK_DRV_API(cuStreamDestroy(p.stream));
+  return failed;
+}
+
+static int capture_trim_cases(CUcontext ctx) {
+  int failed = 0;
+  for (int m = 0; m <= 2; m++) {
+    failed += capture_trim_case(ctx, (CUstreamCaptureMode)m, 0, 0, 0);
+    failed += capture_trim_case(ctx, (CUstreamCaptureMode)m, 1, 0, 0);
+    if (preloaded()) {
+      failed += capture_trim_case(ctx, (CUstreamCaptureMode)m, 0, 1, 0);
+      failed += capture_trim_case(ctx, (CUstreamCaptureMode)m, 0, 0, 1);
+    }
+  }
+  trim_pool();
+  return failed;
+}
+
 int main(int argc, char **argv) {
+  int trim_only = argc == 2 && strcmp(argv[1], "--capture-trim") == 0;
   int update_only = argc == 2 && strcmp(argv[1], "--update-pending") == 0;
   int sync_only = argc == 2 && strcmp(argv[1], "--update-after-sync") == 0;
   int lifetime_only = argc == 2 && strcmp(argv[1], "--upload-lifetime") == 0;
@@ -2355,14 +2465,14 @@ int main(int argc, char **argv) {
   int instantiate_upload_only = argc == 2 && strcmp(argv[1], "--instantiate-upload") == 0;
   int mixed_only = argc == 2 && strcmp(argv[1], "--mixed") == 0;
   int failed_destroy_only = argc == 2 && strcmp(argv[1], "--failed-legacy-destroy") == 0;
-  if (argc != 1 && !update_only && !sync_only && !lifetime_only &&
+  if (argc != 1 && !trim_only && !update_only && !sync_only && !lifetime_only &&
       !context_free_only && !dual_only && !explicit_sync_only &&
       !instantiate_upload_only && !mixed_only && !failed_destroy_only) {
     fprintf(stderr, "Usage: %s [--context-free|--dual|--explicit-sync|--instantiate-upload|--mixed|"
-                    "--failed-legacy-destroy|--update-pending|--update-after-sync|--upload-lifetime]\n", argv[0]);
+                    "--failed-legacy-destroy|--update-pending|--update-after-sync|--upload-lifetime|--capture-trim]\n", argv[0]);
     return 1;
   }
-  if (!preloaded() && !update_only && !sync_only && !lifetime_only) {
+  if (!preloaded() && !trim_only && !update_only && !sync_only && !lifetime_only) {
     printf("SKIP (needs LD_PRELOAD=libvgpu-control.so and a memory limit)\n");
     return VGPU_TEST_RC_SKIP;
   }
@@ -2379,6 +2489,12 @@ int main(int argc, char **argv) {
   CUcontext ctx;
   CHECK_DRV_API(CUCTX_CREATE(&ctx, 0, g_dev));
   CHECK_DRV_API(cuStreamCreate(&g_stream, CU_STREAM_NON_BLOCKING));
+  if (trim_only) {
+    int failed = capture_trim_cases(ctx);
+    CHECK_DRV_API(cuStreamDestroy(g_stream));
+    CHECK_DRV_API(cuCtxDestroy(ctx));
+    return vgpu_test_verdict(failed, 0);
+  }
   if (lifetime_only) {
     int failed = 0;
     for (int params = 0; params <= 1; params++) {
@@ -2483,6 +2599,7 @@ int main(int argc, char **argv) {
   RUN_CASE("[O] blocks a graph leaves allocated are not lent out again", held_blocks_count());
   RUN_CASE("[Q] parallel branches do not reuse each other's blocks", parallel_branches_count());
   RUN_CASE("[R] an open capture is left alone", captures_left_alone(ctx));
+  RUN_CASE("[R] reclaim a retired pool beside another thread's capture", capture_trim_cases(ctx));
   RUN_CASE("[S] captures begun while launches go on are left alone", captures_begun_during_launches(ctx));
   RUN_CASE("[T] an idle-gap launch waiting for its stream holds nothing off", gap_wait_holds_nothing(ctx));
   RUN_CASE("[U] a full stream elsewhere holds no launch off", full_stream_holds_nothing());

@@ -3872,6 +3872,76 @@ static void capture_interleaving(void) {
   }
 }
 
+static int trim_fault, trim_calls, trim_allocs;
+static CUstreamCaptureMode trim_mode;
+
+static CUresult trim_exchange(CUstreamCaptureMode *mode) {
+  if (trim_fault == 1) return CUDA_ERROR_NOT_SUPPORTED;
+  CUstreamCaptureMode saved = trim_mode;
+  trim_mode = *mode;
+  *mode = saved;
+  return CUDA_SUCCESS;
+}
+
+static CUresult trim_driver(CUdevice dev) {
+  trim_calls++;
+  if (trim_fault == 2) return CUDA_ERROR_UNKNOWN;
+  if (trim_fault == 3) { g_pool = 0; return CUDA_SUCCESS; }
+  return drv_graph_trim(dev);
+}
+
+static CUresult trim_attr(CUdevice dev, CUgraphMem_attribute attr, void *value) {
+  if (trim_fault == 4 && trim_calls) return CUDA_ERROR_UNKNOWN;
+  return drv_graph_attr(dev, attr, value);
+}
+
+static CUresult trim_alloc(CUdeviceptr *ptr, size_t bytes, CUstream stream) {
+  (void)bytes; (void)stream;
+  trim_allocs++;
+  *ptr = 0x17009;
+  return CUDA_SUCCESS;
+}
+
+static void *trim_attempt(void *arg) {
+  CUdeviceptr ptr;
+  *(CUresult *)arg = cuMemAllocAsync(&ptr, 64 * MIB, NULL);
+  return NULL;
+}
+
+static void capture_trim_faults(void) {
+  state(0, 0);
+  CUDA_FAKE(cuStreamIsCapturing, drv_launch_capture_status);
+  CUDA_FAKE(cuStreamGetCaptureInfo_v2, reuse_info);
+  CUDA_FAKE(cuStreamBeginCaptureToGraph, drv_launch_capture_begin);
+  CUDA_FAKE(cuStreamEndCapture, drv_launch_capture_end);
+  CUDA_FAKE(cuThreadExchangeStreamCaptureMode, trim_exchange);
+  CUDA_FAKE(cuDeviceGetGraphMemAttribute, trim_attr);
+  CUDA_FAKE(cuDeviceGraphMemTrim, trim_driver);
+  CUDA_FAKE(cuMemAllocAsync, trim_alloc);
+  CUresult begin;
+  start_launch_capture(&begin);
+  REQUIRE(begin == CUDA_SUCCESS, "trim capture failed");
+  for (trim_fault = 6; trim_fault >= 0; trim_fault--) {
+    state(LIMIT - 16 * MIB, 0);
+    g_pool = 96 * MIB;
+    if (trim_fault == 5) g_nvml_compute_fail_mask = 2;
+    trim_calls = trim_allocs = 0;
+    trim_mode = trim_fault == 6 ? CU_STREAM_CAPTURE_MODE_THREAD_LOCAL : CU_STREAM_CAPTURE_MODE_RELAXED;
+    CUstreamCaptureMode saved = trim_mode;
+    CUresult result = CUDA_ERROR_UNKNOWN;
+    pthread_t worker;
+    REQUIRE(pthread_create(&worker, NULL, trim_attempt, &result) == 0, "trim worker");
+    REQUIRE(pthread_join(worker, NULL) == 0, "join trim worker");
+    CHECK(result == (trim_fault ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS) &&
+          trim_calls == (trim_fault != 1 && trim_fault != 6) && trim_allocs == !trim_fault &&
+          trim_mode == saved && device_lock_free() && (trim_fault != 5 || g_nvml_failures == 1),
+          "trim fault=%d result=%d calls=%d allocs=%d failures=%d", trim_fault, result,
+          trim_calls, trim_allocs, g_nvml_failures);
+  }
+  CUgraph graph;
+  CHECK(cuStreamEndCapture(launch_capture_stream, &graph) == CUDA_SUCCESS, "trim capture end");
+}
+
 static void capture_charge_identity(void) {
   size_t baseline = get_captured_gpu_virt_memory(0);
   malloc_gpu_virt_memory_captured(0x17001, MIB, GRAPH, 100, 0, UINT64_MAX);
@@ -3939,5 +4009,6 @@ int main(void) {
   legacy_width_allocations();
   capture_charge_identity();
   capture_interleaving();
+  capture_trim_faults();
   return test_report("test_driver_growth_limit");
 }

@@ -456,6 +456,10 @@ static size_t graph_held_on(int dev);
 static size_t graph_pool_idle(int dev, size_t reserved);
 static int stream_is_capturing(CUstream stream, int ptsz);
 static int capture_reg_any(void);
+static int graph_capture_trim_allowed(int dev);
+/* Odd during capture-time reclaim. Writers hold the device admission lock.
+ * A new exec must not reuse a pre-trim pool reading without that lock. */
+static uint64_t g_capture_trim_epoch[MAX_DEVICE_COUNT];
 
 static size_t graph_pool_absorbs(CUdevice device, int host_index, size_t request_size) {
   cuuint64_t reserved = 0;
@@ -478,12 +482,12 @@ static size_t graph_pool_absorbs(CUdevice device, int host_index, size_t request
  * the free device memory (docs 6.5), but under a limit the device is never short, so
  * without this the allocation is refused where a device of the limit's size would grant
  * it. Only when the idle part covers the shortfall: a trim that cannot make the
- * allocation fit would only cost the next launch its mapping. Not with a capture open:
- * whether a trim is safe beside another thread's global capture is not known.
+ * allocation fit would only cost the next launch its mapping. During capture only
+ * reclaim an idle pool left behind by retired execs on another thread.
  * The pool is read before and after; the difference is exact, while NVML, read again,
  * could still show the old pool. Called with the device lock held, so a launch that
  * would grow the pool waits; graph_pool_idle() only takes locks nothing blocks under. */
-static size_t graph_pool_trim(CUdevice device, size_t shortfall) {
+static size_t graph_pool_trim(CUdevice device, size_t shortfall, int async_default_pool, size_t used) {
   if (!CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGraphMemTrim) ||
       !CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetGraphMemAttribute)) {
     return 0;
@@ -494,15 +498,42 @@ static size_t graph_pool_trim(CUdevice device, size_t shortfall) {
       (size_t)before < shortfall) {
     return 0;
   }
-  if (capture_reg_any() || graph_pool_idle((int)device, (size_t)before) < shortfall) {
+  int capturing = capture_reg_any();
+  CUstreamCaptureMode mode = CU_STREAM_CAPTURE_MODE_RELAXED;
+  if (capturing) {
+    if (!async_default_pool || device < 0 || device >= MAX_DEVICE_COUNT ||
+        CUDA_INTERNAL_CHECK(cuda_library_entry, cuThreadExchangeStreamCaptureMode, &mode) != CUDA_SUCCESS) return 0;
+    /* A legal trim does not make the subsequent allocation legal. In the
+     * default mode it can invalidate another thread's GLOBAL capture. Never
+     * change the application's mode to admit a previously refused request. */
+    if (mode != CU_STREAM_CAPTURE_MODE_RELAXED) {
+      if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuThreadExchangeStreamCaptureMode, &mode) != CUDA_SUCCESS)
+        LOGGER(ERROR, "failed to restore caller capture mode");
+      return 0;
+    }
+    __atomic_add_fetch(&g_capture_trim_epoch[device], 1, __ATOMIC_ACQ_REL);
+    if (!graph_capture_trim_allowed((int)device)) {
+      __atomic_add_fetch(&g_capture_trim_epoch[device], 1, __ATOMIC_RELEASE);
+      return 0;
+    }
+  } else if (graph_pool_idle((int)device, (size_t)before) < shortfall || capture_reg_any()) {
     return 0;
   }
-  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuDeviceGraphMemTrim, device) != CUDA_SUCCESS ||
-      CUDA_INTERNAL_CHECK(cuda_library_entry, cuDeviceGetGraphMemAttribute, device,
-                          CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT, &after) != CUDA_SUCCESS) {
-    return 0;   /* nothing known to be given back: refused as before */
+  CUresult result = CUDA_INTERNAL_CHECK(cuda_library_entry, cuDeviceGraphMemTrim, device);
+  if (result == CUDA_SUCCESS) {
+    result = CUDA_INTERNAL_CHECK(cuda_library_entry, cuDeviceGetGraphMemAttribute, device,
+                                 CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT, &after);
   }
+  if (capturing) __atomic_add_fetch(&g_capture_trim_epoch[device], 1, __ATOMIC_RELEASE);
+  if (result != CUDA_SUCCESS) return 0;
   size_t freed = before > after ? (size_t)(before - after) : 0;
+  if (capturing && freed) {
+    /* A trim racing another capture must also be visible in the quota
+     * sample. Never credit more than either observed decrease. */
+    size_t current = 0;
+    if (get_used_gpu_memory(&current, device) != MEMORY_SAMPLE_COMPLETE || current >= used) return 0;
+    if (freed > used - current) freed = used - current;
+  }
   LOGGER(VERBOSE, "device %d: idle graph pool trimmed by %zu bytes for an allocation %zu bytes short",
          device, freed, shortfall);
   return freed;
@@ -557,7 +588,9 @@ static memory_path_t prepare_allocation(CUdevice device,
     }
     if (wanted > d.total_memory && !graph_alloc) {
       __uint128_t shortfall = wanted - d.total_memory;
-      size_t freed = shortfall <= SIZE_MAX ? graph_pool_trim(device, (size_t)shortfall) : 0;
+      /* Only cuMemAllocAsync uses the default pool and allows UVA. */
+      int async_default_pool = in_graph == 2 && allow_uva && view > 0 && lock->fd >= 0;
+      size_t freed = shortfall <= SIZE_MAX ? graph_pool_trim(device, (size_t)shortfall, async_default_pool, used) : 0;
       if (freed > 0) {
         used = used > freed ? used - freed : 0;
         wanted = (__uint128_t)used + vmem_used + request_size;   /* absorbed is 0 outside a graph */
@@ -2517,6 +2550,7 @@ typedef struct {
   CUgraph graph;
   cuuint64_t capture_id;
   int has_capture_id;
+  uintptr_t owner;       /* beginning thread, including explicit streams */
   CUcontext ctx;         /* current when the capture began */
   CUcontext stream_ctx;  /* the stream's, which need not be that one; NULL unknown */
   int stream_dev;        /* the stream's device; -1 unknown */
@@ -2675,6 +2709,7 @@ static void capture_reg_begin(CUstream stream, int ptsz, CUgraph supplied_graph,
     e->graph = graph;
     e->capture_id = capture_id;
     e->has_capture_id = queried_graph == graph;
+    e->owner = (uintptr_t)pthread_self();
     e->ctx = ctx;
     e->stream_ctx = origin->ctx;
     e->stream_dev = origin->dev;
@@ -2860,6 +2895,7 @@ static memory_path_t prepare_async_allocation(CUdevice device, size_t request_si
 }
 
 static void capture_reg_reset_after_fork(void) {
+  memset(g_capture_trim_epoch, 0, sizeof(g_capture_trim_epoch));
   slot_table_abandon(&g_capture_reg);
   pthread_mutex_init(&g_capture_reg_lock, NULL);
   g_capture_untracked = 0;
@@ -7078,6 +7114,43 @@ static size_t graph_pool_available(int dev, size_t reserved, const graph_skey_t 
   return reserved > unavailable ? reserved - unavailable : 0;
 }
 
+/* Capture suppresses event recording. A live memory exec could therefore
+ * reuse this pool without a running record or a growth check. Restrict the
+ * pressure path to retired execs and never query events or wait on CUDA
+ * under these locks. Unknown owners and incomplete registrations opt out. */
+static int graph_capture_trim_allowed(int dev) {
+  if (dev < 0 || dev >= MAX_DEVICE_COUNT ||
+      __atomic_load_n(&g_capture_beginning, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&g_capture_untracked, __ATOMIC_RELAXED)) return 0;
+  uintptr_t self = (uintptr_t)pthread_self();
+  pthread_mutex_lock(&g_capture_reg_lock);
+  int allowed = g_capture_reg.count != 0;
+  for (size_t i = 0; allowed && i < g_capture_reg.capacity; i++) {
+    const capture_reg_t *c = (const capture_reg_t *)slot_table_cell(&g_capture_reg, i);
+    if (c->h.key && (!c->owner || c->owner == self || !c->has_capture_id)) allowed = 0;
+  }
+  pthread_mutex_unlock(&g_capture_reg_lock);
+  if (!allowed) return 0;
+
+  pthread_mutex_lock(&g_graph_cost_lock);
+  allowed = !g_graph_cost_full_warned;
+  for (size_t i = 0; allowed && i < g_graph_cost.capacity; i++) {
+    const graph_cost_entry_t *e = (const graph_cost_entry_t *)slot_table_cell(&g_graph_cost, i);
+    if (e->h.key && (e->mem_n > 1 || (e->mem_n == 1 && e->mem1.dev == dev))) allowed = 0;
+  }
+  pthread_mutex_unlock(&g_graph_cost_lock);
+  if (!allowed) return 0;
+
+  pthread_mutex_lock(&g_graph_use_lock);
+  allowed = g_graph_held_bytes[dev] == 0;
+  for (size_t i = 0; allowed && i < g_graph_running.capacity; i++) {
+    const graph_running_t *r = (const graph_running_t *)slot_table_cell(&g_graph_running, i);
+    if (r->h.key && r->active && r->need[dev]) allowed = 0;
+  }
+  pthread_mutex_unlock(&g_graph_use_lock);
+  return allowed;
+}
+
 /* The part of dev's pool no graph is using or holding: what a trim could give back. No
  * stream is the asker's own, so every running launch counts. */
 static size_t graph_pool_idle(int dev, size_t reserved) {
@@ -7190,11 +7263,14 @@ static CUresult graph_mem_admit_dev(const graph_mem_dev_t *d, const graph_mem_t 
   if (d->need == 0) return CUDA_SUCCESS;
   int host_index = get_host_device_index_by_cuda_device((CUdevice)d->dev);
   if (!get_device_flag(host_index, memory_limit)) return CUDA_SUCCESS;
+  uint64_t *epoch = d->dev >= 0 && d->dev < MAX_DEVICE_COUNT ? &g_capture_trim_epoch[d->dev] : NULL;
+  uint64_t start = epoch ? __atomic_load_n(epoch, __ATOMIC_ACQUIRE) : 0;
   cuuint64_t reserved = 0;
   if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuDeviceGetGraphMemAttribute, (CUdevice)d->dev,
                           CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT, &reserved) != CUDA_SUCCESS) {
     reserved = 0;   /* unknown: assume the whole need is new */
   }
+  if (epoch && ((start & 1) || start != __atomic_load_n(epoch, __ATOMIC_ACQUIRE))) reserved = 0;
   size_t available = graph_pool_available(d->dev, (size_t)reserved, k, exec, d->own_held, t, mem);
   size_t growth = d->need > available ? d->need - available : 0;
   if (growth == 0) return CUDA_SUCCESS;
