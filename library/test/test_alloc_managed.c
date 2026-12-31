@@ -36,9 +36,16 @@ int main(void) {
       return -1;
     }
   }
-  for (int k = 0; k < 84; ++k) cuMemFree(dptr[k]);
+  int free_failed = 0;
+  for (int k = 0; k < 84; ++k) {
+    CUresult ret = cuMemFree(dptr[k]);
+    if (ret != CUDA_SUCCESS) {
+      fprintf(stderr, "cuMemFree failed for allocation %d (%zu bytes): %d\n", k + 1, arr[k], ret);
+      free_failed = 1;
+    }
+  }
 
   CHECK_NVML_API(nvmlShutdown());
   CHECK_DRV_API(cuCtxDestroy(ctx));
-  return 0;
+  return free_failed;
 }

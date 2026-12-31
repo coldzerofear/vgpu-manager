@@ -23,7 +23,6 @@ limitations under the License.
  * the region the library maps back.
  */
 
-#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,7 +49,10 @@ static void test_local_paths(void) {
   printf("local mode (no %s):\n", SESSION_PATH_ENV);
   unsetenv(SESSION_PATH_ENV);
   session_paths_reset();
-  assert(session_enabled() == 0);
+  if (session_enabled()) {
+    printf("  [FAIL] session enabled without a root\n");
+    failures++;
+  }
   expect_str("config", session_path(SESSION_CONFIG), CONTROLLER_CONFIG_FILE_PATH_LOCAL);
   expect_str("pids", session_path(SESSION_PIDS), CONTAINER_PIDS_CONFIG_FILE_PATH_LOCAL);
   expect_str("lock dir", session_path(SESSION_LOCK_DIR), VGPU_LOCK_PATH_LOCAL);
@@ -65,7 +67,10 @@ static void test_session_paths(void) {
   printf("session mode (%s=%s):\n", SESSION_PATH_ENV, ROOT);
   setenv(SESSION_PATH_ENV, ROOT, 1);
   session_paths_reset();
-  assert(session_enabled() == 1);
+  if (!session_enabled()) {
+    printf("  [FAIL] session disabled with a valid root\n");
+    failures++;
+  }
   expect_str("config", session_path(SESSION_CONFIG), ROOT "/config/vgpu.config");
   expect_str("config dir", session_path(SESSION_CONFIG_DIR), ROOT "/config");
   expect_str("pids", session_path(SESSION_PIDS), ROOT "/pids.config");
@@ -99,7 +104,11 @@ static void test_config_round_trip(void) {
   printf("config region round-trip:\n");
   setenv(SESSION_PATH_ENV, ROOT, 1);
   session_paths_reset();
-  assert(session_make_dirs(ROOT) == 0);
+  if (session_make_dirs(ROOT) != 0) {
+    printf("  [FAIL] session_make_dirs(%s)\n", ROOT);
+    failures++;
+    return;
+  }
 
   resource_data_t out;
   memset(&out, 0, sizeof(out));
@@ -339,9 +348,12 @@ int main(void) {
   test_local_paths();
   test_session_paths();
   test_bad_root_falls_back();
+  int before_round_trip = failures;
   test_config_round_trip();
-  test_allowed_device_order();
-  test_gpu_lock_file_location();
+  if (failures == before_round_trip) {
+    test_allowed_device_order();
+    test_gpu_lock_file_location();
+  }
   test_config_source_moved();
   test_visible_index_translation();
 

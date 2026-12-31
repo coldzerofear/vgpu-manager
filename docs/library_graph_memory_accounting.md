@@ -3220,6 +3220,8 @@ Release 无 GPU 与 Vulkan mock 合计 50 项全部通过。无 GPU 驱动桩 Re
 
 #### 派发自审后的定向回归
 
+2026-12-31，Linux 本地节点以 CUDA 12.9 构建测试目标。managed 分配测试使用 CUDA/NVML 桩，核对 84 笔分配和按序释放。注入第二笔释放返回 999，旧 Release 测试退出 0，修订版 Debug 和 Release 均尝试全部 84 笔释放并退出 1，诊断包含序号、字节数和原生错误码。无故障时两个构建均退出 0。会话路径测试使用隔离的空 /tmp，链接替身记录 Release 的 session_make_dirs 调用次数为旧版 0、修订版 1。路径被普通文件占用时，修订版报告目录创建失败并退出 1。归档 /var/tmp/vgpu-exact-version-dispatch/project23/。
+
 后续复审（2026-12-31）发现驱动增长桩会从新增入口进入真实驱动初始化。仅该测试目标在链接时替换 load_necessary_data，实际 hook、配置和设备映射仍执行。在 CUDA/NVML 动态库不可加载的环境，通过 1675 项断言。新增断言覆盖旧版分配及 pitch 输出保护字、超额回滚、精确 free、超过 4 GiB 的总量上限、2D/3D 描述符，以及过程地址路由的同地址别名、未识别指针和缺失版本。
 
 会话 NVML 显存查询和 compute mode setter 在调用实际操作前验证 UUID。未分配设备和身份查询错误分别返回，输出缓冲区保持原值。旧版枚举在没有匹配句柄时返回原生查询错误，完整枚举成功且无匹配时才返回未找到。Graph 查询和事件销毁按事件所属 context 的 teardown 代际判断。仅在代际表不可用时使用进程级保守判断。GTX 1050 Ti 上旧 destroy 失败后保留 Graph 配额记录的普通及 PTSZ 回归均通过。独立的双卡并发 teardown 对照仍待实测。无 GPU 与 Vulkan Release 回归合计 50 项通过，含新增 resolver 对照的驱动桩 Release 与 ASan/UBSan 各通过 1675 项。
