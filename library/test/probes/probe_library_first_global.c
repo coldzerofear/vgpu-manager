@@ -143,8 +143,55 @@ void probe_reverse_before_sample(void) {
   printf("reverse waited=1 released=1 nested=%d invalid=%d\n", nested_calls, invalid_result);
 }
 
+/* The candidate reports contention (1), ownership (2), nesting (3),
+ * and completion (4). Only the hook may change the candidate lock. */
+static int full_window, free_first, tracking, sampled, freed, nested;
+
+void probe_gate_event(int sampling, int event) {
+  if (!tracking) return;
+  if (event == 3) {
+    REQUIRE(!sampling && free_first);
+    ++nested;
+    return;
+  }
+  REQUIRE(pthread_mutex_lock(&state) == 0);
+  if (event == 1) {
+    REQUIRE(sampling == free_first && !waiting);
+    waiting = 1;
+    REQUIRE(pthread_cond_signal(&entered) == 0);
+  } else if (event == 2 && !sampling && free_first) {
+    owner_ready = 1;
+    REQUIRE(pthread_cond_signal(&entered) == 0);
+    while (!waiting) REQUIRE(pthread_cond_wait(&entered, &state) == 0);
+  } else if (event == 2 && sampling == free_first) {
+    REQUIRE(waiting && (sampling ? freed : sampled));
+  } else if (event == 4) {
+    if (sampling) sampled = 1;
+    else freed = 1;
+  }
+  REQUIRE(pthread_mutex_unlock(&state) == 0);
+  if (event == 2 && !sampling && free_first) {
+    REQUIRE(cuMemFree(external + 1) == CUDA_ERROR_INVALID_VALUE);
+    REQUIRE(nested == 1);
+  }
+}
+
+static void start_gate_peer(void) {
+  armed = 0;
+  REQUIRE(pthread_create(&worker, NULL, release_peer, NULL) == 0);
+  REQUIRE(pthread_mutex_lock(&state) == 0);
+  while (!(free_first ? owner_ready : waiting))
+    REQUIRE(pthread_cond_wait(&entered, &state) == 0);
+  REQUIRE(pthread_mutex_unlock(&state) == 0);
+  ++hits;
+}
+
 /* Called after the native lookup, before library_call_finish samples usage. */
 void probe_global_window(void) {
+  if (tracking && armed) {
+    start_gate_peer();
+    return;
+  }
   if (!armed) return;
   armed = 0;
   REQUIRE(pthread_create(&worker, NULL, release_peer, NULL) == 0);
@@ -224,6 +271,13 @@ int main(int argc, char **argv) {
     CHECK(cuMemsetD8(external, 7, SIZE));
     CHECK(cuCtxSynchronize());
   }
+  full_window = release && getenv("PROBE_FULL_WINDOW") != NULL;
+  free_first = full_window && getenv("PROBE_FREE_FIRST") != NULL;
+  if (full_window) {
+    REQUIRE(cuMemFree(external + 1) == CUDA_ERROR_INVALID_VALUE);
+    CHECK(cuMemsetD8(external, 7, SIZE));
+    CHECK(cuCtxSynchronize());
+  }
   CHECK(cuCtxSetCurrent(first));
   CUlibrary lib;
   char multi_image[sizeof(image) + 96];
@@ -265,7 +319,15 @@ int main(int argc, char **argv) {
   if (!fresh) {
     size_t initial = available();
     armed = trim || release;
+    tracking = full_window;
+    if (free_first) start_gate_peer();
     CHECK(cuLibraryGetGlobal(&a, pointer_only ? NULL : &bytes, lib, "payload"));
+    if (tracking) {
+      REQUIRE(pthread_join(worker, NULL) == 0);
+      REQUIRE(waiting && sampled && freed && nested == free_first);
+      tracking = 0;
+      printf("gate free_first=%d sampled=1 freed=1 nested=%d\n", free_first, nested);
+    }
     REQUIRE(a && (pointer_only || bytes == SIZE) && hits == (trim || release));
     CHECK(cuMemsetD8(a, 17, SIZE));
     CHECK(cuCtxSynchronize());

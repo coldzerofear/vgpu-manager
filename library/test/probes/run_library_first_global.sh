@@ -10,7 +10,7 @@ cp -r "$root/../.." "$work/library"
 hook="$work/library/src/cuda_hook.c"
 # Inject experiments only into the disposable build.
 experiment=0
-unset PROBE_RELEASE_FIRST
+unset PROBE_RELEASE_FIRST PROBE_FULL_WINDOW PROBE_FREE_FIRST
 case "${1-}" in
   '') ;;
   --lazy-symbol-floor) experiment=1 ;;
@@ -18,7 +18,9 @@ case "${1-}" in
   --free-window) experiment=3 ;;
   --free-and-pool) experiment=4 ;;
   --release-first) experiment=5; export PROBE_RELEASE_FIRST=1 ;;
-  *) echo "Usage: $0 [--lazy-symbol-floor|--pool-delta|--free-window|--free-and-pool|--release-first]" >&2; exit 1 ;;
+  --full-window) experiment=6; export PROBE_FULL_WINDOW=1 ;;
+  --full-reverse) experiment=7; export PROBE_FULL_WINDOW=1 PROBE_FREE_FIRST=1 ;;
+  *) echo "Usage: $0 [--lazy-symbol-floor|--pool-delta|--free-window|--free-and-pool|--release-first|--full-window|--full-reverse]" >&2; exit 1 ;;
 esac
 if (( $# > 1 )); then exit 1; fi
 python3 - "$hook" "$experiment" <<'PY'
@@ -45,7 +47,7 @@ if sys.argv[2] == '1':
       probe_lazy_loading && probe_lazy_loading()) {
     library_cost_record(library, device, *reported);
   }''')
-if sys.argv[2] in ('2', '4'):
+if sys.argv[2] in ('2', '4', '6', '7'):
     begin = '  CUresult ret = CUDA_ENTRY_CHECK('
     if part.count(begin) != 1:
         raise SystemExit('Unexpected library lookup path')
@@ -102,6 +104,27 @@ if sys.argv[2] in ('3', '4'):
   if (probe_free_enter) probe_free_enter(''' + m.group(1) + ''');''', s)
     if count != 1:
         raise SystemExit('Unexpected cuMemFree_v2 definition')
+if sys.argv[2] in ('6', '7'):
+    def replace_one(source, key, replacement):
+        if source.count(key) != 1:
+            raise SystemExit('Unexpected hook anchor: ' + key)
+        return source.replace(key, replacement)
+
+    # Both ABI wrappers retain their original dispatch. Capture the sequence
+    # before waiting, then hold the gate through native free and bookkeeping.
+    free = '  return mem_free_with_sequence(dptr, sequence, entry);'
+    s = replace_one(s, free, '''  probe_gate_enter(0);
+  CUresult result = mem_free_with_sequence(dptr, sequence, entry);
+  probe_gate_leave(0);
+  return result;''')
+    before = '  c->before_ok = library_used_bytes(host_index, &c->before);'
+    s = replace_one(s, before, '  probe_gate_enter(1);\n' + before)
+    unlock = '    unlock_gpu_device(&c->lock);\n    c->lock_held = 0;'
+    pos = s.index('static void library_call_finish(')
+    end = s.index('\n}', pos)
+    s = s[:pos] + replace_one(s[pos:end], unlock, '    probe_gate_leave(1);\n' + unlock) + s[end:]
+    entry = 'static CUresult _cuMemFree('
+    s = replace_one(s, entry, '#include "../test/probes/library_sample_gate.h"\n' + entry)
 p.write_text(s)
 PY
 cmake -S "$work/library" -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DVGPU_RUN_HOOK_CHECKS=OFF
