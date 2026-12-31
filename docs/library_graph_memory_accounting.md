@@ -1,5 +1,11 @@
 # CUDA Graph 显存记账（library）
 
+### 项目 16 准入回归
+
+`probe_exec_during_trim.py` 在临时库的 Graph Trim 前暂停，另一线程在同一 context 创建 exec，完成后再执行回收。普通及 PTSZ 均要求新 exec 有效、原捕获结束且回放成功。脚本从测试目录运行，参数是 library 源目录和接收相对程序路径、动态库路径的 1024 MiB 配额启动脚本。只覆盖 RELAXED 及此特定调用顺序，未测试新 exec 在窗口内同时启动。
+
+`python3 library/test/probes/probe_async_oom_events.py library` 在临时副本中统计异步分配入口的指标调用。Trim 成功后没有配额拒绝事件。驱动返回 OOM 后 UVA 成功仍记录一次驱动事件和一次降级，二者不能当作最终分配失败次数。测试覆盖调用点，不验证指标后端交付。
+
 ### 显存池并发验证范围
 
 在测试专用副本中，`run_pool_interleave.sh` 在选池后、驱动 Trim 前暂停，分别让另一 context 释放 128 MiB、切换当前池、切换后销毁旧池。旧池失效时本次申请保守拒绝，后续可在新池重新申请。该结论限于已测驱动及调用顺序。
