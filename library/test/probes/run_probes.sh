@@ -71,8 +71,7 @@ churn capture_stream_destroyed     5000 capture   64 0
 churn capture_ctx_destroyed         100 capture   64 0
 churn capture_other_ctx_destroyed   100 capture   64 0
 churn capture_begin_ctx_destroyed   100 capture   64 0
-# Thread ids come back, so one record; the point is it stays at one.
-churn capture_thread_exit          5000 capture   64 1
+churn capture_thread_exit          5000 capture   64 0
 churn held                        10000 held      64 0
 churn held_ctx                      100 held      64 0
 churn running_ctx                   200 cost    4096 0
@@ -84,6 +83,17 @@ churn running_streams             20000 running   64 1
 churn running_threads              2000 running  128 64
 churn pool                        10000 pool      64 0
 churn pool_get                   100000 pool      64 2
+
+echo "=== PTDS capture thread-exit quota"
+for probe in probe_ptds_exit probe_ptds_exit_ptsz; do
+  fresh_config
+  if ! timeout 60 "$PROBES/$probe" native; then
+    report_fail "$probe native"
+  fi
+  if ! CUDA_MEM_LIMIT=1024m timeout 60 env LD_PRELOAD="$VGPU_SO" "$PROBES/$probe" limited; then
+    report_fail "$probe limited"
+  fi
+done
 
 echo "=== fork under table churn"
 fresh_config

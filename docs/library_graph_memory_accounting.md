@@ -3231,3 +3231,11 @@ Release 无 GPU 与 Vulkan mock 合计 50 项全部通过。无 GPU 驱动桩 Re
 旧 NVML 索引以原生旧枚举扫描，按 UUID 与目标会话槽位比对。句柄回读和配额归属按 UUID，内部枚举的 count 和 handle 选用同一版本。桩让两个不同 UUID 的句柄返回相同物理索引，57951245 在旧句柄查找、会话索引回读两条断言失败，修订后两条均通过。Release 与 ASan/UBSan 各 1648 项断言通过。
 
 本地 GPU 在另一 context 当前时用旧入口销毁带在途 Graph 的 context，驱动返回 201，再尝试提交同设备第二个 Graph。57951245 下普通和 PTSZ 两路都错误放行，修订后两路均返回 2。原生与候选的四个销毁和 reset 入口结果逐条一致，过程查询、context/module/limit、heap 预检复跑通过。完整 Graph 套件的三组基线失败在普通和 PTSZ 复跑中一致。日志在 /var/tmp/vgpu-exact-version-dispatch/verify.RWM6We/，修订库 SHA256 为 29d323729207c0d9df5a75b3c8caac3f82f5fe22e3ac469a7dc0c36cd2cc6774。
+
+### PTDS 捕获线程退出
+
+PTDS 捕获成功登记后为线程注册退出析构。析构按线程选取捕获记录，释放注册表锁后以 Graph 句柄和 CUDA capture ID 匹配临时显存账，防止句柄复用时冲销新捕获。析构不调用 CUDA，显式流和其他线程的 PTDS 由原有生命周期处理。线程专有标记携带 PID，fork 后继承的标记不会清理子进程。驱动取不到捕获身份或线程专有数据建立失败时，依赖原有的 context 或记录替换清理。延迟返回的跨流捕获分配与 teardown 交错仍由项目 6 跟踪。
+
+GTX 1050 Ti、驱动 580.196.07、CUDA 12.9。以 1024 MiB 配额运行 probe_ptds_exit 和 probe_ptds_exit_ptsz 的原生、4ef1148f 基线和修订库。目标线程与另外两个捕获各计 16 MiB。在退出前，同一笔大于剩余额度 8 MiB 的请求返回 OOM。旧库在退出后仍计 48 MiB，两个入口均在退款断言失败。修订库正常退出和取消退出后均只保留其他捕获的 32 MiB，重试成功，两条仍活的捕获可正常结束。CaptureToGraph 退出恢复 16 MiB，原生和修订库均对该已终止捕获的 Graph 返回 CUDA_ERROR_INVALID_VALUE。库内未代应用销毁 Graph。
+
+5000 次 PTDS 退出后，注册表由基线残留 1 条变为 0 条，fork churn 通过。普通和 PTSZ 完整 Graph 显存测试旧版和新版均报告 PASS。Release 与 ASan/UBSan 的驱动桩各通过 1679 条断言，包含 Graph 句柄相同、capture ID 不同的退款及幂等对照。归档在 /var/tmp/vgpu-exact-version-dispatch/project17/。

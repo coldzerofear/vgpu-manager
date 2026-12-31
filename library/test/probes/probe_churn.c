@@ -95,9 +95,9 @@ static void *end_from_here(void *arg) {
 static void *capture_and_exit(void *arg) {
   CUdeviceptr p;
   (void)arg;
-  cuCtxSetCurrent(g_ctx);
-  cuStreamBeginCapture(CU_STREAM_PER_THREAD, CU_STREAM_CAPTURE_MODE_RELAXED);
-  cuMemAllocAsync(&p, 1 << 16, CU_STREAM_PER_THREAD);
+  CHECK(cuCtxSetCurrent(g_ctx));
+  CHECK(cuStreamBeginCapture(CU_STREAM_PER_THREAD, CU_STREAM_CAPTURE_MODE_RELAXED));
+  CHECK(cuMemAllocAsync(&p, 1 << 16, CU_STREAM_PER_THREAD));
   return NULL;
 }
 
@@ -231,8 +231,7 @@ static void m_capture_begin_ctx_destroyed(void) {
 
 static void m_capture_thread_exit(void) {
   pthread_t t;
-  pthread_create(&t, NULL, capture_and_exit, NULL);
-  pthread_join(t, NULL);
+  if (pthread_create(&t, NULL, capture_and_exit, NULL) != 0 || pthread_join(t, NULL) != 0) g_bad++;
 }
 
 /* ---- the table of blocks graphs left allocated ---- */

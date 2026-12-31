@@ -2465,7 +2465,7 @@ static int stream_device(CUstream stream, int ptsz) {
  * usage. Status is accepted as anything but NONE (not just ACTIVE), since
  * the handle is only used as an identity key and never dereferenced, and an
  * INVALIDATED capture still needs its charge retired. */
-static CUgraph stream_capture_graph(CUstream stream, int ptsz) {
+static CUgraph stream_capture_graph(CUstream stream, int ptsz, cuuint64_t *capture_id) {
   CUstreamCaptureStatus cap = CU_STREAM_CAPTURE_STATUS_NONE;
   cuuint64_t id = 0;
   CUgraph graph = NULL;
@@ -2481,6 +2481,7 @@ static CUgraph stream_capture_graph(CUstream stream, int ptsz) {
                          const CUgraphNode **, const CUgraphEdgeData **, size_t *))
            cuda_library_entry[v3].fn_ptr)(stream, &cap, &id, &graph, &deps, &edges, &num_deps);
     if (ret == CUDA_SUCCESS && cap != CU_STREAM_CAPTURE_STATUS_NONE) {
+      if (capture_id != NULL) *capture_id = id;
       return graph;
     }
     return NULL;
@@ -2493,6 +2494,7 @@ static CUgraph stream_capture_graph(CUstream stream, int ptsz) {
                          const CUgraphNode **, size_t *))
            cuda_library_entry[v2].fn_ptr)(stream, &cap, &id, &graph, &deps, &num_deps);
     if (ret == CUDA_SUCCESS && cap != CU_STREAM_CAPTURE_STATUS_NONE) {
+      if (capture_id != NULL) *capture_id = id;
       return graph;
     }
   }
@@ -2513,6 +2515,8 @@ static CUgraph stream_capture_graph(CUstream stream, int ptsz) {
 typedef struct {
   slot_header_t h;       /* stream, plus the thread for the per-thread stream */
   CUgraph graph;
+  cuuint64_t capture_id;
+  int has_capture_id;
   CUcontext ctx;         /* current when the capture began */
   CUcontext stream_ctx;  /* the stream's, which need not be that one; NULL unknown */
   int stream_dev;        /* the stream's device; -1 unknown */
@@ -2531,6 +2535,65 @@ static int g_capture_untracked;
 /* g_capture_reg.count, republished after every change made under g_capture_reg_lock, so
  * that capture_maybe_open() can ask without taking it. */
 static int g_capture_open_pub;
+static pthread_once_t g_capture_exit_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_capture_exit_key;
+static int g_capture_exit_key_ready;
+
+struct capture_exit_sweep {
+  uintptr_t thread;
+  size_t count;
+  struct {
+    CUgraph graph;
+    cuuint64_t id;
+  } charges[32];
+};
+
+static int capture_reg_of_exiting_thread(void *cell, void *arg) {
+  const capture_reg_t *e = cell;
+  struct capture_exit_sweep *sweep = arg;
+  /* Keep unidentified captures for the existing context or replacement
+   * sweep. A graph handle alone cannot distinguish concurrent reuse. */
+  if (e->h.key2 != sweep->thread || !e->has_capture_id ||
+      sweep->count == sizeof(sweep->charges) / sizeof(sweep->charges[0])) return 0;
+  sweep->charges[sweep->count].graph = e->graph;
+  sweep->charges[sweep->count++].id = e->capture_id;
+  return 1;
+}
+
+static void capture_thread_exit(void *owner) {
+  /* fork() abandons the parent tables. An inherited key must not sweep the
+   * child's records, and the first new PTDS capture will rearm it there. */
+  if ((uintptr_t)owner != (uintptr_t)getpid()) return;
+  struct capture_exit_sweep sweep = {.thread = (uintptr_t)pthread_self()};
+  do {
+    sweep.count = 0;
+    pthread_mutex_lock(&g_capture_reg_lock);
+    slot_table_retire_if(&g_capture_reg, capture_reg_of_exiting_thread, &sweep);
+    __atomic_store_n(&g_capture_open_pub, g_capture_reg.count, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_capture_reg_lock);
+    /* No driver calls or shared ledger locks under the registry mutex. A
+     * reused graph handle may already belong to another capture. */
+    for (size_t i = 0; i < sweep.count; i++) {
+      free_gpu_virt_memory_by_capture(sweep.charges[i].graph, sweep.charges[i].id);
+    }
+  } while (sweep.count == sizeof(sweep.charges) / sizeof(sweep.charges[0]));
+}
+
+static void capture_exit_init(void) {
+  g_capture_exit_key_ready = pthread_key_create(&g_capture_exit_key, capture_thread_exit) == 0;
+}
+
+static void capture_arm_thread_exit(void) {
+  pthread_once(&g_capture_exit_once, capture_exit_init);
+  if (g_capture_exit_key_ready) {
+    void *owner = (void *)(uintptr_t)getpid();
+    if (pthread_getspecific(g_capture_exit_key) != owner) {
+      /* On registration failure the existing context and replacement sweeps
+       * still backstop this record. A later begin can arm the key again. */
+      (void)pthread_setspecific(g_capture_exit_key, owner);
+    }
+  }
+}
 /* cuEventQuery and cuEventSynchronize while another thread captures in global mode break
  * that capture (900, and 901 at its end; driver 595), so "is a capture open? then this
  * event call" must not interleave with a capture beginning. Held for reading across the
@@ -2584,7 +2647,13 @@ static void capture_reg_key(CUstream stream, int ptsz, uintptr_t *key, uintptr_t
  * over, or the driver would not have begun this one: its thread exited without
  * ending it, most likely. Nothing else would retire its charges now that its key
  * is taken. */
-static void capture_reg_begin(CUstream stream, int ptsz, CUgraph graph, const capture_origin_t *origin) {
+static void capture_reg_begin(CUstream stream, int ptsz, CUgraph supplied_graph,
+                              const capture_origin_t *origin) {
+  cuuint64_t capture_id = 0;
+  int per_thread = stream == CU_STREAM_PER_THREAD || (stream == NULL && ptsz);
+  CUgraph queried_graph = (supplied_graph == NULL || per_thread)
+      ? stream_capture_graph(stream, ptsz, &capture_id) : NULL;
+  CUgraph graph = supplied_graph != NULL ? supplied_graph : queried_graph;
   if (graph == NULL) {
     __atomic_store_n(&g_capture_untracked, 1, __ATOMIC_RELAXED);
     return;
@@ -2595,6 +2664,7 @@ static void capture_reg_begin(CUstream stream, int ptsz, CUgraph graph, const ca
   }
   uintptr_t key, key2;
   capture_reg_key(stream, ptsz, &key, &key2);
+  if (key2 != 0) capture_arm_thread_exit();
   int created;
   CUgraph displaced = NULL;
   pthread_mutex_lock(&g_capture_reg_lock);
@@ -2602,6 +2672,8 @@ static void capture_reg_begin(CUstream stream, int ptsz, CUgraph graph, const ca
   if (e != NULL) {
     if (!created && e->graph != graph) displaced = e->graph;
     e->graph = graph;
+    e->capture_id = capture_id;
+    e->has_capture_id = queried_graph == graph;
     e->ctx = ctx;
     e->stream_ctx = origin->ctx;
     e->stream_dev = origin->dev;
@@ -2627,9 +2699,8 @@ static CUgraph capture_reg_graph(CUstream stream, int ptsz) {
   return graph;
 }
 
-/* Whether any capture may be open in the process. A record left by a thread that exited
- * mid-capture, or a capture the registry could not take, keeps it 1: what depends on it
- * then does less, never more. */
+/* Whether any capture may be open in the process. An untracked capture keeps
+ * it 1: what depends on it then does less. */
 static int capture_reg_any(void) {
   if (__atomic_load_n(&g_capture_untracked, __ATOMIC_RELAXED)) return 1;
   /* Acquire: having seen the count drop, the registration made before it is seen too. */
@@ -4751,9 +4822,10 @@ ALLOCATED_TO_GPU:
       /* Charge the capture so that several allocations inside one capture
        * accumulate against the limit. Chargeable only while the owning graph is
        * known, because that is what lets cuStreamEndCapture retire it. */
-      CUgraph graph = stream_capture_graph(hStream, __CUDA_API_IS_PTSZ);
+      cuuint64_t capture_id = 0;
+      CUgraph graph = stream_capture_graph(hStream, __CUDA_API_IS_PTSZ, &capture_id);
       if (graph != NULL) {
-        malloc_gpu_virt_memory_captured(*dptr, bytesize, graph, host_index);
+        malloc_gpu_virt_memory_captured(*dptr, bytesize, graph, capture_id, host_index);
       }
     }
     goto DONE;
@@ -4825,9 +4897,10 @@ ALLOCATED_TO_GPU:
       /* Charge the capture so that several allocations inside one capture
        * accumulate against the limit. Chargeable only while the owning graph is
        * known, because that is what lets cuStreamEndCapture retire it. */
-      CUgraph graph = stream_capture_graph(hStream, 1);
+      cuuint64_t capture_id = 0;
+      CUgraph graph = stream_capture_graph(hStream, 1, &capture_id);
       if (graph != NULL) {
-        malloc_gpu_virt_memory_captured(*dptr, bytesize, graph, host_index);
+        malloc_gpu_virt_memory_captured(*dptr, bytesize, graph, capture_id, host_index);
       }
     }
     goto DONE;
@@ -8009,9 +8082,10 @@ CALL:
       /* Charge the capture so that several allocations inside one capture
        * accumulate against the limit. Chargeable only while the owning graph is
        * known, because that is what lets cuStreamEndCapture retire it. */
-      CUgraph graph = stream_capture_graph(hStream, __CUDA_API_IS_PTSZ);
+      cuuint64_t capture_id = 0;
+      CUgraph graph = stream_capture_graph(hStream, __CUDA_API_IS_PTSZ, &capture_id);
       if (graph != NULL) {
-        malloc_gpu_virt_memory_captured(*dptr, bytesize, graph, host_index);
+        malloc_gpu_virt_memory_captured(*dptr, bytesize, graph, capture_id, host_index);
       }
     }
   } else if (ret == CUDA_ERROR_OUT_OF_MEMORY) {
@@ -8056,9 +8130,10 @@ CALL:
       /* Charge the capture so that several allocations inside one capture
        * accumulate against the limit. Chargeable only while the owning graph is
        * known, because that is what lets cuStreamEndCapture retire it. */
-      CUgraph graph = stream_capture_graph(hStream, 1);
+      cuuint64_t capture_id = 0;
+      CUgraph graph = stream_capture_graph(hStream, 1, &capture_id);
       if (graph != NULL) {
-        malloc_gpu_virt_memory_captured(*dptr, bytesize, graph, host_index);
+        malloc_gpu_virt_memory_captured(*dptr, bytesize, graph, capture_id, host_index);
       }
     }
   } else if (ret == CUDA_ERROR_OUT_OF_MEMORY) {
@@ -8245,7 +8320,7 @@ CUresult cuStreamBeginCapture(CUstream hStream) {
   capture_announce();
   CUresult ret = CUDA_ENTRY_CHECK_STRICT(cuda_library_entry, __CUDA_API_PTSZ(cuStreamBeginCapture), hStream);
   if (ret == CUDA_SUCCESS) {
-    capture_reg_begin(hStream, __CUDA_API_IS_PTSZ, stream_capture_graph(hStream, __CUDA_API_IS_PTSZ), &origin);
+    capture_reg_begin(hStream, __CUDA_API_IS_PTSZ, NULL, &origin);
   }
   capture_settled();
   return ret;
@@ -8256,7 +8331,7 @@ CUresult cuStreamBeginCapture_v2(CUstream hStream, CUstreamCaptureMode mode) {
   capture_announce();
   CUresult ret = CUDA_ENTRY_CHECK_STRICT(cuda_library_entry, __CUDA_API_PTSZ(cuStreamBeginCapture_v2), hStream, mode);
   if (ret == CUDA_SUCCESS) {
-    capture_reg_begin(hStream, __CUDA_API_IS_PTSZ, stream_capture_graph(hStream, __CUDA_API_IS_PTSZ), &origin);
+    capture_reg_begin(hStream, __CUDA_API_IS_PTSZ, NULL, &origin);
   }
   capture_settled();
   return ret;
@@ -8267,7 +8342,7 @@ CUresult cuStreamBeginCapture_ptsz(CUstream hStream) {
   capture_announce();
   CUresult ret = CUDA_ENTRY_CHECK_STRICT(cuda_library_entry, cuStreamBeginCapture_ptsz, hStream);
   if (ret == CUDA_SUCCESS) {
-    capture_reg_begin(hStream, 1, stream_capture_graph(hStream, 1), &origin);
+    capture_reg_begin(hStream, 1, NULL, &origin);
   }
   capture_settled();
   return ret;
@@ -8278,7 +8353,7 @@ CUresult cuStreamBeginCapture_v2_ptsz(CUstream hStream, CUstreamCaptureMode mode
   capture_announce();
   CUresult ret = CUDA_ENTRY_CHECK_STRICT(cuda_library_entry, cuStreamBeginCapture_v2_ptsz, hStream, mode);
   if (ret == CUDA_SUCCESS) {
-    capture_reg_begin(hStream, 1, stream_capture_graph(hStream, 1), &origin);
+    capture_reg_begin(hStream, 1, NULL, &origin);
   }
   capture_settled();
   return ret;
@@ -8335,7 +8410,7 @@ CUresult cuStreamBeginCaptureToGraph_ptsz(CUstream hStream, CUgraph hGraph,
 static CUresult end_capture_and_discharge(CUstream hStream, CUgraph *phGraph, int ptsz) {
   CUgraph capturing = capture_reg_graph(hStream, ptsz);
   if (capturing == NULL) {
-    capturing = stream_capture_graph(hStream, ptsz);
+    capturing = stream_capture_graph(hStream, ptsz, NULL);
   }
   CUresult ret = ptsz
       ? CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamEndCapture_ptsz, hStream, phGraph)

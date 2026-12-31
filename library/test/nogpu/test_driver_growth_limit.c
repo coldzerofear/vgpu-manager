@@ -3786,6 +3786,23 @@ static void locality_admission(void) {
   CUDA_FAKE(cuCtxGetDevice, drv_ctx_device);
 }
 
+static void capture_charge_identity(void) {
+  size_t baseline = get_captured_gpu_virt_memory(0);
+  malloc_gpu_virt_memory_captured(0x17001, MIB, GRAPH, 100, 0);
+  malloc_gpu_virt_memory_captured(0x17002, 2 * MIB, GRAPH, 101, 0);
+  CHECK(get_captured_gpu_virt_memory(0) == baseline + 3 * MIB,
+        "both capture generations should be charged before retirement");
+  free_gpu_virt_memory_by_capture(GRAPH, 100);
+  CHECK(get_captured_gpu_virt_memory(0) == baseline + 2 * MIB,
+        "retiring an abandoned capture must preserve the reused graph's charge");
+  free_gpu_virt_memory_by_capture(GRAPH, 100);
+  CHECK(get_captured_gpu_virt_memory(0) == baseline + 2 * MIB,
+        "repeated capture retirement must preserve the newer charge");
+  free_gpu_virt_memory_by_graph(GRAPH);
+  CHECK(get_captured_gpu_virt_memory(0) == baseline,
+        "ordinary graph cleanup must retire the remaining charge");
+}
+
 int main(void) {
   legacy_nvml_count();
   test_session();
@@ -3834,5 +3851,6 @@ int main(void) {
   resolver_native_routes();
   legacy_nvml_session_index();
   legacy_width_allocations();
+  capture_charge_identity();
   return test_report("test_driver_growth_limit");
 }

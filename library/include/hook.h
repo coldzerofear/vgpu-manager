@@ -571,6 +571,7 @@ typedef struct memory_node_s {
    * only ever charged when this is known, so every charge can be retired at
    * cuStreamEndCapture. */
   CUgraph graph;
+  cuuint64_t capture_id;
   /* Allocating context for managed memory, or the capture's context.
    * NULL when ownership could not be established. */
   CUcontext ctx;
@@ -1119,7 +1120,8 @@ void malloc_gpu_virt_memory(CUdeviceptr dptr, size_t bytes, int type, int device
  * MEMORY_TYPE_CAPTURE, but ties the record to the capturing graph so
  * free_gpu_virt_memory_by_graph() can retire it at cuStreamEndCapture.
  */
-void malloc_gpu_virt_memory_captured(CUdeviceptr dptr, size_t bytes, CUgraph graph, int device_id);
+void malloc_gpu_virt_memory_captured(CUdeviceptr dptr, size_t bytes, CUgraph graph,
+                                     cuuint64_t capture_id, int device_id);
 
 void free_gpu_virt_memory(CUdeviceptr dptr, uint64_t sequence);
 
@@ -1130,6 +1132,7 @@ void free_gpu_virt_memory(CUdeviceptr dptr, uint64_t sequence);
  * device argument and cannot be defeated by a missing current context.
  */
 void free_gpu_virt_memory_by_graph(CUgraph graph);
+void free_gpu_virt_memory_by_capture(CUgraph graph, cuuint64_t capture_id);
 
 /**
  * Snapshot the record sequence before asking the driver to destroy a
