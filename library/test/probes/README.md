@@ -1,5 +1,9 @@
 # Probes
 
+### Linux CUDA Library 配额回归
+
+在已隔离且仅暴露一张 GPU 的环境中设置显存限额、关闭超售，执行 `bash library/test/probes/run_library_growth.sh /绝对路径/libvgpu-control.so`。脚本复用 `probe_library_residency.c`，每组单独启动进程，覆盖 EAGER 和 LAZY、内存和文件入口、原生和受限环境。受限组分别传入 `quota` 与 `lazy-quota`。任何跳过、超时或失败均使脚本返回非零。脚本不修改系统配置，原生组不预加载控制库。
+
 `probe_library_context_windows.ps1` 先在 A 调用 `cuLibraryGetModule`，再通过 Library 与 Module 两种入口查询同一全局变量。检查每个 context 内的地址和长度一致，销毁并替换 B 后再次检查 A 的数据。
 
 `probe_library_context_windows.ps1` 默认在四个独立进程中运行 EAGER/LAZY 和第二个 context 预建/后建的组合。单独运行后建场景可指定 `-Mode LAZY -LateContext`。在共享 Library 仍有效时销毁并重建 context B，断言 A 的全局变量地址与标记保持不变，替代 context 可独立写入。创建 context 本身可能消耗显存，不能把创建阶段的全部变化归给 Library。

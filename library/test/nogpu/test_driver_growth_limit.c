@@ -4032,6 +4032,31 @@ static void async_reclaim_faults(void) {
   }
 }
 
+static void library_sample_recovery(void) {
+  CUlibrary library = NULL;
+  CUkernel kernel = NULL;
+  const char code[] = "driver fixture";
+  state(64 * MIB, 0);
+  g_lazy_takes = 128 * MIB;
+  lazy_fixture(&library, &kernel, code);
+  g_current_ctx = CTX;
+  CUdeviceptr ptr = 0;
+  size_t length = 0;
+  g_nvml_compute_seq = 0;
+  g_nvml_compute_fail_mask = 2;
+  CUresult ret = cuLibraryGetGlobal(&ptr, &length, library, "big");
+  CHECK(ret == CUDA_SUCCESS && ptr == 0x1234 && length == 128 * MIB &&
+        g_nvml_failures == 1 && device_lock_free(),
+        "library missed resample: ret %d faults %d", ret, g_nvml_failures);
+  g_nvml_compute_fail_mask = 0;
+  unsigned long long used = g_used;
+  ret = cuLibraryGetGlobal(&ptr, &length, library, "big");
+  CHECK(ret == CUDA_SUCCESS && ptr == 0x1234 && g_used == used && device_lock_free(),
+        "library retry after lost sample: ret %d used %llu", ret, g_used);
+  CHECK(cuLibraryUnload(library) == CUDA_SUCCESS && g_lazy_loaded_mask == 0,
+        "library cleanup after lost sample");
+}
+
 static void capture_charge_identity(void) {
   size_t baseline = get_captured_gpu_virt_memory(0);
   malloc_gpu_virt_memory_captured(0x17001, MIB, GRAPH, 100, 0, UINT64_MAX);
@@ -4099,6 +4124,7 @@ int main(void) {
   legacy_width_allocations();
   capture_charge_identity();
   capture_interleaving();
+  library_sample_recovery();
   capture_trim_faults();
   async_reclaim_faults();
   return test_report("test_driver_growth_limit");
