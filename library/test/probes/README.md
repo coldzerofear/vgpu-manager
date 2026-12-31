@@ -1,5 +1,9 @@
 # Probes
 
+### Library 多上下文与配额对照
+
+运行 `probe_library_context_windows.ps1`，在同一设备的两个存活 context 中使用同一 Library，按 EAGER 和 LAZY 分进程执行。检查缺失符号返回 `CUDA_ERROR_NOT_FOUND` 后仍可访问原符号，重查地址保持稳定，两个 context 的写入标记互不影响。可用显存只用于观察阶段变化，原生符号查找失败与配额拒绝是两种独立场景。
+
 ### CUDA Library 与 Module 驻留对照
 
 Windows 原生对照使用 `probe_library_growth_windows.ps1`。独立进程分别验证 EAGER 和 LAZY，加载同一份含 128 MiB 全局变量的 PTX。输出的五次可用显存采样依次位于加载前、加载后、获取全局变量后、写入同步后和卸载同步后。设备级可用量受并发活动影响，不能用于认定进程归属或限额是否有效。
