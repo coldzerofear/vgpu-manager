@@ -65,9 +65,11 @@ int main(int argc, char **argv) {
   REQUIRE(argc == 2);
   setbuf(stdout, NULL);
   alarm(45);
-  int fresh = !strcmp(argv[1], "fresh");
+  int size_only = !strcmp(argv[1], "size-only");
+  int pointer_only = !strcmp(argv[1], "pointer-only");
+  int fresh = !strcmp(argv[1], "fresh") || size_only;
   int partial = !strcmp(argv[1], "partial");
-  int trim = !strcmp(argv[1], "trim") || partial;
+  int trim = !strcmp(argv[1], "trim") || partial || pointer_only;
   release_bytes = partial ? 96 * MIB : SIZE;
   int release = !strcmp(argv[1], "release");
   REQUIRE(fresh || trim || release || !strcmp(argv[1], "learned"));
@@ -104,8 +106,8 @@ int main(int argc, char **argv) {
   if (!fresh) {
     size_t initial = available();
     armed = trim || release;
-    CHECK(cuLibraryGetGlobal(&a, &bytes, lib, "payload"));
-    REQUIRE(a && bytes == SIZE && hits == (trim || release));
+    CHECK(cuLibraryGetGlobal(&a, pointer_only ? NULL : &bytes, lib, "payload"));
+    REQUIRE(a && (pointer_only || bytes == SIZE) && hits == (trim || release));
     CHECK(cuMemsetD8(a, 17, SIZE));
     CHECK(cuCtxSynchronize());
     size_t observed = available();
@@ -119,9 +121,15 @@ int main(int argc, char **argv) {
   REQUIRE(room > 0 && room < SIZE);
   b = 1;
   bytes = 1;
-  CUresult result = cuLibraryGetGlobal(&b, &bytes, lib, "payload");
+  CUresult result = cuLibraryGetGlobal(size_only ? NULL : &b, &bytes, lib, "payload");
+  if (size_only) b = 0;
   REQUIRE(result == CUDA_SUCCESS || result == CUDA_ERROR_OUT_OF_MEMORY);
   if (result == CUDA_SUCCESS) {
+    REQUIRE(bytes == SIZE);
+    if (size_only) {
+      printf("size-only room=%zu after-query=%zu\n", room, available());
+      CHECK(cuLibraryGetGlobal(&b, &bytes, lib, "payload"));
+    }
     REQUIRE(b && bytes == SIZE);
     CHECK(cuMemsetD8(b, 29, SIZE));
     CHECK(cuCtxSynchronize());

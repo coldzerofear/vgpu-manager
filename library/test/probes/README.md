@@ -1,5 +1,11 @@
 # Probes
 
+### LAZY 变量大小查询与驻留成本
+
+`run_library_first_global.sh` 还覆盖两种可空输出。`pointer-only` 在首次学习时省略大小输出，并在窗口内回收同等容量的池。`size-only` 在首次紧配额查询时省略地址输出，读取查询后的可用量后再解析地址并写入。退出 2 表示有超额放行，不能当成通过。
+
+在 GTX 1050 Ti 上，将成功查询的符号大小无条件作为新 context 的成本下限，会误拒 EAGER 已驻留的对象。该方案不适合直接启用。
+
 ### LAZY Library 首次全局变量访问
 
 在单卡、1024 MiB、关闭超售的隔离环境运行 `bash library/test/probes/run_library_first_global.sh`。脚本编译临时库，在 `cuLibraryGetGlobal` 原生调用返回后、用量复采前，等待另一 context 完成释放。`learned` 正常学习，`fresh` 未学习，`release` 释放 128 MiB 普通分配，`trim` 和 `partial` 分别回收 128 MiB、96 MiB 池驻留。每组独立进程，剩约 64 MiB 时请求 128 MiB 全局变量。
