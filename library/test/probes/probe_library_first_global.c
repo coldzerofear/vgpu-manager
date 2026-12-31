@@ -30,6 +30,11 @@ static uint64_t reserved(void) {
   return value;
 }
 
+/* Only the fixture owns this pool. Do not use this as a process-wide snapshot. */
+size_t probe_pool_reserved(void) {
+  return pool ? reserved() : 0;
+}
+
 static void *release_peer(void *unused) {
   (void)unused;
   CHECK(cuCtxSetCurrent(peer));
@@ -74,14 +79,16 @@ int main(int argc, char **argv) {
   alarm(45);
   int eager = !strcmp(argv[1], "eager");
   int inspect = !strcmp(argv[1], "inspect");
-  int multi = !strcmp(argv[1], "multi");
+  int combined = !strcmp(argv[1], "multi-control") || !strcmp(argv[1], "multi-release") ||
+                 !strcmp(argv[1], "multi-trim") || !strcmp(argv[1], "multi-partial");
+  int multi = combined || !strcmp(argv[1], "multi");
   int size_only = !strcmp(argv[1], "size-only");
   int pointer_only = !strcmp(argv[1], "pointer-only");
   int fresh = !strcmp(argv[1], "fresh") || size_only;
-  int partial = !strcmp(argv[1], "partial");
-  int trim = !strcmp(argv[1], "trim") || partial || pointer_only;
+  int partial = !strcmp(argv[1], "partial") || !strcmp(argv[1], "multi-partial");
+  int trim = !strcmp(argv[1], "trim") || !strcmp(argv[1], "multi-trim") || partial || pointer_only;
   release_bytes = partial ? 96 * MIB : SIZE;
-  int release = !strcmp(argv[1], "release");
+  int release = !strcmp(argv[1], "release") || !strcmp(argv[1], "multi-release");
   REQUIRE(inspect || eager || multi || fresh || trim || release || !strcmp(argv[1], "learned"));
   CUdevice dev;
   CUcontext first, second;
@@ -159,6 +166,9 @@ int main(int argc, char **argv) {
       size_t extra_bytes;
       CHECK(cuLibraryGetGlobal(&extra, &extra_bytes, lib, "second_payload"));
       REQUIRE(extra && extra_bytes == 64 * MIB);
+      size_t released = (trim || release) ? release_bytes : 0;
+      REQUIRE(initial >= observed && initial - observed == 192 * MIB - released);
+      REQUIRE(available() == observed);
       printf("multi first_delta=%lld second_delta=%lld\n",
              (long long)initial - (long long)observed,
              (long long)observed - (long long)available());
@@ -167,10 +177,11 @@ int main(int argc, char **argv) {
   }
   CHECK(cuCtxSetCurrent(second));
   size_t free_bytes = available();
-  REQUIRE(free_bytes > SIZE);
-  CHECK(cuMemAlloc(&filler, free_bytes - 64 * MIB));
+  size_t target = (combined ? 160 : 64) * MIB;
+  REQUIRE(free_bytes > target);
+  CHECK(cuMemAlloc(&filler, free_bytes - target));
   size_t room = available();
-  REQUIRE(room > 0 && room < SIZE);
+  REQUIRE(combined ? (room > SIZE && room < 192 * MIB) : (room > 0 && room < SIZE));
   b = 1;
   bytes = 1;
   CUresult result = cuLibraryGetGlobal(size_only ? NULL : &b, &bytes, lib, "payload");
@@ -184,6 +195,13 @@ int main(int argc, char **argv) {
       CHECK(cuLibraryGetGlobal(&b, &bytes, lib, "payload"));
     }
     REQUIRE(b && bytes == SIZE);
+    if (combined) {
+      CUdeviceptr extra;
+      size_t length;
+      CHECK(cuLibraryGetGlobal(&extra, &length, lib, "second_payload"));
+      REQUIRE(extra && length == 64 * MIB);
+      CHECK(cuMemsetD8(extra, 31, length));
+    }
     CHECK(cuMemsetD8(b, 29, SIZE));
     CHECK(cuCtxSynchronize());
   } else REQUIRE(!b && !bytes);

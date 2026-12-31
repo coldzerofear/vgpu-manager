@@ -8,15 +8,16 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cp -r "$root/../.." "$work/library"
 hook="$work/library/src/cuda_hook.c"
-# The experimental floor is injected only into the disposable build.
-floor=0
+# Inject experiments only into the disposable build.
+experiment=0
 case "${1-}" in
   '') ;;
-  --lazy-symbol-floor) floor=1 ;;
-  *) echo "Usage: $0 [--lazy-symbol-floor]" >&2; exit 1 ;;
+  --lazy-symbol-floor) experiment=1 ;;
+  --pool-delta) experiment=2 ;;
+  *) echo "Usage: $0 [--lazy-symbol-floor|--pool-delta]" >&2; exit 1 ;;
 esac
 if (( $# > 1 )); then exit 1; fi
-python3 - "$hook" "$floor" <<'PY'
+python3 - "$hook" "$experiment" <<'PY'
 from pathlib import Path
 import sys
 p = Path(sys.argv[1])
@@ -25,7 +26,8 @@ start = s.index('CUresult cuLibraryGetGlobal(CUdeviceptr *dptr, size_t *bytes, C
 end = s.index('\n}', start)
 part = s[start:end]
 anchor = '  library_call_finish(&c, ret);'
-assert part.count(anchor) == 1
+if part.count(anchor) != 1:
+    raise SystemExit('Unexpected library finish path')
 if sys.argv[2] == '1':
     call = '''CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetGlobal, dptr, bytes, library, name);'''
     if part.count(call) != 1:
@@ -39,6 +41,22 @@ if sys.argv[2] == '1':
       probe_lazy_loading && probe_lazy_loading()) {
     library_cost_record(library, device, *reported);
   }''')
+if sys.argv[2] == '2':
+    begin = '  CUresult ret = CUDA_ENTRY_CHECK('
+    if part.count(begin) != 1:
+        raise SystemExit('Unexpected library lookup path')
+    part = part.replace(begin, '''  extern size_t probe_pool_reserved(void) __attribute__((weak));
+  size_t pool_before = c.lock_held && probe_pool_reserved ? probe_pool_reserved() : 0;
+''' + begin)
+    # The peer can only trim this pool between the two snapshots. Adjust
+    # the initial sample so the existing finish path learns the net cost.
+    part = part.replace(anchor, '''  if (ret == CUDA_SUCCESS && c.before_ok && pool_before) {
+    size_t pool_after = probe_pool_reserved();
+    if (pool_after < pool_before && c.before >= pool_before - pool_after)
+      c.before -= pool_before - pool_after;
+  }
+''' + anchor)
+    anchor = '  if (ret == CUDA_SUCCESS && c.before_ok && pool_before) {'
 part = part.replace(anchor, '''  extern void probe_global_window(void) __attribute__((weak));
   if (ret == CUDA_SUCCESS && probe_global_window) probe_global_window();
 ''' + anchor)
@@ -49,7 +67,8 @@ cmake --build "$work/build" --target vgpu-control -j6
 cc -O2 -Wall -Wextra -Werror -rdynamic -pthread -I/usr/local/cuda/include \
   "$root/probe_library_first_global.c" -o "$work/probe" -Wl,-l:libcuda.so.1
 status=0
-for scenario in learned fresh release trim partial pointer-only size-only multi eager; do
+for scenario in learned fresh release trim partial pointer-only size-only multi eager \
+                multi-control multi-release multi-trim multi-partial; do
   export CUDA_MODULE_LOADING=LAZY
   if [[ $scenario == eager ]]; then export CUDA_MODULE_LOADING=EAGER; fi
   rc=0
