@@ -31,6 +31,9 @@ public static class LibraryContextProbe {
     [DllImport(Driver)] static extern int cuLibraryGetGlobal(out ulong ptr, out ulong bytes,
         IntPtr lib, string name);
     [DllImport(Driver)] static extern int cuLibraryUnload(IntPtr lib);
+    [DllImport(Driver)] static extern int cuLibraryGetModule(out IntPtr module, IntPtr lib);
+    [DllImport(Driver)] static extern int cuModuleGetGlobal_v2(out ulong ptr, out ulong bytes,
+        IntPtr module, string name);
     [DllImport(Driver)] static extern int cuMemsetD8_v2(ulong ptr, byte value, ulong size);
     [DllImport(Driver)] static extern int cuMemcpyDtoH_v2(out byte value, ulong ptr, ulong size);
     [DllImport(Driver)] static extern int cuCtxSynchronize();
@@ -57,6 +60,11 @@ public static class LibraryContextProbe {
         Check(cuCtxSetCurrent(ctx));
         ulong ptr = Resolve(lib);
         if (ptr != expected) throw new Exception("global moved in the same context");
+        IntPtr module;
+        Check(cuLibraryGetModule(out module, lib));
+        ulong alias, length;
+        Check(cuModuleGetGlobal_v2(out alias, out length, module, "payload"));
+        if (alias != expected || length != Size) throw new Exception("module/global alias mismatch");
         byte actual;
         Check(cuMemcpyDtoH_v2(out actual, ptr, 1));
         if (actual != marker) throw new Exception("context data changed");
@@ -82,6 +90,9 @@ public static class LibraryContextProbe {
                 Check(cuLibraryLoadData(out lib, ptx, z, z, 0, z, z, 0));
                 try {
                     Sample("loaded");
+                    IntPtr firstModule;
+                    Check(cuLibraryGetModule(out firstModule, lib));
+                    Sample("A-module");
                     ulong pa = Resolve(lib);
                     Sample("A-resolved");
                     Check(cuMemsetD8_v2(pa, 17, Size));
