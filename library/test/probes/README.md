@@ -308,3 +308,30 @@ inside a GPU-enabled cgroup v2 container with its own PID namespace, fresh
 `/etc/vgpu-manager/.host_proc`. Both workers must share the runner's cgroup.
 This case uses a 1024 MiB quota with virtual-memory tracking disabled. In both
 shared-quota cases A must fit a 512 MiB retry while B continues holding 320 MiB.
+
+### LAZY 模式的符号大小下限实验
+
+在同一个 1024 MiB、关闭超售的单卡隔离环境中，分别执行以下两条命令。每条命令独立构建副本，每个场景用独立进程。整组返回 2 时仍需运行另一组。
+
+```sh
+bash run_library_first_global.sh
+bash run_library_first_global.sh --lazy-symbol-floor
+```
+
+实验仅在驱动查询成功、持锁且报告 LAZY 时，使用返回的非零符号大小更新后续 context 的成本下限。仅请求指针时使用临时大小输出，双空参数保持原样。生产库不包含实验逻辑。
+
+GTX 1050 Ti，580.196.07。0 表示符合该场景预期，2 表示超额后仍可访问，1 表示夹具错误。
+
+| 场景 | 基线 | 实验 |
+| --- | ---: | ---: |
+| learned | 0 | 0 |
+| fresh | 2 | 2 |
+| release | 2 | 0 |
+| trim | 2 | 0 |
+| partial | 2 | 0 |
+| pointer-only | 2 | 0 |
+| size-only | 2 | 2 |
+| multi | 0 | 0 |
+| eager | 0 | 0 |
+
+**已知缺陷**　首次访问前没有符号大小，单查大小本身也可能物化数据。多变量对照中，查询 128 MiB 符号可使整库增长 192 MiB。multi 场景只验证正常学习，不能证明并发回收后的下限足够。模块加载模式也无法证明指定 context 的数据此前尚未驻留。额外驱动查询可能影响异步错误的报告，因此此实验不能作为严格配额保证。

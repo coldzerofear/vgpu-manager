@@ -61,6 +61,13 @@ static size_t available(void) {
   return free_bytes;
 }
 
+/* Exported to the optional experiment in the disposable hook build. */
+int probe_lazy_loading(void) {
+  CUmoduleLoadingMode mode;
+  return cuModuleGetLoadingMode(&mode) == CUDA_SUCCESS &&
+         mode == CU_MODULE_LAZY_LOADING;
+}
+
 int main(int argc, char **argv) {
   REQUIRE(argc == 2);
   setbuf(stdout, NULL);

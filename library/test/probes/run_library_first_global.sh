@@ -8,7 +8,15 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cp -r "$root/../.." "$work/library"
 hook="$work/library/src/cuda_hook.c"
-python3 - "$hook" <<'PY'
+# The experimental floor is injected only into the disposable build.
+floor=0
+case "${1-}" in
+  '') ;;
+  --lazy-symbol-floor) floor=1 ;;
+  *) echo "Usage: $0 [--lazy-symbol-floor]" >&2; exit 1 ;;
+esac
+if (( $# > 1 )); then exit 1; fi
+python3 - "$hook" "$floor" <<'PY'
 from pathlib import Path
 import sys
 p = Path(sys.argv[1])
@@ -18,6 +26,19 @@ end = s.index('\n}', start)
 part = s[start:end]
 anchor = '  library_call_finish(&c, ret);'
 assert part.count(anchor) == 1
+if sys.argv[2] == '1':
+    call = '''CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetGlobal, dptr, bytes, library, name);'''
+    if part.count(call) != 1:
+        raise SystemExit('Unexpected cuLibraryGetGlobal dispatch')
+    part = part.replace(call, '''size_t local_bytes = 0;
+  size_t *reported = bytes;
+  if (c.lock_held && dptr && !reported) reported = &local_bytes;
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetGlobal, dptr, reported, library, name);
+  extern int probe_lazy_loading(void) __attribute__((weak));
+  if (ret == CUDA_SUCCESS && c.lock_held && reported && *reported &&
+      probe_lazy_loading && probe_lazy_loading()) {
+    library_cost_record(library, device, *reported);
+  }''')
 part = part.replace(anchor, '''  extern void probe_global_window(void) __attribute__((weak));
   if (ret == CUDA_SUCCESS && probe_global_window) probe_global_window();
 ''' + anchor)
