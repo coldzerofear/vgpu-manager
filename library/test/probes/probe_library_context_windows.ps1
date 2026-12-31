@@ -1,10 +1,14 @@
 # Native CUDA driver control. Keep both contexts alive until the library is unloaded.
-param([ValidateSet('EAGER','LAZY')][string]$Mode)
+param([ValidateSet('EAGER','LAZY')][string]$Mode, [switch]$LateContext)
 $ErrorActionPreference = 'Stop'
 if (!$Mode) {
     foreach ($item in 'EAGER','LAZY') {
-        & (Get-Process -Id $PID).Path -NoProfile -File $PSCommandPath -Mode $item
-        if ($LASTEXITCODE) { throw "CUDA control failed for $item" }
+        foreach ($late in $false, $true) {
+            $extra = @()
+            if ($late) { $extra += '-LateContext' }
+            & (Get-Process -Id $PID).Path -NoProfile -File $PSCommandPath -Mode $item @extra
+            if ($LASTEXITCODE) { throw "CUDA control failed for $item (late=$late)" }
+        }
     }
     return
 }
@@ -58,7 +62,7 @@ public static class LibraryContextProbe {
         if (actual != marker) throw new Exception("context data changed");
     }
 
-    public static void Run(int expectedMode) {
+    public static void Run(int expectedMode, bool late) {
         IntPtr a, b, lib, z = IntPtr.Zero;
         int mode;
         Check(cuInit(0));
@@ -70,7 +74,8 @@ public static class LibraryContextProbe {
             "mov.u64 %rd, payload; mov.u32 %r, 42; st.global.u32 [%rd], %r; ret; }\n";
         Check(cuCtxCreate_v2(out a, 0, 0));
         try {
-            Check(cuCtxCreate_v2(out b, 0, 0));
+            b = IntPtr.Zero;
+            if (!late) Check(cuCtxCreate_v2(out b, 0, 0));
             try {
                 Check(cuCtxSetCurrent(a));
                 Sample("before");
@@ -86,6 +91,10 @@ public static class LibraryContextProbe {
                     if (rc != 500) throw new Exception("expected CUDA_ERROR_NOT_FOUND, got " + rc);
                     Verify(a, lib, pa, 17);
                     Sample("A-retry");
+                    if (late) {
+                        Check(cuCtxCreate_v2(out b, 0, 0));
+                        Sample("B-created");
+                    }
                     Check(cuCtxSetCurrent(b));
                     ulong pb = Resolve(lib);
                     Sample("B-resolved");
@@ -94,14 +103,28 @@ public static class LibraryContextProbe {
                     Verify(a, lib, pa, 17);
                     Verify(b, lib, pb, 29);
                     Sample("both-retried");
+                    Check(cuCtxSetCurrent(a));
+                    Check(cuCtxDestroy_v2(b));
+                    b = IntPtr.Zero;
+                    Verify(a, lib, pa, 17);
+                    Sample("B-destroyed");
+                    Check(cuCtxCreate_v2(out b, 0, 0));
+                    Sample("replacement-created");
+                    ulong replacement = Resolve(lib);
+                    Sample("replacement-resolved");
+                    Check(cuMemsetD8_v2(replacement, 43, Size));
+                    Check(cuCtxSynchronize());
+                    Verify(a, lib, pa, 17);
+                    Verify(b, lib, replacement, 43);
+                    Check(cuCtxSetCurrent(a));
                 } finally { Check(cuLibraryUnload(lib)); }
                 Check(cuCtxSynchronize());
                 Sample("unloaded");
-            } finally { Check(cuCtxDestroy_v2(b)); }
+            } finally { if (b != IntPtr.Zero) Check(cuCtxDestroy_v2(b)); }
         } finally { Check(cuCtxDestroy_v2(a)); }
-        Console.WriteLine("PASS mode=" + mode);
+        Console.WriteLine("PASS mode=" + mode + " late=" + late);
     }
 }
 '@
 $expected = if ($Mode -eq 'EAGER') { 1 } else { 2 }
-[LibraryContextProbe]::Run($expected)
+[LibraryContextProbe]::Run($expected, $LateContext.IsPresent)

@@ -1,5 +1,7 @@
 # Probes
 
+`probe_library_context_windows.ps1` 默认在四个独立进程中运行 EAGER/LAZY 和第二个 context 预建/后建的组合。单独运行后建场景可指定 `-Mode LAZY -LateContext`。在共享 Library 仍有效时销毁并重建 context B，断言 A 的全局变量地址与标记保持不变，替代 context 可独立写入。创建 context 本身可能消耗显存，不能把创建阶段的全部变化归给 Library。
+
 ### Library 多上下文与配额对照
 
 运行 `probe_library_context_windows.ps1`，在同一设备的两个存活 context 中使用同一 Library，按 EAGER 和 LAZY 分进程执行。检查缺失符号返回 `CUDA_ERROR_NOT_FOUND` 后仍可访问原符号，重查地址保持稳定，两个 context 的写入标记互不影响。可用显存只用于观察阶段变化，原生符号查找失败与配额拒绝是两种独立场景。
