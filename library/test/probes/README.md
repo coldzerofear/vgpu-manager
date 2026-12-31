@@ -1,5 +1,9 @@
 # Probes
 
+### 模块与数据加载模式对照
+
+`bash library/test/probes/run_library_data_modes.sh /绝对路径/libvgpu-control.so` 在单 GPU、1024 MiB、禁用超售的环境中使用未插桩动态库，每个组合启动独立进程。交叉设置 `CUDA_MODULE_LOADING` 和 `CUDA_MODULE_DATA_LOADING`，分别输出驱动报告的模式、加载及两个 context 首次解析并写入后的可用量降幅、卸载后的差额，单位为字节。模式值 1 为 EAGER，2 为 LAZY。驱动可能忽略不支持的环境变量，不能仅凭配置值认定物理驻留时机。
+
 ### 多变量及 EAGER 对照
 
 `run_library_first_global.sh` 的 `multi` 组在 128 MiB 变量外增加一个 64 MiB 变量，分别报告第一次和第二次查询的可用量变化。`eager` 组要求已经驻留的第二个 context 在剩余额度较低时仍可正常查询。

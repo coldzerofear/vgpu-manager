@@ -66,6 +66,7 @@ int main(int argc, char **argv) {
   setbuf(stdout, NULL);
   alarm(45);
   int eager = !strcmp(argv[1], "eager");
+  int inspect = !strcmp(argv[1], "inspect");
   int multi = !strcmp(argv[1], "multi");
   int size_only = !strcmp(argv[1], "size-only");
   int pointer_only = !strcmp(argv[1], "pointer-only");
@@ -74,7 +75,7 @@ int main(int argc, char **argv) {
   int trim = !strcmp(argv[1], "trim") || partial || pointer_only;
   release_bytes = partial ? 96 * MIB : SIZE;
   int release = !strcmp(argv[1], "release");
-  REQUIRE(eager || multi || fresh || trim || release || !strcmp(argv[1], "learned"));
+  REQUIRE(inspect || eager || multi || fresh || trim || release || !strcmp(argv[1], "learned"));
   CUdevice dev;
   CUcontext first, second;
   CUmoduleLoadingMode mode;
@@ -83,7 +84,7 @@ int main(int argc, char **argv) {
   CHECK(cuCtxCreate_v2(&first, 0, dev));
   CHECK(cuCtxCreate_v2(&second, 0, dev));
   CHECK(cuModuleGetLoadingMode(&mode));
-  REQUIRE(mode == (eager ? CU_MODULE_EAGER_LOADING : CU_MODULE_LAZY_LOADING));
+  if (!inspect) REQUIRE(mode == (eager ? CU_MODULE_EAGER_LOADING : CU_MODULE_LAZY_LOADING));
   if (trim || release) {
     CHECK(cuCtxCreate_v2(&peer, 0, dev));
     if (trim) {
@@ -106,7 +107,36 @@ int main(int argc, char **argv) {
   int count = snprintf(multi_image, sizeof(multi_image),
                        "%s.visible .global .align 16 .b8 second_payload[67108864];\n", image);
   REQUIRE(count > 0 && (size_t)count < sizeof(multi_image));
+  size_t before_load = available();
   CHECK(cuLibraryLoadData(&lib, multi ? multi_image : image, NULL, NULL, 0, NULL, NULL, 0));
+  if (inspect) {
+    size_t loaded = available();
+    CUdeviceptr ptr;
+    size_t length = 0;
+    CHECK(cuLibraryGetGlobal(&ptr, &length, lib, "payload"));
+    REQUIRE(ptr && length == SIZE);
+    CHECK(cuMemsetD8(ptr, 17, SIZE));
+    CHECK(cuCtxSynchronize());
+    size_t first_used = available();
+    CHECK(cuCtxSetCurrent(second));
+    CHECK(cuLibraryGetGlobal(&ptr, &length, lib, "payload"));
+    REQUIRE(ptr && length == SIZE);
+    CHECK(cuMemsetD8(ptr, 29, SIZE));
+    CHECK(cuCtxSynchronize());
+    size_t second_used = available();
+    CHECK(cuLibraryUnload(lib));
+    CHECK(cuCtxSynchronize());
+    size_t restored = available();
+    printf("residency mode=%d load=%lld first=%lld second=%lld restored=%lld\n",
+           (int)mode, (long long)before_load - (long long)loaded,
+           (long long)loaded - (long long)first_used,
+           (long long)first_used - (long long)second_used,
+           (long long)before_load - (long long)restored);
+    REQUIRE(restored + 8 * MIB >= before_load);
+    CHECK(cuCtxDestroy(second));
+    CHECK(cuCtxDestroy(first));
+    return 0;
+  }
   CUdeviceptr a = 0, b = 0, filler;
   size_t bytes = 0;
   if (!fresh) {
