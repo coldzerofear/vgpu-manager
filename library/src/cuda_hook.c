@@ -6901,6 +6901,7 @@ static void graph_running_claim_locked(const graph_mem_t *mem, const graph_skey_
   if (!several) {
     if (r->ev == NULL || r->ctx == t->ctx) r->ctx = t->ctx;   /* an event stays with its own */
     r->active = GRAPH_RUN_NO_EVENT;
+    r->submitted = 0;  /* a concurrent synchronize must not settle this claim */
     return;
   }
   /* The event leaves the record while it is recorded, so nothing else queries or
@@ -6954,7 +6955,17 @@ static void graph_running_finish(graph_run_ticket_t *t, CUstream stream, int pts
   if (t == NULL || !t->claimed) return;
   t->claimed = 0;
   graph_event_destroy(t->dropped, t->dropped_ctx, t->gen);
-  if (!t->several) return;
+  if (!t->several) {
+    /* A synchronized single-stream batch must not turn the next exec into
+     * mixed work. Publish only after the driver has accepted this launch. */
+    pthread_mutex_lock(&g_graph_use_lock);
+    graph_running_t *r = slot_table_find(&g_graph_running, t->k.key, t->k.key2);
+    if (r && r->seq == t->seq && r->active == GRAPH_RUN_NO_EVENT) {
+      r->submitted = __atomic_add_fetch(&g_graph_submitted, 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_graph_use_lock);
+    return;
+  }
   CUevent ev = t->ev;
   CUcontext ev_ctx = t->ev_ctx;
   int recorded = ev != NULL && graph_event_record(ev, stream, ptsz) == CUDA_SUCCESS;
@@ -8495,13 +8506,18 @@ static void graph_running_synced(CUstream stream, int ptsz, int whole_ctx, CUcon
   pthread_mutex_lock(&g_graph_use_lock);
   if (!whole_ctx) {
     graph_running_t *r = (graph_running_t *)slot_table_find(&g_graph_running, k.key, k.key2);
-    if (r != NULL && r->active == GRAPH_RUN_EVENT && r->submitted != 0 && r->submitted <= snap) {
+    if (r != NULL && (r->active == GRAPH_RUN_EVENT || r->active == GRAPH_RUN_NO_EVENT) &&
+        r->submitted != 0 && r->submitted <= snap) {
       r->active = GRAPH_RUN_DONE;
     }
   } else {
     for (size_t i = 0; i < g_graph_running.capacity; i++) {
       graph_running_t *r = (graph_running_t *)slot_table_cell(&g_graph_running, i);
-      if (r->h.key != 0 && r->active == GRAPH_RUN_EVENT && r->submitted != 0 && r->submitted <= snap &&
+      /* Without an event a named stream's recorded context is just the
+       * caller's. Only its own stream sync proves completion in that case. */
+      if (r->h.key != 0 && (r->active == GRAPH_RUN_EVENT ||
+          (r->active == GRAPH_RUN_NO_EVENT && r->h.key2 != 0)) &&
+          r->submitted != 0 && r->submitted <= snap &&
           graph_running_of_ctx(r, ctx)) {
         r->active = GRAPH_RUN_DONE;
       }

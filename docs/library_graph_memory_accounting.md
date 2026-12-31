@@ -3257,3 +3257,19 @@ GTX 1050 Ti、驱动 580.196.07、CUDA 12.9。以 1024 MiB 配额运行 probe_pt
 修订库 12 组专项断言均通过。拒绝返回 2，池仍为 128 MiB，解阻同步后重试成功。尝试换为 256 MiB 分配节点的图时，原生和预加载均返回 910，旧图可回放。此驱动未验证成功变更分配大小的情况。首版只改独占归属，去掉预热仍能复现，补混排事件后通过。
 
 3072 MiB 下普通和 PTSZ 完整套件均 PASS，双卡、300 个活图扩容（上限 252）及要求算力限制低于 100 的子项跳过。无 GPU 与 Vulkan mock 40+10 项通过，最终驱动桩 Release 及 ASan/UBSan 各 1679 条通过。证据在 /var/tmp/vgpu-exact-version-dispatch/project4/ 下的 final2-*.log。Release 库 SHA256 为 3a0e3184039adca8e4b8a84cefed1c77ecc7722864c85152f7637b46dd2d83da。
+
+### 单流同步后的首次跨流复用和上传生命周期
+
+复审 18343b39 时，在首个流上运行 Y、同步该流并 trim，再只排入 X，更新后向另一流提交 X。普通和 PTSZ 的 --update-after-sync 对照中，原生池维持 128 MiB，旧库把已完成的 Y 混入 X 的峰值，错误返回 2。修订后两路均成功。免事件记录在驱动接受提交后发布序号，成功的流同步仅结算快照内已提交的记录。没有事件时，显式流登记的当前 context 不足以证明所属 context，故仅凭 context 同步不清除这类记录。原有 --update-pending 的 12 组对照仍通过。免事件路径增加一次进程内表锁及序号发布，未测吞吐开销。
+
+上传生命周期用 test_graph_mem_admission 和 _ptsz 的 --upload-lifetime 分别运行原生、18343b39 和修订库。GTX 1050 Ti、580.196.07、CUDA 12.9，预加载配额 1024 MiB。cuGraphUpload 和 InstantiateWithParams+UPLOAD 各执行三次仅上传销毁、重复上传后用原图更新、上传后执行、执行后再上传。每轮输出分配 128 MiB。
+
+| 路径 | 观察结果 |
+| --- | --- |
+| 只上传，销毁 exec 和图 | 池仍保留 128 MiB，trim 后归零，余量恢复 974 MiB，紧额申请成功 |
+| 重复上传后更新 | exec 仍存活时 trim 后池归零，余量恢复 974 MiB |
+| 上传后执行，含再上传 | 销毁和 trim 后输出读回 73，池仍为 128 MiB，余量 846 MiB，紧额分配返回 2；free 和 trim 后余量 974 MiB，同一申请成功 |
+
+单图第二个含分配节点的 exec 在原生和预加载下均返回 801，该共享引用子项跳过。上传的池页由 NVML 实占反映，只有真正的 launch 将输出登记为存活。现有实现通过以上对照，未增加上传计数。测试归档 /var/tmp/vgpu-exact-version-dispatch/project5/，包括 upload-lifetime-*、update-after-sync-*、update-pending-* 和 full-* 日志。
+
+普通与 PTSZ 的 3072 MiB Graph 套件均通过，双卡、300 活图扩容（容量 252）和要求算力上限低于 100 的子项跳过。无 GPU 与 Vulkan mock 共 50 项通过，Release 和 ASan/UBSan 驱动桩各 1679 条通过。

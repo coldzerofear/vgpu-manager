@@ -948,10 +948,9 @@ static int capture_charges_in_pool(void) {
 }
 
 /* --------------------------------------------------------------------- [O] */
-/* A graph that allocates bytes and leaves it allocated, instantiated with flags. */
-static CUgraphExec unfreed_graph(size_t bytes, unsigned long long flags, CUdeviceptr *dptr) {
+/* A graph that allocates bytes and leaves the output allocated. */
+static CUgraph output_graph(size_t bytes, CUdeviceptr *dptr) {
   CUgraph g = NULL;
-  CUgraphExec ex = NULL;
   CUDA_MEM_ALLOC_NODE_PARAMS ap;
   memset(&ap, 0, sizeof(ap));
   ap.poolProps.allocType = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -960,13 +959,107 @@ static CUgraphExec unfreed_graph(size_t bytes, unsigned long long flags, CUdevic
   ap.bytesize = bytes;
   CUgraphNode an = NULL;
   if (cuGraphCreate(&g, 0) != CUDA_SUCCESS) return NULL;
-  if (cuGraphAddMemAllocNode(&an, g, NULL, 0, &ap) != CUDA_SUCCESS ||
-      cuGraphInstantiateWithFlags(&ex, g, flags) != CUDA_SUCCESS) {
-    ex = NULL;
+  if (cuGraphAddMemAllocNode(&an, g, NULL, 0, &ap) != CUDA_SUCCESS) {
+    cuGraphDestroy(g);
+    return NULL;
   }
   *dptr = ap.dptr;
+  return g;
+}
+
+static CUgraphExec unfreed_graph(size_t bytes, unsigned long long flags, CUdeviceptr *dptr) {
+  CUgraph g = output_graph(bytes, dptr);
+  if (!g) return NULL;
+  CUgraphExec ex = NULL;
+  if (cuGraphInstantiateWithFlags(&ex, g, flags) != CUDA_SUCCESS) ex = NULL;
   cuGraphDestroy(g);
   return ex;
+}
+
+/* Output allocations are live only after replay. Check the pool independently
+ * of the limited view: destroying an exec need not trim retained pages. */
+enum upload_case { UPLOAD_ONLY, UPLOAD_UPDATE, UPLOAD_LAUNCH, UPLOAD_AGAIN };
+
+static int upload_lifetime(int instantiate, enum upload_case scenario) {
+  int launch = scenario == UPLOAD_LAUNCH || scenario == UPLOAD_AGAIN;
+  const size_t bytes = 128UL << 20;
+  trim_pool();
+  size_t baseline = headroom();
+  CUdeviceptr ptr = 0;
+  CUgraph graph = output_graph(bytes, &ptr);
+  if (!graph || !ptr || baseline < 3 * bytes) return 1;
+  CUgraphExec exec = NULL, peer = NULL;
+  if (instantiate) {
+    CUDA_GRAPH_INSTANTIATE_PARAMS params = {0};
+    params.flags = CUDA_GRAPH_INSTANTIATE_FLAG_UPLOAD;
+    params.hUploadStream = g_stream;
+    CHECK_DRV_API(cuGraphInstantiateWithParams(&exec, graph, &params));
+  } else {
+    CHECK_DRV_API(cuGraphInstantiateWithFlags(&exec, graph, 0));
+    CHECK_DRV_API(cuGraphUpload(exec, g_stream));
+  }
+  CHECK_DRV_API(cuStreamSynchronize(g_stream));
+  size_t uploaded = pool_reserved();
+  int failed = uploaded < bytes;
+  if (scenario == UPLOAD_UPDATE) {
+    CUresult another = cuGraphInstantiateWithFlags(&peer, graph, 0);
+    if (another == CUDA_SUCCESS) {
+      CHECK_DRV_API(cuGraphUpload(peer, g_stream));
+      CHECK_DRV_API(cuStreamSynchronize(g_stream));
+      CHECK_DRV_API(cuGraphExecDestroy(peer));
+    } else if (another == CUDA_ERROR_NOT_SUPPORTED) {
+      puts("  SKIP: second exec of an allocation graph unsupported");
+    } else {
+      describe("second exec", another);
+      return 1;
+    }
+    CHECK_DRV_API(cuGraphUpload(exec, g_stream));
+    CHECK_DRV_API(cuStreamSynchronize(g_stream));
+    CUgraphExecUpdateResultInfo info = {0};
+    CHECK_DRV_API(cuGraphExecUpdate(exec, graph, &info));
+    if (info.result != CU_GRAPH_EXEC_UPDATE_SUCCESS) return 1;
+    CHECK_DRV_API(cuDeviceGraphMemTrim(g_dev));
+    printf("  after update: pool=%.0f room=%.0f\n", MIB(pool_reserved()), MIB(headroom()));
+    if (preloaded() && !pool_reserved() && headroom() != baseline) failed = 1;
+  }
+  if (launch) {
+    CHECK_DRV_API(cuGraphLaunch(exec, g_stream));
+    CHECK_DRV_API(cuStreamSynchronize(g_stream));
+    CHECK_DRV_API(cuMemsetD8(ptr, 73, 1));
+  }
+  if (scenario == UPLOAD_AGAIN) {
+    CHECK_DRV_API(cuGraphUpload(exec, g_stream));
+    CHECK_DRV_API(cuStreamSynchronize(g_stream));
+  }
+  CHECK_DRV_API(cuGraphExecDestroy(exec));
+  CHECK_DRV_API(cuGraphDestroy(graph));
+  size_t retained = pool_reserved();
+  CHECK_DRV_API(cuDeviceGraphMemTrim(g_dev));
+  size_t trimmed = pool_reserved(), room = headroom();
+  if (!room) failed = 1;
+  CUdeviceptr request = 0;
+  size_t tight = baseline - bytes / 2;
+  if (launch) {
+    unsigned char value = 0;
+    CHECK_DRV_API(cuMemcpyDtoH(&value, ptr, 1));
+    if (value != 73 || trimmed < bytes || (preloaded() && room + trimmed != baseline)) failed = 1;
+    if (preloaded() && cuMemAlloc(&request, tight) != CUDA_ERROR_OUT_OF_MEMORY) {
+      if (request) CHECK_DRV_API(cuMemFree(request));
+      failed = 1;
+    }
+    CHECK_DRV_API(cuMemFree(ptr));
+    CHECK_DRV_API(cuDeviceGraphMemTrim(g_dev));
+  }
+  size_t final = headroom();
+  printf("upload params=%d scenario=%d pool=%.0f/%.0f/%.0f/%.0f room=%.0f/%.0f/%.0f\n",
+         instantiate, scenario, MIB(uploaded), MIB(retained), MIB(trimmed), MIB(pool_reserved()),
+         MIB(baseline), MIB(room), MIB(final));
+  if (pool_reserved() || (preloaded() && final != baseline)) failed = 1;
+  if (preloaded()) {
+    CHECK_DRV_API(cuMemAlloc(&request, tight));
+    CHECK_DRV_API(cuMemFree(request));
+  }
+  return failed;
 }
 
 /* A graph whose only node frees dptr, allocated by another graph. */
@@ -1346,7 +1439,7 @@ cleanup:
 }
 
 /* Exercise both driver update ABIs while the old launch is parked. */
-enum update_order { UPDATE_ALONE, UPDATE_FIRST, UPDATE_LAST };
+enum update_order { UPDATE_ALONE, UPDATE_FIRST, UPDATE_LAST, UPDATE_AFTER_SYNC };
 
 static int update_pending(int legacy, enum update_order order) {
   typedef CUresult (*legacy_fn)(CUgraphExec, CUgraph, CUgraphNode *, CUgraphExecUpdateResult *);
@@ -1361,6 +1454,12 @@ static int update_pending(int legacy, enum update_order order) {
   CUgraphExec x = NULL, y = sized_graph(&bytes, 1, 1);
   if (!y) return 1;
   CHECK_DRV_API(cuGraphInstantiateWithFlags(&x, g, 0));
+  if (order == UPDATE_AFTER_SYNC) {
+    CHECK_DRV_API(cuGraphLaunch(y, g_stream));
+    CHECK_DRV_API(cuStreamSynchronize(g_stream));
+    CHECK_DRV_API(cuDeviceGraphMemTrim(g_dev));
+    order = UPDATE_ALONE;
+  }
   /* Start cold: pre-launching on other would mask the first stream switch. */
   CUdeviceptr filler = preloaded() ? fill_leaving(bytes * 3 / 2) : 0;
   if (preloaded() && !filler) return 1;
@@ -2248,18 +2347,22 @@ static int other_context_and_device_count(CUcontext ctx, int dual_only) {
 
 int main(int argc, char **argv) {
   int update_only = argc == 2 && strcmp(argv[1], "--update-pending") == 0;
+  int sync_only = argc == 2 && strcmp(argv[1], "--update-after-sync") == 0;
+  int lifetime_only = argc == 2 && strcmp(argv[1], "--upload-lifetime") == 0;
   int context_free_only = argc == 2 && strcmp(argv[1], "--context-free") == 0;
   int dual_only = argc == 2 && strcmp(argv[1], "--dual") == 0;
   int explicit_sync_only = argc == 2 && strcmp(argv[1], "--explicit-sync") == 0;
   int instantiate_upload_only = argc == 2 && strcmp(argv[1], "--instantiate-upload") == 0;
   int mixed_only = argc == 2 && strcmp(argv[1], "--mixed") == 0;
   int failed_destroy_only = argc == 2 && strcmp(argv[1], "--failed-legacy-destroy") == 0;
-  if (argc != 1 && !update_only && !context_free_only && !dual_only && !explicit_sync_only &&
+  if (argc != 1 && !update_only && !sync_only && !lifetime_only &&
+      !context_free_only && !dual_only && !explicit_sync_only &&
       !instantiate_upload_only && !mixed_only && !failed_destroy_only) {
-    fprintf(stderr, "Usage: %s [--context-free|--dual|--explicit-sync|--instantiate-upload|--mixed|--failed-legacy-destroy|--update-pending]\n", argv[0]);
+    fprintf(stderr, "Usage: %s [--context-free|--dual|--explicit-sync|--instantiate-upload|--mixed|"
+                    "--failed-legacy-destroy|--update-pending|--update-after-sync|--upload-lifetime]\n", argv[0]);
     return 1;
   }
-  if (!preloaded() && !update_only) {
+  if (!preloaded() && !update_only && !sync_only && !lifetime_only) {
     printf("SKIP (needs LD_PRELOAD=libvgpu-control.so and a memory limit)\n");
     return VGPU_TEST_RC_SKIP;
   }
@@ -2276,6 +2379,24 @@ int main(int argc, char **argv) {
   CUcontext ctx;
   CHECK_DRV_API(CUCTX_CREATE(&ctx, 0, g_dev));
   CHECK_DRV_API(cuStreamCreate(&g_stream, CU_STREAM_NON_BLOCKING));
+  if (lifetime_only) {
+    int failed = 0;
+    for (int params = 0; params <= 1; params++) {
+      for (int i = 0; i < 3; i++) failed += upload_lifetime(params, UPLOAD_ONLY);
+      for (int scenario = UPLOAD_UPDATE; scenario <= UPLOAD_AGAIN; scenario++) {
+        failed += upload_lifetime(params, scenario);
+      }
+    }
+    CHECK_DRV_API(cuStreamDestroy(g_stream));
+    CHECK_DRV_API(cuCtxDestroy(ctx));
+    return vgpu_test_verdict(failed, 0);
+  }
+  if (sync_only) {
+    int failed = update_pending(0, UPDATE_AFTER_SYNC);
+    CHECK_DRV_API(cuStreamDestroy(g_stream));
+    CHECK_DRV_API(cuCtxDestroy(ctx));
+    return vgpu_test_verdict(failed, 0);
+  }
   if (update_only) {
     int failed = 0;
     for (int legacy = 0; legacy <= 1; legacy++) {
@@ -2333,6 +2454,8 @@ int main(int argc, char **argv) {
   RUN_CASE("[A] launch refused while the headroom is taken, accepted once freed", launch_admission());
   RUN_CASE("[B] a replay of an already-mapped graph is never refused", steady_replay_not_refused());
   RUN_CASE("[C] cuGraphUpload refused / accepted", upload_admission());
+  RUN_CASE("[C] upload-only backing is reclaimable", upload_lifetime(0, UPLOAD_ONLY));
+  RUN_CASE("[C] reupload preserves one live output", upload_lifetime(1, UPLOAD_AGAIN));
   RUN_CASE("[D] instantiate with the UPLOAD flag refused / accepted", instantiate_upload_admission());
   RUN_CASE("[AB] mixed alloc/memset/kernel/memcpy graph admission", mixed_graph_admission());
   RUN_CASE("[E] a hand-built alloc-node graph's launch refused / accepted", hand_built_admission());
