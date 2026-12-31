@@ -1,5 +1,9 @@
 # Probes
 
+### 多变量及 EAGER 对照
+
+`run_library_first_global.sh` 的 `multi` 组在 128 MiB 变量外增加一个 64 MiB 变量，分别报告第一次和第二次查询的可用量变化。`eager` 组要求已经驻留的第二个 context 在剩余额度较低时仍可正常查询。
+
 ### LAZY 变量大小查询与驻留成本
 
 `run_library_first_global.sh` 还覆盖两种可空输出。`pointer-only` 在首次学习时省略大小输出，并在窗口内回收同等容量的池。`size-only` 在首次紧配额查询时省略地址输出，读取查询后的可用量后再解析地址并写入。退出 2 表示有超额放行，不能当成通过。

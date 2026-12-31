@@ -65,6 +65,8 @@ int main(int argc, char **argv) {
   REQUIRE(argc == 2);
   setbuf(stdout, NULL);
   alarm(45);
+  int eager = !strcmp(argv[1], "eager");
+  int multi = !strcmp(argv[1], "multi");
   int size_only = !strcmp(argv[1], "size-only");
   int pointer_only = !strcmp(argv[1], "pointer-only");
   int fresh = !strcmp(argv[1], "fresh") || size_only;
@@ -72,7 +74,7 @@ int main(int argc, char **argv) {
   int trim = !strcmp(argv[1], "trim") || partial || pointer_only;
   release_bytes = partial ? 96 * MIB : SIZE;
   int release = !strcmp(argv[1], "release");
-  REQUIRE(fresh || trim || release || !strcmp(argv[1], "learned"));
+  REQUIRE(eager || multi || fresh || trim || release || !strcmp(argv[1], "learned"));
   CUdevice dev;
   CUcontext first, second;
   CUmoduleLoadingMode mode;
@@ -81,7 +83,7 @@ int main(int argc, char **argv) {
   CHECK(cuCtxCreate_v2(&first, 0, dev));
   CHECK(cuCtxCreate_v2(&second, 0, dev));
   CHECK(cuModuleGetLoadingMode(&mode));
-  REQUIRE(mode == CU_MODULE_LAZY_LOADING);
+  REQUIRE(mode == (eager ? CU_MODULE_EAGER_LOADING : CU_MODULE_LAZY_LOADING));
   if (trim || release) {
     CHECK(cuCtxCreate_v2(&peer, 0, dev));
     if (trim) {
@@ -100,7 +102,11 @@ int main(int argc, char **argv) {
   }
   CHECK(cuCtxSetCurrent(first));
   CUlibrary lib;
-  CHECK(cuLibraryLoadData(&lib, image, NULL, NULL, 0, NULL, NULL, 0));
+  char multi_image[sizeof(image) + 96];
+  int count = snprintf(multi_image, sizeof(multi_image),
+                       "%s.visible .global .align 16 .b8 second_payload[67108864];\n", image);
+  REQUIRE(count > 0 && (size_t)count < sizeof(multi_image));
+  CHECK(cuLibraryLoadData(&lib, multi ? multi_image : image, NULL, NULL, 0, NULL, NULL, 0));
   CUdeviceptr a = 0, b = 0, filler;
   size_t bytes = 0;
   if (!fresh) {
@@ -111,6 +117,15 @@ int main(int argc, char **argv) {
     CHECK(cuMemsetD8(a, 17, SIZE));
     CHECK(cuCtxSynchronize());
     size_t observed = available();
+    if (multi) {
+      CUdeviceptr extra;
+      size_t extra_bytes;
+      CHECK(cuLibraryGetGlobal(&extra, &extra_bytes, lib, "second_payload"));
+      REQUIRE(extra && extra_bytes == 64 * MIB);
+      printf("multi first_delta=%lld second_delta=%lld\n",
+             (long long)initial - (long long)observed,
+             (long long)observed - (long long)available());
+    }
     printf("learn before=%zu after=%zu hits=%d\n", initial, observed, hits);
   }
   CHECK(cuCtxSetCurrent(second));
@@ -124,6 +139,7 @@ int main(int argc, char **argv) {
   CUresult result = cuLibraryGetGlobal(size_only ? NULL : &b, &bytes, lib, "payload");
   if (size_only) b = 0;
   REQUIRE(result == CUDA_SUCCESS || result == CUDA_ERROR_OUT_OF_MEMORY);
+  if (eager) REQUIRE(result == CUDA_SUCCESS);
   if (result == CUDA_SUCCESS) {
     REQUIRE(bytes == SIZE);
     if (size_only) {
@@ -154,5 +170,6 @@ int main(int argc, char **argv) {
   if (peer) CHECK(cuCtxDestroy(peer));
   CHECK(cuCtxDestroy(second));
   CHECK(cuCtxDestroy(first));
+  if (eager) return 0;
   return result == CUDA_ERROR_OUT_OF_MEMORY ? 0 : 2;
 }

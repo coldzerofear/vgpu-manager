@@ -27,9 +27,10 @@ cmake -S "$work/library" -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DVGPU_RUN_
 cmake --build "$work/build" --target vgpu-control -j6
 cc -O2 -Wall -Wextra -Werror -rdynamic -pthread -I/usr/local/cuda/include \
   "$root/probe_library_first_global.c" -o "$work/probe" -Wl,-l:libcuda.so.1
-export CUDA_MODULE_LOADING=LAZY
 status=0
-for scenario in learned fresh release trim partial pointer-only size-only; do
+for scenario in learned fresh release trim partial pointer-only size-only multi eager; do
+  export CUDA_MODULE_LOADING=LAZY
+  if [[ $scenario == eager ]]; then export CUDA_MODULE_LOADING=EAGER; fi
   rc=0
   timeout 55 env LD_PRELOAD="$work/build/libvgpu-control.so" "$work/probe" "$scenario" || rc=$?
   echo "verdict $scenario $rc"
