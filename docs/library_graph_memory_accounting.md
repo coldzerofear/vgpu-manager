@@ -3239,3 +3239,5 @@ PTDS 捕获成功登记后为线程注册退出析构。析构按线程选取捕
 GTX 1050 Ti、驱动 580.196.07、CUDA 12.9。以 1024 MiB 配额运行 probe_ptds_exit 和 probe_ptds_exit_ptsz 的原生、4ef1148f 基线和修订库。目标线程与另外两个捕获各计 16 MiB。在退出前，同一笔大于剩余额度 8 MiB 的请求返回 OOM。旧库在退出后仍计 48 MiB，两个入口均在退款断言失败。修订库正常退出和取消退出后均只保留其他捕获的 32 MiB，重试成功，两条仍活的捕获可正常结束。CaptureToGraph 退出恢复 16 MiB，原生和修订库均对该已终止捕获的 Graph 返回 CUDA_ERROR_INVALID_VALUE。库内未代应用销毁 Graph。
 
 5000 次 PTDS 退出后，注册表由基线残留 1 条变为 0 条，fork churn 通过。普通和 PTSZ 完整 Graph 显存测试旧版和新版均报告 PASS。Release 与 ASan/UBSan 的驱动桩各通过 1679 条断言，包含 Graph 句柄相同、capture ID 不同的退款及幂等对照。归档在 /var/tmp/vgpu-exact-version-dispatch/project17/。
+
+复审补充：probe_ptds_exit 的 CaptureToGraph 子项要求 CUDA 12.3 及以上。CUDA 12.9 实跑普通与 PTSZ 均通过。使用同一套头文件模拟 CUDA_VERSION=12020 的编译分支并用 nm 检查，两个二进制均没有引用 CaptureToGraph。未使用真实 12.2 工具链。

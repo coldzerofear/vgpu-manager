@@ -41,10 +41,13 @@ static void *capture(void *arg) {
   capture_t *c = arg;
   CUdeviceptr ptr;
   CUDA(cuCtxSetCurrent(c->ctx));
+#if CUDA_VERSION >= 12030
   if (c->graph != NULL) {
     CUDA(cuStreamBeginCaptureToGraph(c->stream, c->graph, NULL, NULL, 0,
                                      CU_STREAM_CAPTURE_MODE_RELAXED));
-  } else {
+  } else
+#endif
+  {
     CUDA(cuStreamBeginCapture(c->stream, CU_STREAM_CAPTURE_MODE_RELAXED));
   }
   CUDA(cuMemAllocAsync(&ptr, CAPTURE_BYTES, c->stream));
@@ -131,6 +134,7 @@ int main(int argc, char **argv) {
   CUDA(cuStreamDestroy(explicit_stream));
   if (limited) REQUIRE(available() == baseline);
 
+#if CUDA_VERSION >= 12030
   CUDA(cuGraphCreate(&graph, 0));
   capture_t supplied = {.ctx = ctx, .stream = PTDS_STREAM, .graph = graph, .leave = 1};
   pthread_t supplied_thread = start(&supplied);
@@ -146,6 +150,9 @@ int main(int argc, char **argv) {
   printf("capture-to-graph destroy result=%d\n", destroy);
   REQUIRE(destroy == CUDA_SUCCESS || destroy == CUDA_ERROR_INVALID_VALUE);
   if (limited) REQUIRE(available() == baseline);
+#else
+  puts("SKIP: CaptureToGraph requires CUDA 12.3 headers");
+#endif
   CUDA(cuCtxDestroy(ctx));
   return 0;
 }
