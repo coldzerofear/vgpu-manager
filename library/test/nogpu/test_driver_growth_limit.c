@@ -3942,6 +3942,96 @@ static void capture_trim_faults(void) {
   CHECK(cuStreamEndCapture(launch_capture_stream, &graph) == CUDA_SUCCESS, "trim capture end");
 }
 
+/* Exercise the public async allocation path with independent pool and NVML
+ * readings. A successful trim is irreversible even when the resample fails. */
+static int reclaim_pool_token, reclaim_calls, reclaim_allocs, reclaim_reads, reclaim_fail_read;
+static uint64_t reclaim_reserved, reclaim_drop, reclaim_visible;
+static int reclaim_trim_error;
+
+static CUresult reclaim_current(CUmemoryPool *pool, CUdevice device) {
+  (void)device;
+  *pool = (CUmemoryPool)&reclaim_pool_token;
+  return CUDA_SUCCESS;
+}
+
+static CUresult reclaim_attr(CUmemoryPool pool, CUmemPool_attribute attr, void *value) {
+  if (pool != (CUmemoryPool)&reclaim_pool_token || ++reclaim_reads == reclaim_fail_read)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (attr == CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT) *(uint64_t *)value = reclaim_reserved;
+  else if (attr == CU_MEMPOOL_ATTR_USED_MEM_CURRENT) *(uint64_t *)value = 0;
+  else return CUDA_ERROR_INVALID_VALUE;
+  return CUDA_SUCCESS;
+}
+
+static CUresult reclaim_trim(CUmemoryPool pool, size_t keep) {
+  ++reclaim_calls;
+  if (pool != (CUmemoryPool)&reclaim_pool_token || keep || reclaim_trim_error)
+    return CUDA_ERROR_INVALID_VALUE;
+  reclaim_reserved -= reclaim_drop;
+  g_used -= reclaim_visible;
+  return CUDA_SUCCESS;
+}
+
+static CUresult reclaim_alloc(CUdeviceptr *ptr, size_t bytes, CUstream stream) {
+  (void)stream;
+  ++reclaim_allocs;
+  *ptr = 0x18001;
+  g_used += bytes;
+  return CUDA_SUCCESS;
+}
+
+static void async_reclaim_faults(void) {
+  static const struct {
+    const char *name;
+    unsigned drop, visible;
+    int fail_read, trim_error, missing, admitted;
+  } cases[] = {
+    {"missing resample", 96, 96, 0, 0, 1, 0},
+    {"delayed resample", 96, 0, 0, 0, 0, 0},
+    {"partial visibility", 96, 32, 0, 0, 0, 0},
+    {"unrelated release", 32, 96, 0, 0, 0, 0},
+    {"no pool change", 0, 96, 0, 0, 0, 0},
+    {"reserved unavailable", 96, 96, 1, 0, 0, 0},
+    {"used unavailable", 96, 96, 2, 0, 0, 0},
+    {"post-trim unavailable", 96, 96, 3, 0, 0, 0},
+    {"trim failed", 96, 96, 0, 1, 0, 0},
+    {"exact shortfall", 48, 48, 0, 0, 0, 1},
+    {"full release", 96, 96, 0, 0, 0, 1},
+  };
+  CUDA_FAKE(cuDeviceGetMemPool, reclaim_current);
+  CUDA_FAKE(cuMemPoolGetAttribute, reclaim_attr);
+  CUDA_FAKE(cuMemPoolTrimTo, reclaim_trim);
+  CUDA_FAKE(cuMemAllocAsync, reclaim_alloc);
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    state(LIMIT - 16 * MIB, 0);
+    g_pool = 0;
+    reclaim_reserved = 96 * MIB;
+    reclaim_drop = cases[i].drop * MIB;
+    reclaim_visible = cases[i].visible * MIB;
+    reclaim_fail_read = cases[i].fail_read;
+    reclaim_trim_error = cases[i].trim_error;
+    reclaim_calls = reclaim_allocs = reclaim_reads = 0;
+    if (cases[i].missing) g_nvml_compute_fail_mask = 2;
+    CUdeviceptr ptr = 0;
+    CUresult result = cuMemAllocAsync(&ptr, 64 * MIB, NULL);
+    int trims = reclaim_fail_read == 1 || reclaim_fail_read == 2 ? 0 : 1;
+    CHECK(result == (cases[i].admitted ? CUDA_SUCCESS : CUDA_ERROR_OUT_OF_MEMORY) &&
+          reclaim_calls == trims && reclaim_allocs == cases[i].admitted && device_lock_free() &&
+          (!cases[i].missing || g_nvml_failures == 1),
+          "async reclaim %s result=%d trims=%d allocs=%d failures=%d", cases[i].name,
+          result, reclaim_calls, reclaim_allocs, g_nvml_failures);
+    if (cases[i].missing) {
+      g_nvml_compute_fail_mask = 0;
+      result = cuMemAllocAsync(&ptr, 64 * MIB, NULL);
+      CHECK(result == CUDA_SUCCESS && reclaim_calls == 1 && reclaim_allocs == 1 &&
+            device_lock_free(), "async reclaim retry must not trim again: %d", result);
+      result = cuMemAllocAsync(&ptr, 64 * MIB, NULL);
+      CHECK(result == CUDA_ERROR_OUT_OF_MEMORY && reclaim_allocs == 1 && reclaim_calls == 1 &&
+            device_lock_free(), "async reclaim credit must not be reused: %d", result);
+    }
+  }
+}
+
 static void capture_charge_identity(void) {
   size_t baseline = get_captured_gpu_virt_memory(0);
   malloc_gpu_virt_memory_captured(0x17001, MIB, GRAPH, 100, 0, UINT64_MAX);
@@ -4010,5 +4100,6 @@ int main(void) {
   capture_charge_identity();
   capture_interleaving();
   capture_trim_faults();
+  async_reclaim_faults();
   return test_report("test_driver_growth_limit");
 }

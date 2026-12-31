@@ -5,6 +5,7 @@
 #include <cuda.h>
 #include <inttypes.h>
 #include <stdint.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <unistd.h>
 #include <stdio.h>
@@ -49,6 +50,26 @@ static void CUDA_CB block_stream(void *unused) {
     usleep(1000);
   }
   atomic_store(&gate_expired, 1);
+}
+
+typedef struct {
+  CUcontext ctx;
+  CUmemoryPool pool;
+  CUstream stream;
+  int explicit_pool;
+  CUdeviceptr ptr;
+  CUresult result;
+} competitor_t;
+
+static pthread_barrier_t start_race;
+
+static void *compete(void *arg) {
+  competitor_t *c = arg;
+  c->result = cuCtxSetCurrent(c->ctx);
+  pthread_barrier_wait(&start_race);
+  if (c->result == CUDA_SUCCESS)
+    c->result = allocate(&c->ptr, 512 * MIB, c->pool, c->stream, c->explicit_pool);
+  return NULL;
 }
 
 int main(int argc, char **argv) {
@@ -110,6 +131,25 @@ int main(int argc, char **argv) {
     REQUIRE(held.available <= live.available + 8 * MIB);
     CUdeviceptr excess;
     REQUIRE(cuMemAlloc(&excess, held.total + 1) == CUDA_ERROR_OUT_OF_MEMORY);
+  }
+  if (!native && getenv("POOL_RACE")) {
+    pthread_t workers[2];
+    competitor_t c[2] = {
+      {ctx, pool, first, explicit_pool, 0, CUDA_ERROR_UNKNOWN},
+      {ctx, pool, second, explicit_pool, 0, CUDA_ERROR_UNKNOWN},
+    };
+    REQUIRE(pthread_barrier_init(&start_race, NULL, 2) == 0);
+    for (int i = 0; i < 2; ++i)
+      REQUIRE(pthread_create(&workers[i], NULL, compete, &c[i]) == 0);
+    for (int i = 0; i < 2; ++i) REQUIRE(pthread_join(workers[i], NULL) == 0);
+    REQUIRE(pthread_barrier_destroy(&start_race) == 0);
+    int winner = c[0].result == CUDA_SUCCESS ? 0 : 1;
+    REQUIRE(c[winner].result == CUDA_SUCCESS);
+    REQUIRE(c[1 - winner].result == CUDA_ERROR_OUT_OF_MEMORY);
+    CHECK(cuMemFreeAsync(c[winner].ptr, c[winner].stream));
+    CHECK(cuStreamSynchronize(c[winner].stream));
+    REQUIRE(!sample(pool, "race", &held));
+    REQUIRE(held.used == 0 && held.reserved >= bytes);
   }
   CUresult rc = allocate(&ptr, bytes, pool, next, explicit_pool);
   printf("reuse_rc=%d\n", rc);
