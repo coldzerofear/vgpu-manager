@@ -10,13 +10,15 @@ cp -r "$root/../.." "$work/library"
 hook="$work/library/src/cuda_hook.c"
 # Inject experiments only into the disposable build.
 experiment=0
+unset PROBE_RELEASE_FIRST
 case "${1-}" in
   '') ;;
   --lazy-symbol-floor) experiment=1 ;;
   --pool-delta) experiment=2 ;;
   --free-window) experiment=3 ;;
   --free-and-pool) experiment=4 ;;
-  *) echo "Usage: $0 [--lazy-symbol-floor|--pool-delta|--free-window|--free-and-pool]" >&2; exit 1 ;;
+  --release-first) experiment=5; export PROBE_RELEASE_FIRST=1 ;;
+  *) echo "Usage: $0 [--lazy-symbol-floor|--pool-delta|--free-window|--free-and-pool|--release-first]" >&2; exit 1 ;;
 esac
 if (( $# > 1 )); then exit 1; fi
 python3 - "$hook" "$experiment" <<'PY'
@@ -74,7 +76,24 @@ if sys.argv[2] in ('3', '4'):
 ''' + begin)
     part = part.replace(finish, finish + '''
   if (probe_sample_end) probe_sample_end();''')
+if sys.argv[2] == '5':
+    begin = '  library_call_t c;'
+    if part.count(begin) != 1:
+        raise SystemExit('Unexpected pre-sample path')
+    part = part.replace(begin, '''  extern void probe_reverse_before_sample(void) __attribute__((weak));
+  if (probe_reverse_before_sample) probe_reverse_before_sample();
+''' + begin)
 s = s[:start] + part + s[end:]
+if sys.argv[2] == '5':
+    dispatch = '  return _cuMemFree(dptr, CUDA_ENTRY_ENUM(cuMemFree_v2));'
+    if s.count(dispatch) != 1:
+        raise SystemExit('Unexpected free dispatch')
+    s = s.replace(dispatch, '''  extern int probe_reverse_free_begin(CUdeviceptr) __attribute__((weak));
+  extern void probe_reverse_free_end(CUdeviceptr, CUresult) __attribute__((weak));
+  int owner = probe_reverse_free_begin && probe_reverse_free_end && probe_reverse_free_begin(dptr);
+  CUresult result = _cuMemFree(dptr, CUDA_ENTRY_ENUM(cuMemFree_v2));
+  if (owner) probe_reverse_free_end(dptr, result);
+  return result;''')
 if sys.argv[2] in ('3', '4'):
     import re
     s, count = re.subn(r'(?m)^CUresult\s+(?:CUDAAPI\s+)?cuMemFree_v2\(CUdeviceptr\s+(\w+)\)\s*\{',

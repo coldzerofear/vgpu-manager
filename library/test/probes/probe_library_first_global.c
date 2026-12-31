@@ -86,6 +86,63 @@ static void *release_peer(void *unused) {
   return NULL;
 }
 
+/* Reverse order: the releasing thread owns the gate before the lookup.
+ * Invalid interior pointers exercise native errors without freeing the owner. */
+static int reverse, owner_ready, lookup_waiting, release_done;
+static CUresult invalid_result;
+static _Thread_local int gate_owner;
+static int nested_calls;
+
+int probe_reverse_free_begin(CUdeviceptr ptr) {
+  if (!reverse || (ptr != external && ptr != external + 1)) return 0;
+  if (gate_owner) {
+    ++nested_calls;
+    return 0;
+  }
+  REQUIRE(pthread_mutex_lock(&sample) == 0);
+  gate_owner = 1;
+  if (ptr == external) {
+    REQUIRE(pthread_mutex_lock(&state) == 0);
+    owner_ready = 1;
+    REQUIRE(pthread_cond_signal(&entered) == 0);
+    while (!lookup_waiting) REQUIRE(pthread_cond_wait(&entered, &state) == 0);
+    REQUIRE(pthread_mutex_unlock(&state) == 0);
+    REQUIRE(cuMemFree(external + 1) == invalid_result);
+    REQUIRE(nested_calls == 1);
+  }
+  return 1;
+}
+
+void probe_reverse_free_end(CUdeviceptr ptr, CUresult ret) {
+  REQUIRE(gate_owner);
+  if (ptr == external) {
+    REQUIRE(ret == CUDA_SUCCESS);
+    release_done = 1;
+  } else {
+    REQUIRE(ret == invalid_result);
+  }
+  gate_owner = 0;
+  REQUIRE(pthread_mutex_unlock(&sample) == 0);
+}
+
+void probe_reverse_before_sample(void) {
+  if (!reverse || !armed) return;
+  armed = 0;
+  REQUIRE(pthread_create(&worker, NULL, release_peer, NULL) == 0);
+  REQUIRE(pthread_mutex_lock(&state) == 0);
+  while (!owner_ready) REQUIRE(pthread_cond_wait(&entered, &state) == 0);
+  REQUIRE(pthread_mutex_trylock(&sample) == EBUSY);
+  lookup_waiting = 1;
+  REQUIRE(pthread_cond_signal(&entered) == 0);
+  REQUIRE(pthread_mutex_unlock(&state) == 0);
+  REQUIRE(pthread_mutex_lock(&sample) == 0);
+  REQUIRE(release_done);
+  REQUIRE(pthread_mutex_unlock(&sample) == 0);
+  REQUIRE(pthread_join(worker, NULL) == 0);
+  ++hits;
+  printf("reverse waited=1 released=1 nested=%d invalid=%d\n", nested_calls, invalid_result);
+}
+
 /* Called after the native lookup, before library_call_finish samples usage. */
 void probe_global_window(void) {
   if (!armed) return;
@@ -157,6 +214,16 @@ int main(int argc, char **argv) {
       REQUIRE(reserved() == release_bytes);
     } else CHECK(cuMemAlloc(&external, SIZE));
   }
+  if (release && getenv("PROBE_RELEASE_FIRST")) {
+    invalid_result = cuMemFree(external + 1);
+    REQUIRE(invalid_result == CUDA_ERROR_INVALID_VALUE);
+    reverse = 1;
+    REQUIRE(cuMemFree(external + 1) == invalid_result);
+    REQUIRE(pthread_mutex_trylock(&sample) == 0);
+    REQUIRE(pthread_mutex_unlock(&sample) == 0);
+    CHECK(cuMemsetD8(external, 7, SIZE));
+    CHECK(cuCtxSynchronize());
+  }
   CHECK(cuCtxSetCurrent(first));
   CUlibrary lib;
   char multi_image[sizeof(image) + 96];
@@ -203,6 +270,10 @@ int main(int argc, char **argv) {
     CHECK(cuMemsetD8(a, 17, SIZE));
     CHECK(cuCtxSynchronize());
     size_t observed = available();
+    if (reverse) {
+      REQUIRE(release_done && nested_calls == 1);
+      reverse = 0;
+    }
     if (release && !multi) REQUIRE(initial == observed);
     if (multi) {
       CUdeviceptr extra;
