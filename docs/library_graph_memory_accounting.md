@@ -3241,3 +3241,19 @@ GTX 1050 Ti、驱动 580.196.07、CUDA 12.9。以 1024 MiB 配额运行 probe_pt
 5000 次 PTDS 退出后，注册表由基线残留 1 条变为 0 条，fork churn 通过。普通和 PTSZ 完整 Graph 显存测试旧版和新版均报告 PASS。Release 与 ASan/UBSan 的驱动桩各通过 1679 条断言，包含 Graph 句柄相同、capture ID 不同的退款及幂等对照。归档在 /var/tmp/vgpu-exact-version-dispatch/project17/。
 
 复审补充：probe_ptds_exit 的 CaptureToGraph 子项要求 CUDA 12.3 及以上。CUDA 12.9 实跑普通与 PTSZ 均通过。使用同一套头文件模拟 CUDA_VERSION=12020 的编译分支并用 nm 检查，两个二进制均没有引用 CaptureToGraph。未使用真实 12.2 工具链。
+
+### GraphExecUpdate 后跨流复用在途显存
+
+流的临时峰值只有在全部在途工作属于同一 exec 时才允许该 exec 跨流复用。不同 exec 共用同一条流时，保留各设备的流内最大值，清除独占归属。即使尚未见过第二条流，混排时也要在末尾记录完成事件，否则首次跨流提交会漏算这批工作。切换 exec 前先检查已有事件，完成后新批次可以重新独占。拒绝或提交失败时还原事件查询后的快照。混排只保留整批峰值，最早的任务已经结束但尾事件未完成时可能保守拒绝。单流单一 exec 仍沿用免事件优化，首次切换到独立 exec 的既有短窗口见 6.15。
+
+在 GTX 1050 Ti、580.196.07、CUDA 12.9 上运行 test_graph_mem_admission 和对应的 _ptsz 二进制，参数 --update-pending。原生直接运行，预加载使用 1024 MiB 配额。先留 192 MiB 余量，在 A 流用 host function 阻塞 128 MiB 临时图，再用原图更新 X，确认 cuStreamQuery 返回 600，随后向 B 流提交 X。普通与 PTSZ 各覆盖旧版和 v2 更新入口。
+
+| A 流排队顺序 | 原生保留量 MiB | a60fecc6 | 修订库 |
+| --- | --- | --- | --- |
+| X | 128 → 128 | 成功 | 成功 |
+| X、Y | 128 → 256 | 拒绝 | 拒绝 |
+| Y、X（首次跨流） | 128 → 256 | 错误放行 | 拒绝 |
+
+修订库 12 组专项断言均通过。拒绝返回 2，池仍为 128 MiB，解阻同步后重试成功。尝试换为 256 MiB 分配节点的图时，原生和预加载均返回 910，旧图可回放。此驱动未验证成功变更分配大小的情况。首版只改独占归属，去掉预热仍能复现，补混排事件后通过。
+
+3072 MiB 下普通和 PTSZ 完整套件均 PASS，双卡、300 个活图扩容（上限 252）及要求算力限制低于 100 的子项跳过。无 GPU 与 Vulkan mock 40+10 项通过，最终驱动桩 Release 及 ASan/UBSan 各 1679 条通过。证据在 /var/tmp/vgpu-exact-version-dispatch/project4/ 下的 final2-*.log。Release 库 SHA256 为 3a0e3184039adca8e4b8a84cefed1c77ecc7722864c85152f7637b46dd2d83da。

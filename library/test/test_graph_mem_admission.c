@@ -1345,6 +1345,67 @@ cleanup:
   return failed;
 }
 
+/* Exercise both driver update ABIs while the old launch is parked. */
+enum update_order { UPDATE_ALONE, UPDATE_FIRST, UPDATE_LAST };
+
+static int update_pending(int legacy, enum update_order order) {
+  typedef CUresult (*legacy_fn)(CUgraphExec, CUgraph, CUgraphNode *, CUgraphExecUpdateResult *);
+  legacy_fn update = (legacy_fn)dlsym(RTLD_DEFAULT, "cuGraphExecUpdate");
+  if (legacy && !update) return 1;
+  trim_pool();
+  const size_t bytes = 128UL << 20;
+  CUstream other;
+  CHECK_DRV_API(cuStreamCreate(&other, CU_STREAM_NON_BLOCKING));
+  CUgraph g = captured_graph(bytes), larger = captured_graph(bytes * 2);
+  if (!g || !larger) return 1;
+  CUgraphExec x = NULL, y = sized_graph(&bytes, 1, 1);
+  if (!y) return 1;
+  CHECK_DRV_API(cuGraphInstantiateWithFlags(&x, g, 0));
+  /* Start cold: pre-launching on other would mask the first stream switch. */
+  CUdeviceptr filler = preloaded() ? fill_leaving(bytes * 3 / 2) : 0;
+  if (preloaded() && !filler) return 1;
+  keep_busy_on(g_stream);
+  hold(g_stream);
+  CUresult first = cuGraphLaunch(order == UPDATE_LAST ? y : x, g_stream);
+  CUresult peer = CUDA_SUCCESS;
+  if (order != UPDATE_ALONE) peer = cuGraphLaunch(order == UPDATE_LAST ? x : y, g_stream);
+  CUgraphExecUpdateResultInfo info = {0};
+  CUgraphNode error = NULL;
+  CUresult result = legacy ? update(x, g, &error, &info.result) : cuGraphExecUpdate(x, g, &info);
+  CUgraphExecUpdateResult detail = info.result;
+  CUresult pending = cuStreamQuery(g_stream);
+  size_t before = pool_reserved();
+  pthread_t releaser;
+  if (pthread_create(&releaser, NULL, release_soon, NULL)) { release(); return 1; }
+  CUresult second = cuGraphLaunch(x, other);
+  size_t after = pool_reserved();
+  pthread_join(releaser, NULL);
+  release();
+  CUresult retry = cuGraphLaunch(x, other);
+  CHECK_DRV_API(cuStreamSynchronize(other));
+  CUresult resize = legacy ? update(x, larger, &error, &info.result) : cuGraphExecUpdate(x, larger, &info);
+  trim_pool();
+  CUresult replay = launch_and_wait(x);
+  if (filler) CHECK_DRV_API(cuMemFree(filler));
+  printf("  replay after resize attempt=%d\n", replay);
+  printf("update legacy=%d order=%d first=%d peer=%d update=%d pending=%d second=%d "
+         "pool=%.0f->%.0f retry=%d resize=%d detail=%d\n",
+         legacy, order, first, peer, result, pending, second, MIB(before), MIB(after), retry, resize, info.result);
+  CHECK_DRV_API(cuGraphExecDestroy(x));
+  CHECK_DRV_API(cuGraphExecDestroy(y));
+  CHECK_DRV_API(cuGraphDestroy(g));
+  CHECK_DRV_API(cuGraphDestroy(larger));
+  CHECK_DRV_API(cuStreamDestroy(other));
+  trim_pool();
+  CUresult expected = preloaded() && order != UPDATE_ALONE ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS;
+  CUresult expected_replay = preloaded() && resize == CUDA_SUCCESS ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS;
+  return first || peer || result || detail != CU_GRAPH_EXEC_UPDATE_SUCCESS || before < bytes ||
+         pending != CUDA_ERROR_NOT_READY || retry || second != expected ||
+         (expected == CUDA_ERROR_OUT_OF_MEMORY && after != before) ||
+         (resize != CUDA_SUCCESS && resize != CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE) ||
+         replay != expected_replay;
+}
+
 /* --------------------------------------------------------------------- [Q] */
 /* Two allocations of x on parallel branches take 2x, though one after the other in node
  * order; chained, they take x. */
@@ -2186,18 +2247,19 @@ static int other_context_and_device_count(CUcontext ctx, int dual_only) {
 }
 
 int main(int argc, char **argv) {
+  int update_only = argc == 2 && strcmp(argv[1], "--update-pending") == 0;
   int context_free_only = argc == 2 && strcmp(argv[1], "--context-free") == 0;
   int dual_only = argc == 2 && strcmp(argv[1], "--dual") == 0;
   int explicit_sync_only = argc == 2 && strcmp(argv[1], "--explicit-sync") == 0;
   int instantiate_upload_only = argc == 2 && strcmp(argv[1], "--instantiate-upload") == 0;
   int mixed_only = argc == 2 && strcmp(argv[1], "--mixed") == 0;
   int failed_destroy_only = argc == 2 && strcmp(argv[1], "--failed-legacy-destroy") == 0;
-  if (argc != 1 && !context_free_only && !dual_only && !explicit_sync_only &&
+  if (argc != 1 && !update_only && !context_free_only && !dual_only && !explicit_sync_only &&
       !instantiate_upload_only && !mixed_only && !failed_destroy_only) {
-    fprintf(stderr, "Usage: %s [--context-free|--dual|--explicit-sync|--instantiate-upload|--mixed|--failed-legacy-destroy]\n", argv[0]);
+    fprintf(stderr, "Usage: %s [--context-free|--dual|--explicit-sync|--instantiate-upload|--mixed|--failed-legacy-destroy|--update-pending]\n", argv[0]);
     return 1;
   }
-  if (!preloaded()) {
+  if (!preloaded() && !update_only) {
     printf("SKIP (needs LD_PRELOAD=libvgpu-control.so and a memory limit)\n");
     return VGPU_TEST_RC_SKIP;
   }
@@ -2214,6 +2276,15 @@ int main(int argc, char **argv) {
   CUcontext ctx;
   CHECK_DRV_API(CUCTX_CREATE(&ctx, 0, g_dev));
   CHECK_DRV_API(cuStreamCreate(&g_stream, CU_STREAM_NON_BLOCKING));
+  if (update_only) {
+    int failed = 0;
+    for (int legacy = 0; legacy <= 1; legacy++) {
+      for (int order = UPDATE_LAST; order >= UPDATE_ALONE; order--) failed += update_pending(legacy, order);
+    }
+    CHECK_DRV_API(cuStreamDestroy(g_stream));
+    CHECK_DRV_API(cuCtxDestroy(ctx));
+    return vgpu_test_verdict(failed, 0);
+  }
   if (failed_destroy_only) {
     CUstream peer_stream;
     CHECK_DRV_API(cuStreamCreate(&peer_stream, CU_STREAM_NON_BLOCKING));
@@ -2285,6 +2356,7 @@ int main(int argc, char **argv) {
   g_mode = CU_STREAM_CAPTURE_MODE_RELAXED;
   RUN_CASE("[M] temporaries reused inside a graph are not checked as their sum", temporaries_are_reused());
   RUN_CASE("[P] the pool memory of a graph running on another stream is not lent out", running_graph_counts());
+  RUN_CASE("[P] an updated exec cannot borrow another exec's pending peak", update_pending(0, UPDATE_LAST));
   RUN_CASE("[O] blocks a graph leaves allocated are not lent out again", held_blocks_count());
   RUN_CASE("[Q] parallel branches do not reuse each other's blocks", parallel_branches_count());
   RUN_CASE("[R] an open capture is left alone", captures_left_alone(ctx));

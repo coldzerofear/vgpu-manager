@@ -6479,7 +6479,8 @@ CUresult cuGraphNodeSetEnabled(CUgraphExec exec, CUgraphNode node, unsigned int 
  *            per context and thread), with the memory of every device the graph uses,
  *            claimed at the launch's admission. While a device has seen graphs
  *            launched on one stream only, nothing more is done (the usual case pays no
- *            event); from the second stream on, an event of the stream's context goes
+ *            event), unless distinct execs share that stream's peak. From the
+ *            second stream on, an event of the stream's context goes
  *            behind each launch. What ran before that counts as finished: a little
  *            short at that one moment, never asked of the application's stream. A
  *            synchronize of the stream or its context settles what it waited for.
@@ -6507,7 +6508,7 @@ typedef struct {
   slot_header_t h;     /* the stream: see graph_stream_key() */
   CUcontext ctx;       /* the event's; without one, the context current at the last launch */
   CUevent ev;
-  CUgraphExec exec;    /* the last launched, whose own memory it does not count against */
+  CUgraphExec exec;    /* sole exec since completion, NULL for mixed or retired work */
   uint64_t seq;        /* claim order */
   uint64_t submitted;  /* when its last launch returned, for the synchronize hooks */
   int active;          /* GRAPH_RUN_* */
@@ -6865,14 +6866,26 @@ static void graph_running_claim_locked(const graph_mem_t *mem, const graph_skey_
   if (r == NULL) return;
   t->k = *k;
   t->created = created;
-  t->saved = *r;
   t->ev = NULL;
   t->ev_ctx = NULL;
   t->gen = g_graph_ctx_gen;
   /* On one stream the driver reuses what the earlier launches use: the larger counts,
    * until a look from another stream finds them done, or the stream is synchronized. */
-  if (!r->active) memset(r->need, 0, sizeof(r->need));
-  int several = 0;
+  /* Across streams only a single exec can reuse its own pending peak, even
+   * across an update. A different exec queued before it can still occupy
+   * the pool. Check for completion before merging distinct owners so that
+   * finished work does not disable reuse for the next batch. */
+  if (r->active == GRAPH_RUN_EVENT && r->exec != exec) graph_running_busy_locked(r, 0);
+  t->saved = *r;   /* cancellation must not restore an event discarded by the query */
+  if (!r->active) {
+    memset(r->need, 0, sizeof(r->need));
+    r->exec = exec;
+  } else if (r->exec != exec) {
+    r->exec = NULL;
+  }
+  /* A second stream may arrive before this mixed batch drains. Give it a
+   * completion event now, before the first cross-stream admission. */
+  int several = r->exec == NULL;
   for (int i = 0; i < mem->n; i++) {
     int dev = mem->d[i].dev;
     size_t need = mem->d[i].need > mem->d[i].kept ? mem->d[i].need - mem->d[i].kept : 0;
@@ -6881,7 +6894,6 @@ static void graph_running_claim_locked(const graph_mem_t *mem, const graph_skey_
     graph_streams_note_locked(dev, k);
     several |= g_graph_streams[dev].several;
   }
-  r->exec = exec;
   r->seq = ++g_graph_running_seq;
   t->seq = r->seq;
   t->several = several;
