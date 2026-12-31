@@ -1,0 +1,150 @@
+/* One process per case. The callback is only present in the test build. */
+#include <cuda.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define MIB (1024ULL * 1024ULL)
+#define SIZE (128 * MIB)
+#define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "FAIL %d: %s\n", __LINE__, #x); exit(1); } } while (0)
+#define CHECK(x) do { CUresult r_ = (x); if (r_) { fprintf(stderr, "%s: %d\n", #x, r_); exit(1); } } while (0)
+
+static const char image[] =
+    ".version 7.0\n.target sm_60\n.address_size 64\n"
+    ".visible .global .align 16 .b8 payload[134217728];\n"
+    ".visible .entry touch() { .reg .b64 %rd; .reg .b32 %r; "
+    "mov.u64 %rd, payload; mov.u32 %r, 42; st.global.u32 [%rd], %r; ret; }\n";
+
+static CUcontext peer;
+static CUdeviceptr external;
+static CUmemoryPool pool;
+static int armed, hits;
+static size_t release_bytes;
+
+static uint64_t reserved(void) {
+  uint64_t value;
+  CHECK(cuMemPoolGetAttribute(pool, CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT, &value));
+  return value;
+}
+
+static void *release_peer(void *unused) {
+  (void)unused;
+  CHECK(cuCtxSetCurrent(peer));
+  if (pool) {
+    REQUIRE(reserved() == release_bytes);
+    CHECK(cuMemPoolTrimTo(pool, 0));
+    REQUIRE(reserved() == 0);
+  } else {
+    CHECK(cuMemFree(external));
+  }
+  CHECK(cuCtxSetCurrent(NULL));
+  return NULL;
+}
+
+/* Called after the native lookup, before library_call_finish samples usage. */
+void probe_global_window(void) {
+  if (!armed) return;
+  armed = 0;
+  pthread_t thread;
+  REQUIRE(pthread_create(&thread, NULL, release_peer, NULL) == 0);
+  REQUIRE(pthread_join(thread, NULL) == 0);
+  ++hits;
+}
+
+static size_t available(void) {
+  size_t free_bytes, total;
+  CHECK(cuMemGetInfo(&free_bytes, &total));
+  REQUIRE(total == 1024 * MIB);
+  return free_bytes;
+}
+
+int main(int argc, char **argv) {
+  REQUIRE(argc == 2);
+  setbuf(stdout, NULL);
+  alarm(45);
+  int fresh = !strcmp(argv[1], "fresh");
+  int partial = !strcmp(argv[1], "partial");
+  int trim = !strcmp(argv[1], "trim") || partial;
+  release_bytes = partial ? 96 * MIB : SIZE;
+  int release = !strcmp(argv[1], "release");
+  REQUIRE(fresh || trim || release || !strcmp(argv[1], "learned"));
+  CUdevice dev;
+  CUcontext first, second;
+  CUmoduleLoadingMode mode;
+  CHECK(cuInit(0));
+  CHECK(cuDeviceGet(&dev, 0));
+  CHECK(cuCtxCreate_v2(&first, 0, dev));
+  CHECK(cuCtxCreate_v2(&second, 0, dev));
+  CHECK(cuModuleGetLoadingMode(&mode));
+  REQUIRE(mode == CU_MODULE_LAZY_LOADING);
+  if (trim || release) {
+    CHECK(cuCtxCreate_v2(&peer, 0, dev));
+    if (trim) {
+      CUmemPoolProps props = {0};
+      props.allocType = CU_MEM_ALLOCATION_TYPE_PINNED;
+      props.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+      props.location.id = dev;
+      CHECK(cuMemPoolCreate(&pool, &props));
+      uint64_t threshold = UINT64_MAX;
+      CHECK(cuMemPoolSetAttribute(pool, CU_MEMPOOL_ATTR_RELEASE_THRESHOLD, &threshold));
+      CHECK(cuMemAllocFromPoolAsync(&external, release_bytes, pool, NULL));
+      CHECK(cuMemFreeAsync(external, NULL));
+      CHECK(cuCtxSynchronize());
+      REQUIRE(reserved() == release_bytes);
+    } else CHECK(cuMemAlloc(&external, SIZE));
+  }
+  CHECK(cuCtxSetCurrent(first));
+  CUlibrary lib;
+  CHECK(cuLibraryLoadData(&lib, image, NULL, NULL, 0, NULL, NULL, 0));
+  CUdeviceptr a = 0, b = 0, filler;
+  size_t bytes = 0;
+  if (!fresh) {
+    size_t initial = available();
+    armed = trim || release;
+    CHECK(cuLibraryGetGlobal(&a, &bytes, lib, "payload"));
+    REQUIRE(a && bytes == SIZE && hits == (trim || release));
+    CHECK(cuMemsetD8(a, 17, SIZE));
+    CHECK(cuCtxSynchronize());
+    size_t observed = available();
+    printf("learn before=%zu after=%zu hits=%d\n", initial, observed, hits);
+  }
+  CHECK(cuCtxSetCurrent(second));
+  size_t free_bytes = available();
+  REQUIRE(free_bytes > SIZE);
+  CHECK(cuMemAlloc(&filler, free_bytes - 64 * MIB));
+  size_t room = available();
+  REQUIRE(room > 0 && room < SIZE);
+  b = 1;
+  bytes = 1;
+  CUresult result = cuLibraryGetGlobal(&b, &bytes, lib, "payload");
+  REQUIRE(result == CUDA_SUCCESS || result == CUDA_ERROR_OUT_OF_MEMORY);
+  if (result == CUDA_SUCCESS) {
+    REQUIRE(b && bytes == SIZE);
+    CHECK(cuMemsetD8(b, 29, SIZE));
+    CHECK(cuCtxSynchronize());
+  } else REQUIRE(!b && !bytes);
+  printf("case=%s room=%zu result=%d after=%zu\n", argv[1], room, result, available());
+  CHECK(cuMemFree(filler));
+  CUdeviceptr retry;
+  CHECK(cuLibraryGetGlobal(&retry, &bytes, lib, "payload"));
+  REQUIRE(retry && bytes == SIZE && (!b || retry == b));
+  if (a) {
+    unsigned char marker = 0;
+    CHECK(cuCtxSetCurrent(first));
+    CHECK(cuMemcpyDtoH(&marker, a, 1));
+    REQUIRE(marker == 17);
+  }
+  CHECK(cuLibraryUnload(lib));
+  CHECK(cuCtxSynchronize());
+  size_t recovered = available();
+  printf("recovery case=%s available=%zu\n", argv[1], recovered);
+  REQUIRE(recovered + 8 * MIB >= free_bytes);
+  if (pool) CHECK(cuMemPoolDestroy(pool));
+  if (peer) CHECK(cuCtxDestroy(peer));
+  CHECK(cuCtxDestroy(second));
+  CHECK(cuCtxDestroy(first));
+  return result == CUDA_ERROR_OUT_OF_MEMORY ? 0 : 2;
+}

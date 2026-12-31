@@ -1,5 +1,11 @@
 # Probes
 
+### LAZY Library 首次全局变量访问
+
+在单卡、1024 MiB、关闭超售的隔离环境运行 `bash library/test/probes/run_library_first_global.sh`。脚本编译临时库，在 `cuLibraryGetGlobal` 原生调用返回后、用量复采前，等待另一 context 完成释放。`learned` 正常学习，`fresh` 未学习，`release` 释放 128 MiB 普通分配，`trim` 和 `partial` 分别回收 128 MiB、96 MiB 池驻留。每组独立进程，剩约 64 MiB 时请求 128 MiB 全局变量。
+
+返回 0 表示全部拒绝超额访问，2 表示至少一组仍可写入完整变量，1 表示夹具异常。检查拒绝时输出清零、释放填充后重试、原 context 标记及卸载后额度恢复。该脚本用于复现问题，不能把退出 2 当成通过。
+
 ### Linux CUDA Library 配额回归
 
 在已隔离且仅暴露一张 GPU 的环境中设置显存限额、关闭超售，执行 `bash library/test/probes/run_library_growth.sh /绝对路径/libvgpu-control.so`。脚本复用 `probe_library_residency.c`，每组单独启动进程，覆盖 EAGER 和 LAZY、内存和文件入口、原生和受限环境。受限组分别传入 `quota` 与 `lazy-quota`。任何跳过、超时或失败均使脚本返回非零。脚本不修改系统配置，原生组不预加载控制库。
