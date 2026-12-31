@@ -385,8 +385,23 @@ GTX 1050 Ti，580.196.07 上两组均输出 `reverse waited=1 released=1 nested=
 
 ### 同一候选覆盖整个采样区间
 
-在同一隔离环境分别执行 `bash run_library_first_global.sh --full-window` 和 `bash run_library_first_global.sh --full-reverse`。两种时序共用测试副本中的同一把进程锁，同时启用单池校正。首次访问在已有设备锁内、读取前样本之前取得实验锁，完成复采和成本记录后先释放实验锁，再释放设备锁。普通释放在读取分配序列之后、调用 mem_free_with_sequence 之前等待，保持原始 ABI 派发。仅在首次准入成功且需要采样时进入此区间。
+在同一隔离环境分别执行 `bash run_library_first_global.sh --full-window` 和 `bash run_library_first_global.sh --full-reverse`。两种时序共用测试副本中的同一套设备读写锁，同时启用单池校正。首次访问在已有设备锁内、读取前样本之前取得实验锁，完成复采和成本记录后先释放实验锁，再释放设备锁。普通释放在 mem_free_with_sequence 内部等待，保持原始 ABI 派发。仅在首次准入成功且需要采样时进入此区间。
 
 GTX 1050 Ti，580.196.07 上正反两种顺序各 11/13。release、multi-release 要求真实锁竞争、完成事件、原生释放成功、回收及后续准入符合预期。反向还要求同线程嵌套无效释放保留 CUDA_ERROR_INVALID_VALUE。fresh 和 size-only 仍超额，整组退出码 2。
 
-仅限单设备实验。进程锁会串行化无关释放，同线程嵌套成功释放仍可能污染采样，驱动回调跨线程等待也可能阻塞。未验证地址复用、旧 ABI 真机、多设备、线程取消或多池快照，禁止直接移入生产。
+仅限单设备实验。同线程嵌套成功释放仍可能污染采样，驱动回调跨线程等待也可能阻塞。未验证地址复用、旧 ABI 真机、多设备、线程取消或多池快照，禁止直接移入生产。
+
+### 按设备区分采样和释放
+
+完整窗口实验改用每个进程内 CUDA 设备序号独立的读写锁。首次采样独占，普通释放共享。实验在 mem_free_with_sequence 已有的 cuCtxGetDevice 成功后进入，原生调用返回即退出，随后按原顺序处理成功记账。这样等待不增加设备查询，旧版、新版及到达此处的 UVA 内部释放均走同一段测试代码。尚未单独验证旧 ABI 和 UVA 真实调用。分配序列的捕获点不变，等待期间地址复用仍需专测。
+
+在探针目录执行以下无 GPU 测试。两个线程都持锁后才能越过屏障，15 秒超时用于识别意外串行化。
+
+```sh
+cc -std=gnu11 -Wall -Wextra -Werror -O2 -pthread test_library_sample_gate.c -o /tmp/test_library_sample_gate
+/tmp/test_library_sample_gate
+```
+
+同设备双释放、不同设备采样与释放的两种顺序、不同设备双采样各 100 次。设备序号为模拟输入，未做双卡实测。1050 Ti 上重新运行完整窗口的两种顺序，各 11/13，fresh 和 size-only 仍超额。
+
+该实验仅支持 0 至 63 的逻辑序号，遇到嵌套采样直接终止。当前 context 所在设备未必是指针的实际归属设备。持续释放可能使写锁等待过久，跨线程回调也可能导致循环等待，不能将此测试锁直接用于生产。

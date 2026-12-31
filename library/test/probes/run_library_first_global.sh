@@ -110,20 +110,23 @@ if sys.argv[2] in ('6', '7'):
             raise SystemExit('Unexpected hook anchor: ' + key)
         return source.replace(key, replacement)
 
-    # Both ABI wrappers retain their original dispatch. Capture the sequence
-    # before waiting, then hold the gate through native free and bookkeeping.
-    free = '  return mem_free_with_sequence(dptr, sequence, entry);'
-    s = replace_one(s, free, '''  probe_gate_enter(0);
-  CUresult result = mem_free_with_sequence(dptr, sequence, entry);
-  probe_gate_leave(0);
-  return result;''')
+    # Use the device already queried by the real free path. Keep both ABI
+    # dispatches and the internal UVA path, without a second driver query.
+    first = s.index('static CUresult mem_free_with_sequence(')
+    last = s.index('\n}', first)
+    body = s[first:last]
+    dispatch = '  if (entry < 0) {'
+    done = '  if (likely(ret == CUDA_SUCCESS)) {'
+    body = replace_one(body, dispatch, '  probe_gate_enter(device, 0);\n' + dispatch)
+    body = replace_one(body, done, '  probe_gate_leave(device, 0);\n' + done)
+    s = s[:first] + body + s[last:]
     before = '  c->before_ok = library_used_bytes(host_index, &c->before);'
-    s = replace_one(s, before, '  probe_gate_enter(1);\n' + before)
+    s = replace_one(s, before, '  probe_gate_enter(c->device, 1);\n' + before)
     unlock = '    unlock_gpu_device(&c->lock);\n    c->lock_held = 0;'
     pos = s.index('static void library_call_finish(')
     end = s.index('\n}', pos)
-    s = s[:pos] + replace_one(s[pos:end], unlock, '    probe_gate_leave(1);\n' + unlock) + s[end:]
-    entry = 'static CUresult _cuMemFree('
+    s = s[:pos] + replace_one(s[pos:end], unlock, '    probe_gate_leave(c->device, 1);\n' + unlock) + s[end:]
+    entry = 'static CUresult mem_free_with_sequence('
     s = replace_one(s, entry, '#include "../test/probes/library_sample_gate.h"\n' + entry)
 p.write_text(s)
 PY

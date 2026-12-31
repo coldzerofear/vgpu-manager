@@ -1,34 +1,49 @@
-/* Disposable single-device experiment only. Observers schedule the peer,
- * but the hook owns the lock and decides when sampling and frees can run. */
+/* Disposable hook experiment. Device ordinals here are process-local. */
 #include <errno.h>
 #include <pthread.h>
 #include <stdlib.h>
 
-static pthread_mutex_t probe_gate = PTHREAD_MUTEX_INITIALIZER;
-static _Thread_local unsigned probe_depth;
+#define PROBE_DEVICE_COUNT 64
+static pthread_rwlock_t probe_gates[PROBE_DEVICE_COUNT];
+static pthread_once_t probe_once = PTHREAD_ONCE_INIT;
+static _Thread_local unsigned probe_depth[PROBE_DEVICE_COUNT];
 extern void probe_gate_event(int sampling, int event) __attribute__((weak));
 
-static void probe_gate_enter(int sampling) {
-  if (probe_depth++) {
+static void probe_init_gates(void) {
+  for (int i = 0; i < PROBE_DEVICE_COUNT; ++i) {
+    if (pthread_rwlock_init(&probe_gates[i], NULL)) abort();
+  }
+}
+
+/* Sampling requires exclusive access. Independent frees share the gate. */
+static void probe_gate_enter(int device, int sampling) {
+  if ((unsigned)device >= PROBE_DEVICE_COUNT) abort();
+  if (pthread_once(&probe_once, probe_init_gates)) abort();
+  if (probe_depth[device]) {
+    /* Never silently upgrade a nested free to an exclusive sample. */
+    if (sampling) abort();
+    ++probe_depth[device];
     if (probe_gate_event) probe_gate_event(sampling, 3);
     return;
   }
-  int rc = pthread_mutex_trylock(&probe_gate);
+  pthread_rwlock_t *gate = &probe_gates[device];
+  int rc = sampling ? pthread_rwlock_trywrlock(gate) : pthread_rwlock_tryrdlock(gate);
   if (rc == EBUSY) {
     if (probe_gate_event) probe_gate_event(sampling, 1);
-    rc = pthread_mutex_lock(&probe_gate);
+    rc = sampling ? pthread_rwlock_wrlock(gate) : pthread_rwlock_rdlock(gate);
   }
   if (rc) abort();
+  probe_depth[device] = 1;
   if (probe_gate_event) probe_gate_event(sampling, 2);
 }
 
-static void probe_gate_leave(int sampling) {
-  if (!probe_depth) abort();
-  if (probe_depth > 1) {
-    --probe_depth;
+static void probe_gate_leave(int device, int sampling) {
+  if ((unsigned)device >= PROBE_DEVICE_COUNT || !probe_depth[device]) abort();
+  if (probe_depth[device] > 1) {
+    --probe_depth[device];
     return;
   }
   if (probe_gate_event) probe_gate_event(sampling, 4);
-  if (pthread_mutex_unlock(&probe_gate)) abort();
-  --probe_depth;
+  if (pthread_rwlock_unlock(&probe_gates[device])) abort();
+  probe_depth[device] = 0;
 }
