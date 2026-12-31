@@ -1,5 +1,9 @@
 # Probes
 
+### CUDA Library 与 Module 驻留对照
+
+Windows 原生对照使用 `probe_library_growth_windows.ps1`。独立进程分别验证 EAGER 和 LAZY，加载同一份含 128 MiB 全局变量的 PTX。输出的五次可用显存采样依次位于加载前、加载后、获取全局变量后、写入同步后和卸载同步后。设备级可用量受并发活动影响，不能用于认定进程归属或限额是否有效。
+
 Checks too slow or too dependent on the machine for `run_all_tests.sh`, which never
 runs them. `make test-probes` builds and runs them; they need a GPU, take several
 minutes, and on a bare host need root for the reclaim probe's pid list.
