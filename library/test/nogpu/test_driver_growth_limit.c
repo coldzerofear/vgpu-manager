@@ -4401,6 +4401,90 @@ static CUresult ptx_module(CUmodule *mod, CUlibrary library) {
   return proof == MODULE_READY ? lazy_materialize() : CUDA_SUCCESS;
 }
 
+/* Finish native work, then let a second thread retire the handle before
+ * the wrapper can publish its observation. No concurrent fake-state writes. */
+enum retirement_case { RETIRE_LIBRARY, RETIRE_CTX, RETIRE_OTHER, RETIRE_FAILED, RETIRE_WRAP };
+static enum retirement_case retire_case;
+static CUresult retire_unload(CUlibrary lib) {
+  return lib == LIBRARY ? CUDA_SUCCESS : CUDA_ERROR_INVALID_HANDLE;
+}
+static CUresult retire_destroy(CUcontext ctx) {
+  (void)ctx;
+  return retire_case == RETIRE_FAILED ? CUDA_ERROR_INVALID_CONTEXT : CUDA_SUCCESS;
+}
+static void *retire_worker(void *arg) {
+  CUresult *ret = arg;
+  if (retire_case == RETIRE_LIBRARY) {
+    *ret = cuLibraryUnload(LIBRARY);
+  } else {
+    *ret = cuCtxDestroy_v2(retire_case == RETIRE_OTHER ? CTX_B : CTX);
+    if (retire_case == RETIRE_WRAP)
+      for (int i = 0; i < 260; ++i) cuCtxDestroy_v2(CTX_B);
+  }
+  return NULL;
+}
+static void retire_interleave(void) {
+  pthread_t t;
+  CUresult ret = CUDA_ERROR_UNKNOWN;
+  int rc = pthread_create(&t, NULL, retire_worker, &ret);
+  CHECK(!rc, "retirement worker creation");
+  if (!rc) {
+    pthread_join(t, NULL);
+    CHECK(ret == (retire_case == RETIRE_FAILED ? CUDA_ERROR_INVALID_CONTEXT : CUDA_SUCCESS),
+          "retirement result %d", ret);
+  }
+}
+static CUresult delayed_module(CUmodule *out, CUlibrary library) {
+  (void)library;
+  *out = MOD;
+  retire_interleave();
+  g_used += 128 * MIB;
+  return CUDA_SUCCESS;
+}
+static CUresult delayed_kernel(CUkernel *out, CUlibrary library, const char *name) {
+  CUresult ret = drv_library_get_kernel(out, library, name);
+  retire_interleave();
+  return ret;
+}
+static void library_late_publication(void) {
+  CUDA_FAKE(cuLibraryUnload, retire_unload);
+  CUDA_FAKE(cuCtxDestroy_v2, retire_destroy);
+  alarm(15);
+  for (retire_case = RETIRE_LIBRARY; retire_case <= RETIRE_WRAP; ++retire_case) {
+    state(LIMIT - 160 * MIB, 0);
+    CUDA_FAKE(cuLibraryGetModule, delayed_module);
+    CUmodule mod = NULL;
+    CHECK(cuLibraryGetModule(&mod, LIBRARY) == CUDA_SUCCESS && mod == MOD && device_lock_free(),
+          "late module %d", retire_case);
+    int retained = retire_case == RETIRE_OTHER || retire_case == RETIRE_FAILED;
+    CUDA_FAKE(cuLibraryGetModule, drv_library_get_module);
+    g_lazy_takes = 0;
+    g_lock_free_in_call = -1;
+    CHECK(cuLibraryGetModule(&mod, LIBRARY) == CUDA_SUCCESS && g_lock_free_in_call == retained,
+          "late residency %d lock free=%d", retire_case, g_lock_free_in_call);
+    g_current_ctx = CTX_C;
+    CUresult ret = cuLibraryGetModule(&mod, LIBRARY);
+    CHECK(ret == (retained ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS),
+          "late cost %d ret=%d", retire_case, ret);
+    CHECK(cuLibraryUnload(LIBRARY) == CUDA_SUCCESS && device_lock_free(), "retirement cleanup");
+  }
+  state(0, 0);
+  retire_case = RETIRE_LIBRARY;
+  CUDA_FAKE(cuLibraryGetKernel, delayed_kernel);
+  CUDA_FAKE(cuKernelGetLibrary, drv_library_get_library);
+  CUkernel k = NULL;
+  CUfunction fn = NULL;
+  CHECK(cuLibraryGetKernel(&k, LIBRARY, "touch") == CUDA_SUCCESS && k == KERNEL, "late kernel");
+  int before = g_kernel_get_library_calls;
+  CHECK(cuKernelGetFunction(&fn, k) == CUDA_SUCCESS && g_kernel_get_library_calls == before + 1,
+        "reused kernel must resolve its owner again");
+  CHECK(cuLibraryUnload(LIBRARY) == CUDA_SUCCESS, "kernel cleanup");
+  CUDA_FAKE(cuLibraryGetKernel, drv_library_get_kernel);
+  CUDA_FAKE(cuLibraryUnload, drv_library_unload);
+  CUDA_FAKE(cuCtxDestroy_v2, drv_ctx_destroy);
+  alarm(0);
+}
+
 static void library_module_proof(void) {
   install_ptx_driver();
   ptx_case_id = PTX_CASES;
@@ -4537,5 +4621,6 @@ int main(void) {
   library_ptx_fallbacks();
   library_file_prediction();
   library_module_proof();
+  library_late_publication();
   return test_report("test_driver_growth_limit");
 }

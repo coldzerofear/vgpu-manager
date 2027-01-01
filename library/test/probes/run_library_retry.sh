@@ -60,7 +60,7 @@ static CUcontext retry_context;
   }
   memory_path_t admission = MEMORY_PATH_GPU;
   if (known && !retry) {''')
-    record = '      library_cost_record(c->library, c->device, after - c->before);'
+    record = '      library_cost_record(c, after - c->before);'
     replace(record, record + '''
       if (c->global_lookup && ret == CUDA_ERROR_NOT_FOUND) {
         retry_library = c->library;

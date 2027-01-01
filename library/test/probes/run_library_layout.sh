@@ -33,7 +33,7 @@ part = part.replace(key, '''  ret = library_load_finish(growth, library, ret);
     CUdevice device;
     size_t cost = probe_cubin_budget(fileName);
     if (cost && CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device) == CUDA_SUCCESS)
-      library_cost_record(*library, device, cost);
+      library_cost_update(*library, device, cost, 0);
   }
 ''')
 data = s[:start]
@@ -46,7 +46,7 @@ data = data.replace(key, '''  ret = library_load_finish(growth, library, ret);
     CUdevice device;
     size_t cost = probe_data_budget(code);
     if (cost && CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device) == CUDA_SUCCESS)
-      library_cost_record(*library, device, cost);
+      library_cost_update(*library, device, cost, 0);
   }
 ''')
 p.write_text(data + part + s[end:])

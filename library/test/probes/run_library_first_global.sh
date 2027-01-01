@@ -63,7 +63,7 @@ if sys.argv[2] == '1':
   extern int probe_lazy_loading(void) __attribute__((weak));
   if (ret == CUDA_SUCCESS && c.lock_held && reported && *reported &&
       probe_lazy_loading && probe_lazy_loading()) {
-    library_cost_record(library, device, *reported);
+    library_cost_update(library, device, *reported, 0);
   }''')
 if sys.argv[2] in ('2', '4', '6', '7'):
     begin = '  CUresult ret = CUDA_ENTRY_CHECK('
@@ -165,7 +165,7 @@ if sys.argv[2] in ('9', '10', '11', '12', '13', '14', '15', '16', '17', '18'):
     inject(after, '''    unsigned epoch;
     int after_ok = pair_usage(c->host_index, &after, &epoch) &&
                    c->before_ok && epoch == c->pool_epoch;''')
-    record = '      library_cost_record(c->library, c->device, after - c->before);'
+    record = '      library_cost_record(c, after - c->before);'
     inject(record, record + '''
       extern void probe_learned(size_t) __attribute__((weak));
       if (probe_learned) probe_learned(after - c->before);''')
@@ -279,7 +279,7 @@ if sys.argv[2] in ('9', '10', '11', '12', '13', '14', '15', '16', '17', '18'):
   if (tentative.matched && valid && used <= tentative.post &&
       tentative.post - used == tentative.bytes && tentative.growth > tentative.bytes) {
     confirmed = tentative.growth - tentative.bytes;
-    library_cost_record(tentative.library, tentative.dev, confirmed);
+    library_cost_update(tentative.library, tentative.dev, confirmed, 0);
     tentative.library = NULL;
   }
   tentative.owner = NULL;
@@ -308,7 +308,7 @@ if sys.argv[2] in ('9', '10', '11', '12', '13', '14', '15', '16', '17', '18'):
         tentative.growth = after - c->before;
         deferred = 1;
       }
-      if (!deferred) library_cost_record(c->library, c->device, after - c->before);''')
+      if (!deferred) library_cost_record(c, after - c->before);''')
                 if sys.argv[2] in ('17', '18'):
                     # The pre-sample excluded both pools. Retain all post-sample
                     # bytes when the pool correction is unavailable.
