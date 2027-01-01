@@ -313,9 +313,17 @@ void probe_learned(size_t bytes) {
   learned = bytes;
 }
 
+static size_t peer_request;
+static CUresult peer_result;
+
 static void *release_peer(void *unused) {
   (void)unused;
   CHECK(cuCtxSetCurrent(peer));
+  if (peer_request) {
+    peer_result = cuMemAlloc(&external, peer_request);
+    CHECK(cuCtxSetCurrent(NULL));
+    return NULL;
+  }
   if (delayed_async) {
     REQUIRE(cuStreamQuery(held_stream) == CUDA_ERROR_NOT_READY);
     REQUIRE(!sem_post(&resume));
@@ -553,7 +561,7 @@ int probe_lazy_loading(void) {
 
 /* In EAGER mode the library backs both contexts, a module only its
  * current one. Trim the peer pool after CUDA returns, before admission. */
-static int eager_overlap(int library, int partial) {
+static int eager_overlap(int library, int partial, int allocate) {
   CUdevice dev;
   CHECK(cuInit(0));
   CHECK(cuDeviceGet(&dev, 0));
@@ -562,6 +570,45 @@ static int eager_overlap(int library, int partial) {
   CUmoduleLoadingMode mode;
   CHECK(cuModuleGetLoadingMode(&mode));
   REQUIRE(mode == CU_MODULE_EAGER_LOADING);
+  if (allocate) {
+    size_t growth = library ? 2 * SIZE : SIZE;
+    CHECK(cuCtxSetCurrent(first));
+    size_t initial = available();
+    size_t target = growth + (partial ? 64 : 160) * MIB;
+    REQUIRE(initial > target);
+    CUdeviceptr filler;
+    const size_t grain = 2 * MIB;
+    size_t fill = (initial - target) / grain * grain;
+    CHECK(cuMemAlloc(&filler, fill));
+    size_t room = available();
+    REQUIRE(room == initial - fill);
+    CUmodule mod = NULL;
+    CUlibrary lib = NULL;
+    peer_request = SIZE;
+    peer_result = CUDA_ERROR_UNKNOWN;
+    armed = 1;
+    if (library) CHECK(cuLibraryLoadData(&lib, image, NULL, NULL, 0, NULL, NULL, 0));
+    else CHECK(cuModuleLoadData(&mod, image));
+    CUcontext current;
+    CHECK(cuCtxGetCurrent(&current));
+    REQUIRE(current == first && hits == 1 && !armed);
+    REQUIRE(peer_result == (partial ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS));
+    size_t charged = partial ? 0 : peer_request;
+    REQUIRE(available() == room - growth - charged);
+    if (library) CHECK(cuLibraryUnload(lib));
+    else CHECK(cuModuleUnload(mod));
+    REQUIRE(available() == room - charged);
+    CHECK(cuCtxSetCurrent(peer));
+    if (partial) CHECK(cuMemAlloc(&external, peer_request));
+    REQUIRE(available() == room - peer_request);
+    CHECK(cuMemFree(external));
+    CHECK(cuCtxSetCurrent(first));
+    CHECK(cuMemFree(filler));
+    REQUIRE(available() == initial);
+    CHECK(cuCtxDestroy(peer));
+    CHECK(cuCtxDestroy(first));
+    return 0;
+  }
   CUmemPoolProps props = {0};
   props.allocType = CU_MEM_ALLOCATION_TYPE_PINNED;
   props.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
@@ -616,7 +663,8 @@ int main(int argc, char **argv) {
   setbuf(stdout, NULL);
   alarm(45);
   if (!strncmp(argv[1], "load-", 5))
-    return eager_overlap(strstr(argv[1], "library") != NULL, strstr(argv[1], "partial") != NULL);
+    return eager_overlap(strstr(argv[1], "library") != NULL, strstr(argv[1], "partial") != NULL,
+                         strstr(argv[1], "alloc") != NULL);
   int eager = !strcmp(argv[1], "eager");
   int inspect = !strcmp(argv[1], "inspect");
   early = !strcmp(argv[1], "dual-early");

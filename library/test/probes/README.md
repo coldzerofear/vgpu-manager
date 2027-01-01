@@ -26,7 +26,9 @@
 
 ### 加载回滚与异步池交错
 
-在单卡 1024 MiB、非超售的隔离环境执行 `bash library/test/probes/run_library_first_global.sh --load-overlap`。临时构建在原生加载成功后、按设备复核额度前插入同步点。两个 context 属于同一进程，另一个线程只回收已同步且仍保留 backing 的显式池。GTX 1050 Ti、580.196.07、EAGER 模式下，Module 在当前 context 驻留 128 MiB，Library 在两个 context 共驻留 256 MiB。
+在单卡 1024 MiB、非超售的隔离环境执行 `bash library/test/probes/run_library_first_global.sh --load-overlap`。临时构建在原生加载成功后、按设备复核额度前插入同步点。两个 context 属于同一进程，另一个线程执行独立分配或回收已同步且仍保留 backing 的显式池。GTX 1050 Ti、580.196.07、EAGER 模式下，Module 在当前 context 驻留 128 MiB，Library 在两个 context 共驻留 256 MiB。
+
+分配组按 2 MiB 向下对齐填充量。加载后余量为 160 至不足 162 MiB 时，另一 context 申请 128 MiB 应成功，卸载只退加载占用。余量为 64 至不足 66 MiB 时，申请应被拒，卸载后重试应成功。两组均核对当前 context、实际余量和最终恢复值。下表为池回收组。
 
 | 场景 | 池回收 | 预期 |
 |---|---:|---|
