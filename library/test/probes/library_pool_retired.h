@@ -101,6 +101,20 @@ static void probe_enqueued(CUdeviceptr ptr, CUstream stream) {
   }
 }
 
+#ifdef PROBE_CALIBRATE
+/* One library, one retired block, no intervening operations except the
+ * explicit drift control. Never overwrite a confirmed high-water mark. */
+static struct {
+  CUlibrary library;
+  CUdevice dev;
+  CUcontext owner;
+  int host, matched;
+  unsigned epoch;
+  size_t growth, post, bytes;
+} tentative;
+static void probe_sync_sample(int after);
+#endif
+
 static void probe_synced(void) {
   for (int i = 0; i < 2; ++i) {
     probe_block_t *b = &probe_blocks[i];

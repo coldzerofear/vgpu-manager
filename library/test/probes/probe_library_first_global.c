@@ -104,7 +104,14 @@ static size_t retired_bytes;
 static int retire_events;
 static int tail, busy, fault, capture, wrong, resolved, retry_event;
 static CUstream held_stream;
-static int queries;
+static int queries, calibrated, already, shift, sample_miss;
+static size_t confirmed;
+
+void probe_calibrated(size_t bytes) {
+  REQUIRE(++calibrated == 1);
+  confirmed = bytes;
+  printf("calibration estimate=%zu confirmed=%zu\n", learned, bytes);
+}
 int probe_query_fault(void) {
   ++queries;
   return fault;
@@ -258,6 +265,7 @@ static void *release_peer(void *unused) {
             if (busy) block_stream();
           }
           CHECK(cuMemFreeAsync(outstanding, held_stream));
+          if (already) CHECK(cuStreamSynchronize(NULL));
           if (tail) block_stream();
           if (early) CHECK(cuCtxSynchronize());
         }
@@ -418,9 +426,13 @@ int main(int argc, char **argv) {
   retry_event = strstr(argv[1], "-retry") && strcmp(argv[1], "dual-retry");
   tail = !strcmp(argv[1], "dual-tail");
   int automatic = getenv("PROBE_AUTO") != NULL;
-  int roomy = !strcmp(argv[1], "dual-headroom") || !strcmp(argv[1], "dual-busy-room");
-  busy = !strcmp(argv[1], "dual-busy-room") || !strcmp(argv[1], "dual-busy") || !strcmp(argv[1], "dual-busy-retry");
-  fault = !strcmp(argv[1], "dual-error") || !strcmp(argv[1], "dual-error-retry");
+  int transition = !strcmp(argv[1], "dual-transition");
+  int roomy = transition || !strcmp(argv[1], "dual-headroom") || !strcmp(argv[1], "dual-busy-room");
+  already = !strcmp(argv[1], "dual-already");
+  shift = !strcmp(argv[1], "dual-shift");
+  sample_miss = !strcmp(argv[1], "dual-sample-miss");
+  busy = transition || shift || sample_miss || !strcmp(argv[1], "dual-busy-room") || !strcmp(argv[1], "dual-busy") || !strcmp(argv[1], "dual-busy-retry");
+  fault = already || !strcmp(argv[1], "dual-error") || !strcmp(argv[1], "dual-error-retry");
   capture = !strcmp(argv[1], "dual-capture") || !strcmp(argv[1], "dual-capture-retry");
   wrong = !strcmp(argv[1], "dual-wrong") || !strcmp(argv[1], "dual-wrong-retry");
   pending = roomy || tail || busy || fault || capture || wrong || !strcmp(argv[1], "dual-pending");
@@ -609,11 +621,38 @@ int main(int argc, char **argv) {
     }
     printf("learn before=%zu after=%zu hits=%d\n", initial, observed, hits);
   }
+  size_t prior_room = 0;
+  if (transition) {
+    CHECK(cuCtxSetCurrent(second));
+    size_t before = available();
+    REQUIRE(before > 224 * MIB && !calibrated && learned == 256 * MIB);
+    CHECK(cuMemAlloc(&filler, before - 224 * MIB));
+    prior_room = available();
+    REQUIRE(prior_room > 192 * MIB && prior_room < 256 * MIB);
+    b = 1;
+    bytes = 1;
+    REQUIRE(cuLibraryGetGlobal(&b, &bytes, lib, "payload") == CUDA_ERROR_OUT_OF_MEMORY);
+    REQUIRE(!b && !bytes && available() == prior_room);
+    CHECK(cuMemFree(filler));
+    REQUIRE(available() == before);
+  }
   if (live && !early) {
     CHECK(cuCtxSetCurrent(peer));
     if (pending) {
       if (!resolved && getenv("PROBE_RETIRED")) REQUIRE(retire_events == 1 && retired_bytes == SIZE / 2);
+      CUdeviceptr noise = 0;
+      if (shift) CHECK(cuMemAlloc(&noise, 16 * MIB));
+      if (sample_miss) missing = 4;
+      REQUIRE(!calibrated);
       CHECK(cuCtxSynchronize());
+      if (noise) CHECK(cuMemFree(noise));
+      if (getenv("PROBE_CALIBRATE") && !resolved) {
+        REQUIRE(calibrated == 1);
+        if (already) REQUIRE(learned == 192 * MIB && !confirmed);
+        if (shift || sample_miss) REQUIRE(!confirmed);
+        if (confirmed) REQUIRE(confirmed == 192 * MIB && learned == 256 * MIB);
+        if (busy && roomy) REQUIRE(confirmed == 192 * MIB);
+      }
       if (held_stream) {
         CHECK(cuStreamDestroy(held_stream));
         REQUIRE(!sem_destroy(&started) && !sem_destroy(&resume));
@@ -635,6 +674,7 @@ int main(int argc, char **argv) {
   REQUIRE(free_bytes > target);
   CHECK(cuMemAlloc(&filler, free_bytes - target));
   size_t room = available();
+  if (transition) REQUIRE(prior_room == room);
   if (roomy) REQUIRE(room > 192 * MIB && room < 256 * MIB);
   else REQUIRE(combined ? (room > SIZE && room < 192 * MIB) : (room > 0 && room < SIZE));
   b = 1;
@@ -661,7 +701,7 @@ int main(int argc, char **argv) {
     CHECK(cuCtxSynchronize());
   } else REQUIRE(!b && !bytes);
   printf("case=%s room=%zu result=%d after=%zu\n", argv[1], room, result, available());
-  if (roomy) REQUIRE(result == (learned > room ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS));
+  if (roomy) REQUIRE(result == ((confirmed ? confirmed : learned) > room ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS));
   if (!roomy && ((automatic && pending) || resolved)) REQUIRE(result == CUDA_ERROR_OUT_OF_MEMORY);
   if (result == CUDA_ERROR_OUT_OF_MEMORY) REQUIRE(available() == room);
   CHECK(cuMemFree(filler));
