@@ -106,13 +106,16 @@ The native control uses a 961 MiB filler and reports physical free memory;
 the preload runs fill the configured quota until exactly 16 MiB remains.
 Run each case in a fresh process; unsupported SM resource queries exit 77.
 
-Run `probe_async_pool_quota{,_ptsz} default|explicit idle|live|same|wait|independent|capture|race|undo`.
+Run `probe_async_pool_quota{,_ptsz} default|explicit|current idle|live|same|wait|independent|capture|race|undo`.
+The `current` case installs a private pool, calls ordinary async allocation,
+and verifies the original pool is restored before destroying the private pool.
 Without preload it checks the driver's reuse/growth behavior; with preload,
 use a 1024 MiB quota without overselling. The probe targets 34 MiB of quota room
 after rounding the filler down to the device granularity. It verifies a 64 MiB
 increase in pool backing, an equal drop in headroom and less than one block
-remaining. Its preload assertions describe the
-current baseline, including false OOMs for `idle`, `same` and `wait`. `undo`
+remaining. Under preload, `idle` must succeed and exactly one `race` submission
+must succeed without increasing the pool high-water mark or reducing headroom.
+Pending frees in `same` and `wait` still trigger conservative OOMs. `undo`
 runs natively only. Each invocation uses a fresh process and trims after
 synchronizing; a timeout around the process detects accidental synchronization
 while the host callback deliberately blocks its stream.

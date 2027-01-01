@@ -82,12 +82,13 @@ int main(int argc, char **argv) {
   puts("SKIP (requires CUDA 11.2 headers)");
   return VGPU_TEST_RC_SKIP;
 #else
-  if (argc != 3 || (strcmp(argv[1], "default") && strcmp(argv[1], "explicit"))) {
-    fprintf(stderr, "usage: %s default|explicit idle|live|same|wait|independent|capture|race|undo\n", argv[0]);
+  if (argc != 3 || (strcmp(argv[1], "default") && strcmp(argv[1], "explicit") && strcmp(argv[1], "current"))) {
+    fprintf(stderr, "usage: %s default|explicit|current idle|live|same|wait|independent|capture|race|undo\n", argv[0]);
     return 2;
   }
   const char *kind = argv[2];
   const int explicit = !strcmp(argv[1], "explicit");
+  const int current = !strcmp(argv[1], "current");
   const int idle = !strcmp(kind, "idle"), live = !strcmp(kind, "live");
   const int same = !strcmp(kind, "same"), wait = !strcmp(kind, "wait");
   const int independent = !strcmp(kind, "independent"), capture = !strcmp(kind, "capture");
@@ -112,14 +113,20 @@ int main(int argc, char **argv) {
     return VGPU_TEST_RC_SKIP;
   }
   CHECK_DRV_API(CUCTX_CREATE(&ctx, 0, dev));
-  if (explicit) {
+  CUmemoryPool original;
+  CHECK_DRV_API(cuDeviceGetMemPool(&original, dev));
+  if (explicit || current) {
     CUmemPoolProps props = {.allocType = CU_MEM_ALLOCATION_TYPE_PINNED,
                             .location = {CU_MEM_LOCATION_TYPE_DEVICE, dev}};
     CHECK_DRV_API(cuMemPoolCreate(&pool, &props));
+    if (current) CHECK_DRV_API(cuDeviceSetMemPool(dev, pool));
   } else {
     CHECK_DRV_API(cuDeviceGetDefaultMemPool(&pool, dev));
   }
   CUmemoryPool target = explicit ? pool : NULL;
+  CUmemoryPool active;
+  CHECK_DRV_API(cuDeviceGetMemPool(&active, dev));
+  if (active != (explicit ? original : pool)) return 1;
   CHECK_DRV_API(cuStreamCreate(&a, CU_STREAM_NON_BLOCKING));
   CHECK_DRV_API(cuStreamCreate(&b, CU_STREAM_NON_BLOCKING));
   CHECK_DRV_API(cuEventCreate(&freed, CU_EVENT_DISABLE_TIMING));
@@ -207,8 +214,23 @@ int main(int argc, char **argv) {
     release_stream(&gate);
   }
   if (preload) {
-    ok &= ret == CUDA_ERROR_OUT_OF_MEMORY && ptr == SENTINEL && same_backing(before, after);
-    if (race) ok &= peer == CUDA_ERROR_OUT_OF_MEMORY && peer_ptr == SENTINEL;
+    ok &= same_backing(before, after);
+    if (idle || race) {
+      /* Only one block can fit after the idle pool is reclaimed. Either
+       * racing stream can win, but the loser must retain its sentinel. */
+      int won = ret == CUDA_SUCCESS && ptr && ptr != SENTINEL;
+      int lost = ret == CUDA_ERROR_OUT_OF_MEMORY && ptr == SENTINEL;
+      if (race) {
+        int peer_won = peer == CUDA_SUCCESS && peer_ptr && peer_ptr != SENTINEL;
+        int peer_lost = peer == CUDA_ERROR_OUT_OF_MEMORY && peer_ptr == SENTINEL;
+        ok &= (won && peer_lost) || (lost && peer_won);
+      } else {
+        ok &= won;
+      }
+      ok &= before.used == 0 && after.used == BLOCK;
+    } else {
+      ok &= ret == CUDA_ERROR_OUT_OF_MEMORY && ptr == SENTINEL && before.used == after.used;
+    }
   } else {
     ok &= ret == CUDA_SUCCESS && ptr != SENTINEL;
     if (race) ok &= peer == CUDA_SUCCESS && peer_ptr != SENTINEL && peer_ptr != ptr;
@@ -238,7 +260,12 @@ int main(int argc, char **argv) {
   CHECK_DRV_API(cuEventDestroy(freed));
   CHECK_DRV_API(cuStreamDestroy(b));
   CHECK_DRV_API(cuStreamDestroy(a));
-  if (explicit) CHECK_DRV_API(cuMemPoolDestroy(pool));
+  if (current) {
+    CHECK_DRV_API(cuDeviceSetMemPool(dev, original));
+    CHECK_DRV_API(cuDeviceGetMemPool(&active, dev));
+    ok &= active == original;
+  }
+  if (explicit || current) CHECK_DRV_API(cuMemPoolDestroy(pool));
   CHECK_DRV_API(cuCtxDestroy(ctx));
   return vgpu_test_verdict(!ok, 0);
 #endif
