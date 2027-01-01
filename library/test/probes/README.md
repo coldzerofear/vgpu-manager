@@ -579,3 +579,18 @@ GTX 1050 Ti、580.196.07 上，旧候选把 192 MiB 错校准为 128 MiB，第�
 dual-equal-active 仅在新候选运行。用信号量将释放线程停在驱动返回后、完成次数发布前，直到所属 context 同步返回。此时仅比较完成次数会漏掉本次变化，要求在途计数也能阻止错误校准。信号量只用于构造测试时序，检测本身不等待释放线程。
 
 计数范围仅为同进程普通释放，失败调用也会保守地使校准失效。此实验不能排除异步回收、其他进程、其他 API 或采样可见性延迟的影响，临时预算仍可能长期偏高。
+
+### 池后采样缺失时的临时预算
+
+在单卡 1024 MiB 配额下对照 `bash run_library_first_global.sh --registry-epoch` 和 `bash run_library_first_global.sh --registry-raw`。首次前采样已扣除两池保留量。后采样四次失败或池成本版本变化时，实验副本在同一设备锁内再读两次进程实占。两次相等且高于调整后的前采样时，差值仅作临时准入预算。只有两端池快照恢复且一致、成本版本仍匹配时，才从该差值中扣除仍在池内的部分。此路径不更新已确认成本。fallback bytes 表示临时预算，pair 中的 records 仍应为零。
+
+GTX 1050 Ti、580.196.07 的实测结果如下。
+
+| 场景 | 临时预算 | 第二个 context |
+|---|---|---|
+| dual-destroy、dual-persistent、dual-retire-miss | 192 MiB | 约 160 MiB 下由超额放行转为拒绝 |
+| dual-destroy-room、dual-persistent-room、dual-miss-room | 192 MiB | 约 224 MiB 下放行，两个符号均可用 |
+| dual-held-tight、dual-held-room | 192 MiB | 四次失样后恢复，识别池内 64 MiB，约 160 MiB 拒绝、224 MiB 放行 |
+| dual-tight-offline、dual-held-offline | 256 MiB | 池读数持续缺失，显式 trim 回收 64 MiB 后，约 160 MiB 拒绝、224 MiB 仍误拒 |
+
+新候选预期汇总退出码 3，逐项检查 dual-held-offline 的误拒。失样注入只针对池快照或销毁时的属性读取，进程实占查询仍可用。没有覆盖前采样失败、NVML 持续失样、读数滞后或其他显存同时释放。两次实占相同无法证明变化归属，差值只在夹具的受控条件下有意义。没有确凿证据时保留临时预算至卸载，不能按 trim 请求量直接减账。

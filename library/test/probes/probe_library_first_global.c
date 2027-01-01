@@ -105,7 +105,14 @@ static int retire_events;
 static int tail, busy, fault, capture, wrong, resolved, retry_event;
 static CUstream held_stream;
 static int queries, calibrated, already, shift, sample_miss;
-static size_t confirmed;
+static size_t confirmed, raw_budget;
+static int keep_idle;
+
+void probe_raw_budget(size_t bytes) {
+  REQUIRE(!raw_budget);
+  raw_budget = bytes;
+  printf("fallback bytes=%zu\n", bytes);
+}
 static int equal_free, released_equal, equal_active;
 static pthread_t equal_worker;
 static sem_t native_done, publish_free;
@@ -246,6 +253,7 @@ void probe_pool_event(int event) {
 int probe_pool_fault(size_t values[2]) {
   ++reads;
   if (!hits) REQUIRE(values[0] == SIZE / 2 && values[1] == SIZE / 2);
+  else if (keep_idle) REQUIRE(values[0] + values[1] == SIZE / 2);
   else REQUIRE(!values[0] && !values[1]);
   if (hits && missing) {
     --missing;
@@ -276,7 +284,7 @@ static void *release_peer(void *unused) {
         CHECK(cuMemPoolGetAttribute(other_pool, CU_MEMPOOL_ATTR_USED_MEM_CURRENT, &value));
         REQUIRE(value == SIZE / 2);
       }
-      if (!destroy_peer) {
+      if (!destroy_peer && !keep_idle) {
         CHECK(cuMemPoolTrimTo(other_pool, 0));
         CHECK(cuMemPoolGetAttribute(other_pool, CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT, &value));
         REQUIRE(value == 0);
@@ -466,17 +474,22 @@ int main(int argc, char **argv) {
   capture = !strcmp(argv[1], "dual-capture") || !strcmp(argv[1], "dual-capture-retry");
   wrong = !strcmp(argv[1], "dual-wrong") || !strcmp(argv[1], "dual-wrong-retry");
   pending = roomy || tail || busy || fault || capture || wrong || !strcmp(argv[1], "dual-pending");
+  int raw = getenv("PROBE_RAW") != NULL;
+  int offline = !strcmp(argv[1], "dual-held-offline") || !strcmp(argv[1], "dual-tight-offline");
+  keep_idle = offline || !strcmp(argv[1], "dual-held-room") || !strcmp(argv[1], "dual-held-tight");
+  roomy |= !strcmp(argv[1], "dual-held-offline") || !strcmp(argv[1], "dual-held-room") || !strcmp(argv[1], "dual-miss-room") ||
+           !strcmp(argv[1], "dual-destroy-room") || !strcmp(argv[1], "dual-persistent-room");
   live = early || pending || !strcmp(argv[1], "dual-live");
-  destroy_peer = live || !strcmp(argv[1], "dual-destroy");
-  retire_miss = !strcmp(argv[1], "dual-retire-miss");
+  destroy_peer = live || !strcmp(argv[1], "dual-destroy-room") || !strcmp(argv[1], "dual-destroy");
+  retire_miss = !strcmp(argv[1], "dual-miss-room") || !strcmp(argv[1], "dual-retire-miss");
   retire_empty = retire_miss || !strcmp(argv[1], "dual-empty");
-  int persistent = !strcmp(argv[1], "dual-persistent");
+  int persistent = keep_idle || !strcmp(argv[1], "dual-persistent-room") || !strcmp(argv[1], "dual-persistent");
   int lost = !strcmp(argv[1], "dual-lost");
   int retry_read = !strcmp(argv[1], "dual-retry");
   int drift = !strcmp(argv[1], "dual-drift");
   race = !strcmp(argv[1], "dual-race");
   dual = persistent || race || retire_empty || destroy_peer || lost || retry_read || drift || !strcmp(argv[1], "dual-trim");
-  missing = persistent ? 4 : lost ? 3 : retry_read;
+  missing = offline ? 100 : persistent ? 4 : lost ? 3 : retry_read;
   unstable = drift;
   int combined = dual || !strcmp(argv[1], "multi-control") || !strcmp(argv[1], "multi-release") ||
                  !strcmp(argv[1], "multi-trim") || !strcmp(argv[1], "multi-partial");
@@ -616,6 +629,10 @@ int main(int argc, char **argv) {
       if (recovery && lost) expected_reads = 7;
       if (recovery && persistent) expected_reads = 6;
       printf("pair reads=%d records=%d cost=%zu generation=%u\n", reads, recorded, learned, generation);
+      if (raw && !valid) {
+        expected_reads += 2;
+        REQUIRE(raw_budget == (offline ? 256 : 192) * MIB);
+      } else REQUIRE(!raw_budget);
       if (race) REQUIRE(blocked && joined);
       REQUIRE(reads == expected_reads);
       REQUIRE(generation == (unsigned)destroy_peer);
@@ -640,6 +657,7 @@ int main(int argc, char **argv) {
       REQUIRE(extra && extra_bytes == 64 * MIB);
       size_t released = (trim || release) ? release_bytes : 0;
       if (resolved) REQUIRE(initial - observed == 64 * MIB);
+      if (keep_idle) released -= SIZE / 2;
       if (live && !early) released -= SIZE / 2;
       if (pending) {
         REQUIRE(initial >= observed);
@@ -651,6 +669,13 @@ int main(int argc, char **argv) {
              (long long)observed - (long long)available());
     }
     printf("learn before=%zu after=%zu hits=%d\n", initial, observed, hits);
+  }
+  if (keep_idle) {
+    CHECK(cuCtxSetCurrent(peer));
+    size_t before_trim = available();
+    CHECK(cuMemPoolTrimTo(other_pool, 0));
+    REQUIRE(available() == before_trim + SIZE / 2);
+    keep_idle = 0;
   }
   size_t prior_room = 0;
   if (transition) {
@@ -741,7 +766,8 @@ int main(int argc, char **argv) {
     CHECK(cuCtxSynchronize());
   } else REQUIRE(!b && !bytes);
   printf("case=%s room=%zu result=%d after=%zu\n", argv[1], room, result, available());
-  if (roomy) REQUIRE(result == ((confirmed ? confirmed : learned) > room ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS));
+  size_t budget = raw_budget ? raw_budget : (confirmed ? confirmed : learned);
+  if (roomy || raw_budget) REQUIRE(result == (budget > room ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS));
   if (equal_free) REQUIRE(result == (getenv("PROBE_FREE_EPOCH") ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS));
   else if (!roomy && ((automatic && pending) || resolved)) REQUIRE(result == CUDA_ERROR_OUT_OF_MEMORY);
   if (result == CUDA_ERROR_OUT_OF_MEMORY) REQUIRE(available() == room);

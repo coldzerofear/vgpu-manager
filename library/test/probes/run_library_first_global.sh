@@ -3,7 +3,7 @@
 # Verdict 3 means a fitting request was refused.
 # Exit 2 means at least one over-budget global was usable. Exit 1 is a test error.
 set -euo pipefail
-unset LD_PRELOAD PROBE_EVENTS PROBE_AUTO PROBE_CALIBRATE PROBE_FREE_EPOCH
+unset LD_PRELOAD PROBE_EVENTS PROBE_AUTO PROBE_CALIBRATE PROBE_FREE_EPOCH PROBE_RAW
 root=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -30,7 +30,8 @@ case "${1-}" in
   --registry-auto) experiment=14; export PROBE_POOL_PAIR=1 PROBE_REGISTRY=1 PROBE_RECOVERY=1 PROBE_RETIRED=1 PROBE_AUTO=1 ;;
   --registry-calibrate) experiment=15; export PROBE_POOL_PAIR=1 PROBE_REGISTRY=1 PROBE_RECOVERY=1 PROBE_RETIRED=1 PROBE_AUTO=1 PROBE_CALIBRATE=1 ;;
   --registry-epoch) experiment=16; export PROBE_POOL_PAIR=1 PROBE_REGISTRY=1 PROBE_RECOVERY=1 PROBE_RETIRED=1 PROBE_AUTO=1 PROBE_CALIBRATE=1 PROBE_FREE_EPOCH=1 ;;
-  *) echo "Usage: $0 [--lazy-symbol-floor|--pool-delta|--free-window|--free-and-pool|--release-first|--full-window|--full-reverse|--two-pools-base|--two-pools|--registry-pools|--registry-recovery|--registry-retired|--registry-events|--registry-auto|--registry-calibrate|--registry-epoch]" >&2; exit 1 ;;
+  --registry-raw) experiment=17; export PROBE_POOL_PAIR=1 PROBE_REGISTRY=1 PROBE_RECOVERY=1 PROBE_RETIRED=1 PROBE_AUTO=1 PROBE_CALIBRATE=1 PROBE_FREE_EPOCH=1 PROBE_RAW=1 ;;
+  *) echo "Usage: $0 [--lazy-symbol-floor|--pool-delta|--free-window|--free-and-pool|--release-first|--full-window|--full-reverse|--two-pools-base|--two-pools|--registry-pools|--registry-recovery|--registry-retired|--registry-events|--registry-auto|--registry-calibrate|--registry-epoch|--registry-raw]" >&2; exit 1 ;;
 esac
 if (( $# > 1 )); then exit 1; fi
 python3 - "$hook" "$experiment" <<'PY'
@@ -138,7 +139,7 @@ if sys.argv[2] in ('6', '7'):
     s = s[:pos] + replace_one(s[pos:end], unlock, '    probe_gate_leave(c->device, 1);\n' + unlock) + s[end:]
     entry = 'static CUresult mem_free_with_sequence('
     s = replace_one(s, entry, '#include "../test/probes/library_sample_gate.h"\n' + entry)
-if sys.argv[2] in ('9', '10', '11', '12', '13', '14', '15', '16'):
+if sys.argv[2] in ('9', '10', '11', '12', '13', '14', '15', '16', '17'):
     def inject(key, replacement):
         global s
         if s.count(key) != 1:
@@ -177,7 +178,7 @@ if sys.argv[2] in ('9', '10', '11', '12', '13', '14', '15', '16'):
 }
 
 ''' + begin)
-    if sys.argv[2] in ('10', '11', '12', '13', '14', '15', '16'):
+    if sys.argv[2] in ('10', '11', '12', '13', '14', '15', '16', '17'):
         # Only the experimental copy serializes destroy against attribute
         # reads. Any change of pool membership invalidates the interval.
         entry = 'static void pool_dev_reset_after_fork(void) {'
@@ -208,7 +209,7 @@ if sys.argv[2] in ('9', '10', '11', '12', '13', '14', '15', '16'):
         inject('    unsigned first, last;', '    unsigned first, last, cost_first, cost_last;')
         inject('dev, left, &first)', 'dev, left, &first, &cost_first)')
         inject('dev, right, &last)', 'dev, right, &last, &cost_last)')
-        if sys.argv[2] in ('11', '12', '13', '14', '15', '16'):
+        if sys.argv[2] in ('11', '12', '13', '14', '15', '16', '17'):
             inject('      ++probe_pool_revision;', '      ++probe_pool_revision;\n      ++probe_cost_revision;')
             inject('static void pool_dev_forget(CUmemoryPool pool, uint64_t generation)',
                    'static void pool_dev_forget(CUmemoryPool pool, uint64_t generation, int empty)')
@@ -226,9 +227,9 @@ if sys.argv[2] in ('9', '10', '11', '12', '13', '14', '15', '16'):
             pos = s.index('static int pair_usage(')
             end = s.index('\n}', pos)
             s = s[:pos] + s[pos:end].replace('attempt < 3', 'attempt < (post ? 4 : 3)') + s[end:]
-        if sys.argv[2] in ('12', '13', '14', '15', '16'):
-            if sys.argv[2] in ('15', '16'):
-                if sys.argv[2] == '16':
+        if sys.argv[2] in ('12', '13', '14', '15', '16', '17'):
+            if sys.argv[2] in ('15', '16', '17'):
+                if sys.argv[2] in ('16', '17'):
                     inject(entry, '#define PROBE_FREE_EPOCH 1\n' + entry)
                     inject('  return mem_free_with_sequence(dptr, sequence, entry);', '''  __atomic_add_fetch(&probe_active_frees, 1, __ATOMIC_SEQ_CST);
   CUresult result = mem_free_with_sequence(dptr, sequence, entry);
@@ -298,13 +299,39 @@ if sys.argv[2] in ('9', '10', '11', '12', '13', '14', '15', '16'):
         deferred = 1;
       }
       if (!deferred) library_cost_record(c->library, c->device, after - c->before);''')
+                if sys.argv[2] == '17':
+                    # The pre-sample excluded both pools. Retain all post-sample
+                    # bytes when the pool correction is unavailable.
+                    end_pair = '                   c->before_ok && epoch == c->pool_epoch;'
+                    inject(end_pair, end_pair + '''
+    if (!after_ok && c->before_ok && !tentative.library && !capture_reg_any()) {
+      extern void probe_raw_budget(size_t) __attribute__((weak));
+      size_t first, last, left[2], right[2];
+      unsigned rev, end_rev, cost_rev, end_cost;
+      int left_ok = probe_registry_snapshot(c->device, left, &rev, &cost_rev);
+      if (library_used_bytes(c->host_index, &first) &&
+          library_used_bytes(c->host_index, &last) && first == last && last > c->before) {
+        tentative.library = c->library;
+        tentative.dev = c->device;
+        tentative.owner = NULL;
+        size_t growth = last - c->before;
+        if (probe_registry_snapshot(c->device, right, &end_rev, &end_cost) &&
+            left_ok && rev == end_rev && cost_rev == end_cost && cost_rev == c->pool_epoch &&
+            left[0] == right[0] && left[1] == right[1] &&
+            left[0] < growth && left[1] < growth - left[0]) {
+          growth -= left[0] + left[1];
+        }
+        tentative.growth = growth;
+        if (probe_raw_budget) probe_raw_budget(tentative.growth);
+      }
+    }''')
                 unload = 'static void library_unload_forget(CUlibrary library) {'
                 inject(unload, unload + '\n  if (tentative.library == library) tentative.library = NULL;')
-            if sys.argv[2] in ('14', '15', '16'):
+            if sys.argv[2] in ('14', '15', '16', '17'):
                 inject(entry, '#define PROBE_AUTO 1\n' + entry)
                 inject('    unsigned epoch;\n    int after_ok = pair_usage(',
                        '    probe_finish_events();\n    unsigned epoch;\n    int after_ok = pair_usage(')
-            if sys.argv[2] in ('13', '14', '15', '16'):
+            if sys.argv[2] in ('13', '14', '15', '16', '17'):
                 inject(entry, '#define PROBE_EVENTS 1\n' + entry)
             inject(entry, '#include "../test/probes/library_pool_retired.h"\n' + entry)
 
@@ -352,7 +379,8 @@ if (( experiment == 13 )); then scenarios+=(dual-tail dual-error dual-capture du
                                       dual-error-retry dual-capture-retry dual-wrong-retry dual-busy-retry); fi
 if (( experiment >= 14 )); then scenarios+=(dual-tail dual-error dual-busy dual-headroom dual-busy-room); fi
 if (( experiment >= 15 )); then scenarios+=(dual-already dual-shift dual-sample-miss dual-transition dual-equal-free); fi
-if (( experiment == 16 )); then scenarios+=(dual-equal-active); fi
+if (( experiment >= 16 )); then scenarios+=(dual-equal-active); fi
+if (( experiment == 17 )); then scenarios+=(dual-miss-room dual-destroy-room dual-persistent-room dual-held-room dual-held-tight dual-held-offline dual-tight-offline); fi
 for scenario in "${scenarios[@]}"; do
   export CUDA_MODULE_LOADING=LAZY
   if [[ $scenario == eager ]]; then export CUDA_MODULE_LOADING=EAGER; fi
