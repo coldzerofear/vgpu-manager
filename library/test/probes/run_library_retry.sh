@@ -44,15 +44,15 @@ static CUcontext retry_context;
 ''' + begin)
     replace('  int mark_resident;', '  int mark_resident;\n  int global_lookup;')
     replace('  c->mark_resident = 0;', '  c->mark_resident = 0;\n  c->global_lookup = 0;')
-    check = '  if (known &&\n      prepare_memory_allocation(device, cost, 0, &host_index, &c->lock) == MEMORY_PATH_OOM) {'
+    check = '  memory_path_t admission = MEMORY_PATH_GPU;\n  if (known) {'
     replace(check, '''  c->global_lookup = !strcmp(what, "library global");
   int retry = c->global_lookup && retry_library == library && retry_context == ctx;
   if (retry) {
     retry_library = NULL;
     retry_context = NULL;
   }
-  if (known && !retry &&
-      prepare_memory_allocation(device, cost, 0, &host_index, &c->lock) == MEMORY_PATH_OOM) {''')
+  memory_path_t admission = MEMORY_PATH_GPU;
+  if (known && !retry) {''')
     record = '      library_cost_record(c->library, c->device, after - c->before);'
     replace(record, record + '''
       if (c->global_lookup && ret == CUDA_ERROR_NOT_FOUND) {

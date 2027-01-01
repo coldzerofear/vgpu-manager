@@ -4073,6 +4073,82 @@ static void async_reclaim_faults(void) {
   }
 }
 
+static void library_lock_recovery(void) {
+  char path[PATH_MAX];
+  snprintf(path, sizeof(path), LOCK_FILE_FORMAT, session_path(SESSION_LOCK_DIR), 0);
+  state(64 * MIB, 0);
+  g_lazy_takes = 128 * MIB;
+  CUlibrary library;
+  CUkernel kernel;
+  lazy_fixture(&library, &kernel, "driver fixture");
+  g_current_ctx = CTX;
+  REQUIRE(unlink(path) == 0 || errno == ENOENT, "clear library lock");
+  REQUIRE(!mkdir(path, 0755), "block library lock");
+  g_lock_probe_may_fail = 1;
+  for (int i = 0; i < (int)ENTRY_COUNT; ++i) {
+    lazy_entry_out_t out;
+    lazy_entry_arm(&out);
+    CUresult ret = call_lazy_entry(i, library, kernel, &out);
+    CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && lazy_entry_outputs_cleared(i, &out) &&
+          !lazy_entry_calls(i) && !g_lazy_loaded_mask,
+          "%s proceeded without the library lock: %d", lazy_entry_name(i), ret);
+  }
+  CUfunction fn = (CUfunction)0xdead;
+  CUresult ret = cuKernelGetFunction(&fn, kernel);
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && !fn && !g_kernel_get_calls && !g_lazy_loaded_mask,
+        "function proceeded without the library lock: %d", ret);
+  REQUIRE(!rmdir(path), "restore library lock");
+  g_lock_probe_may_fail = 0;
+  CHECK(cuKernelGetFunction(&fn, kernel) == CUDA_SUCCESS && fn == FUNCTION &&
+        g_used == 192 * MIB && device_lock_free(), "library lock recovery failed");
+  CHECK(cuLibraryUnload(library) == CUDA_SUCCESS && g_used == 64 * MIB, "library lock cleanup");
+}
+
+static void library_partial_samples(void) {
+  for (int graphics = 0; graphics <= 1; ++graphics) {
+    for (unsigned mask = 1; mask <= 2; ++mask) {
+      state(256 * MIB, 0);
+      g_lazy_takes = 128 * MIB;
+      CUlibrary library;
+      CUkernel kernel;
+      lazy_fixture(&library, &kernel, "driver fixture");
+      g_current_ctx = CTX;
+      g_nvml_compute_seq = g_nvml_graphics_seq = 0;
+      if (graphics) {
+        g_graphics_part = LIMIT;
+        g_nvml_graphics_fail_mask = mask;
+      } else {
+        g_nvml_compute_fail_mask = mask;
+      }
+      CUmodule mod = NULL;
+      CUresult ret = cuLibraryGetModule(&mod, library);
+      CHECK(ret == CUDA_SUCCESS && mod == MOD && g_nvml_failures == 1 &&
+            g_nvml_compute_seq == 3 && device_lock_free(),
+            "partial library sample graphics=%d mask=%u ret=%d samples=%d",
+            graphics, mask, ret, g_nvml_compute_seq);
+      g_nvml_compute_fail_mask = g_nvml_graphics_fail_mask = 0;
+      g_graphics_part = 0;
+      g_current_ctx = CTX_B;
+      g_used = LIMIT - 64 * MIB;
+      ret = cuLibraryGetModule(&mod, library);
+      CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && !mod && g_lazy_contexts == 1 &&
+            g_used == LIMIT - 64 * MIB && device_lock_free(), "lost library cost: %d", ret);
+      g_used = LIMIT - 160 * MIB;
+      g_nvml_compute_seq = 0;
+      g_nvml_compute_fail_mask = 3;
+      ret = cuLibraryGetModule(&mod, library);
+      CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && !mod && g_lazy_contexts == 1 &&
+            g_nvml_compute_seq == 2 && device_lock_free(), "unverified library admission: %d", ret);
+      g_nvml_compute_fail_mask = 0;
+      CHECK(cuLibraryGetModule(&mod, library) == CUDA_SUCCESS && mod == MOD &&
+            g_lazy_contexts == 2 && g_used == LIMIT - 32 * MIB && device_lock_free(),
+            "inflated library cost graphics=%d mask=%u", graphics, mask);
+      CHECK(cuLibraryUnload(library) == CUDA_SUCCESS && !g_lazy_loaded_mask,
+            "partial library sample cleanup");
+    }
+  }
+}
+
 static void library_sample_recovery(void) {
   CUlibrary library = NULL;
   CUkernel kernel = NULL;
@@ -4166,6 +4242,8 @@ int main(void) {
   capture_charge_identity();
   capture_interleaving();
   library_sample_recovery();
+  library_lock_recovery();
+  library_partial_samples();
   capture_trim_faults();
   async_reclaim_faults();
   return test_report("test_driver_growth_limit");

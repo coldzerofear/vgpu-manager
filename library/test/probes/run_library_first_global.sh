@@ -393,9 +393,9 @@ if sys.argv[2] == '18':
         unavailable.epoch = c->pool_epoch;
         unavailable.before = c->before;
       }''')
-    check = '  if (known &&\n      prepare_memory_allocation(device, cost, 0, &host_index, &c->lock) == MEMORY_PATH_OOM) {'
+    check = '  if (admission != MEMORY_PATH_GPU) {'
     inject(check, '''  if ((unavailable.library == library && unavailable.device == device) ||
-      (known && prepare_memory_allocation(device, cost, 0, &host_index, &c->lock) == MEMORY_PATH_OOM)) {''')
+      admission != MEMORY_PATH_GPU) {''')
     # State is defined after the cache helpers, so clear it at the unload call.
     forget = 'library_unload_forget(library);'
     inject(forget, '''{

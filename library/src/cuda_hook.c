@@ -9079,7 +9079,20 @@ static void library_unload_forget(CUlibrary library) {
 }
 
 static int library_used_bytes(int host_index, size_t *used) {
-  return get_used_gpu_memory_by_host_index(host_index, used) == 0;
+  int index = get_nvml_device_index_by_host_index(host_index);
+  if (index < 0) return 0;
+  /* A partial baseline inflates the learned cost, a partial resample can
+   * erase it. Retry a whole snapshot, never combine two incomplete lists. */
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    memory_sample_t status = MEMORY_SAMPLE_INCOMPLETE;
+    size_t bytes = 0;
+    if (get_used_gpu_memory_by_nvml_index(index, &bytes, NULL, &status) == 0 &&
+        status == MEMORY_SAMPLE_COMPLETE) {
+      *used = bytes;
+      return 1;
+    }
+  }
+  return 0;
 }
 
 typedef enum {
@@ -9140,7 +9153,10 @@ static library_call_action_t library_call_begin(library_call_t *c, CUlibrary lib
    * still matches what the driver takes; the much longer module load already
    * runs outside the lock. Re-read the cache after taking it: another thread
    * may have loaded this context or learned the cost while we waited. */
-  lock_gpu_device(&c->lock, host_index);
+  if (lock_gpu_device(&c->lock, host_index) < 0) {
+    LOGGER(WARNING, "%s refused: cannot serialize first use on device %d", what, device);
+    return LIBRARY_CALL_REFUSED;
+  }
   c->lock_held = 1;
   library_cache_state(library, device, ctx, &resident, &known, &cost);
   if (resident) {
@@ -9149,10 +9165,13 @@ static library_call_action_t library_call_begin(library_call_t *c, CUlibrary lib
     return LIBRARY_CALL_DIRECT;
   }
 
-  if (known &&
-      prepare_memory_allocation(device, cost, 0, &host_index, &c->lock) == MEMORY_PATH_OOM) {
-    metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
-    LOGGER(VERBOSE, "%s refused: device %d lacks %zu bytes for a fresh context", what, device, cost);
+  memory_path_t admission = MEMORY_PATH_GPU;
+  if (known) {
+    admission = prepare_allocation(device, NULL, cost, 0, 0, NULL, 0, &host_index, &c->lock, NULL, 1);
+  }
+  if (admission != MEMORY_PATH_GPU) {
+    if (admission == MEMORY_PATH_OOM) metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
+    LOGGER(VERBOSE, "%s refused: cannot confirm %zu bytes free on device %d", what, cost, device);
     unlock_gpu_device(&c->lock);
     c->lock_held = 0;
     return LIBRARY_CALL_REFUSED;
@@ -9390,7 +9409,9 @@ static void library_load_begin(driver_growth_t growth[MAX_DEVICE_COUNT], CUlibra
     driver_growth_t *sample = &growth[host_index];
     sample->device = device;
     sample->host_index = host_index;
-    sample->limited = library_used_bytes(host_index, &sample->used);
+    /* Preserve the load-time rollback baseline. Unlike a learned cost this
+     * value is local to this load and isn't reused by other contexts. */
+    sample->limited = get_used_gpu_memory_by_host_index(host_index, &sample->used) == 0;
   }
 }
 
