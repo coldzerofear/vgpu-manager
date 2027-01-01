@@ -484,7 +484,16 @@ int main(int argc, char **argv) {
   if (limited && !inspect_state) REQUIRE(room > target - 32 * MIB && room < target + 32 * MIB);
   uint64_t start = used();
   CUlibrary lib;
-  CHECK(cuLibraryLoadData(&lib, code, NULL, NULL, 0, NULL, NULL, 0));
+  const char *path = getenv("PROBE_PTX_FILE");
+  if (path) {
+    FILE *f = fopen(path, "wbx");
+    REQUIRE(f);
+    size_t n = strlen(code);
+    REQUIRE(fwrite(code, 1, n, f) == n && !fclose(f));
+    CUresult load = cuLibraryLoadFromFile(&lib, path, NULL, NULL, 0, NULL, NULL, 0);
+    REQUIRE(!unlink(path));
+    CHECK(load);
+  } else CHECK(cuLibraryLoadData(&lib, code, NULL, NULL, 0, NULL, NULL, 0));
   REQUIRE(used() == start);
   if (inspect_state) {
     REQUIRE(room > 384 * MIB);

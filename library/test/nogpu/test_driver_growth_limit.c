@@ -3122,6 +3122,7 @@ static int driver_free_reads, driver_free_fault;
 
 static CUresult driver_free_stub(size_t *available, size_t *total) {
   ++driver_free_reads;
+  if (driver_free_fault == -2) return CUDA_ERROR_LAUNCH_FAILED;
   if (driver_free_reads == driver_free_fault) return CUDA_ERROR_UNKNOWN;
   *total = 4096 * MIB;
   *available = *total - g_used;
@@ -3137,7 +3138,7 @@ static nvmlReturn_t stale_device_stub(nvmlDevice_t dev, nvmlMemory_v2_t *info) {
 
 static void library_shared_lag(void) {
   void *saved = cuda_library_entry[CUDA_ENTRY_ENUM(cuMemGetInfo_v2)].fn_ptr;
-  for (int i = 0; i < 5; ++i) {
+  for (int i = 0; i < 6; ++i) {
     state(64 * MIB, 0);
     g_lazy_takes = 128 * MIB;
     CUlibrary lib;
@@ -3149,6 +3150,16 @@ static void library_shared_lag(void) {
     NVML_FAKE(nvmlDeviceGetMemoryInfo_v2, stale_device_stub);
     g_nvml_delay = i < 3;
     CUmodule mod = NULL;
+    if (i == 5) {
+      driver_free_fault = -2;
+      g_driver_ret = CUDA_ERROR_ILLEGAL_ADDRESS;
+      mod = (CUmodule)0xdead;
+      CHECK(cuLibraryGetModule(&mod, lib) == CUDA_ERROR_ILLEGAL_ADDRESS &&
+            mod == (CUmodule)0xdead && driver_free_reads == 1 && g_library_get_module_calls == 1 &&
+            device_lock_free(), "auxiliary error replaced native error or changed output");
+      g_driver_ret = CUDA_SUCCESS;
+      driver_free_fault = driver_free_reads = 0;
+    }
     CHECK(cuLibraryGetModule(&mod, lib) == CUDA_SUCCESS && mod == MOD &&
           driver_free_reads == (i == 3 ? 1 : 2) && device_lock_free(), "driver witness %d", i);
     g_nvml_pending = 0;
@@ -5008,8 +5019,9 @@ static void library_file_prediction(void) {
   install_ptx_driver();
   CUDA_FAKE(cuLibraryLoadFromFile, drv_library_file);
   if (!create_library_file()) return;
-  enum { FILE_OK, FILE_OPTIONS, FILE_EAGER, FILE_CAPTURE, FILE_FAIL, FILE_NAMES, FILE_SHORT };
-  for (int i = FILE_OK; i <= FILE_SHORT; ++i) {
+  enum { FILE_OK, FILE_OPTIONS, FILE_EAGER, FILE_CAPTURE, FILE_FAIL, FILE_NAMES, FILE_SHORT,
+         FILE_PTX, FILE_PTX_NUL, FILE_PTX_ERROR, FILE_PTX_EMBEDDED };
+  for (int i = FILE_OK; i <= FILE_PTX_EMBEDDED; ++i) {
     state(LIMIT - 64 * MIB, 0);
     g_lazy_takes = 128 * MIB;
     ptx_case_id = i == FILE_EAGER ? PTX_EAGER : PTX_CASES;
@@ -5033,9 +5045,21 @@ static void library_file_prediction(void) {
       if (fd >= 0) close(fd);
     }
     if (i == FILE_SHORT) CHECK(!truncate(file_path, 64), "truncate CUBIN");
+    if (i >= FILE_PTX) {
+      CUDA_FAKE(cuLinkComplete, ptx_valid_image);
+      ptx_adds = 0;
+      int fd = open(file_path, O_WRONLY | O_TRUNC);
+      size_t n = sizeof(ptx_source) - (i == FILE_PTX);
+      CHECK(fd >= 0 && write(fd, ptx_source, n) == (ssize_t)n, "write PTX");
+      if (i == FILE_PTX_EMBEDDED) CHECK(write(fd, "x", 1) == 1, "write suffix");
+      if (fd >= 0) close(fd);
+      if (i == FILE_PTX_ERROR) g_driver_ret = CUDA_ERROR_INVALID_PTX;
+    }
     CUresult ret = cuLibraryLoadFromFile(&lib, file_path, &option, &level, i == FILE_OPTIONS,
                                          NULL, NULL, 0);
-    CHECK(ret == g_driver_ret && (snapshot_fd >= 0) == (i == FILE_OK || i == FILE_FAIL),
+    int predicted = i == FILE_OK || i == FILE_PTX || i == FILE_PTX_NUL;
+    if (i >= FILE_PTX) CHECK(ptx_adds == predicted, "file PTX prediction %d", i);
+    CHECK(ret == g_driver_ret && (snapshot_fd >= 0) == (predicted || i == FILE_FAIL || i == FILE_PTX_ERROR),
           "file case %d path or status", i);
     if (snapshot_fd >= 0) CHECK(fcntl(snapshot_fd, F_GETFD) < 0 && errno == EBADF, "fd leak");
     if (i == FILE_CAPTURE) {
@@ -5046,7 +5070,7 @@ static void library_file_prediction(void) {
     if (ret != CUDA_SUCCESS) continue;
     CUmodule mod = NULL;
     ret = cuLibraryGetModule(&mod, lib);
-    CHECK(i == FILE_OK ? ret == CUDA_ERROR_OUT_OF_MEMORY && !g_library_get_module_calls :
+    CHECK(predicted ? ret == CUDA_ERROR_OUT_OF_MEMORY && !g_library_get_module_calls :
           ret == CUDA_SUCCESS && mod == MOD, "file case %d admission %d", i, ret);
     CHECK(cuLibraryUnload(lib) == CUDA_SUCCESS && device_lock_free(), "file case %d unload", i);
   }

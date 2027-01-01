@@ -10330,13 +10330,12 @@ static void library_predict_ptx(CUlibrary library, const void *code, int *cache_
                                 const driver_growth_t growth[MAX_DEVICE_COUNT]) {
   if (capture_maybe_open()) return;
   const char *text = code;
-  enum { PTX_LIMIT = 16384 };
-  if (!library_ptx_prefix(text, PTX_LIMIT)) return;
+  if (!library_ptx_prefix(text, LIBRARY_PTX_LIMIT)) return;
   CUdevice device;
   size_t grain = library_prediction_grain(&device);
   if (!grain) return;
-  size_t n = strnlen(text, PTX_LIMIT);
-  if (n == PTX_LIMIT || !strstr(text, ".global") || strstr(text, ".managed")) return;
+  size_t n = strnlen(text, LIBRARY_PTX_LIMIT);
+  if (n == LIBRARY_PTX_LIMIT || !strstr(text, ".global") || strstr(text, ".managed")) return;
   if (!library_load_unchanged(growth, device) ||
       !CUDA_FIND_ENTRY(cuda_library_entry, cuLinkDestroy) ||
       !CUDA_FIND_ENTRY(cuda_library_entry, cuLinkAddData_v2) ||
@@ -10384,21 +10383,26 @@ CUresult cuLibraryLoadFromFile(CUlibrary *library, const char *fileName,
   CUdevice device = 0;
   CUresult ret;
   library_snapshot_t snapshot = {.src = -1, .fd = -1};
+  int cache_full = 0;
   pthread_cleanup_push(library_snapshot_cleanup, &snapshot);
   if (library && fileName && !numJitOptions && !numLibraryOptions &&
       !capture_maybe_open() && CUDA_FIND_ENTRY(cuda_library_entry, cuLibraryUnload)) {
     size_t grain = library_prediction_grain(&device);
     if (grain) library_snapshot_open(&snapshot, fileName, grain);
     library_snapshot_close(&snapshot.src);
-    if (!snapshot.cost) library_snapshot_close(&snapshot.fd);
+    if (!snapshot.cost && !snapshot.ptx) library_snapshot_close(&snapshot.fd);
   }
   library_load_begin(growth, library);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryLoadFromFile, library,
-                                 snapshot.cost ? snapshot.path : fileName,
+                                 (snapshot.cost || snapshot.ptx) ? snapshot.path : fileName,
                                  jitOptions, jitOptionsValues, numJitOptions, libraryOptions,
                                  libraryOptionValues, numLibraryOptions);
-  pthread_cleanup_pop(1);
+  library_snapshot_close(&snapshot.fd);
   ret = library_load_finish(growth, library, ret);
+  if (snapshot.ptx && ret == CUDA_SUCCESS && *library)
+    library_predict_ptx(*library, snapshot.ptx, &cache_full, growth);
+  pthread_cleanup_pop(1);
+  if (cache_full) return library_load_rollback(library);
   if (snapshot.cost && ret == CUDA_SUCCESS && *library && library_load_unchanged(growth, device) &&
       !library_cost_update(*library, device, snapshot.cost, 1))
     return library_load_rollback(library);

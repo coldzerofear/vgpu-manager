@@ -5,7 +5,7 @@ root=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 lib=${1-}
-unset LD_PRELOAD EXPECT_LIMIT CUDA_MODULE_DATA_LOADING PROBE_ADMISSION PROBE_PTX_HEADER
+unset LD_PRELOAD EXPECT_LIMIT CUDA_MODULE_DATA_LOADING PROBE_ADMISSION PROBE_PTX_HEADER PROBE_PTX_FILE
 cc -std=gnu11 -O2 -Wall -Wextra -Werror -I/usr/local/cuda/include \
   "$root/probe_library_cold.c" -o "$work/probe" -Wl,-l:libcuda.so.1 -Wl,-l:libnvidia-ml.so.1
 if [[ -n $lib ]]; then
@@ -46,17 +46,20 @@ for op in direct metadata constant module missing missing-room size state-cold s
     esac
   done
 done
-for op in direct size; do
-  for image in single pair; do
-    rc=0
-    timeout 30 env PROBE_PTX_HEADER=1 CUDA_MODULE_LOADING=LAZY LD_PRELOAD="$lib" "$work/probe" "$op" "$image" || rc=$?
-    echo "verdict header-$op $image $rc"
-    case $rc in
-      0) ;;
-      3) if [[ $status == 0 ]]; then status=3; fi ;;
-      2) if [[ $status != 1 ]]; then status=2; fi ;;
-      *) status=1 ;;
-    esac
+for source in header file; do
+  if [[ $source == file ]]; then export PROBE_PTX_FILE="$work/input.ptx"; fi
+  for op in direct size; do
+    for image in single pair; do
+      rc=0
+      timeout 30 env PROBE_PTX_HEADER=1 CUDA_MODULE_LOADING=LAZY LD_PRELOAD="$lib" "$work/probe" "$op" "$image" || rc=$?
+      echo "verdict $source-$op $image $rc"
+      case $rc in
+        0) ;;
+        3) if [[ $status == 0 ]]; then status=3; fi ;;
+        2) if [[ $status != 1 ]]; then status=2; fi ;;
+        *) status=1 ;;
+      esac
+    done
   done
 done
 exit "$status"

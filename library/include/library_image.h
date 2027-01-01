@@ -6,6 +6,8 @@
 #include <stdint.h>
 #include <string.h>
 
+enum { LIBRARY_PTX_LIMIT = 16384 };
+
 /* Only inspect a driver-accepted input. Stop at the first non-trivia
  * token, before scanning for the terminator of a possible text image.
  * The limit includes the preamble. Never search binary data for PTX. */
