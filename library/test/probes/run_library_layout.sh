@@ -45,38 +45,7 @@ for image in init mixed many mixed-many kernel-65536 kernel-1048576 kernel-20971
     info=$(timeout 30 "$work/probe" link "$image" "$payload" "$file")
     grain=$(sed -n 's/^granularity min=\([0-9]*\) .*/\1/p' <<<"$info")
     [[ $grain == 2097152 ]] || { echo "Unsupported test granularity $grain" >&2; exit 1; }
-    estimate=$(python3 - "$image" "$file" "$grain" <<'PY'
-import subprocess, sys
-layout, path, grain = sys.argv[1], sys.argv[2], int(sys.argv[3])
-sections = {}
-# GNU readelf warns about CUDA-specific section info. Preserve other diagnostics.
-result = subprocess.run(['readelf', '-SW', path], text=True, capture_output=True)
-for line in result.stderr.splitlines():
-    if result.returncode or 'Unexpected value' not in line or 'in info field' not in line:
-        print(line, file=sys.stderr)
-result.check_returncode()
-for line in result.stdout.splitlines():
-    fields = line.partition(']')[2].split()
-    if not fields or not fields[0].startswith('.nv.global'):
-        continue
-    name, kind, _, _, size = fields[:5]
-    if name in sections or (name, kind) not in (('.nv.global', 'NOBITS'), ('.nv.global.init', 'PROGBITS')):
-        raise SystemExit('Unexpected global section: ' + line)
-    sections[name] = int(size, 16)
-a = sections.get('.nv.global', 0)
-b = sections.get('.nv.global.init', 0)
-if layout.startswith('kernel-') and b != int(layout.split('-')[1]):
-    raise SystemExit('Unexpected kernel seed size')
-if layout.startswith('mixed') and b != 4096:
-    raise SystemExit('Unexpected initialized size')
-if (a > 0) != (layout != 'init') or (b > 0) != (layout != 'many'):
-    raise SystemExit('Unexpected layout')
-# Empirical hypothesis only for the generated inputs, not an ELF loader.
-def rounded(n):
-    return (n + grain - 1) // grain * grain
-print(rounded(a + b) if a + b <= grain else rounded(a) + rounded(b))
-PY
-)
+    estimate=$(python3 "$root/check_library_identity.py" estimate "$image" "$file" "$grain")
     if [[ $payload == 1048576 && ( $image == kernel-65536 || $image == kernel-4194304 ) ]]; then
       bindings+=("$file" "$estimate")
     fi
@@ -91,3 +60,4 @@ done
 [[ ${#bindings[@]} == 4 ]] || exit 1
 timeout 30 env EXPECT_LIMIT=1 LD_PRELOAD="$work/build/libvgpu-control.so" \
   "$work/probe" binding "${bindings[@]}"
+python3 "$root/check_library_identity.py" "$work/probe" "$work/build/libvgpu-control.so" "${bindings[@]}"

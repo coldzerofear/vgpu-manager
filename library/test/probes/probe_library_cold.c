@@ -294,9 +294,64 @@ static void check_bindings(char **args, CUcontext ctx, CUcontext peer) {
   }
 }
 
+/* The runner predicts before a controlled file update. Verify the loaded
+ * image independently from its seed symbol and actual residency. */
+static void check_identity(char **args, CUcontext ctx, CUcontext peer) {
+  REQUIRE(getenv("EXPECT_LIMIT"));
+  paths[0] = args[0];
+  budgets[0] = strtoull(args[1], NULL, 10);
+  size_t actual = strtoull(args[2], NULL, 10);
+  REQUIRE((budgets[0] == 2 * MIB || budgets[0] == 6 * MIB) &&
+          (actual == 2 * MIB || actual == 6 * MIB));
+  size_t initial = available();
+  uint64_t start = used();
+  CUlibrary lib;
+  CHECK(cuLibraryLoadFromFile(&lib, paths[0], NULL, NULL, 0, NULL, NULL, 0));
+  REQUIRE(bindings == 1 && used() == start);
+  int fd;
+  if (sscanf(paths[0], "/proc/self/fd/%d", &fd) == 1) {
+    REQUIRE(fd > 2 && close(fd) == 0);
+  }
+
+  CUdeviceptr filler, ptr = 1;
+  size_t bytes = 1;
+  REQUIRE(initial > 4 * MIB);
+  CHECK(cuMemAlloc(&filler, initial - 4 * MIB));
+  size_t room = available();
+  uint64_t filled = used();
+  REQUIRE(room > 2 * MIB && room < 4 * MIB);
+  CUresult r = cuLibraryGetGlobal(&ptr, &bytes, lib, "payload");
+  REQUIRE(r == (budgets[0] > room ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS));
+  if (r == CUDA_ERROR_OUT_OF_MEMORY) {
+    REQUIRE(!ptr && !bytes && used() == filled && available() == room);
+  } else {
+    REQUIRE(ptr && bytes == MIB && used() == filled + actual);
+    REQUIRE(available() == (actual > room ? 0 : room - actual));
+  }
+  CHECK(cuMemFree(filler));
+  for (int i = 0; i < 2; ++i) {
+    CHECK(cuCtxSetCurrent(i ? peer : ctx));
+    CHECK(cuLibraryGetGlobal(&ptr, &bytes, lib, "payload"));
+    REQUIRE(ptr && bytes == MIB);
+    CHECK(cuLibraryGetGlobal(&ptr, &bytes, lib, "seed"));
+    REQUIRE(ptr && bytes == (actual == 2 * MIB ? 65536 : 4194304));
+    unsigned char value;
+    CHECK(cuMemcpyDtoH(&value, ptr, 1));
+    REQUIRE(value == 53 && used() == start + (i + 1) * actual);
+  }
+  CHECK(cuLibraryUnload(lib));
+  CHECK(cuCtxSetCurrent(ctx));
+  CHECK(cuCtxSynchronize());
+  REQUIRE(used() == start && available() == initial && bindings == 1);
+  int verdict = r == CUDA_SUCCESS ? (actual > room ? 2 : 0) : (actual <= room ? 3 : 0);
+  printf("identity estimate=%zu actual=%zu room=%zu result=%d verdict=%d\n",
+         budgets[0], actual, room, r, verdict);
+}
+
 int main(int argc, char **argv) {
+  int identity = argc == 5 && !strcmp(argv[1], "identity");
   int binding = argc == 6 && !strcmp(argv[1], "binding");
-  REQUIRE(binding || argc == 3 || (argc == 5 && !strcmp(argv[1], "link")) ||
+  REQUIRE(identity || binding || argc == 3 || (argc == 5 && !strcmp(argv[1], "link")) ||
           (argc == 6 && !strcmp(argv[1], "cubin")));
   const char *op = argv[1];
   int multi = !strcmp(argv[2], "pair");
@@ -307,7 +362,7 @@ int main(int argc, char **argv) {
     REQUIRE(seed_bytes && seed_bytes <= 8 * MIB);
   }
   mixed = seed_bytes || !strcmp(argv[2], "mixed") || !strcmp(argv[2], "mixed-many");
-  REQUIRE(binding || multi || !strcmp(argv[2], "single") || (argc >= 5 && (initialized || mixed || many)));
+  REQUIRE(identity || binding || multi || !strcmp(argv[2], "single") || (argc >= 5 && (initialized || mixed || many)));
   int inspect_state = !strncmp(op, "state-", 6);
   int unrelated = !strcmp(op, "unrelated");
   int roomy = unrelated || !strcmp(op, "missing-room");
@@ -328,8 +383,9 @@ int main(int argc, char **argv) {
   REQUIRE(nvmlInit_v2() == NVML_SUCCESS);
   REQUIRE(nvmlDeviceGetHandleByPciBusId_v2(bus, &gpu) == NVML_SUCCESS);
 
-  if (binding) {
-    check_bindings(argv + 2, ctx, peer);
+  if (identity || binding) {
+    if (identity) check_identity(argv + 2, ctx, peer);
+    else check_bindings(argv + 2, ctx, peer);
     CHECK(cuCtxDestroy(ctx));
     CHECK(cuCtxDestroy(peer));
     REQUIRE(nvmlShutdown() == NVML_SUCCESS);
