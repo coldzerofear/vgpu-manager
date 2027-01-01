@@ -13,13 +13,14 @@ typedef struct {
   int fd;
   const writer_image_t *replacement;
   sem_t ready;
+  int in_place;
 } writer_job_t;
 
 static void *replace_contents(void *arg) {
   writer_job_t *job = arg;
   REQUIRE(!sem_wait(&job->ready));
   const writer_image_t *next = job->replacement;
-  REQUIRE(!ftruncate(job->fd, 0));
+  if (!job->in_place) REQUIRE(!ftruncate(job->fd, 0));
   REQUIRE(pwrite(job->fd, next->data, next->length, 0) == (ssize_t)next->length);
   return NULL;
 }
@@ -92,7 +93,7 @@ static void writer_case(const writer_image_t *original, const writer_image_t *ne
   char *args[] = {path, next->cost, next->cost};
   /* check_identity closes the selected descriptor immediately after load. */
   private_image = owned;
-  int verdict = check_identity(args, ctx, peer, mode == UNBUDGETED);
+  int verdict = check_identity(args, ctx, peer, mode == UNBUDGETED, 0);
   private_image = NULL;
   free(owned);
   REQUIRE(verdict == (mode == UNBUDGETED && strtoull(next->cost, NULL, 10) == 6 * MIB ? 2 : 0));
@@ -150,7 +151,60 @@ static void check_options(const char *path, writer_image_t image, CUcontext ctx,
   CHECK(cuCtxSetCurrent(ctx));
 }
 
-static void check_images(char **args, CUcontext ctx, CUcontext peer, int options) {
+/* Force a torn read on each selected attempt without ever changing st_size. */
+static void rewrite_case(writer_image_t files[2], int start, int continuous,
+                         CUcontext ctx, CUcontext peer) {
+  size_t n = files[0].length, split = 0;
+  REQUIRE(n == files[1].length);
+  while (split < n && files[0].data[split] == files[1].data[split]) ++split;
+  REQUIRE(++split < n && memcmp(files[0].data + split, files[1].data + split, n - split));
+  unsigned char *copy = malloc(n), *verify = malloc(n);
+  int fd = memfd_create("rewrite", MFD_CLOEXEC);
+  REQUIRE(copy && verify && fd >= 0 && write(fd, files[start].data, n) == (ssize_t)n);
+  struct stat source;
+  REQUIRE(!fstat(fd, &source));
+  unsigned prior = bindings;
+  uint64_t base = used();
+  int current = start, accepted = -1;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    REQUIRE(pread(fd, copy, split, 0) == (ssize_t)split);
+    if (!attempt || continuous) {
+      current ^= 1;
+      writer_job_t job = {.fd = fd, .replacement = &files[current], .in_place = 1};
+      pthread_t worker;
+      REQUIRE(!sem_init(&job.ready, 0, 0));
+      REQUIRE(!pthread_create(&worker, NULL, replace_contents, &job));
+      REQUIRE(!sem_post(&job.ready) && !pthread_join(worker, NULL));
+      REQUIRE(!sem_destroy(&job.ready));
+    }
+    struct stat after;
+    REQUIRE(!fstat(fd, &after) && after.st_size == source.st_size);
+    REQUIRE(pread(fd, copy + split, n - split, split) == (ssize_t)(n - split));
+    REQUIRE(pread(fd, verify, n, 0) == (ssize_t)n && !memcmp(verify, files[current].data, n));
+    if (memcmp(copy, verify, n)) {
+      REQUIRE(memcmp(copy, files[0].data, n) && memcmp(copy, files[1].data, n));
+      continue;
+    }
+    accepted = !memcmp(copy, files[0].data, n) ? 0 : 1;
+    REQUIRE(!memcmp(copy, files[accepted].data, n));
+    break;
+  }
+  REQUIRE(!close(fd));
+  require_no_alias(&source);
+  REQUIRE(accepted == (continuous ? -1 : 1 - start));
+  if (accepted >= 0) {
+    char *args[] = {"private", files[accepted].cost, files[accepted].cost};
+    private_image = copy;
+    REQUIRE(!check_identity(args, ctx, peer, 0, 1));
+    private_image = NULL;
+  }
+  REQUIRE(bindings == prior + !continuous && used() == base);
+  printf("rewrite start=%d continuous=%d accepted=%d\n", start, continuous, accepted);
+  free(verify);
+  free(copy);
+}
+
+static void check_images(char **args, CUcontext ctx, CUcontext peer, const char *mode) {
   writer_image_t files[2];
   for (int i = 0; i < 2; ++i) {
     FILE *in = fopen(args[i * 2], "rb");
@@ -161,8 +215,12 @@ static void check_images(char **args, CUcontext ctx, CUcontext peer, int options
     REQUIRE(data && fread(data, 1, length, in) == length && !fclose(in));
     files[i] = (writer_image_t){data, length, args[i * 2 + 1]};
   }
-  REQUIRE(files[0].length < files[1].length);
-  if (options) {
+  if (strcmp(mode, "rewrite")) REQUIRE(files[0].length < files[1].length);
+  if (!strcmp(mode, "rewrite")) {
+    for (int i = 0; i < 2; ++i)
+      for (int continuous = 0; continuous < 2; ++continuous)
+        rewrite_case(files, i, continuous, ctx, peer);
+  } else if (!strcmp(mode, "options")) {
     for (int i = 0; i < 2; ++i) check_options(args[2 * i], files[i], ctx, peer);
   } else {
     for (int overlap = 0; overlap < 2; ++overlap)

@@ -304,11 +304,13 @@ size_t probe_data_budget(const void *code) {
   return budgets[0];
 }
 
-static int check_identity(char **args, CUcontext ctx, CUcontext peer, int fallback) {
+static int check_identity(char **args, CUcontext ctx, CUcontext peer, int fallback, int same_length) {
   REQUIRE(getenv("EXPECT_LIMIT"));
   paths[0] = fallback ? NULL : args[0];
   budgets[0] = strtoull(args[1], NULL, 10);
   size_t actual = strtoull(args[2], NULL, 10);
+  size_t payload = same_length && actual == 6 * MIB ? 2097153 : MIB;
+  size_t seed = same_length || actual == 2 * MIB ? 65536 : 4194304;
   REQUIRE((budgets[0] == 2 * MIB || budgets[0] == 6 * MIB) &&
           (actual == 2 * MIB || actual == 6 * MIB));
   size_t initial = available();
@@ -338,16 +340,16 @@ static int check_identity(char **args, CUcontext ctx, CUcontext peer, int fallba
   if (r == CUDA_ERROR_OUT_OF_MEMORY) {
     REQUIRE(!ptr && !bytes && used() == filled && available() == room);
   } else {
-    REQUIRE(ptr && bytes == MIB && used() == filled + actual);
+    REQUIRE(ptr && bytes == payload && used() == filled + actual);
     REQUIRE(available() == (actual > room ? 0 : room - actual));
   }
   CHECK(cuMemFree(filler));
   for (int i = 0; i < 2; ++i) {
     CHECK(cuCtxSetCurrent(i ? peer : ctx));
     CHECK(cuLibraryGetGlobal(&ptr, &bytes, lib, "payload"));
-    REQUIRE(ptr && bytes == MIB);
+    REQUIRE(ptr && bytes == payload);
     CHECK(cuLibraryGetGlobal(&ptr, &bytes, lib, "seed"));
-    REQUIRE(ptr && bytes == (actual == 2 * MIB ? 65536 : 4194304));
+    REQUIRE(ptr && bytes == seed);
     unsigned char value;
     CHECK(cuMemcpyDtoH(&value, ptr, 1));
     REQUIRE(value == 53 && used() == start + (i + 1) * actual);
@@ -373,7 +375,8 @@ int main(int argc, char **argv) {
   int writer = 0;
 #ifdef PROBE_LIFETIME
   lifetime = argc == 5 && !strcmp(argv[1], "lifetime");
-  writer = argc == 6 && (!strcmp(argv[1], "writer") || !strcmp(argv[1], "options"));
+  writer = argc == 6 && (!strcmp(argv[1], "writer") || !strcmp(argv[1], "options") ||
+                         !strcmp(argv[1], "rewrite"));
 #endif
   int identity = argc == 5 && !strcmp(argv[1], "identity");
   int binding = argc == 6 && !strcmp(argv[1], "binding");
@@ -413,9 +416,9 @@ int main(int argc, char **argv) {
   if (writer || lifetime || identity || binding) {
 #ifdef PROBE_LIFETIME
     if (lifetime) check_lifetime(argv + 2, ctx, peer);
-    if (writer) check_images(argv + 2, ctx, peer, !strcmp(argv[1], "options"));
+    if (writer) check_images(argv + 2, ctx, peer, argv[1]);
 #endif
-    if (identity) check_identity(argv + 2, ctx, peer, 0);
+    if (identity) check_identity(argv + 2, ctx, peer, 0, 0);
     if (binding) check_bindings(argv + 2, ctx, peer);
     CHECK(cuCtxDestroy(ctx));
     CHECK(cuCtxDestroy(peer));

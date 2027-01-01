@@ -58,6 +58,9 @@ for image in init mixed many mixed-many kernel-65536 kernel-1048576 kernel-20971
     grain=$(sed -n 's/^granularity min=\([0-9]*\) .*/\1/p' <<<"$info")
     [[ $grain == 2097152 ]] || { echo "Unsupported test granularity $grain" >&2; exit 1; }
     estimate=$(python3 "$root/check_library_identity.py" estimate "$image" "$file" "$grain")
+    if [[ $image == kernel-65536 && $payload == 2097153 ]]; then
+      rewrite=("$file" "$estimate")
+    fi
     if [[ $payload == 1048576 && ( $image == kernel-65536 || $image == kernel-4194304 ) ]]; then
       bindings+=("$file" "$estimate")
     fi
@@ -82,3 +85,5 @@ timeout 60 env EXPECT_LIMIT=1 LD_PRELOAD="$work/build/libvgpu-control.so" \
   "$work/probe" options "${bindings[@]}"
 timeout 60 env EXPECT_LIMIT=1 LD_PRELOAD="$work/build/libvgpu-control.so" \
   "$work/probe" writer "${bindings[@]}"
+timeout 60 env EXPECT_LIMIT=1 LD_PRELOAD="$work/build/libvgpu-control.so" \
+  "$work/probe" rewrite "${bindings[0]}" "${bindings[1]}" "${rewrite[@]}"
