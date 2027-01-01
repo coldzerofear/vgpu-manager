@@ -3858,6 +3858,7 @@ static void locality_admission(void) {
   CUDA_FAKE(cuCtxGetDevice, drv_ctx_device);
 }
 
+CUresult cuCtxDetach(CUcontext ctx);
 CUresult cuStreamDestroy_v2(CUstream stream);
 CUresult cuMemAllocAsync(CUdeviceptr *ptr, size_t size, CUstream stream);
 static cuuint64_t reuse_id;
@@ -4211,8 +4212,29 @@ static void library_free_overlap(void) {
 }
 
 static int async_sync_submit, async_sync_error;
+static int async_destroy_case;
+static CUresult async_detach_stub(CUcontext ctx) {
+  return ctx == CTX ? CUDA_SUCCESS : CUDA_ERROR_INVALID_CONTEXT;
+}
+
+static CUresult async_get_id_stub(CUcontext ctx, unsigned long long *id) {
+  CHECK(ctx == CTX, "detached context");
+  *id = 1;
+  return async_destroy_case == 34 ? CUDA_ERROR_CONTEXT_IS_DESTROYED : CUDA_SUCCESS;
+}
+
 static CUresult async_free_stub(CUdeviceptr ptr, CUstream stream) {
-  (void)stream;
+  if (async_destroy_case == 34 || async_destroy_case == 35)
+    CHECK(cuCtxDetach(CTX) == CUDA_SUCCESS, "detach during free");
+  if (async_destroy_case == 28)
+    CHECK(cuStreamDestroy_v2(stream) == CUDA_SUCCESS, "destroy during free");
+  if (async_destroy_case >= 29 && async_destroy_case <= 31) {
+    g_ctx_destroy_ret = async_destroy_case == 30 ? CUDA_ERROR_UNKNOWN : CUDA_SUCCESS;
+    CHECK(cuCtxDestroy_v2(async_destroy_case == 31 ? CTX_B : CTX) == g_ctx_destroy_ret,
+          "destroy context during free");
+    g_ctx_destroy_ret = CUDA_SUCCESS;
+    g_current_ctx = CTX;
+  }
   return ptr ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
 }
 
@@ -4233,7 +4255,15 @@ static CUresult async_stream_ctx(CUstream stream, CUcontext *ctx) {
 }
 
 static CUresult async_stream_destroy(CUstream stream) {
+  if (async_destroy_case == 32)
+    CHECK(cuMemFreeAsync(1234, stream) == CUDA_SUCCESS, "free during stream destruction");
   return stream ? CUDA_SUCCESS : CUDA_ERROR_INVALID_HANDLE;
+}
+
+static CUresult async_ctx_recycle(CUcontext ctx) {
+  CHECK(ctx == CTX, "recycle context");
+  CHECK(cuMemFreeAsync(1234, (CUstream)0x345) == CUDA_SUCCESS, "new generation free");
+  return CUDA_SUCCESS;
 }
 
 static CUresult query_result;
@@ -4302,14 +4332,30 @@ static void library_async_overlap(void) {
   CUDA_FAKE(cuCtxSynchronize, async_ctx_sync);
   CUDA_FAKE(cuCtxSynchronize_v2, async_ctx_sync_v2);
   CUDA_FAKE(cuStreamGetCtx, async_stream_ctx);
-  for (int i = 0; i < 28; ++i) {
+  for (int i = 0; i < 36; ++i) {
     state(96 * MIB, 0);
     g_lazy_takes = 64 * MIB;
     CUlibrary lib;
     CUkernel kernel;
     lazy_fixture(&lib, &kernel, "driver fixture");
     CUstream stream = (i == 0 || i == 10 || i == 11 || i == 17 || i == 18) ? NULL : (CUstream)0x345;
-    CUresult ret = !stream ? cuMemFreeAsync_ptsz(1234, NULL) : cuMemFreeAsync(i == 7 ? 0 : 1234, stream);
+    async_destroy_case = i;
+    CUresult ret;
+    if (i >= 34) {
+      CUDA_FAKE(cuCtxDetach, async_detach_stub);
+      CUDA_FAKE(cuCtxGetId, async_get_id_stub);
+      ret = cuMemFreeAsync_ptsz(1234, NULL);
+      CUDA_FAKE(cuCtxDetach, NULL);
+      CUDA_FAKE(cuCtxGetId, NULL);
+    } else if (i == 32) ret = cuStreamDestroy_v2(stream);
+    else if (i == 33) {
+      CUDA_FAKE(cuCtxDestroy_v2, async_ctx_recycle);
+      ret = cuCtxDestroy_v2(CTX);
+      CUDA_FAKE(cuCtxDestroy_v2, drv_ctx_destroy);
+    } else ret = !stream ? cuMemFreeAsync_ptsz(1234, NULL) : cuMemFreeAsync(i == 7 ? 0 : 1234, stream);
+    async_destroy_case = 0;
+    if (i == 28 || i == 32)
+      CHECK(cuStreamQuery(stream) == CUDA_SUCCESS, "query recycled stream %d", i);
     CHECK(ret == (i == 7 ? CUDA_ERROR_INVALID_VALUE : CUDA_SUCCESS), "async submit %d", i);
     if (i == 0) CHECK(cuStreamSynchronize(NULL) == CUDA_SUCCESS, "legacy sync");
     if (i == 1) CHECK(cuCtxSynchronize_v2(CTX_B) == CUDA_SUCCESS, "wrong context");
@@ -4341,7 +4387,7 @@ static void library_async_overlap(void) {
       async_sync_submit = 1;
       CHECK(cuStreamQuery(stream) == CUDA_SUCCESS && !async_sync_submit, "query snapshot");
     }
-    if (i >= 15) {
+    if (i >= 15 && i < 28) {
       CUevent event = NULL;
       CHECK(cuEventCreate(&event, i == 26 ? CU_EVENT_INTERPROCESS | CU_EVENT_DISABLE_TIMING : 0)
             == CUDA_SUCCESS, "event create %d", i);
@@ -4371,7 +4417,7 @@ static void library_async_overlap(void) {
       CHECK(cuEventDestroy_v2(event) == CUDA_SUCCESS, "event destroy %d", i);
     }
     CUmodule mod = NULL;
-    int pending = i < 4 || i == 8 || (i >= 11 && i <= 14) || i >= 19;
+    int pending = i < 4 || i == 8 || (i >= 11 && i <= 14) || (i >= 19 && i != 29 && i != 34);
     if (pending) CUDA_FAKE(cuLibraryGetModule, overlapping_release);
     CHECK(cuLibraryGetModule(&mod, lib) == CUDA_SUCCESS && mod && device_lock_free(), "async first %d", i);
     CUDA_FAKE(cuLibraryGetModule, drv_library_get_module);

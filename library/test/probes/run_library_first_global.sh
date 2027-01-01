@@ -414,6 +414,13 @@ if sys.argv[2] == '18':
     if (unavailable.library == library) unavailable.library = NULL;
     library_unload_forget(library);
   }''')
+if sys.argv[2] == '-1':
+    free = '  ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuMemFreeAsync), dptr, hStream);'
+    if s.count(free) != 1:
+        raise SystemExit('Unexpected async free dispatch')
+    s = s.replace(free, free + '''
+  extern void probe_async_free_returned(void) __attribute__((weak));
+  if (ret == CUDA_SUCCESS && probe_async_free_returned) probe_async_free_returned();''')
 p.write_text(s)
 PY
 cmake -S "$work/library" -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DVGPU_RUN_HOOK_CHECKS=OFF
@@ -435,7 +442,7 @@ if (( experiment >= 16 )); then scenarios+=(dual-equal-active); fi
 if (( experiment >= 17 )); then scenarios+=(dual-miss-room dual-destroy-room dual-persistent-room dual-held-room dual-held-tight dual-held-offline dual-tight-offline); fi
 if (( experiment >= 17 )); then scenarios+=(dual-usage-miss); fi
 if (( experiment == 18 )); then scenarios+=(dual-trim-miss); fi
-if (( experiment == -1 )); then scenarios=(learned release trim partial multi-control multi-release multi-trim multi-partial dual-trim dual-destroy async multi-async query-only event-query event-sync); fi
+if (( experiment == -1 )); then scenarios=(learned release trim partial multi-control multi-release multi-trim multi-partial dual-trim dual-destroy async multi-async query-only event-query event-sync retire-stream retire-context); fi
 for scenario in "${scenarios[@]}"; do
   export CUDA_MODULE_LOADING=LAZY
   if [[ $scenario == eager ]]; then export CUDA_MODULE_LOADING=EAGER; fi

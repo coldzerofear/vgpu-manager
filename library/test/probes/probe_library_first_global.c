@@ -22,6 +22,31 @@ static const char image[] =
 
 static CUcontext peer, first;
 static int delayed_async;
+static CUcontext retire_ctx, resume_ctx;
+static CUstream retire_stream;
+static int retire_window;
+
+static void *retire_after_submit(void *unused) {
+  (void)unused;
+  if (retire_stream) {
+    CHECK(cuCtxSetCurrent(retire_ctx));
+    CHECK(cuStreamDestroy(retire_stream));
+    CHECK(cuCtxSetCurrent(NULL));
+  } else {
+    CHECK(cuCtxDestroy(retire_ctx));
+  }
+  return NULL;
+}
+
+/* The driver has accepted the free but the wrapper has not published it. */
+void probe_async_free_returned(void) {
+  if (!retire_window) return;
+  retire_window = 0;
+  pthread_t thread;
+  REQUIRE(!pthread_create(&thread, NULL, retire_after_submit, NULL));
+  REQUIRE(!pthread_join(thread, NULL));
+  CHECK(cuCtxSetCurrent(resume_ctx));
+}
 static CUdeviceptr external;
 static CUmemoryPool pool, other_pool;
 static int dual, destroy_peer, retire_empty, missing, unstable, reads, recorded;
@@ -519,7 +544,10 @@ int main(int argc, char **argv) {
   unstable = drift;
   int event_query = !strcmp(argv[1], "event-query");
   int event_sync = !strcmp(argv[1], "event-sync");
-  int query_only = !strcmp(argv[1], "query-only") || event_query || event_sync;
+  int retire_named = !strcmp(argv[1], "retire-stream");
+  int retire_default = !strcmp(argv[1], "retire-context");
+  int query_only = !strcmp(argv[1], "query-only") || event_query || event_sync ||
+                   retire_named || retire_default;
   delayed_async = !strcmp(argv[1], "async") || !strcmp(argv[1], "multi-async");
   int combined = dual || !strcmp(argv[1], "multi-async") ||
                  !strcmp(argv[1], "multi-control") || !strcmp(argv[1], "multi-release") ||
@@ -542,7 +570,17 @@ int main(int argc, char **argv) {
   CHECK(cuCtxCreate_v2(&second, 0, dev));
   CHECK(cuModuleGetLoadingMode(&mode));
   if (!inspect) REQUIRE(mode == (eager ? CU_MODULE_EAGER_LOADING : CU_MODULE_LAZY_LOADING));
-  if (query_only) {
+  if (retire_named || retire_default) {
+    resume_ctx = retire_ctx = second;
+    if (retire_named) CHECK(cuStreamCreate(&retire_stream, CU_STREAM_NON_BLOCKING));
+    else CHECK(cuCtxCreate_v2(&retire_ctx, 0, dev));
+    CHECK(cuMemAllocAsync(&external, SIZE / 2, retire_stream));
+    retire_window = 1;
+    CHECK(cuMemFreeAsync(external, retire_stream));
+    REQUIRE(!retire_window);
+    if (retire_named) CHECK(cuCtxSynchronize());
+    roomy = 1;
+  } else if (query_only) {
     CUstream stream;
     CHECK(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING));
     CHECK(cuMemAllocAsync(&external, SIZE / 2, stream));
