@@ -24,13 +24,12 @@ part = s[start:end]
 gate = '    if (grain) library_snapshot_open(&snapshot, fileName, grain);'
 if part.count(gate) != 1:
     raise SystemExit('Unexpected snapshot gate')
-part = part.replace(gate, '    (void)grain;')
+part = part.replace(gate, gate.replace('if (grain)', 'if (0 && grain)'))
 if part.count(key) != 1:
     raise SystemExit('Unexpected library load anchor')
 part = part.replace(key, '''  ret = library_load_finish(growth, library, ret);
   extern size_t probe_cubin_budget(const char *) __attribute__((weak));
   if (ret == CUDA_SUCCESS && library && *library && fileName && probe_cubin_budget) {
-    CUdevice device;
     size_t cost = probe_cubin_budget(fileName);
     if (cost && CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device) == CUDA_SUCCESS)
       library_cost_update(*library, device, cost, 0);

@@ -8962,6 +8962,13 @@ static slot_table_t g_library_contexts =
     SLOT_TABLE_INIT(library_resident_entry_t, 256, 1u << 16);
 static pthread_mutex_t g_library_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_library_cache_warned = 0;
+/* Reserve space, not records. A pending call is neither a resident context
+ * nor evidence for a zero cost. Never retain cell pointers across CUDA. */
+static size_t g_library_pending_costs, g_library_pending_contexts;
+
+static int library_room_locked(slot_table_t *table, size_t pending) {
+  return table->count + pending + 1 < table->capacity || slot_table_grow(table);
+}
 
 /* A native call can return after another thread has retired its handles.
  * Keep a bounded history instead of retaining a tombstone for every handle
@@ -8999,7 +9006,7 @@ static int library_current_locked(uint64_t epoch, CUlibrary library, CUcontext c
 static void library_cache_warn_full_locked(void) {
   if (g_library_cache_warned) return;
   g_library_cache_warned = 1;
-  LOGGER(WARNING, "CUDA library admission cache is full; later kernel function calls may be unchecked or refused");
+  LOGGER(WARNING, "CUDA library admission cache is full or could not grow");
 }
 
 static int library_cache_of_ctx(void *cell, void *arg) {
@@ -9019,6 +9026,7 @@ static void library_cache_after_fork(void) {
   slot_table_abandon(&g_library_kernels);
   slot_table_abandon(&g_library_costs);
   slot_table_abandon(&g_library_contexts);
+  g_library_pending_costs = g_library_pending_contexts = 0;
   g_library_epoch += LIBRARY_RETIRE_HISTORY + 1;
   g_library_cache_warned = 0;
 }
@@ -9031,12 +9039,12 @@ static void library_resident_forget_ctx(CUcontext ctx) {
   pthread_mutex_unlock(&g_library_cache_lock);
 }
 
-static void library_kernel_bind(CUkernel kernel, CUlibrary library, uint64_t epoch) {
-  if (kernel == NULL || library == NULL) return;
+static int library_kernel_bind(CUkernel kernel, CUlibrary library, uint64_t epoch) {
+  if (kernel == NULL || library == NULL) return 1;
   pthread_mutex_lock(&g_library_cache_lock);
   if (!library_current_locked(epoch, library, NULL)) {
     pthread_mutex_unlock(&g_library_cache_lock);
-    return;
+    return 1;
   }
   int created = 0;
   library_kernel_entry_t *e =
@@ -9046,7 +9054,9 @@ static void library_kernel_bind(CUkernel kernel, CUlibrary library, uint64_t epo
   } else {
     library_cache_warn_full_locked();
   }
+  int bound = e != NULL;
   pthread_mutex_unlock(&g_library_cache_lock);
+  return bound;
 }
 
 static CUlibrary library_kernel_library(CUkernel kernel) {
@@ -9090,33 +9100,27 @@ static void library_cache_state(CUlibrary library, CUdevice device, CUcontext ct
   pthread_mutex_unlock(&g_library_cache_lock);
 }
 
-static void library_resident_add(CUlibrary library, CUcontext ctx, uint64_t epoch) {
-  pthread_mutex_lock(&g_library_cache_lock);
+static int library_cost_update_locked(CUlibrary library, CUdevice device, size_t growth, int predicted) {
+  if (growth == 0) return 1;
   int created = 0;
-  if (library_current_locked(epoch, library, ctx) &&
-      slot_table_insert(&g_library_contexts, (uintptr_t)library, (uintptr_t)ctx, &created) == NULL) {
-    library_cache_warn_full_locked();
-  }
-  pthread_mutex_unlock(&g_library_cache_lock);
-}
-
-static void library_cost_update_locked(CUlibrary library, CUdevice device, size_t growth, int predicted) {
-  if (growth == 0) return;
-  int created = 0;
-  library_cost_entry_t *e =
-      (library_cost_entry_t *)slot_table_insert(&g_library_costs, (uintptr_t)library, (uintptr_t)device, &created);
+  library_cost_entry_t *e = slot_table_find(&g_library_costs, (uintptr_t)library, (uintptr_t)device);
+  if (!e && library_room_locked(&g_library_costs, g_library_pending_costs))
+    e = slot_table_insert(&g_library_costs, (uintptr_t)library, (uintptr_t)device, &created);
   if (e == NULL) {
     library_cache_warn_full_locked();
+    return 0;
   } else if (created || growth > e->growth) {
     e->growth = growth;
   }
-  if (e && predicted) e->predicted = 1;
+  if (predicted) e->predicted = 1;
+  return 1;
 }
 
-static void library_cost_update(CUlibrary library, CUdevice device, size_t growth, int predicted) {
+static int library_cost_update(CUlibrary library, CUdevice device, size_t growth, int predicted) {
   pthread_mutex_lock(&g_library_cache_lock);
-  library_cost_update_locked(library, device, growth, predicted);
+  int stored = library_cost_update_locked(library, device, growth, predicted);
   pthread_mutex_unlock(&g_library_cache_lock);
+  return stored;
 }
 
 static void library_unload_forget(CUlibrary library) {
@@ -9160,6 +9164,7 @@ typedef struct {
   int host_index;
   int lock_held;
   int mark_resident;
+  int pending_cost;
   int predicted;
   int module_ready;
   uint64_t epoch;
@@ -9191,6 +9196,7 @@ static library_call_action_t library_call_begin(library_call_t *c, CUlibrary lib
   c->host_index = host_index;
   c->lock_held = 0;
   c->mark_resident = 0;
+  c->pending_cost = 0;
   c->predicted = 0;
   c->module_ready = 0;
   c->before_ok = 0;
@@ -9244,11 +9250,31 @@ static library_call_action_t library_call_begin(library_call_t *c, CUlibrary lib
     c->lock_held = 0;
     return LIBRARY_CALL_REFUSED;
   }
+  pthread_mutex_lock(&g_library_cache_lock);
+  int room = library_room_locked(&g_library_contexts, g_library_pending_contexts) &&
+             (known || library_room_locked(&g_library_costs, g_library_pending_costs));
+  if (room) {
+    g_library_pending_contexts++;
+    c->pending_cost = !known;
+    g_library_pending_costs += c->pending_cost;
+  } else {
+    library_cache_warn_full_locked();
+  }
+  pthread_mutex_unlock(&g_library_cache_lock);
+  if (!room) {
+    unlock_gpu_device(&c->lock);
+    c->lock_held = 0;
+    return LIBRARY_CALL_REFUSED;
+  }
   return LIBRARY_CALL_LOCKED;
 }
 
-static void library_cost_record(const library_call_t *c, size_t growth) {
+static void library_cost_record(library_call_t *c, size_t growth) {
   pthread_mutex_lock(&g_library_cache_lock);
+  if (c->pending_cost) {
+    g_library_pending_costs--;
+    c->pending_cost = 0;
+  }
   if (library_current_locked(c->epoch, c->library, c->ctx))
     library_cost_update_locked(c->library, c->device, growth, 0);
   pthread_mutex_unlock(&g_library_cache_lock);
@@ -9270,9 +9296,19 @@ static void library_call_finish(library_call_t *c, CUresult ret) {
       library_cost_record(c, after - c->before);
     }
   }
-  if (ret == CUDA_SUCCESS || (ret == CUDA_ERROR_NOT_FOUND && c->module_ready)) {
-    if (c->mark_resident) library_resident_add(c->library, c->ctx, c->epoch);
-  } else if (ret == CUDA_ERROR_OUT_OF_MEMORY && c->lock_held) {
+  if (c->mark_resident) {
+    pthread_mutex_lock(&g_library_cache_lock);
+    if (c->lock_held) g_library_pending_contexts--;
+    g_library_pending_costs -= c->pending_cost;
+    int created = 0;
+    if ((ret == CUDA_SUCCESS || (ret == CUDA_ERROR_NOT_FOUND && c->module_ready)) &&
+        library_current_locked(c->epoch, c->library, c->ctx) &&
+        (c->lock_held || library_room_locked(&g_library_contexts, g_library_pending_contexts)) &&
+        !slot_table_insert(&g_library_contexts, (uintptr_t)c->library, (uintptr_t)c->ctx, &created))
+      library_cache_warn_full_locked();
+    pthread_mutex_unlock(&g_library_cache_lock);
+  }
+  if (ret == CUDA_ERROR_OUT_OF_MEMORY && c->lock_held) {
     metrics_record_oom(c->host_index, METRICS_OOM_DRIVER_RETURN);
   }
   if (c->lock_held) {
@@ -9487,6 +9523,17 @@ static void library_load_begin(driver_growth_t growth[MAX_DEVICE_COUNT], CUlibra
   }
 }
 
+static CUresult library_load_rollback(CUlibrary *library) {
+  CUresult undo = CUDA_INTERNAL_CHECK(cuda_library_entry, cuLibraryUnload, *library);
+  if (undo != CUDA_SUCCESS) {
+    LOGGER(WARNING, "could not roll back CUDA library load: %d", undo);
+    return CUDA_SUCCESS; /* Keep the live handle accessible. */
+  }
+  library_unload_forget(*library);
+  *library = NULL;
+  return CUDA_ERROR_OUT_OF_MEMORY;
+}
+
 static CUresult library_load_finish(const driver_growth_t growth[MAX_DEVICE_COUNT],
                                     CUlibrary *library, CUresult ret) {
   if (ret != CUDA_SUCCESS || library == NULL || *library == NULL) return ret;
@@ -9496,14 +9543,7 @@ static CUresult library_load_finish(const driver_growth_t growth[MAX_DEVICE_COUN
   for (int i = 0; i < MAX_DEVICE_COUNT; i++) {
     refused |= driver_growth_refused(&growth[i]);
   }
-  if (!refused) return ret;
-  CUresult undo = CUDA_INTERNAL_CHECK(cuda_library_entry, cuLibraryUnload, *library);
-  if (undo != CUDA_SUCCESS) {
-    LOGGER(WARNING, "could not unload an over-limit CUDA library: %d", undo);
-    return ret;
-  }
-  *library = NULL;
-  return CUDA_ERROR_OUT_OF_MEMORY;
+  return refused ? library_load_rollback(library) : ret;
 }
 
 static size_t library_prediction_grain(CUdevice *out) {
@@ -9552,7 +9592,7 @@ static int library_load_unchanged(const driver_growth_t growth[MAX_DEVICE_COUNT]
 /* A prefix accepted by the driver as PTX distinguishes a terminated text
  * image from ELF and fatbinary inputs. Only process the tested no-option
  * path. Never retain the caller's pointer or substitute the linked image. */
-static void library_predict_ptx(CUlibrary library, const void *code,
+static void library_predict_ptx(CUlibrary library, const void *code, int *cache_full,
                                 const driver_growth_t growth[MAX_DEVICE_COUNT]) {
   if (capture_maybe_open()) return;
   const char *text = code;
@@ -9580,7 +9620,8 @@ static void library_predict_ptx(CUlibrary library, const void *code,
         CUDA_INTERNAL_CALL(cuda_library_entry, cuLinkComplete, state, &binary, &length) == CUDA_SUCCESS)
       cost = library_image_budget(binary, length, grain);
     CUresult cleanup = CUDA_INTERNAL_CALL(cuda_library_entry, cuLinkDestroy, state);
-    if (cost && cleanup == CUDA_SUCCESS) library_cost_update(library, device, cost, 1);
+    if (cost && cleanup == CUDA_SUCCESS)
+      *cache_full = !library_cost_update(library, device, cost, 1);
   }
   free(input);
 }
@@ -9594,8 +9635,11 @@ CUresult cuLibraryLoadData(CUlibrary *library, const void *code,
                                  jitOptions, jitOptionsValues, numJitOptions, libraryOptions,
                                  libraryOptionValues, numLibraryOptions);
   ret = library_load_finish(growth, library, ret);
-  if (ret == CUDA_SUCCESS && library && *library && !numJitOptions && !numLibraryOptions)
-    library_predict_ptx(*library, code, growth);
+  if (ret == CUDA_SUCCESS && library && *library && !numJitOptions && !numLibraryOptions) {
+    int cache_full = 0;
+    library_predict_ptx(*library, code, &cache_full, growth);
+    if (cache_full) return library_load_rollback(library);
+  }
   return ret;
 }
 
@@ -9621,8 +9665,9 @@ CUresult cuLibraryLoadFromFile(CUlibrary *library, const char *fileName,
                                  libraryOptionValues, numLibraryOptions);
   pthread_cleanup_pop(1);
   ret = library_load_finish(growth, library, ret);
-  if (snapshot.cost && ret == CUDA_SUCCESS && *library && library_load_unchanged(growth, device))
-    library_cost_update(*library, device, snapshot.cost, 1);
+  if (snapshot.cost && ret == CUDA_SUCCESS && *library && library_load_unchanged(growth, device) &&
+      !library_cost_update(*library, device, snapshot.cost, 1))
+    return library_load_rollback(library);
   return ret;
 }
 
@@ -9630,7 +9675,14 @@ CUresult cuLibraryGetKernel(CUkernel *pKernel, CUlibrary library, const char *na
   uint64_t epoch = library_epoch();
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetKernel, pKernel, library, name);
   if (ret == CUDA_SUCCESS && pKernel != NULL && *pKernel != NULL && library != NULL) {
-    library_kernel_bind(*pKernel, library, epoch);
+    if (!library_kernel_bind(*pKernel, library, epoch)) {
+      for (int host = 0; host < MAX_DEVICE_COUNT; host++) {
+        if (get_device_flag(host, memory_limit)) {
+          *pKernel = NULL;
+          return CUDA_ERROR_OUT_OF_MEMORY;
+        }
+      }
+    }
   }
   return ret;
 }

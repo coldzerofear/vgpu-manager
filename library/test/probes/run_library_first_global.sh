@@ -42,7 +42,7 @@ p = Path(sys.argv[1])
 s = p.read_text()
 # Keep the historical learning experiments independent of PTX prediction.
 if sys.argv[2] != '0':
-    anchor = '    library_predict_ptx(*library, code, growth);'
+    anchor = '    library_predict_ptx(*library, code, &cache_full, growth);'
     if s.count(anchor) != 1:
         raise SystemExit('Unexpected PTX prediction anchor')
     s = s.replace(anchor, '    (void)library_predict_ptx;')
@@ -143,6 +143,8 @@ if sys.argv[2] in ('6', '7'):
     s = replace_one(s, before, '  probe_gate_enter(c->device, 1);\n' + before)
     refused = '  if (!known && !c->before_ok) {'
     s = replace_one(s, refused, refused + '\n    probe_gate_leave(c->device, 1);')
+    refused = '  if (!room) {\n    unlock_gpu_device(&c->lock);'
+    s = replace_one(s, refused, '  if (!room) {\n    probe_gate_leave(c->device, 1);\n    unlock_gpu_device(&c->lock);')
     unlock = '    unlock_gpu_device(&c->lock);\n    c->lock_held = 0;'
     pos = s.index('static void library_call_finish(')
     end = s.index('\n}', pos)

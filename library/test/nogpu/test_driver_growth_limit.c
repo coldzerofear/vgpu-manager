@@ -38,6 +38,14 @@ extern entry_t nvml_library_entry[];
 extern resource_data_t *g_vgpu_config;
 /* The fixture installs its own configuration and CUDA/NVML tables. */
 void __wrap_load_necessary_data(void) {}
+
+/* Restrict only this thread's slot-table growth while exercising pressure. */
+static __thread size_t fail_cells;
+void *__real_calloc(size_t count, size_t size);
+void *__wrap_calloc(size_t count, size_t size) {
+  if (fail_cells && count == fail_cells) return NULL;
+  return __real_calloc(count, size);
+}
 void test_build_driver_routes(void);
 nvmlReturn_t nvmlDeviceGetCount(unsigned int *count);
 nvmlReturn_t nvmlDeviceGetCount_v2(unsigned int *count);
@@ -4322,7 +4330,8 @@ static CUresult ptx_valid_image(CUlinkState link, void **data, size_t *size) {
   return CUDA_SUCCESS;
 }
 
-static char file_path[] = "/tmp/vgpu-cubin-XXXXXX";
+static const char file_template[] = "/tmp/vgpu-cubin-XXXXXX";
+static char file_path[sizeof(file_template)];
 static int snapshot_fd;
 static CUresult drv_library_file(CUlibrary *lib, const char *path, CUjit_option *jit,
                                  void **args, unsigned nj, CUlibraryOption *opts,
@@ -4337,16 +4346,24 @@ static CUresult drv_library_file(CUlibrary *lib, const char *path, CUjit_option 
   return drv_library_load(lib, path, jit, args, nj, opts, values, no);
 }
 
-static void library_file_prediction(void) {
-  install_ptx_driver();
-  CUDA_FAKE(cuLibraryLoadFromFile, drv_library_file);
+static int create_library_file(void) {
+  memcpy(file_path, file_template, sizeof(file_path));
   int fd = mkstemp(file_path);
   void *data;
   size_t size;
   ptx_valid_image((CUlinkState)0x345, &data, &size);
-  CHECK(fd >= 0 && write(fd, data, size) == (ssize_t)size, "create CUBIN");
-  if (fd < 0) return;
+  int ok = fd >= 0 && write(fd, data, size) == (ssize_t)size;
+  CHECK(ok, "create CUBIN");
+  if (fd < 0) return 0;
   close(fd);
+  if (!ok) unlink(file_path);
+  return ok;
+}
+
+static void library_file_prediction(void) {
+  install_ptx_driver();
+  CUDA_FAKE(cuLibraryLoadFromFile, drv_library_file);
+  if (!create_library_file()) return;
   enum { FILE_OK, FILE_OPTIONS, FILE_EAGER, FILE_CAPTURE, FILE_FAIL, FILE_NAMES, FILE_SHORT };
   for (int i = FILE_OK; i <= FILE_SHORT; ++i) {
     state(LIMIT - 64 * MIB, 0);
@@ -4366,8 +4383,9 @@ static void library_file_prediction(void) {
       CHECK(begin == CUDA_SUCCESS, "file capture begin");
     }
     if (i == FILE_NAMES) {
-      fd = open(file_path, O_WRONLY);
-      CHECK(fd >= 0 && pwrite(fd, "x", 1, size - 1) == 1, "unterminated name table");
+      int fd = open(file_path, O_WRONLY);
+      CHECK(fd >= 0 && lseek(fd, -1, SEEK_END) >= 0 && write(fd, "x", 1) == 1,
+            "unterminated name table");
       if (fd >= 0) close(fd);
     }
     if (i == FILE_SHORT) CHECK(!truncate(file_path, 64), "truncate CUBIN");
@@ -4485,6 +4503,91 @@ static void library_late_publication(void) {
   alarm(0);
 }
 
+static CUresult capacity_unload(CUlibrary lib) {
+  (void)lib;
+  return CUDA_SUCCESS;
+}
+
+static CUresult capacity_module(CUmodule *mod, CUlibrary library) {
+  (void)library;
+  ++g_library_get_module_calls;
+  *mod = MOD;
+  g_used += MIB;
+  return CUDA_SUCCESS;
+}
+
+static void library_capacity(void) {
+  state(0, 0);
+  CUmodule mod = NULL;
+  CUkernel kernel = NULL;
+  fail_cells = 256;
+  CHECK(cuLibraryGetKernel(&kernel, LIBRARY, "touch") == CUDA_ERROR_OUT_OF_MEMORY &&
+        !kernel, "kernel without a cache slot");
+  g_config.devices[0].memory_limit = 0;
+  CHECK(cuLibraryGetKernel(&kernel, LIBRARY, "touch") == CUDA_SUCCESS && kernel == KERNEL,
+        "unlimited kernel must remain usable");
+  g_config.devices[0].memory_limit = 1;
+  CHECK(cuLibraryGetModule(&mod, LIBRARY) == CUDA_ERROR_OUT_OF_MEMORY && !mod &&
+        !g_library_get_module_calls && device_lock_free(), "missing resident slot");
+  install_ptx_driver();
+  ptx_case_id = PTX_CASES;
+  CUDA_FAKE(cuLinkComplete, ptx_valid_image);
+  CUlibrary lib = NULL;
+  CHECK(cuLibraryLoadData(&lib, ptx_source, NULL, NULL, 0, NULL, NULL, 0) ==
+        CUDA_ERROR_OUT_OF_MEMORY && !lib && g_undone == 1, "lost PTX prediction");
+  g_library_undo_ret = CUDA_ERROR_UNKNOWN;
+  CHECK(cuLibraryLoadData(&lib, ptx_source, NULL, NULL, 0, NULL, NULL, 0) ==
+        CUDA_SUCCESS && lib == LIBRARY, "rollback failure hid live library");
+  g_library_undo_ret = CUDA_SUCCESS;
+  CHECK(cuLibraryUnload(lib) == CUDA_SUCCESS, "live library cleanup");
+  if (create_library_file()) {
+    CUDA_FAKE(cuLibraryLoadFromFile, drv_library_file);
+    snapshot_fd = -1;
+    int undos = g_undone;
+    CHECK(cuLibraryLoadFromFile(&lib, file_path, NULL, NULL, 0, NULL, NULL, 0) ==
+          CUDA_ERROR_OUT_OF_MEMORY && !lib && g_undone == undos + 1,
+          "lost file prediction");
+    CHECK(snapshot_fd >= 0 && fcntl(snapshot_fd, F_GETFD) < 0 && errno == EBADF,
+          "file rollback leaked snapshot");
+    unlink(file_path);
+  }
+  fail_cells = 0;
+  install();
+  state(0, 0);
+  CUDA_FAKE(cuLibraryUnload, capacity_unload);
+  fail_cells = 512;
+  /* The first allocation has 256 cells, one must stay empty. A failed
+   * driver call must not retain either reservation. */
+  CUDA_FAKE(cuLibraryGetModule, drv_library_get_module);
+  g_driver_ret = CUDA_ERROR_INVALID_HANDLE;
+  CHECK(cuLibraryGetModule(&mod, LIBRARY) == CUDA_ERROR_INVALID_HANDLE && device_lock_free(),
+        "driver failure with reserved slots");
+  CUDA_FAKE(cuLibraryGetModule, capacity_module);
+  g_driver_ret = CUDA_SUCCESS;
+  for (uintptr_t i = 1; i <= 255; ++i) {
+    lib = i == 1 ? LIBRARY : (CUlibrary)(0x10000 + i);
+    CHECK(cuLibraryGetModule(&mod, lib) == CUDA_SUCCESS && mod == MOD, "fill slot %zu", (size_t)i);
+  }
+  CHECK(cuLibraryGetModule(&mod, LIBRARY) == CUDA_SUCCESS, "existing residency at capacity");
+  int calls = g_library_get_module_calls;
+  CUlibrary next = (CUlibrary)0x20000;
+  CHECK(cuLibraryGetModule(&mod, next) == CUDA_ERROR_OUT_OF_MEMORY && !mod &&
+        g_library_get_module_calls == calls && device_lock_free(), "full tables reached driver");
+  CHECK(cuCtxDestroy_v2(CTX) == CUDA_SUCCESS, "release resident slots");
+  g_current_ctx = CTX_B;
+  CHECK(cuLibraryGetModule(&mod, next) == CUDA_ERROR_OUT_OF_MEMORY && !mod &&
+        g_library_get_module_calls == calls && device_lock_free(), "full cost table reached driver");
+  CHECK(cuLibraryGetModule(&mod, LIBRARY) == CUDA_SUCCESS, "existing cost at capacity");
+  CHECK(cuLibraryUnload(LIBRARY) == CUDA_SUCCESS &&
+        cuLibraryGetModule(&mod, next) == CUDA_SUCCESS && mod == MOD && device_lock_free(),
+        "unload did not restore capacity");
+  fail_cells = 0;
+  for (uintptr_t i = 2; i <= 255; ++i) cuLibraryUnload((CUlibrary)(0x10000 + i));
+  cuLibraryUnload(next);
+  install();
+  state(0, 0);
+}
+
 static void library_module_proof(void) {
   install_ptx_driver();
   ptx_case_id = PTX_CASES;
@@ -4571,6 +4674,7 @@ int main(void) {
   state(123 * MIB, 0);
   REQUIRE(get_used_gpu_memory_by_host_index(0, &used) == 0 && used == 123 * MIB, "fake NVML not in use: %zu", used);
   explicit_context_abi();
+  library_capacity();
 
   creations();
   active_primary_context();
