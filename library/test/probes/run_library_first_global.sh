@@ -425,6 +425,18 @@ if sys.argv[2] == '-2':
   extern void probe_global_window(void) __attribute__((weak));
   if (g->limited && probe_global_window) probe_global_window();''')
 if sys.argv[2] == '-1':
+    dispatch = '  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetGlobal, dptr, bytes, library, name);'
+    if s.count(dispatch) != 1:
+        raise SystemExit('Unexpected global dispatch')
+    s = s.replace(dispatch, '''  extern void probe_before_lookup(void) __attribute__((weak));
+  if (probe_before_lookup) probe_before_lookup();
+''' + dispatch)
+    anchor = '  int sampled = library_used_bytes(c->host_index, after);'
+    if s.count(anchor) != 1:
+        raise SystemExit('Unexpected device sample path')
+    s = s.replace(anchor, '''  extern void probe_device_lag(uint64_t *) __attribute__((weak));
+  if (comparable && c->witness && probe_device_lag) probe_device_lag(&device_after);
+''' + anchor)
     start = s.index('static int library_after_sample(')
     end = s.index('static void library_call_finish(', start)
     read = 'library_used_bytes(c->host_index, after)'
@@ -464,7 +476,7 @@ if (( experiment >= 16 )); then scenarios+=(dual-equal-active); fi
 if (( experiment >= 17 )); then scenarios+=(dual-miss-room dual-destroy-room dual-persistent-room dual-held-room dual-held-tight dual-held-offline dual-tight-offline); fi
 if (( experiment >= 17 )); then scenarios+=(dual-usage-miss); fi
 if (( experiment == 18 )); then scenarios+=(dual-trim-miss); fi
-if (( experiment == -1 )); then scenarios=(learned release trim partial multi-control multi-release multi-trim multi-partial dual-trim dual-destroy async multi-async query-only event-query event-sync retire-stream retire-context lag-zero lag-partial lag-once late-pool multi-late-pool late-stream late-event); fi
+if (( experiment == -1 )); then scenarios=(learned release trim partial multi-control multi-release multi-trim multi-partial dual-trim dual-destroy async multi-async query-only event-query event-sync retire-stream retire-context lag-zero lag-partial lag-once late-pool multi-late-pool late-stream late-event both-lag-zero both-lag-partial both-lag-multi both-lag-blocked both-lag-tail); fi
 if (( experiment == -2 )); then scenarios=(load-module-equal load-module-partial load-library-equal load-library-partial); fi
 for scenario in "${scenarios[@]}"; do
   export CUDA_MODULE_LOADING=LAZY

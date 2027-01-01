@@ -9762,6 +9762,15 @@ static int library_device_usage(nvmlDevice_t dev, uint64_t *used) {
   return 1;
 }
 
+/* The driver can report a drop in free memory before either NVML view
+ * changes. This is only a consistency check, never a per-library charge. */
+static int library_driver_free(size_t *available) {
+  size_t total = 0;
+  return !capture_maybe_open() &&
+         CUDA_INTERNAL_CALL(cuda_library_entry, cuMemGetInfo_v2, available, &total) == CUDA_SUCCESS &&
+         total && *available <= total;
+}
+
 typedef enum {
   LIBRARY_CALL_DIRECT,    /* call the driver without holding the device lock */
   LIBRARY_CALL_LOCKED,    /* call the driver with the device lock held */
@@ -9784,6 +9793,8 @@ typedef struct {
   int module_ready;
   nvmlDevice_t witness;
   uint64_t device_before;
+  size_t free_before;
+  int has_free;
   uint64_t epoch;
   int before_ok;
   size_t before;
@@ -9874,6 +9885,8 @@ static library_call_action_t library_call_begin(library_call_t *c, CUlibrary lib
   c->before_ok = library_usage_snapshot(host_index, &c->before, NULL, &c->witness);
   if (!c->before_ok || (known && !c->provisional) || !c->release_quiet ||
       !library_device_usage(c->witness, &c->device_before)) c->witness = NULL;
+  c->has_free = c->before_ok && (!known || c->provisional) && c->release_quiet &&
+                library_driver_free(&c->free_before);
   /* Without a prior budget, materializing after a lost baseline would
    * prevent learning this context's growth even once NVML recovers. A
    * known cost already passed verified admission under this same lock. */
@@ -9923,13 +9936,19 @@ static void library_cost_record(library_call_t *c, size_t growth) {
  * The already successful driver call cannot be undone. Consume its reserved
  * cost slot to guard fresh contexts until a subsequent measurement succeeds. */
 static int library_after_sample(library_call_t *c, size_t *after) {
+  size_t free_after = 0;
+  int free_ok = !c->has_free || library_driver_free(&free_after);
   uint64_t device_after = 0;
   int comparable = !c->witness || library_device_usage(c->witness, &device_after);
   int sampled = library_used_bytes(c->host_index, after);
   if (!sampled && c->pending_cost) sampled = library_used_bytes(c->host_index, after);
-  if (sampled && comparable && c->witness && device_after > c->device_before) {
-    uint64_t delta = device_after - c->device_before;
-    if (*after <= c->before || *after - c->before < delta) {
+  comparable = comparable && free_ok;
+  if (sampled && comparable) {
+    uint64_t delta = c->witness && device_after > c->device_before ?
+                     device_after - c->device_before : 0;
+    if (c->has_free && free_after < c->free_before && c->free_before - free_after > delta)
+      delta = c->free_before - free_after;
+    if (delta && (*after <= c->before || *after - c->before < delta)) {
       /* Give a lagging process list one more chance under the original
        * lock. Persistent disagreement requires a provisional budget. */
       sampled = library_used_bytes(c->host_index, after) && *after > c->before &&

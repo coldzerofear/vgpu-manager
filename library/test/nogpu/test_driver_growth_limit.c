@@ -3118,6 +3118,61 @@ static void library_ptx_headers(void) {
         "PTX must not be interpreted as ELF");
 }
 
+static int driver_free_reads, driver_free_fault;
+
+static CUresult driver_free_stub(size_t *available, size_t *total) {
+  ++driver_free_reads;
+  if (driver_free_reads == driver_free_fault) return CUDA_ERROR_UNKNOWN;
+  *total = 4096 * MIB;
+  *available = *total - g_used;
+  return CUDA_SUCCESS;
+}
+
+static nvmlReturn_t stale_device_stub(nvmlDevice_t dev, nvmlMemory_v2_t *info) {
+  nvmlReturn_t ret = device_usage_stub(dev, info);
+  if (driver_free_fault == -1 && g_nvml_pending) g_nvml_pending = 96 * MIB;
+  info->used -= g_nvml_pending;
+  return ret;
+}
+
+static void library_shared_lag(void) {
+  void *saved = cuda_library_entry[CUDA_ENTRY_ENUM(cuMemGetInfo_v2)].fn_ptr;
+  for (int i = 0; i < 5; ++i) {
+    state(64 * MIB, 0);
+    g_lazy_takes = 128 * MIB;
+    CUlibrary lib;
+    CUkernel kernel;
+    lazy_fixture(&lib, &kernel, "driver fixture");
+    driver_free_reads = 0;
+    driver_free_fault = i == 1 ? -1 : i == 2 ? 2 : i == 3 ? 1 : 0;
+    CUDA_FAKE(cuMemGetInfo_v2, driver_free_stub);
+    NVML_FAKE(nvmlDeviceGetMemoryInfo_v2, stale_device_stub);
+    g_nvml_delay = i < 3;
+    CUmodule mod = NULL;
+    CHECK(cuLibraryGetModule(&mod, lib) == CUDA_SUCCESS && mod == MOD &&
+          driver_free_reads == (i == 3 ? 1 : 2) && device_lock_free(), "driver witness %d", i);
+    g_nvml_pending = 0;
+    g_nvml_delay = 0;
+    int reads = driver_free_reads;
+    CHECK(cuLibraryGetModule(&mod, lib) == CUDA_SUCCESS && driver_free_reads == reads,
+          "resident resampled %d", i);
+    g_current_ctx = CTX_B;
+    g_used = LIMIT - 64 * MIB;
+    CHECK(cuLibraryGetModule(&mod, lib) == CUDA_ERROR_OUT_OF_MEMORY && !mod &&
+          g_used == LIMIT - 64 * MIB && device_lock_free(), "shared lag admission %d", i);
+    g_used = i < 3 ? 192 * MIB : LIMIT - 128 * MIB;
+    CHECK(cuLibraryGetModule(&mod, lib) == CUDA_SUCCESS && mod == MOD, "shared lag retry %d", i);
+    g_current_ctx = CTX_C;
+    g_used = LIMIT - 128 * MIB;
+    reads = driver_free_reads;
+    CHECK(cuLibraryGetModule(&mod, lib) == CUDA_SUCCESS && g_used == LIMIT &&
+          driver_free_reads == reads, "measured cost reuse %d", i);
+    CHECK(cuLibraryUnload(lib) == CUDA_SUCCESS, "shared lag unload %d", i);
+    NVML_FAKE(nvmlDeviceGetMemoryInfo_v2, NULL);
+    CUDA_FAKE(cuMemGetInfo_v2, saved);
+  }
+}
+
 static void library_delayed_nvml(void) {
   const char code[] = "driver fixture";
   CUlibrary library = NULL;
@@ -5294,6 +5349,7 @@ int main(void) {
   library_materializer_nullable();
   library_ptx_headers();
   library_delayed_nvml();
+  library_shared_lag();
   driver_delayed_nvml();
   lock_open_failure();
   driver_nvml_failures();

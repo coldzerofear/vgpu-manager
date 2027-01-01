@@ -487,6 +487,23 @@ static void start_gate_peer(void) {
 }
 
 static size_t lag_bytes;
+static int both_lag, device_lag_reads;
+static int blocked_lookup, gate_hits;
+
+void probe_before_lookup(void) {
+  if (lag_bytes && blocked_lookup == 1) {
+    REQUIRE(cuStreamQuery(held_stream) == CUDA_ERROR_NOT_READY);
+    REQUIRE(!sem_post(&resume));
+    ++gate_hits;
+  }
+}
+
+void probe_device_lag(uint64_t *used) {
+  if (!both_lag || !lag_bytes) return;
+  ++device_lag_reads;
+  REQUIRE(*used >= lag_bytes);
+  *used -= lag_bytes;
+}
 static int lag_reads, lag_once;
 
 void probe_lag(size_t *used) {
@@ -499,6 +516,10 @@ void probe_lag(size_t *used) {
 
 /* Called after the native lookup, before library_call_finish samples usage. */
 void probe_global_window(void) {
+  if (lag_bytes && blocked_lookup == 2) {
+    block_stream();
+    ++gate_hits;
+  }
   if (tracking && armed) {
     start_gate_peer();
     return;
@@ -644,7 +665,11 @@ int main(int argc, char **argv) {
   late_pool = !strcmp(argv[1], "late-pool") || !strcmp(argv[1], "multi-late-pool");
   if (!strcmp(argv[1], "late-stream")) late_pool = 2;
   if (!strcmp(argv[1], "late-event")) late_pool = 3;
-  int combined = dual || !strcmp(argv[1], "multi-async") || !strcmp(argv[1], "multi-late-pool") ||
+  both_lag = !strncmp(argv[1], "both-lag-", 9);
+  blocked_lookup = !strcmp(argv[1], "both-lag-blocked");
+  if (!strcmp(argv[1], "both-lag-tail")) blocked_lookup = 2;
+  int combined = dual || !strcmp(argv[1], "both-lag-multi") ||
+                 !strcmp(argv[1], "multi-async") || !strcmp(argv[1], "multi-late-pool") ||
                  !strcmp(argv[1], "multi-control") || !strcmp(argv[1], "multi-release") ||
                  !strcmp(argv[1], "multi-trim") || !strcmp(argv[1], "multi-partial");
   int multi = combined || !strcmp(argv[1], "multi");
@@ -657,7 +682,7 @@ int main(int argc, char **argv) {
   int release = !strcmp(argv[1], "release") || !strcmp(argv[1], "multi-release");
   lag_once = !strcmp(argv[1], "lag-once");
   int lag_partial = !strcmp(argv[1], "lag-partial");
-  int lag = lag_once || lag_partial || !strcmp(argv[1], "lag-zero");
+  int lag = both_lag || lag_once || lag_partial || !strcmp(argv[1], "lag-zero");
   REQUIRE(inspect || eager || multi || fresh || trim || release || query_only || lag || !strcmp(argv[1], "learned"));
   CUdevice dev;
   CUcontext second;
@@ -804,10 +829,29 @@ int main(int argc, char **argv) {
     tracking = full_window;
     if (free_first) start_gate_peer();
     if (lag) lag_bytes = lag_partial ? 96 * MIB : SIZE;
+    if (both_lag && combined) lag_bytes = 64 * MIB;
+    if (!strcmp(argv[1], "both-lag-partial")) lag_bytes = 96 * MIB;
+    if (blocked_lookup) {
+      CHECK(cuStreamCreate(&held_stream, CU_STREAM_NON_BLOCKING));
+      REQUIRE(!sem_init(&started, 0, 0) && !sem_init(&resume, 0, 0));
+      if (blocked_lookup == 1) block_stream();
+    }
     CHECK(cuLibraryGetGlobal(&a, pointer_only ? NULL : &bytes, lib, "payload"));
+    if (blocked_lookup) {
+      REQUIRE(gate_hits == 1);
+      if (blocked_lookup == 2) {
+        REQUIRE(cuStreamQuery(held_stream) == CUDA_ERROR_NOT_READY);
+        REQUIRE(!sem_post(&resume));
+      }
+      CHECK(cuStreamSynchronize(held_stream));
+      CHECK(cuStreamDestroy(held_stream));
+      REQUIRE(!sem_destroy(&started) && !sem_destroy(&resume));
+      held_stream = NULL;
+    }
     if (lag) {
       lag_bytes = 0;
       REQUIRE(lag_reads > 0);
+      if (both_lag) REQUIRE(device_lag_reads == 1);
       printf("lag case=%s reads=%d\n", argv[1], lag_reads);
     }
     if (automatic && pending) {
