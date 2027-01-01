@@ -8945,7 +8945,8 @@ typedef struct {
 
 typedef struct {
   slot_header_t h;
-  size_t growth;   /* positive observed growth; zero is never cached */
+  size_t growth;   /* positive observed or predicted growth */
+  int predicted;
 } library_cost_entry_t;
 
 typedef struct {
@@ -9038,13 +9039,14 @@ static CUlibrary library_kernel_resolve(CUkernel kernel) {
 /* Residency is enough to skip admission; a missing cost is the first
  * materialization and is left unguarded under the device lock. */
 static void library_cache_state(CUlibrary library, CUdevice device, CUcontext ctx,
-                                int *resident, int *known, size_t *cost) {
+                                int *resident, int *known, size_t *cost, int *predicted) {
   pthread_mutex_lock(&g_library_cache_lock);
   *resident = slot_table_find(&g_library_contexts, (uintptr_t)library, (uintptr_t)ctx) != NULL;
   library_cost_entry_t *e =
       (library_cost_entry_t *)slot_table_find(&g_library_costs, (uintptr_t)library, (uintptr_t)device);
   *known = e != NULL;
   *cost = e != NULL ? e->growth : 0;
+  *predicted = e != NULL && e->predicted;
   pthread_mutex_unlock(&g_library_cache_lock);
 }
 
@@ -9057,7 +9059,7 @@ static void library_resident_add(CUlibrary library, CUcontext ctx) {
   pthread_mutex_unlock(&g_library_cache_lock);
 }
 
-static void library_cost_record(CUlibrary library, CUdevice device, size_t growth) {
+static void library_cost_update(CUlibrary library, CUdevice device, size_t growth, int predicted) {
   if (growth == 0) return;
   pthread_mutex_lock(&g_library_cache_lock);
   int created = 0;
@@ -9068,7 +9070,12 @@ static void library_cost_record(CUlibrary library, CUdevice device, size_t growt
   } else if (created || growth > e->growth) {
     e->growth = growth;
   }
+  if (e && predicted) e->predicted = 1;
   pthread_mutex_unlock(&g_library_cache_lock);
+}
+
+static void library_cost_record(CUlibrary library, CUdevice device, size_t growth) {
+  library_cost_update(library, device, growth, 0);
 }
 
 static void library_unload_forget(CUlibrary library) {
@@ -9111,6 +9118,8 @@ typedef struct {
   int host_index;
   int lock_held;
   int mark_resident;
+  int predicted;
+  int module_ready;
   int before_ok;
   size_t before;
 } library_call_t;
@@ -9139,6 +9148,8 @@ static library_call_action_t library_call_begin(library_call_t *c, CUlibrary lib
   c->host_index = host_index;
   c->lock_held = 0;
   c->mark_resident = 0;
+  c->predicted = 0;
+  c->module_ready = 0;
   c->before_ok = 0;
   c->before = 0;
 
@@ -9147,7 +9158,7 @@ static library_call_action_t library_call_begin(library_call_t *c, CUlibrary lib
     return LIBRARY_CALL_DIRECT;
   }
 
-  library_cache_state(library, device, ctx, &resident, &known, &cost);
+  library_cache_state(library, device, ctx, &resident, &known, &cost, &c->predicted);
   if (resident) return LIBRARY_CALL_DIRECT;
 
   /* The lock serializes the admission decision with every allocation hook. It
@@ -9160,7 +9171,7 @@ static library_call_action_t library_call_begin(library_call_t *c, CUlibrary lib
     return LIBRARY_CALL_REFUSED;
   }
   c->lock_held = 1;
-  library_cache_state(library, device, ctx, &resident, &known, &cost);
+  library_cache_state(library, device, ctx, &resident, &known, &cost, &c->predicted);
   if (resident) {
     unlock_gpu_device(&c->lock);
     c->lock_held = 0;
@@ -9209,7 +9220,7 @@ static void library_call_finish(library_call_t *c, CUresult ret) {
       library_cost_record(c->library, c->device, after - c->before);
     }
   }
-  if (ret == CUDA_SUCCESS) {
+  if (ret == CUDA_SUCCESS || (ret == CUDA_ERROR_NOT_FOUND && c->module_ready)) {
     if (c->mark_resident) library_resident_add(c->library, c->ctx);
   } else if (ret == CUDA_ERROR_OUT_OF_MEMORY && c->lock_held) {
     metrics_record_oom(c->host_index, METRICS_OOM_DRIVER_RETURN);
@@ -9504,7 +9515,7 @@ static void library_predict_ptx(CUlibrary library, const void *code,
         CUDA_INTERNAL_CALL(cuda_library_entry, cuLinkComplete, state, &binary, &length) == CUDA_SUCCESS)
       cost = library_image_budget(binary, length, grain);
     CUresult cleanup = CUDA_INTERNAL_CALL(cuda_library_entry, cuLinkDestroy, state);
-    if (cost && cleanup == CUDA_SUCCESS) library_cost_record(library, device, cost);
+    if (cost && cleanup == CUDA_SUCCESS) library_cost_update(library, device, cost, 1);
   }
   free(input);
 }
@@ -9589,6 +9600,15 @@ CUresult cuLibraryGetGlobal(CUdeviceptr *dptr, size_t *bytes, CUlibrary library,
     if (dptr != NULL) *dptr = 0;
     if (bytes != NULL) *bytes = 0;
     return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  /* The module query can itself materialize the globals. Do it only inside
+   * the admitted first-use window, before the name lookup can consume the
+   * budget. A miss alone (even with equal NVML growth) proves nothing. */
+  if (c.lock_held && c.predicted && !capture_maybe_open() &&
+      CUDA_FIND_ENTRY(cuda_library_entry, cuLibraryGetModule)) {
+    CUmodule module = NULL;
+    c.module_ready = CUDA_INTERNAL_CALL(cuda_library_entry, cuLibraryGetModule,
+                                        &module, library) == CUDA_SUCCESS && module != NULL;
   }
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetGlobal, dptr, bytes, library, name);
   library_call_finish(&c, ret);

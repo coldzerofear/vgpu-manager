@@ -20,6 +20,8 @@
  * figure: what takes the container past its limit is undone and reported as
  * out of memory, anything else is left alone. No GPU. */
 #include <errno.h>
+#include <elf.h>
+#include <stddef.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
@@ -4248,7 +4250,7 @@ static CUresult ptx_destroy(CUlinkState link) {
   return ptx_case_id == PTX_DESTROY_ERROR ? CUDA_ERROR_UNKNOWN : CUDA_SUCCESS;
 }
 
-static void library_ptx_fallbacks(void) {
+static void install_ptx_driver(void) {
   CUDA_FAKE(cuCtxGetDevice, ptx_device);
   CUDA_FAKE(cuModuleGetLoadingMode, ptx_mode);
   CUDA_FAKE(cuDriverGetVersion, ptx_version);
@@ -4257,7 +4259,12 @@ static void library_ptx_fallbacks(void) {
   CUDA_FAKE(cuLinkCreate_v2, ptx_create);
   CUDA_FAKE(cuLinkAddData_v2, ptx_add);
   CUDA_FAKE(cuLinkComplete, ptx_complete);
+  CUDA_FAKE(cuLinkDestroy, ptx_destroy);
   unsetenv("CUDA_MODULE_DATA_LOADING");
+}
+
+static void library_ptx_fallbacks(void) {
+  install_ptx_driver();
   for (ptx_case_id = PTX_BINARY; ptx_case_id < PTX_CASES; ++ptx_case_id) {
     state(64 * MIB, 0);
     g_lazy_takes = 128 * MIB;
@@ -4283,6 +4290,78 @@ static void library_ptx_fallbacks(void) {
             "PTX fallback %d made the library unusable", ptx_case_id);
     CHECK(cuLibraryUnload(lib) == CUDA_SUCCESS && g_used == 64 * MIB && device_lock_free(),
           "PTX fallback %d unload", ptx_case_id);
+  }
+}
+
+/* Minimal linker output for the prediction path. Only the section table and
+ * the names of the driver-owned ELF image are consumed by the estimator. */
+static CUresult ptx_valid_image(CUlinkState link, void **data, size_t *size) {
+  struct fixture {
+    Elf64_Ehdr header;
+    Elf64_Shdr sections[3];
+    char names[16];
+  };
+  static struct fixture image = {
+    .header = {
+      .e_ident = {0x7f, 'E', 'L', 'F', ELFCLASS64, ELFDATA2LSB},
+      .e_type = ET_EXEC, .e_machine = 190, .e_ehsize = sizeof(Elf64_Ehdr),
+      .e_shoff = offsetof(struct fixture, sections), .e_shentsize = sizeof(Elf64_Shdr),
+      .e_shnum = 3, .e_shstrndx = 1,
+    },
+    .sections = {
+      [1] = {.sh_type = SHT_STRTAB, .sh_offset = offsetof(struct fixture, names), .sh_size = 16},
+      [2] = {.sh_name = 1, .sh_type = SHT_NOBITS, .sh_size = 128 * MIB},
+    },
+    .names = "\0.nv.global",
+  };
+  CHECK(link == (CUlinkState)0x345, "PTX state for complete image");
+  *data = &image;
+  *size = sizeof(image);
+  return CUDA_SUCCESS;
+}
+
+enum module_proof { MODULE_READY, MODULE_EMPTY, MODULE_ERROR, MODULE_ABSENT };
+static enum module_proof proof;
+static CUresult ptx_module(CUmodule *mod, CUlibrary library) {
+  CHECK(library == LIBRARY && !device_lock_free(), "module proof outside admission");
+  ++g_library_get_module_calls;
+  *mod = proof == MODULE_EMPTY ? NULL : MOD;
+  if (proof == MODULE_ERROR) return CUDA_ERROR_NOT_FOUND;
+  return proof == MODULE_READY ? lazy_materialize() : CUDA_SUCCESS;
+}
+
+static void library_module_proof(void) {
+  install_ptx_driver();
+  ptx_case_id = PTX_CASES;
+  CUDA_FAKE(cuLinkComplete, ptx_valid_image);
+  for (proof = MODULE_READY; proof <= MODULE_ABSENT; ++proof) {
+    CUDA_FAKE(cuLibraryGetModule, proof == MODULE_ABSENT ? NULL : ptx_module);
+    state(LIMIT - 160 * MIB, 0);
+    g_lazy_takes = 128 * MIB;
+    CUlibrary lib = NULL;
+    CHECK(cuLibraryLoadData(&lib, ptx_source, NULL, NULL, 0, NULL, NULL, 0) == CUDA_SUCCESS &&
+          lib == LIBRARY, "module proof %d load", proof);
+    CUdeviceptr ptr = 0;
+    size_t bytes = 0;
+    g_driver_ret = CUDA_ERROR_NOT_FOUND;
+    CUresult ret = cuLibraryGetGlobal(&ptr, &bytes, lib, "absent");
+    CHECK(ret == CUDA_ERROR_NOT_FOUND && g_library_get_module_calls == (proof != MODULE_ABSENT) &&
+          g_library_get_global_calls == 1 && g_lazy_contexts == (proof == MODULE_READY) &&
+          device_lock_free(), "module proof %d lookup ret=%d", proof, ret);
+    g_driver_ret = CUDA_SUCCESS;
+    if (proof != MODULE_READY) g_used += 128 * MIB; /* unrelated allocation */
+    g_current_ctx = CTX_B;
+    ret = cuLibraryGetGlobal(&ptr, &bytes, lib, "big");
+    CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && !ptr && !bytes && g_library_get_global_calls == 1 &&
+          g_library_get_module_calls == (proof != MODULE_ABSENT) && device_lock_free(),
+          "module proof %d admitted another context", proof);
+    g_current_ctx = CTX;
+    ret = cuLibraryGetGlobal(&ptr, &bytes, lib, "big");
+    CHECK(ret == (proof == MODULE_READY ? CUDA_SUCCESS : CUDA_ERROR_OUT_OF_MEMORY) &&
+          g_library_get_global_calls == 1 + (proof == MODULE_READY) &&
+          g_library_get_module_calls == (proof != MODULE_ABSENT) && g_used == LIMIT - 32 * MIB &&
+          device_lock_free(), "module proof %d retry ret=%d", proof, ret);
+    CHECK(cuLibraryUnload(lib) == CUDA_SUCCESS && !g_lazy_loaded_mask, "module proof %d cleanup", proof);
   }
 }
 
@@ -4385,5 +4464,6 @@ int main(void) {
   capture_trim_faults();
   async_reclaim_faults();
   library_ptx_fallbacks();
+  library_module_proof();
   return test_report("test_driver_growth_limit");
 }

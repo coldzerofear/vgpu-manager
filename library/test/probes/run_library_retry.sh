@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Two disposable builds: identical fault injection, with and without retry credit.
+# Compare conservative, growth-only and module-confirmed retries.
 set -euo pipefail
 root=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
@@ -11,7 +11,7 @@ cp "$hook" "$work/original.c"
 cc -std=gnu11 -O2 -Wall -Wextra -Werror -rdynamic -I/usr/local/cuda/include \
   "$root/probe_library_cold.c" -o "$work/probe" -Wl,-l:libcuda.so.1 -Wl,-l:libnvidia-ml.so.1
 cmake -S "$work/library" -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DVGPU_RUN_HOOK_CHECKS=OFF
-for candidate in 0 1; do
+for candidate in 0 1 2; do
   python3 - "$work/original.c" "$hook" "$candidate" <<'PY'
 from pathlib import Path
 import sys
@@ -22,11 +22,18 @@ def replace(key, value):
         raise SystemExit('Unexpected retry anchor: ' + key)
     s = s.replace(key, value)
 
-dispatch = '  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetGlobal, dptr, bytes, library, name);'
-replace(dispatch, '''  extern CUdeviceptr *probe_noise(size_t *) __attribute__((weak));
+gate = '  if (c.lock_held && c.predicted && !capture_maybe_open() &&'
+# In the unrelated-allocation control the module is unavailable. Neither
+# the module nor the failed global lookup may materialize the target.
+replace(gate, '''  extern CUdeviceptr *probe_noise(size_t *) __attribute__((weak));
   size_t noise_bytes = 0;
   CUdeviceptr *noise = probe_noise ? probe_noise(&noise_bytes) : NULL;
-  CUresult ret;
+  if (''' + sys.argv[3] + ''' != 2) c.predicted = 0;
+''' + gate)
+module = '    c.module_ready = CUDA_INTERNAL_CALL(cuda_library_entry, cuLibraryGetModule,'
+replace(module, '''    c.module_ready = !noise && CUDA_INTERNAL_CALL(cuda_library_entry, cuLibraryGetModule,''')
+dispatch = '  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryGetGlobal, dptr, bytes, library, name);'
+replace(dispatch, '''  CUresult ret;
   if (noise) {
     /* Simulate NOT_FOUND without loading this library. The unrelated
      * allocation is real and is explicitly freed by the fixture. */
