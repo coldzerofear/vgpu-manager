@@ -296,9 +296,17 @@ static void check_bindings(char **args, CUcontext ctx, CUcontext peer) {
 
 /* The runner predicts before a controlled file update. Verify the loaded
  * image independently from its seed symbol and actual residency. */
-static void check_identity(char **args, CUcontext ctx, CUcontext peer) {
+static const void *private_image;
+
+size_t probe_data_budget(const void *code) {
+  if (!code || code != private_image) return 0;
+  ++bindings;
+  return budgets[0];
+}
+
+static int check_identity(char **args, CUcontext ctx, CUcontext peer, int fallback) {
   REQUIRE(getenv("EXPECT_LIMIT"));
-  paths[0] = args[0];
+  paths[0] = fallback ? NULL : args[0];
   budgets[0] = strtoull(args[1], NULL, 10);
   size_t actual = strtoull(args[2], NULL, 10);
   REQUIRE((budgets[0] == 2 * MIB || budgets[0] == 6 * MIB) &&
@@ -306,10 +314,15 @@ static void check_identity(char **args, CUcontext ctx, CUcontext peer) {
   size_t initial = available();
   uint64_t start = used();
   CUlibrary lib;
-  CHECK(cuLibraryLoadFromFile(&lib, paths[0], NULL, NULL, 0, NULL, NULL, 0));
-  REQUIRE(bindings == 1 && used() == start);
+  unsigned expected = bindings + !fallback;
+  if (private_image) {
+    CHECK(cuLibraryLoadData(&lib, private_image, NULL, NULL, 0, NULL, NULL, 0));
+  } else {
+    CHECK(cuLibraryLoadFromFile(&lib, args[0], NULL, NULL, 0, NULL, NULL, 0));
+  }
+  REQUIRE(bindings == expected && used() == start);
   int fd;
-  if (sscanf(paths[0], "/proc/self/fd/%d", &fd) == 1) {
+  if (sscanf(args[0], "/proc/self/fd/%d", &fd) == 1) {
     REQUIRE(fd > 2 && close(fd) == 0);
   }
 
@@ -321,7 +334,7 @@ static void check_identity(char **args, CUcontext ctx, CUcontext peer) {
   uint64_t filled = used();
   REQUIRE(room > 2 * MIB && room < 4 * MIB);
   CUresult r = cuLibraryGetGlobal(&ptr, &bytes, lib, "payload");
-  REQUIRE(r == (budgets[0] > room ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS));
+  REQUIRE(r == (!fallback && budgets[0] > room ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS));
   if (r == CUDA_ERROR_OUT_OF_MEMORY) {
     REQUIRE(!ptr && !bytes && used() == filled && available() == room);
   } else {
@@ -342,24 +355,29 @@ static void check_identity(char **args, CUcontext ctx, CUcontext peer) {
   CHECK(cuLibraryUnload(lib));
   CHECK(cuCtxSetCurrent(ctx));
   CHECK(cuCtxSynchronize());
-  REQUIRE(used() == start && available() == initial && bindings == 1);
+  REQUIRE(used() == start && available() == initial && bindings == expected);
+  paths[0] = NULL;
   int verdict = r == CUDA_SUCCESS ? (actual > room ? 2 : 0) : (actual <= room ? 3 : 0);
   printf("identity estimate=%zu actual=%zu room=%zu result=%d verdict=%d\n",
          budgets[0], actual, room, r, verdict);
+  return verdict;
 }
 
 #ifdef PROBE_LIFETIME
 #include "library_snapshot_lifetime.h"
+#include "library_snapshot_writer.h"
 #endif
 
 int main(int argc, char **argv) {
   int lifetime = 0;
+  int writer = 0;
 #ifdef PROBE_LIFETIME
   lifetime = argc == 5 && !strcmp(argv[1], "lifetime");
+  writer = argc == 6 && !strcmp(argv[1], "writer");
 #endif
   int identity = argc == 5 && !strcmp(argv[1], "identity");
   int binding = argc == 6 && !strcmp(argv[1], "binding");
-  REQUIRE(lifetime || identity || binding || argc == 3 || (argc == 5 && !strcmp(argv[1], "link")) ||
+  REQUIRE(writer || lifetime || identity || binding || argc == 3 || (argc == 5 && !strcmp(argv[1], "link")) ||
           (argc == 6 && !strcmp(argv[1], "cubin")));
   const char *op = argv[1];
   int multi = !strcmp(argv[2], "pair");
@@ -370,7 +388,8 @@ int main(int argc, char **argv) {
     REQUIRE(seed_bytes && seed_bytes <= 8 * MIB);
   }
   mixed = seed_bytes || !strcmp(argv[2], "mixed") || !strcmp(argv[2], "mixed-many");
-  REQUIRE(lifetime || identity || binding || multi || !strcmp(argv[2], "single") || (argc >= 5 && (initialized || mixed || many)));
+  REQUIRE(writer || lifetime || identity || binding || multi || !strcmp(argv[2], "single") ||
+          (argc >= 5 && (initialized || mixed || many)));
   int inspect_state = !strncmp(op, "state-", 6);
   int unrelated = !strcmp(op, "unrelated");
   int roomy = unrelated || !strcmp(op, "missing-room");
@@ -391,11 +410,12 @@ int main(int argc, char **argv) {
   REQUIRE(nvmlInit_v2() == NVML_SUCCESS);
   REQUIRE(nvmlDeviceGetHandleByPciBusId_v2(bus, &gpu) == NVML_SUCCESS);
 
-  if (lifetime || identity || binding) {
+  if (writer || lifetime || identity || binding) {
 #ifdef PROBE_LIFETIME
     if (lifetime) check_lifetime(argv + 2, ctx, peer);
+    if (writer) check_writer(argv + 2, ctx, peer);
 #endif
-    if (identity) check_identity(argv + 2, ctx, peer);
+    if (identity) check_identity(argv + 2, ctx, peer, 0);
     if (binding) check_bindings(argv + 2, ctx, peer);
     CHECK(cuCtxDestroy(ctx));
     CHECK(cuCtxDestroy(peer));
