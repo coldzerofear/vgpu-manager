@@ -1,5 +1,31 @@
 # Probes
 
+## CUDA Library 显存准入验收
+
+在独占的 Linux 单卡测试环境中配置 1024 MiB 限额并关闭超售。需要完整的 CUDA 开发环境（含 /usr/local/cuda）、NVML 进程显存采样、CMake、C 编译器、Python 3 和 readelf。确保临时目录有空间容纳源码副本及构建产物。在仓库根目录执行以下命令。
+
+```bash
+bash library/test/probes/run_library_acceptance.sh
+```
+
+脚本从当前源码构建，逐组检查退出状态和不同通过记录的数量。全部成功时输出 `PASS library acceptance cases=188`。此矩阵的预期值来自 GTX 1050 Ti、580.196.07。其他硬件或驱动需要重新验证驻留时机和粒度。以下各节还保留了早期实验及其失败结果，不能用早期实验的退出码代替本矩阵的通过结果。
+
+| 入口 | 组数 | 核对项 |
+|---|---:|---|
+| growth、cold | 8 + 28 | 原生及受限加载，冷查询、预算拒绝和恢复。cold 还会校验生成的 CUBIN 样本 |
+| first | 13 | 插入同步点，保留 PTX 预测，覆盖首次访问、单输出、多变量和 EAGER |
+| pool-overlap、load-overlap | 29 + 8 | 临时构建关闭内存 PTX 预测，分别隔离成本学习及 EAGER 返回后复核的交错 |
+| completion | 12 | 原生与受限各 6 组，检查释放完成和保留 backing 的区别 |
+| 普通及 PTSZ 异步分配 | 90 | 三种池各跑原生 8 组、受限 7 组，undo 只跑原生 |
+
+### 生产行为和限制
+
+- EAGER 加载后按设备复核。拒绝且卸载成功才清空句柄并返回显存不足。卸载失败时保留可用句柄并记录警告。原生加载过程中的瞬时峰值、缺少卸载入口及捕获期间跳过复核的路径没有硬上限保证。
+- LAZY 首次访问按库和设备保存成本，按库和 context 记录驻留。能解析归属的 cuLibraryGetGlobal、cuLibraryGetModule、cuKernelGetFunction 和 cuKernelGetParamInfo 共用准入检查。已驻留的 context 不再预扣。学习值用于判断是否放行，实际用量仍来自采样。
+- 提前预测要求驱动 API 13000、SM 6.1、2 MiB 最小分配粒度、LAZY 模式、无加载选项、当前设备加载前后用量相同。PTX 文本短于 16 KiB，含全局变量且排除 managed。文件使用封存快照。预算来自驱动链接或受支持的文件 CUBIN 中的 .nv.global 和 .nv.global.init，每节最多 256 MiB。合计不超过一粒度时取一粒度，否则分别向上取整后相加。此公式是实测模型。
+- 无长度的内存 CUBIN、不支持的布局或预测失败时，首次物化可能在学习到成本之前超额。进程用量、设备用量和驱动可用量同时滞后，或窗口内有未跟踪的等量变化时，差值无法证明归属。辅助驱动调用还可能影响异步错误的报告时机。
+- 异步释放已入队时，same 和 wait 即使原生可复用也可能被保守拒绝。只有实际回收且重新采样确认后才计入可用额度。避免按入队字节提前退款。
+
 ### 模块与数据加载模式对照
 
 `bash library/test/probes/run_library_data_modes.sh /绝对路径/libvgpu-control.so` 在单 GPU、1024 MiB、禁用超售的环境中使用未插桩动态库，每个组合启动独立进程。交叉设置 `CUDA_MODULE_LOADING` 和 `CUDA_MODULE_DATA_LOADING`，分别输出驱动报告的模式、加载及两个 context 首次解析并写入后的可用量降幅、卸载后的差额，单位为字节。模式值 1 为 EAGER，2 为 LAZY。驱动可能忽略不支持的环境变量，不能仅凭配置值认定物理驻留时机。
