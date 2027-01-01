@@ -6,8 +6,8 @@
 #include <stdint.h>
 #include <string.h>
 
-/* For driver-linked ELF64 images only. The caller supplies the linker output
- * length. Never infer a size from a raw CUDA input pointer. Zero denotes an
+/* For driver-linked or sealed ELF64 images with an explicit length.
+ * Never infer a size from a raw CUDA input pointer. Zero denotes an
  * unsupported layout, not a free allocation. */
 static int library_image_range(size_t n, uint64_t pos, uint64_t len) {
   return pos <= n && len <= n - pos;
@@ -28,6 +28,9 @@ static size_t library_image_budget(const unsigned char *image, size_t n, size_t 
   memcpy(&names, table + h.e_shstrndx * sizeof(names), sizeof(names));
   if (names.sh_type != SHT_STRTAB || !library_image_range(n, names.sh_offset, names.sh_size)) return 0;
   const char *strings = (const char *)image + names.sh_offset;
+  /* ELF string tables end in NUL. Check once so repeated offsets cannot
+   * cause a full scan of the string table for every section. */
+  if (!names.sh_size || strings[0] || strings[names.sh_size - 1]) return 0;
   size_t sizes[2] = {0};
   for (unsigned i = 1; i < h.e_shnum; ++i) {
     Elf64_Shdr s;
@@ -35,7 +38,6 @@ static size_t library_image_budget(const unsigned char *image, size_t n, size_t 
     if (s.sh_name >= names.sh_size ||
         (s.sh_type != SHT_NOBITS && !library_image_range(n, s.sh_offset, s.sh_size))) return 0;
     const char *name = strings + s.sh_name;
-    if (!memchr(name, 0, names.sh_size - s.sh_name)) return 0;
     if (strncmp(name, ".nv.global", sizeof(".nv.global") - 1)) continue;
     int init = !strcmp(name, ".nv.global.init");
     if ((!init && strcmp(name, ".nv.global")) || sizes[init] ||

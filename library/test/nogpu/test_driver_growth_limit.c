@@ -97,6 +97,8 @@ CUresult cuMemHostAlloc(void **ptr, size_t bytes, unsigned int flags);
 CUresult cuMemHostRegister_v2(void *ptr, size_t bytes, unsigned int flags);
 CUresult cuArrayCreate_v2(CUarray *array, const CUDA_ARRAY_DESCRIPTOR *desc);
 CUresult cuArray3DCreate_v2(CUarray *array, const CUDA_ARRAY3D_DESCRIPTOR *desc);
+CUresult cuLibraryLoadFromFile(CUlibrary *, const char *, CUjit_option *, void **, unsigned int,
+                               CUlibraryOption *, void **, unsigned int);
 CUresult cuLibraryLoadData(CUlibrary *library, const void *code,
                            CUjit_option *jit, void **jit_values, unsigned int jit_count,
                            CUlibraryOption *opts, void **values, unsigned int count);
@@ -4304,7 +4306,7 @@ static CUresult ptx_valid_image(CUlinkState link, void **data, size_t *size) {
   static struct fixture image = {
     .header = {
       .e_ident = {0x7f, 'E', 'L', 'F', ELFCLASS64, ELFDATA2LSB},
-      .e_type = ET_EXEC, .e_machine = 190, .e_ehsize = sizeof(Elf64_Ehdr),
+      .e_type = ET_EXEC, .e_machine = 190, .e_flags = 61, .e_ehsize = sizeof(Elf64_Ehdr),
       .e_shoff = offsetof(struct fixture, sections), .e_shentsize = sizeof(Elf64_Shdr),
       .e_shnum = 3, .e_shstrndx = 1,
     },
@@ -4318,6 +4320,75 @@ static CUresult ptx_valid_image(CUlinkState link, void **data, size_t *size) {
   *data = &image;
   *size = sizeof(image);
   return CUDA_SUCCESS;
+}
+
+static char file_path[] = "/tmp/vgpu-cubin-XXXXXX";
+static int snapshot_fd;
+static CUresult drv_library_file(CUlibrary *lib, const char *path, CUjit_option *jit,
+                                 void **args, unsigned nj, CUlibraryOption *opts,
+                                 void **values, unsigned no) {
+  if (strcmp(path, file_path)) {
+    CHECK(sscanf(path, "/proc/self/fd/%d", &snapshot_fd) == 1, "unexpected file path");
+#ifdef F_GET_SEALS
+    CHECK(fcntl(snapshot_fd, F_GET_SEALS) ==
+          (F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL), "unsealed image");
+#endif
+  }
+  return drv_library_load(lib, path, jit, args, nj, opts, values, no);
+}
+
+static void library_file_prediction(void) {
+  install_ptx_driver();
+  CUDA_FAKE(cuLibraryLoadFromFile, drv_library_file);
+  int fd = mkstemp(file_path);
+  void *data;
+  size_t size;
+  ptx_valid_image((CUlinkState)0x345, &data, &size);
+  CHECK(fd >= 0 && write(fd, data, size) == (ssize_t)size, "create CUBIN");
+  if (fd < 0) return;
+  close(fd);
+  enum { FILE_OK, FILE_OPTIONS, FILE_EAGER, FILE_CAPTURE, FILE_FAIL, FILE_NAMES, FILE_SHORT };
+  for (int i = FILE_OK; i <= FILE_SHORT; ++i) {
+    state(LIMIT - 64 * MIB, 0);
+    g_lazy_takes = 128 * MIB;
+    ptx_case_id = i == FILE_EAGER ? PTX_EAGER : PTX_CASES;
+    snapshot_fd = -1;
+    CUlibrary lib = NULL;
+    CUjit_option option = CU_JIT_OPTIMIZATION_LEVEL;
+    void *level = (void *)3;
+    if (i == FILE_FAIL) g_driver_ret = CUDA_ERROR_INVALID_IMAGE;
+    if (i == FILE_CAPTURE) {
+      CUDA_FAKE(cuStreamBeginCaptureToGraph, drv_launch_capture_begin);
+      CUDA_FAKE(cuStreamEndCapture, drv_launch_capture_end);
+      g_launch_capture_invalidated = 0;
+      CUresult begin = CUDA_ERROR_UNKNOWN;
+      start_launch_capture(&begin);
+      CHECK(begin == CUDA_SUCCESS, "file capture begin");
+    }
+    if (i == FILE_NAMES) {
+      fd = open(file_path, O_WRONLY);
+      CHECK(fd >= 0 && pwrite(fd, "x", 1, size - 1) == 1, "unterminated name table");
+      if (fd >= 0) close(fd);
+    }
+    if (i == FILE_SHORT) CHECK(!truncate(file_path, 64), "truncate CUBIN");
+    CUresult ret = cuLibraryLoadFromFile(&lib, file_path, &option, &level, i == FILE_OPTIONS,
+                                         NULL, NULL, 0);
+    CHECK(ret == g_driver_ret && (snapshot_fd >= 0) == (i == FILE_OK || i == FILE_FAIL),
+          "file case %d path or status", i);
+    if (snapshot_fd >= 0) CHECK(fcntl(snapshot_fd, F_GETFD) < 0 && errno == EBADF, "fd leak");
+    if (i == FILE_CAPTURE) {
+      CUgraph graph = NULL;
+      CHECK(cuStreamEndCapture(launch_capture_stream, &graph) == CUDA_SUCCESS &&
+            graph == GRAPH, "file capture end");
+    }
+    if (ret != CUDA_SUCCESS) continue;
+    CUmodule mod = NULL;
+    ret = cuLibraryGetModule(&mod, lib);
+    CHECK(i == FILE_OK ? ret == CUDA_ERROR_OUT_OF_MEMORY && !g_library_get_module_calls :
+          ret == CUDA_SUCCESS && mod == MOD, "file case %d admission %d", i, ret);
+    CHECK(cuLibraryUnload(lib) == CUDA_SUCCESS && device_lock_free(), "file case %d unload", i);
+  }
+  unlink(file_path);
 }
 
 enum module_proof { MODULE_READY, MODULE_EMPTY, MODULE_ERROR, MODULE_ABSENT };
@@ -4464,6 +4535,7 @@ int main(void) {
   capture_trim_faults();
   async_reclaim_faults();
   library_ptx_fallbacks();
+  library_file_prediction();
   library_module_proof();
   return test_report("test_driver_growth_limit");
 }

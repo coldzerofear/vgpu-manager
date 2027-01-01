@@ -40,6 +40,7 @@
 #include "include/sm_vk_charge.h"
 #include "include/array_size.h"
 #include "include/library_image.h"
+#include "include/library_snapshot.h"
 #include "include/cgroup_match.h"
 #include "include/slot_table.h"
 #include "include/graph_pool_sim.h"
@@ -9456,22 +9457,13 @@ static CUresult library_load_finish(const driver_growth_t growth[MAX_DEVICE_COUN
   return CUDA_ERROR_OUT_OF_MEMORY;
 }
 
-/* A prefix accepted by the driver as PTX distinguishes a terminated text
- * image from ELF and fatbinary inputs. Only process the tested no-option
- * path. Never retain the caller's pointer or substitute the linked image. */
-static void library_predict_ptx(CUlibrary library, const void *code,
-                                const driver_growth_t growth[MAX_DEVICE_COUNT]) {
-  if (capture_maybe_open()) return;
-  const char *text = code;
-  if (!text || *text != '.' || strncmp(text, ".version", 8) ||
-      (text[8] != ' ' && text[8] != '\t')) return;
+static size_t library_prediction_grain(CUdevice *out) {
   const char *data_mode = getenv("CUDA_MODULE_DATA_LOADING");
-  if (data_mode && strcmp(data_mode, "LAZY")) return;
+  if (data_mode && strcmp(data_mode, "LAZY")) return 0;
   CUdevice device;
-  if (CUDA_INTERNAL_CALL(cuda_library_entry, cuCtxGetDevice, &device) != CUDA_SUCCESS) return;
+  if (CUDA_INTERNAL_CALL(cuda_library_entry, cuCtxGetDevice, &device) != CUDA_SUCCESS) return 0;
   int host = get_host_device_index_by_cuda_device(device);
-  if (host < 0 || host >= MAX_DEVICE_COUNT || !growth[host].limited ||
-      growth[host].device != device) return;
+  if (host < 0 || host >= MAX_DEVICE_COUNT || !get_device_flag(host, memory_limit)) return 0;
 
   /* Module mode alone doesn't prove data laziness. Skip observed eager
    * growth and restrict the empirical model to the validated driver API,
@@ -9487,11 +9479,7 @@ static void library_predict_ptx(CUlibrary library, const void *code,
       major != 6 ||
       CUDA_INTERNAL_CALL(cuda_library_entry, cuDeviceGetAttribute, &minor,
                          CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device) != CUDA_SUCCESS ||
-      minor != 1) return;
-  size_t n = strnlen(text, 16384);
-  if (n == 16384 || !strstr(text, ".global") || strstr(text, ".managed")) return;
-  size_t current;
-  if (!library_used_bytes(host, &current) || current != growth[host].used) return;
+      minor != 1) return 0;
   CUmemAllocationProp prop = {0};
   prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
   prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
@@ -9499,7 +9487,35 @@ static void library_predict_ptx(CUlibrary library, const void *code,
   size_t grain = 0;
   if (CUDA_INTERNAL_CALL(cuda_library_entry, cuMemGetAllocationGranularity, &grain, &prop,
                          CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS ||
-      grain != (2ULL << 20) || !CUDA_FIND_ENTRY(cuda_library_entry, cuLinkDestroy) ||
+      grain != (2ULL << 20)) return 0;
+  *out = device;
+  return grain;
+}
+
+static int library_load_unchanged(const driver_growth_t growth[MAX_DEVICE_COUNT], CUdevice device) {
+  int host = get_host_device_index_by_cuda_device(device);
+  size_t current;
+  return host >= 0 && host < MAX_DEVICE_COUNT && growth[host].limited &&
+         growth[host].device == device && library_used_bytes(host, &current) &&
+         current == growth[host].used;
+}
+
+/* A prefix accepted by the driver as PTX distinguishes a terminated text
+ * image from ELF and fatbinary inputs. Only process the tested no-option
+ * path. Never retain the caller's pointer or substitute the linked image. */
+static void library_predict_ptx(CUlibrary library, const void *code,
+                                const driver_growth_t growth[MAX_DEVICE_COUNT]) {
+  if (capture_maybe_open()) return;
+  const char *text = code;
+  if (!text || *text != '.' || strncmp(text, ".version", 8) ||
+      (text[8] != ' ' && text[8] != '\t')) return;
+  CUdevice device;
+  size_t grain = library_prediction_grain(&device);
+  if (!grain) return;
+  size_t n = strnlen(text, 16384);
+  if (n == 16384 || !strstr(text, ".global") || strstr(text, ".managed")) return;
+  if (!library_load_unchanged(growth, device) ||
+      !CUDA_FIND_ENTRY(cuda_library_entry, cuLinkDestroy) ||
       !CUDA_FIND_ENTRY(cuda_library_entry, cuLinkAddData_v2) ||
       !CUDA_FIND_ENTRY(cuda_library_entry, cuLinkComplete)) return;
 
@@ -9538,11 +9554,27 @@ CUresult cuLibraryLoadFromFile(CUlibrary *library, const char *fileName,
                                CUjit_option *jitOptions, void **jitOptionsValues, unsigned int numJitOptions,
                                CUlibraryOption *libraryOptions, void **libraryOptionValues, unsigned int numLibraryOptions) {
   driver_growth_t growth[MAX_DEVICE_COUNT] = {0};
+  CUdevice device = 0;
+  CUresult ret;
+  library_snapshot_t snapshot = {.src = -1, .fd = -1};
+  pthread_cleanup_push(library_snapshot_cleanup, &snapshot);
+  if (library && fileName && !numJitOptions && !numLibraryOptions &&
+      !capture_maybe_open() && CUDA_FIND_ENTRY(cuda_library_entry, cuLibraryUnload)) {
+    size_t grain = library_prediction_grain(&device);
+    if (grain) library_snapshot_open(&snapshot, fileName, grain);
+    library_snapshot_close(&snapshot.src);
+    if (!snapshot.cost) library_snapshot_close(&snapshot.fd);
+  }
   library_load_begin(growth, library);
-  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryLoadFromFile, library, fileName,
+  ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryLoadFromFile, library,
+                                 snapshot.cost ? snapshot.path : fileName,
                                  jitOptions, jitOptionsValues, numJitOptions, libraryOptions,
                                  libraryOptionValues, numLibraryOptions);
-  return library_load_finish(growth, library, ret);
+  pthread_cleanup_pop(1);
+  ret = library_load_finish(growth, library, ret);
+  if (snapshot.cost && ret == CUDA_SUCCESS && *library && library_load_unchanged(growth, device))
+    library_cost_update(*library, device, snapshot.cost, 1);
+  return ret;
 }
 
 CUresult cuLibraryGetKernel(CUkernel *pKernel, CUlibrary library, const char *name) {

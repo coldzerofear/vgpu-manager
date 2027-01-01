@@ -7,37 +7,6 @@ trap 'rm -rf -- "$work"' EXIT
 unset LD_PRELOAD CUDA_MODULE_DATA_LOADING EXPECT_LIMIT PROBE_ADMISSION
 export CUDA_MODULE_LOADING=LAZY
 cp -r "$root/../.." "$work/library"
-python3 - "$work/library/src/cuda_hook.c" <<'PY'
-from pathlib import Path
-import sys
-p = Path(sys.argv[1])
-s = p.read_text()
-start = s.index('CUresult cuLibraryLoadFromFile(', s.index('static CUresult library_load_finish('))
-end = s.index('\n}', start)
-part = s[start:end]
-begin = '  library_load_begin(growth, library);'
-finish = '  return library_load_finish(growth, library, ret);'
-if part.count(begin) != 1 or part.count(finish) != 1:
-    raise SystemExit('Unexpected snapshot load anchor')
-part = part.replace(begin, '''  CUdevice device = 0;
-  size_t cost = 0;
-  int fd = -1;
-  char path[64];
-  if (library && fileName && !numJitOptions && !numLibraryOptions) {
-    fd = layout_snapshot(fileName, &device, &cost);
-    if (fd >= 0) {
-      snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
-      fileName = path;
-    }
-  }
-  library_load_begin(growth, library);''')
-part = part.replace(finish, '''  if (fd >= 0) close(fd);
-  ret = library_load_finish(growth, library, ret);
-  if (fd >= 0 && ret == CUDA_SUCCESS && library && *library)
-    library_cost_record(*library, device, cost);
-  return ret;''')
-p.write_text(s[:start] + '#include "../test/probes/library_layout_snapshot.h"\n' + part + s[end:])
-PY
 cmake -S "$work/library" -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DVGPU_RUN_HOOK_CHECKS=OFF
 cmake --build "$work/build" --target vgpu-control -j6
 cp "$work/build/libvgpu-control.so" "$work/snapshot.so"
@@ -49,8 +18,13 @@ p = Path(sys.argv[1])
 s = p.read_text()
 start = s.index('CUresult cuLibraryLoadFromFile(CUlibrary *library, const char *fileName,', s.index('static CUresult library_load_finish('))
 end = s.index('\n}', start)
-key = '  return library_load_finish(growth, library, ret);'
+# Preserve the original unbudgeted path for the negative controls.
+key = '  ret = library_load_finish(growth, library, ret);'
 part = s[start:end]
+gate = '    if (grain) library_snapshot_open(&snapshot, fileName, grain);'
+if part.count(gate) != 1:
+    raise SystemExit('Unexpected snapshot gate')
+part = part.replace(gate, '    (void)grain;')
 if part.count(key) != 1:
     raise SystemExit('Unexpected library load anchor')
 part = part.replace(key, '''  ret = library_load_finish(growth, library, ret);
@@ -61,7 +35,7 @@ part = part.replace(key, '''  ret = library_load_finish(growth, library, ret);
     if (cost && CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device) == CUDA_SUCCESS)
       library_cost_record(*library, device, cost);
   }
-  return ret;''')
+''')
 data = s[:start]
 key = '  ret = library_load_finish(growth, library, ret);'
 if data.count(key) != 1:
