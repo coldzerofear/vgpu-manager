@@ -10,7 +10,7 @@ cp -r "$root/../.." "$work/library"
 hook="$work/library/src/cuda_hook.c"
 # Inject experiments only into the disposable build.
 experiment=0
-unset PROBE_RECOVERY PROBE_REGISTRY PROBE_POOL_PAIR PROBE_RELEASE_FIRST PROBE_FULL_WINDOW PROBE_FREE_FIRST
+unset PROBE_RETIRED PROBE_RECOVERY PROBE_REGISTRY PROBE_POOL_PAIR PROBE_RELEASE_FIRST PROBE_FULL_WINDOW PROBE_FREE_FIRST
 case "${1-}" in
   '') ;;
   --lazy-symbol-floor) experiment=1 ;;
@@ -24,7 +24,8 @@ case "${1-}" in
   --two-pools) experiment=9; export PROBE_POOL_PAIR=1 ;;
   --registry-pools) experiment=10; export PROBE_POOL_PAIR=1 PROBE_REGISTRY=1 ;;
   --registry-recovery) experiment=11; export PROBE_POOL_PAIR=1 PROBE_REGISTRY=1 PROBE_RECOVERY=1 ;;
-  *) echo "Usage: $0 [--lazy-symbol-floor|--pool-delta|--free-window|--free-and-pool|--release-first|--full-window|--full-reverse|--two-pools-base|--two-pools|--registry-pools|--registry-recovery]" >&2; exit 1 ;;
+  --registry-retired) experiment=12; export PROBE_POOL_PAIR=1 PROBE_REGISTRY=1 PROBE_RECOVERY=1 PROBE_RETIRED=1 ;;
+  *) echo "Usage: $0 [--lazy-symbol-floor|--pool-delta|--free-window|--free-and-pool|--release-first|--full-window|--full-reverse|--two-pools-base|--two-pools|--registry-pools|--registry-recovery|--registry-retired]" >&2; exit 1 ;;
 esac
 if (( $# > 1 )); then exit 1; fi
 python3 - "$hook" "$experiment" <<'PY'
@@ -132,7 +133,7 @@ if sys.argv[2] in ('6', '7'):
     s = s[:pos] + replace_one(s[pos:end], unlock, '    probe_gate_leave(c->device, 1);\n' + unlock) + s[end:]
     entry = 'static CUresult mem_free_with_sequence('
     s = replace_one(s, entry, '#include "../test/probes/library_sample_gate.h"\n' + entry)
-if sys.argv[2] in ('9', '10', '11'):
+if sys.argv[2] in ('9', '10', '11', '12'):
     def inject(key, replacement):
         global s
         if s.count(key) != 1:
@@ -171,7 +172,7 @@ if sys.argv[2] in ('9', '10', '11'):
 }
 
 ''' + begin)
-    if sys.argv[2] in ('10', '11'):
+    if sys.argv[2] in ('10', '11', '12'):
         # Only the experimental copy serializes destroy against attribute
         # reads. Any change of pool membership invalidates the interval.
         entry = 'static void pool_dev_reset_after_fork(void) {'
@@ -202,7 +203,7 @@ if sys.argv[2] in ('9', '10', '11'):
         inject('    unsigned first, last;', '    unsigned first, last, cost_first, cost_last;')
         inject('dev, left, &first)', 'dev, left, &first, &cost_first)')
         inject('dev, right, &last)', 'dev, right, &last, &cost_last)')
-        if sys.argv[2] == '11':
+        if sys.argv[2] in ('11', '12'):
             inject('      ++probe_pool_revision;', '      ++probe_pool_revision;\n      ++probe_cost_revision;')
             inject('static void pool_dev_forget(CUmemoryPool pool, uint64_t generation)',
                    'static void pool_dev_forget(CUmemoryPool pool, uint64_t generation, int empty)')
@@ -220,6 +221,36 @@ if sys.argv[2] in ('9', '10', '11'):
             pos = s.index('static int pair_usage(')
             end = s.index('\n}', pos)
             s = s[:pos] + s[pos:end].replace('attempt < 3', 'attempt < attempts') + s[end:]
+        if sys.argv[2] == '12':
+            inject(entry, '#include "../test/probes/library_pool_retired.h"\n' + entry)
+
+            def observe(signature, call):
+                global s
+                begin = s.index(signature + ' {')
+                end = s.index('\n}', begin)
+                part = s[begin:end]
+                if part.count('  return ret;') != 1:
+                    raise SystemExit('Unexpected return path: ' + signature)
+                s = s[:begin] + part.replace('  return ret;', '  ' + call + '\n  return ret;') + s[end:]
+
+            observe('CUresult cuMemAllocFromPoolAsync(CUdeviceptr *dptr, size_t bytesize,\n'
+                    '                                 CUmemoryPool pool, CUstream hStream)',
+                    'if (ret == CUDA_SUCCESS && dptr) probe_allocated(pool, *dptr, bytesize);')
+            observe('CUresult cuMemFreeAsync(CUdeviceptr dptr, CUstream hStream)',
+                    'if (ret == CUDA_SUCCESS) probe_enqueued(dptr);')
+            observe('CUresult cuCtxSynchronize(void)', 'if (ret == CUDA_SUCCESS) probe_synced();')
+            empty = '  int empty = generation && probe_pool_empty(pool);'
+            inject(empty, empty + '\n  probe_block_t *block = generation && !empty ? probe_live_block(pool) : NULL;')
+            forget = '  if (ret == CUDA_SUCCESS && generation) pool_dev_forget(pool, generation, empty);'
+            inject(forget, '''  if (ret == CUDA_SUCCESS && generation) {
+    if (block) {
+      block->retired = 1;
+      if (probe_retired_state) probe_retired_state(block->bytes);
+    }
+    pool_dev_forget(pool, generation, empty || block);
+  }''')
+            adjust = '    if (left[0] > raw || left[1] > raw - left[0]) continue;'
+            inject(adjust, '    if (!probe_retired_offset(&left[0])) return 0;\n' + adjust)
 p.write_text(s)
 PY
 cmake -S "$work/library" -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DVGPU_RUN_HOOK_CHECKS=OFF
@@ -232,7 +263,7 @@ scenarios=(learned fresh release trim partial pointer-only size-only multi eager
 if (( experiment >= 8 )); then
   scenarios=(dual-trim dual-retry dual-drift dual-lost dual-empty dual-destroy)
 fi
-if (( experiment >= 10 )); then scenarios+=(dual-race dual-persistent dual-retire-miss dual-live); fi
+if (( experiment >= 10 )); then scenarios+=(dual-race dual-persistent dual-retire-miss dual-live dual-early dual-pending); fi
 for scenario in "${scenarios[@]}"; do
   export CUDA_MODULE_LOADING=LAZY
   if [[ $scenario == eager ]]; then export CUDA_MODULE_LOADING=EAGER; fi

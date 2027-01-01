@@ -98,6 +98,14 @@ int probe_pool_snapshot(size_t values[2], unsigned *epoch) {
 
 static int race, blocked, joined, retire_miss, live;
 static CUdeviceptr outstanding;
+static int early, pending;
+static size_t retired_bytes;
+static int retire_events;
+
+void probe_retired_state(size_t bytes) {
+  ++retire_events;
+  retired_bytes = bytes;
+}
 
 int probe_retire_fault(void) {
   return retire_miss;
@@ -174,6 +182,11 @@ static void *release_peer(void *unused) {
       if (destroy_peer || retire_empty) {
         CHECK(cuMemPoolDestroy(other_pool));
         other_pool = NULL;
+        if (early || pending) {
+          CHECK(cuMemsetD8(outstanding, 9, SIZE / 2));
+          CHECK(cuMemFreeAsync(outstanding, NULL));
+          if (early) CHECK(cuCtxSynchronize());
+        }
         /* Only the exclusive fixture can prove an empty pool stayed empty. */
         if (destroy_peer) ++generation;
       }
@@ -326,7 +339,9 @@ int main(int argc, char **argv) {
   alarm(45);
   int eager = !strcmp(argv[1], "eager");
   int inspect = !strcmp(argv[1], "inspect");
-  live = !strcmp(argv[1], "dual-live");
+  early = !strcmp(argv[1], "dual-early");
+  pending = !strcmp(argv[1], "dual-pending");
+  live = early || pending || !strcmp(argv[1], "dual-live");
   destroy_peer = live || !strcmp(argv[1], "dual-destroy");
   retire_miss = !strcmp(argv[1], "dual-retire-miss");
   retire_empty = retire_miss || !strcmp(argv[1], "dual-empty");
@@ -436,8 +451,9 @@ int main(int argc, char **argv) {
   }
   CUdeviceptr a = 0, b = 0, filler;
   size_t bytes = 0;
+  size_t initial = 0;
   if (!fresh) {
-    size_t initial = available();
+    initial = available();
     armed = trim || release;
     tracking = full_window;
     if (free_first) start_gate_peer();
@@ -450,8 +466,14 @@ int main(int argc, char **argv) {
     }
     if (dual && getenv("PROBE_POOL_PAIR")) {
       int recovery = getenv("PROBE_RECOVERY") != NULL;
+      int retire = getenv("PROBE_RETIRED") != NULL;
       int valid = !persistent && !retire_miss && !destroy_peer;
       if (!recovery && (race || lost || (retire_empty && getenv("PROBE_REGISTRY")))) valid = 0;
+      if (live && retire) {
+        REQUIRE(retire_events == (early ? 2 : 1));
+        REQUIRE(retired_bytes == (early ? 0 : SIZE / 2));
+        valid = !pending;
+      }
       int expected_reads = (drift || race) ? 6 : (lost || retry_read || persistent) ? 5 : 4;
       if (recovery && lost) expected_reads = 7;
       if (recovery && persistent) expected_reads = 6;
@@ -476,22 +498,32 @@ int main(int argc, char **argv) {
       CHECK(cuLibraryGetGlobal(&extra, &extra_bytes, lib, "second_payload"));
       REQUIRE(extra && extra_bytes == 64 * MIB);
       size_t released = (trim || release) ? release_bytes : 0;
-      if (live) released -= SIZE / 2;
-      REQUIRE(initial >= observed && initial - observed == 192 * MIB - released);
-      REQUIRE(available() == observed);
+      if (live && !early) released -= SIZE / 2;
+      if (pending) {
+        REQUIRE(initial >= observed);
+        REQUIRE(initial - observed == 64 * MIB || initial - observed == 128 * MIB);
+      } else REQUIRE(initial >= observed && initial - observed == 192 * MIB - released);
+      if (!pending) REQUIRE(available() == observed);
       printf("multi first_delta=%lld second_delta=%lld\n",
              (long long)initial - (long long)observed,
              (long long)observed - (long long)available());
     }
     printf("learn before=%zu after=%zu hits=%d\n", initial, observed, hits);
   }
-  if (live) {
+  if (live && !early) {
     CHECK(cuCtxSetCurrent(peer));
-    size_t before_free = available();
-    CHECK(cuMemsetD8(outstanding, 9, SIZE / 2));
-    CHECK(cuMemFreeAsync(outstanding, NULL));
-    CHECK(cuCtxSynchronize());
-    REQUIRE(available() == before_free + SIZE / 2);
+    if (pending) {
+      if (getenv("PROBE_RETIRED")) REQUIRE(retire_events == 1 && retired_bytes == SIZE / 2);
+      CHECK(cuCtxSynchronize());
+      REQUIRE(available() + SIZE / 2 == initial);
+    } else {
+      size_t before_free = available();
+      CHECK(cuMemsetD8(outstanding, 9, SIZE / 2));
+      CHECK(cuMemFreeAsync(outstanding, NULL));
+      CHECK(cuCtxSynchronize());
+      REQUIRE(available() == before_free + SIZE / 2);
+    }
+    if (getenv("PROBE_RETIRED")) REQUIRE(retire_events == 2 && !retired_bytes);
   }
   CHECK(cuCtxSetCurrent(second));
   size_t free_bytes = available();
