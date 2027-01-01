@@ -135,12 +135,12 @@ if sys.argv[2] in ('6', '7'):
     first = s.index('static CUresult mem_free_with_sequence(')
     last = s.index('\n}', first)
     body = s[first:last]
-    dispatch = '  if (entry < 0) {'
+    dispatch = '  __atomic_add_fetch(&g_free_active, 1, __ATOMIC_SEQ_CST);'
     done = '  if (likely(ret == CUDA_SUCCESS)) {'
     body = replace_one(body, dispatch, '  probe_gate_enter(device, 0);\n' + dispatch)
     body = replace_one(body, done, '  probe_gate_leave(device, 0);\n' + done)
     s = s[:first] + body + s[last:]
-    before = '  c->before_ok = library_used_bytes(host_index, &c->before);'
+    before = '  c->release_quiet = library_release_snapshot(device, &c->release_version);'
     s = replace_one(s, before, '  probe_gate_enter(c->device, 1);\n' + before)
     refused = '  if (!known && !c->before_ok) {'
     s = replace_one(s, refused, refused + '\n    probe_gate_leave(c->device, 1);')
@@ -435,7 +435,7 @@ if (( experiment >= 16 )); then scenarios+=(dual-equal-active); fi
 if (( experiment >= 17 )); then scenarios+=(dual-miss-room dual-destroy-room dual-persistent-room dual-held-room dual-held-tight dual-held-offline dual-tight-offline); fi
 if (( experiment >= 17 )); then scenarios+=(dual-usage-miss); fi
 if (( experiment == 18 )); then scenarios+=(dual-trim-miss); fi
-if (( experiment == -1 )); then scenarios=(learned trim partial multi-control multi-trim multi-partial dual-trim dual-destroy); fi
+if (( experiment == -1 )); then scenarios=(learned release trim partial multi-control multi-release multi-trim multi-partial dual-trim dual-destroy); fi
 for scenario in "${scenarios[@]}"; do
   export CUDA_MODULE_LOADING=LAZY
   if [[ $scenario == eager ]]; then export CUDA_MODULE_LOADING=EAGER; fi

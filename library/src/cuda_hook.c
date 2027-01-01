@@ -8154,18 +8154,29 @@ static void pool_release_end(int index, CUresult ret) {
   pthread_mutex_unlock(&g_pool_dev_lock);
 }
 
-static int pool_release_snapshot(CUdevice device, uint64_t *version) {
+/* A synchronous free may release a peer allocation. Its current context
+ * does not prove pointer ownership. Avoid driver queries and locks on the
+ * free path. Publish completion before dropping the active count, and
+ * sample active before completion so a finishing free cannot disappear. */
+static uint64_t g_free_completed;
+static unsigned int g_free_active;
+
+static int library_release_snapshot(CUdevice device, uint64_t *version) {
   if (device < 0 || device >= MAX_DEVICE_COUNT) return 0;
   pthread_mutex_lock(&g_pool_dev_lock);
   pool_release_t local = g_pool_release[device], unknown = g_pool_release[MAX_DEVICE_COUNT];
   pthread_mutex_unlock(&g_pool_dev_lock);
-  *version = local.completed + unknown.completed;
-  return !local.active && !unknown.active;
+  unsigned int active = __atomic_load_n(&g_free_active, __ATOMIC_SEQ_CST);
+  *version = local.completed + unknown.completed +
+             __atomic_load_n(&g_free_completed, __ATOMIC_SEQ_CST);
+  return !local.active && !unknown.active && !active;
 }
 
 static void pool_dev_reset_after_fork(void) {
   slot_table_abandon(&g_pool_dev);
   memset(g_pool_release, 0, sizeof(g_pool_release));
+  __atomic_store_n(&g_free_active, 0, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&g_free_completed, 0, __ATOMIC_SEQ_CST);
   pthread_mutex_init(&g_pool_dev_lock, NULL);
 }
 
@@ -8395,6 +8406,7 @@ static CUresult mem_free_with_sequence(CUdeviceptr dptr, uint64_t sequence, int 
   if (unlikely(ret != CUDA_SUCCESS)) {
     goto DONE;
   }
+  __atomic_add_fetch(&g_free_active, 1, __ATOMIC_SEQ_CST);
   if (entry < 0) {
     /* The stream-ordered UVA fallback is an internal free of our allocation. */
     ret = real_mem_free(dptr);
@@ -8403,6 +8415,8 @@ static CUresult mem_free_with_sequence(CUdeviceptr dptr, uint64_t sequence, int 
   } else {
     ret = CUDA_ENTRY_CHECK_SELECTED(cuda_library_entry, entry, dptr);
   }
+  if (ret == CUDA_SUCCESS) __atomic_add_fetch(&g_free_completed, 1, __ATOMIC_SEQ_CST);
+  __atomic_sub_fetch(&g_free_active, 1, __ATOMIC_SEQ_CST);
   if (likely(ret == CUDA_SUCCESS)) {
     free_gpu_virt_memory(dptr, sequence);
     graph_held_release(dptr);
@@ -9252,7 +9266,7 @@ typedef struct {
   int mark_resident;
   int pending_cost;
   int provisional;
-  int pool_quiet;
+  int release_quiet;
   uint64_t release_version;
   int predicted;
   int module_ready;
@@ -9341,7 +9355,7 @@ static library_call_action_t library_call_begin(library_call_t *c, CUlibrary lib
   }
   c->host_index = host_index;
   c->mark_resident = 1;
-  c->pool_quiet = pool_release_snapshot(device, &c->release_version);
+  c->release_quiet = library_release_snapshot(device, &c->release_version);
   c->before_ok = library_used_bytes(host_index, &c->before);
   /* Without a prior budget, materializing after a lost baseline would
    * prevent learning this context's growth even once NVML recovers. A
@@ -9395,7 +9409,7 @@ static int library_after_sample(library_call_t *c, size_t *after) {
   int sampled = library_used_bytes(c->host_index, after);
   if (!sampled && c->pending_cost) sampled = library_used_bytes(c->host_index, after);
   uint64_t version;
-  if (sampled && c->pool_quiet && pool_release_snapshot(c->device, &version) &&
+  if (sampled && c->release_quiet && library_release_snapshot(c->device, &version) &&
       version == c->release_version) return 1;
   if (!c->pending_cost) return 0;
   pthread_mutex_lock(&g_library_cache_lock);

@@ -4123,6 +4123,76 @@ static CUresult overlap_module(CUmodule *mod, CUlibrary lib) {
   return ret;
 }
 
+enum free_case { FREE_LEGACY, FREE_WIDE, FREE_ACTIVE, FREE_FAILED };
+static enum free_case free_overlap;
+
+static CUresult overlap_free_v1(CUdeviceptr_v1 ptr) {
+  CHECK(ptr == 0x1234 && free_overlap == FREE_LEGACY, "legacy free dispatch");
+  g_used -= 64 * MIB;
+  return CUDA_SUCCESS;
+}
+
+static CUresult overlap_free_v2(CUdeviceptr ptr) {
+  CHECK(ptr == UINT64_C(0x100001234) && free_overlap != FREE_LEGACY, "wide free dispatch");
+  if (free_overlap == FREE_FAILED) return CUDA_ERROR_INVALID_VALUE;
+  if (free_overlap == FREE_ACTIVE) {
+    CUmodule mod = NULL;
+    CUDA_FAKE(cuLibraryGetModule, overlapping_release);
+    CHECK(cuLibraryGetModule(&mod, LIBRARY) == CUDA_SUCCESS && mod && device_lock_free(),
+          "materialization inside active free");
+  } else {
+    g_used -= 32 * MIB;
+  }
+  return CUDA_SUCCESS;
+}
+
+static CUresult module_with_free(CUmodule *mod, CUlibrary lib) {
+  CUresult ret = drv_library_get_module(mod, lib);
+  CUresult released = free_overlap == FREE_LEGACY ? cuMemFree(0x1234) :
+                      cuMemFree_v2(UINT64_C(0x100001234));
+  CHECK(released == (free_overlap == FREE_FAILED ? CUDA_ERROR_INVALID_VALUE : CUDA_SUCCESS),
+        "free status %d", released);
+  return ret;
+}
+
+static void library_free_overlap(void) {
+  void *legacy = (void *)cuda_library_entry[CUDA_ENTRY_ENUM(cuMemFree)].fn_ptr;
+  void *wide = (void *)cuda_library_entry[CUDA_ENTRY_ENUM(cuMemFree_v2)].fn_ptr;
+  CUDA_FAKE(cuMemFree, overlap_free_v1);
+  CUDA_FAKE(cuMemFree_v2, overlap_free_v2);
+  for (free_overlap = FREE_LEGACY; free_overlap <= FREE_FAILED; ++free_overlap) {
+    state(96 * MIB, 0);
+    g_lazy_takes = 64 * MIB;
+    CUlibrary lib;
+    CUkernel kernel;
+    lazy_fixture(&lib, &kernel, "driver fixture");
+    CUmodule mod = NULL;
+    if (free_overlap == FREE_ACTIVE) {
+      CHECK(cuMemFree_v2(UINT64_C(0x100001234)) == CUDA_SUCCESS, "active free status");
+    } else {
+      CUDA_FAKE(cuLibraryGetModule, module_with_free);
+      CHECK(cuLibraryGetModule(&mod, lib) == CUDA_SUCCESS && mod && device_lock_free(),
+            "first use with free %d", free_overlap);
+    }
+    CUDA_FAKE(cuLibraryGetModule, drv_library_get_module);
+    g_current_ctx = CTX_B;
+    g_used = LIMIT - 48 * MIB;
+    CHECK(cuLibraryGetModule(&mod, lib) == CUDA_ERROR_OUT_OF_MEMORY && !mod &&
+          g_library_get_module_calls == 1 && g_lazy_contexts == 1 && device_lock_free(),
+          "free %d hid first growth", free_overlap);
+    g_used = free_overlap == FREE_FAILED ? LIMIT - 64 * MIB : 128 * MIB;
+    CHECK(cuLibraryGetModule(&mod, lib) == CUDA_SUCCESS && mod && g_lazy_contexts == 2,
+          "free %d retry", free_overlap);
+    g_current_ctx = CTX_C;
+    g_used = LIMIT - 64 * MIB;
+    CHECK(cuLibraryGetModule(&mod, lib) == CUDA_SUCCESS && g_used == LIMIT && device_lock_free(),
+          "free %d relearn", free_overlap);
+    CHECK(cuLibraryUnload(lib) == CUDA_SUCCESS, "free overlap cleanup");
+  }
+  CUDA_FAKE(cuMemFree, legacy);
+  CUDA_FAKE(cuMemFree_v2, wide);
+}
+
 static void library_pool_overlap(void) {
   CUDA_FAKE(cuMemPoolTrimTo, overlap_trim);
   CUDA_FAKE(cuMemPoolCreate, drv_locality_pool);
@@ -4889,6 +4959,7 @@ int main(void) {
   capture_trim_faults();
   async_reclaim_faults();
   library_pool_overlap();
+  library_free_overlap();
   library_ptx_fallbacks();
   library_file_prediction();
   library_module_proof();
