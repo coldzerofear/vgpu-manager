@@ -373,7 +373,7 @@ int main(int argc, char **argv) {
   int writer = 0;
 #ifdef PROBE_LIFETIME
   lifetime = argc == 5 && !strcmp(argv[1], "lifetime");
-  writer = argc == 6 && !strcmp(argv[1], "writer");
+  writer = argc == 6 && (!strcmp(argv[1], "writer") || !strcmp(argv[1], "options"));
 #endif
   int identity = argc == 5 && !strcmp(argv[1], "identity");
   int binding = argc == 6 && !strcmp(argv[1], "binding");
@@ -413,7 +413,7 @@ int main(int argc, char **argv) {
   if (writer || lifetime || identity || binding) {
 #ifdef PROBE_LIFETIME
     if (lifetime) check_lifetime(argv + 2, ctx, peer);
-    if (writer) check_writer(argv + 2, ctx, peer);
+    if (writer) check_images(argv + 2, ctx, peer, !strcmp(argv[1], "options"));
 #endif
     if (identity) check_identity(argv + 2, ctx, peer, 0);
     if (binding) check_bindings(argv + 2, ctx, peer);

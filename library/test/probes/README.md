@@ -729,3 +729,17 @@ run_library_layout.sh 的 writer 组使用同一对成本为 2 MiB 和 6 MiB 的
 每组核对两个 context 的实际增长、seed 长度和初值、卸载回收及源和快照描述符清理。12 组包含 2 组有意复现的超额放行。私有副本保留到库卸载后才释放。该路径只覆盖无加载选项的已知 CUBIN，未证明文件入口和内存入口在其他格式、选项或错误处理上等价。
 
 本实验用已知文件的预计算预算作为对照。两份文件长度不同，首次复制可通过长度变化判定失效。持续写入、同长度并发改写和生产格式识别仍需独立验证。生产加载逻辑不使用此回退。
+
+### 文件与内存入口的选项边界
+
+`run_library_layout.sh` 在独立进程中运行 `options`，用原生驱动和预加载测试库分别对照两个入口。两份已知 CUBIN 各测五种设置，共 40 组。未注入已知预算。成功时检查 LAZY 加载无增长、两个 context 各自首次查询的增量、seed 大小与首字节及卸载回收。输入数据一直保留到卸载。失败时检查返回码与显存基线。
+
+| option | 参数 | 文件入口 | 内存入口 |
+|---|---|---|---|
+| 0 | 默认 | 成功 | 成功 |
+| 1 | `CU_JIT_OPTIMIZATION_LEVEL=3` | 成功 | 成功 |
+| 2 | `CU_LIBRARY_BINARY_IS_PRESERVED` | `CUDA_ERROR_INVALID_VALUE` | 成功 |
+| 3 | 非法枚举值 `CU_LIBRARY_NUM_OPTIONS` | `CUDA_ERROR_INVALID_VALUE` | `CUDA_ERROR_INVALID_VALUE` |
+| 4 | 全零的 `CUlibraryHostUniversalFunctionAndDataTable` | 成功 | 成功 |
+
+文件入口不能无条件转调内存入口，否则第 2 项会把参数错误改成成功。私有副本回退候选仍限无选项的受控样本。这里未验证非空表、组合选项、PTX 编译效果或其他驱动。

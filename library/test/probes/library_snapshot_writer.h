@@ -101,7 +101,56 @@ static void writer_case(const writer_image_t *original, const writer_image_t *ne
   printf("writer overlap=%d mode=%d cost=%s verdict=%d\n", overlap, mode, next->cost, verdict);
 }
 
-static void check_writer(char **args, CUcontext ctx, CUcontext peer) {
+/* Keep the image live across both contexts and through unload, even when
+ * the driver elects to borrow it instead of making a private copy. */
+static void check_options(const char *path, writer_image_t image, CUcontext ctx, CUcontext peer) {
+  size_t cost = strtoull(image.cost, NULL, 10);
+  size_t seed = cost == 2 * MIB ? 65536 : 4 * MIB;
+  enum { DEFAULTS, OPT_LEVEL, PRESERVED, BAD_OPTION, HOST_TABLE };
+  for (int option = DEFAULTS; option <= HOST_TABLE; ++option) {
+    for (int data = 0; data <= 1; ++data) {
+      CUlibrary lib = NULL;
+      CUjit_option jit = CU_JIT_OPTIMIZATION_LEVEL;
+      void *level = (void *)(uintptr_t)3;
+      CUlibraryHostUniversalFunctionAndDataTable table = {0};
+      CUlibraryOption key = option == PRESERVED ? CU_LIBRARY_BINARY_IS_PRESERVED :
+                            option == HOST_TABLE ? CU_LIBRARY_HOST_UNIVERSAL_FUNCTION_AND_DATA_TABLE :
+                            CU_LIBRARY_NUM_OPTIONS;
+      void *value = option == HOST_TABLE ? (void *)&table : NULL;
+      unsigned j = option == OPT_LEVEL, l = option >= PRESERVED;
+      CHECK(cuCtxSetCurrent(ctx));
+      uint64_t base = used();
+      CUresult rc = data ?
+          cuLibraryLoadData(&lib, image.data, j ? &jit : NULL, j ? &level : NULL, j,
+                            l ? &key : NULL, l ? &value : NULL, l) :
+          cuLibraryLoadFromFile(&lib, path, j ? &jit : NULL, j ? &level : NULL, j,
+                                l ? &key : NULL, l ? &value : NULL, l);
+      printf("options limited=%d cost=%zu option=%d data=%d rc=%d\n",
+             getenv("EXPECT_LIMIT") != NULL, cost, option, data, rc);
+      fflush(stdout);
+      int invalid = option == BAD_OPTION || (option == PRESERVED && !data);
+      REQUIRE(rc == (invalid ? CUDA_ERROR_INVALID_VALUE : CUDA_SUCCESS));
+      if (rc == CUDA_SUCCESS) {
+        REQUIRE(lib && used() == base);
+        for (int i = 0; i < 2; ++i) {
+          CHECK(cuCtxSetCurrent(i ? peer : ctx));
+          CUdeviceptr ptr = 0;
+          size_t bytes = 0;
+          unsigned char first = 0;
+          CHECK(cuLibraryGetGlobal(&ptr, &bytes, lib, "seed"));
+          REQUIRE(ptr && bytes == seed && used() == base + (i + 1) * cost);
+          CHECK(cuMemcpyDtoH(&first, ptr, 1));
+          REQUIRE(first == 53);
+        }
+        CHECK(cuLibraryUnload(lib));
+      }
+      REQUIRE(used() == base);
+    }
+  }
+  CHECK(cuCtxSetCurrent(ctx));
+}
+
+static void check_images(char **args, CUcontext ctx, CUcontext peer, int options) {
   writer_image_t files[2];
   for (int i = 0; i < 2; ++i) {
     FILE *in = fopen(args[i * 2], "rb");
@@ -113,9 +162,13 @@ static void check_writer(char **args, CUcontext ctx, CUcontext peer) {
     files[i] = (writer_image_t){data, length, args[i * 2 + 1]};
   }
   REQUIRE(files[0].length < files[1].length);
-  for (int overlap = 0; overlap < 2; ++overlap)
-    for (int fallback = SEALED; fallback <= PRIVATE_COPY; ++fallback)
-      for (int i = 0; i < 2; ++i)
-        writer_case(&files[i], &files[1 - i], overlap, fallback, ctx, peer);
+  if (options) {
+    for (int i = 0; i < 2; ++i) check_options(args[2 * i], files[i], ctx, peer);
+  } else {
+    for (int overlap = 0; overlap < 2; ++overlap)
+      for (int fallback = SEALED; fallback <= PRIVATE_COPY; ++fallback)
+        for (int i = 0; i < 2; ++i)
+          writer_case(&files[i], &files[1 - i], overlap, fallback, ctx, peer);
+  }
   for (int i = 0; i < 2; ++i) free(files[i].data);
 }

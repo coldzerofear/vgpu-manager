@@ -77,5 +77,8 @@ for i in 0 2; do
   timeout 30 env EXPECT_LIMIT=1 LD_PRELOAD="$work/build/libvgpu-control.so" \
     "$work/probe" lifetime "${bindings[i]}" "${bindings[i+1]}" "${bindings[2-i]}"
 done
+timeout 60 "$work/probe" options "${bindings[@]}"
+timeout 60 env EXPECT_LIMIT=1 LD_PRELOAD="$work/build/libvgpu-control.so" \
+  "$work/probe" options "${bindings[@]}"
 timeout 60 env EXPECT_LIMIT=1 LD_PRELOAD="$work/build/libvgpu-control.so" \
   "$work/probe" writer "${bindings[@]}"
