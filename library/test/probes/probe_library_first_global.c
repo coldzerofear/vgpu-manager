@@ -21,7 +21,10 @@ static const char image[] =
 
 static CUcontext peer;
 static CUdeviceptr external;
-static CUmemoryPool pool;
+static CUmemoryPool pool, other_pool;
+static int dual, destroy_peer, retire_empty, missing, unstable, reads, recorded;
+static size_t learned;
+static unsigned generation;
 static int armed, hits;
 static size_t release_bytes;
 static pthread_mutex_t sample = PTHREAD_MUTEX_INITIALIZER;
@@ -72,11 +75,53 @@ size_t probe_pool_reserved(void) {
   return pool ? reserved() : 0;
 }
 
+/* The fixture joins the only mutator before post-sampling. Never query a
+ * destroyed handle. Faults affect only the second pool after the trim. */
+int probe_pool_snapshot(size_t values[2], unsigned *epoch) {
+  ++reads;
+  *epoch = generation;
+  values[0] = reserved();
+  if (hits && missing) {
+    --missing;
+    return 0;
+  }
+  uint64_t value = 0;
+  if (other_pool)
+    CHECK(cuMemPoolGetAttribute(other_pool, CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT, &value));
+  values[1] = value;
+  if (hits && unstable) {
+    --unstable;
+    values[1] += MIB;
+  }
+  return 1;
+}
+
+void probe_learned(size_t bytes) {
+  ++recorded;
+  learned = bytes;
+}
+
 static void *release_peer(void *unused) {
   (void)unused;
   CHECK(cuCtxSetCurrent(peer));
   if (pool) {
-    REQUIRE(reserved() == release_bytes);
+    REQUIRE(reserved() == (dual ? SIZE / 2 : release_bytes));
+    if (dual) {
+      uint64_t value;
+      CHECK(cuMemPoolGetAttribute(other_pool, CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT, &value));
+      REQUIRE(value == SIZE / 2);
+      if (!destroy_peer) {
+        CHECK(cuMemPoolTrimTo(other_pool, 0));
+        CHECK(cuMemPoolGetAttribute(other_pool, CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT, &value));
+        REQUIRE(value == 0);
+      }
+      if (destroy_peer || retire_empty) {
+        CHECK(cuMemPoolDestroy(other_pool));
+        other_pool = NULL;
+        /* Only the exclusive fixture can prove an empty pool stayed empty. */
+        if (destroy_peer) ++generation;
+      }
+    }
     CHECK(cuMemPoolTrimTo(pool, 0));
     REQUIRE(reserved() == 0);
   } else {
@@ -225,14 +270,22 @@ int main(int argc, char **argv) {
   alarm(45);
   int eager = !strcmp(argv[1], "eager");
   int inspect = !strcmp(argv[1], "inspect");
-  int combined = !strcmp(argv[1], "multi-control") || !strcmp(argv[1], "multi-release") ||
+  destroy_peer = !strcmp(argv[1], "dual-destroy");
+  retire_empty = !strcmp(argv[1], "dual-empty");
+  int lost = !strcmp(argv[1], "dual-lost");
+  int retry_read = !strcmp(argv[1], "dual-retry");
+  int drift = !strcmp(argv[1], "dual-drift");
+  dual = retire_empty || destroy_peer || lost || retry_read || drift || !strcmp(argv[1], "dual-trim");
+  missing = lost ? 3 : retry_read;
+  unstable = drift;
+  int combined = dual || !strcmp(argv[1], "multi-control") || !strcmp(argv[1], "multi-release") ||
                  !strcmp(argv[1], "multi-trim") || !strcmp(argv[1], "multi-partial");
   int multi = combined || !strcmp(argv[1], "multi");
   int size_only = !strcmp(argv[1], "size-only");
   int pointer_only = !strcmp(argv[1], "pointer-only");
   int fresh = !strcmp(argv[1], "fresh") || size_only;
   int partial = !strcmp(argv[1], "partial") || !strcmp(argv[1], "multi-partial");
-  int trim = !strcmp(argv[1], "trim") || !strcmp(argv[1], "multi-trim") || partial || pointer_only;
+  int trim = dual || !strcmp(argv[1], "trim") || !strcmp(argv[1], "multi-trim") || partial || pointer_only;
   release_bytes = partial ? 96 * MIB : SIZE;
   int release = !strcmp(argv[1], "release") || !strcmp(argv[1], "multi-release");
   REQUIRE(inspect || eager || multi || fresh || trim || release || !strcmp(argv[1], "learned"));
@@ -255,10 +308,16 @@ int main(int argc, char **argv) {
       CHECK(cuMemPoolCreate(&pool, &props));
       uint64_t threshold = UINT64_MAX;
       CHECK(cuMemPoolSetAttribute(pool, CU_MEMPOOL_ATTR_RELEASE_THRESHOLD, &threshold));
-      CHECK(cuMemAllocFromPoolAsync(&external, release_bytes, pool, NULL));
+      if (dual) {
+        CHECK(cuMemPoolCreate(&other_pool, &props));
+        CHECK(cuMemPoolSetAttribute(other_pool, CU_MEMPOOL_ATTR_RELEASE_THRESHOLD, &threshold));
+        CHECK(cuMemAllocFromPoolAsync(&external, SIZE / 2, other_pool, NULL));
+        CHECK(cuMemFreeAsync(external, NULL));
+      }
+      CHECK(cuMemAllocFromPoolAsync(&external, dual ? SIZE / 2 : release_bytes, pool, NULL));
       CHECK(cuMemFreeAsync(external, NULL));
       CHECK(cuCtxSynchronize());
-      REQUIRE(reserved() == release_bytes);
+      REQUIRE(reserved() == (dual ? SIZE / 2 : release_bytes));
     } else CHECK(cuMemAlloc(&external, SIZE));
   }
   if (release && getenv("PROBE_RELEASE_FIRST")) {
@@ -327,6 +386,13 @@ int main(int argc, char **argv) {
       REQUIRE(waiting && sampled && freed && nested == free_first);
       tracking = 0;
       printf("gate free_first=%d sampled=1 freed=1 nested=%d\n", free_first, nested);
+    }
+    if (dual && getenv("PROBE_POOL_PAIR")) {
+      int valid = !lost && !destroy_peer;
+      printf("pair reads=%d records=%d cost=%zu generation=%u\n", reads, recorded, learned, generation);
+      REQUIRE(reads == (drift ? 6 : (lost || retry_read) ? 5 : 4));
+      REQUIRE(generation == (unsigned)destroy_peer);
+      REQUIRE(recorded == valid && learned == (valid ? 192 * MIB : 0));
     }
     REQUIRE(a && (pointer_only || bytes == SIZE) && hits == (trim || release));
     CHECK(cuMemsetD8(a, 17, SIZE));
@@ -397,6 +463,7 @@ int main(int argc, char **argv) {
   size_t recovered = available();
   printf("recovery case=%s available=%zu\n", argv[1], recovered);
   REQUIRE(recovered + 8 * MIB >= free_bytes);
+  if (other_pool) CHECK(cuMemPoolDestroy(other_pool));
   if (pool) CHECK(cuMemPoolDestroy(pool));
   if (peer) CHECK(cuCtxDestroy(peer));
   CHECK(cuCtxDestroy(second));

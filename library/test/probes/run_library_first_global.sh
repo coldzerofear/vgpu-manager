@@ -10,7 +10,7 @@ cp -r "$root/../.." "$work/library"
 hook="$work/library/src/cuda_hook.c"
 # Inject experiments only into the disposable build.
 experiment=0
-unset PROBE_RELEASE_FIRST PROBE_FULL_WINDOW PROBE_FREE_FIRST
+unset PROBE_POOL_PAIR PROBE_RELEASE_FIRST PROBE_FULL_WINDOW PROBE_FREE_FIRST
 case "${1-}" in
   '') ;;
   --lazy-symbol-floor) experiment=1 ;;
@@ -20,7 +20,9 @@ case "${1-}" in
   --release-first) experiment=5; export PROBE_RELEASE_FIRST=1 ;;
   --full-window) experiment=6; export PROBE_FULL_WINDOW=1 ;;
   --full-reverse) experiment=7; export PROBE_FULL_WINDOW=1 PROBE_FREE_FIRST=1 ;;
-  *) echo "Usage: $0 [--lazy-symbol-floor|--pool-delta|--free-window|--free-and-pool|--release-first|--full-window|--full-reverse]" >&2; exit 1 ;;
+  --two-pools-base) experiment=8 ;;
+  --two-pools) experiment=9; export PROBE_POOL_PAIR=1 ;;
+  *) echo "Usage: $0 [--lazy-symbol-floor|--pool-delta|--free-window|--free-and-pool|--release-first|--full-window|--full-reverse|--two-pools-base|--two-pools]" >&2; exit 1 ;;
 esac
 if (( $# > 1 )); then exit 1; fi
 python3 - "$hook" "$experiment" <<'PY'
@@ -128,6 +130,45 @@ if sys.argv[2] in ('6', '7'):
     s = s[:pos] + replace_one(s[pos:end], unlock, '    probe_gate_leave(c->device, 1);\n' + unlock) + s[end:]
     entry = 'static CUresult mem_free_with_sequence('
     s = replace_one(s, entry, '#include "../test/probes/library_sample_gate.h"\n' + entry)
+if sys.argv[2] == '9':
+    def inject(key, replacement):
+        global s
+        if s.count(key) != 1:
+            raise SystemExit('Unexpected pair snapshot anchor: ' + key)
+        s = s.replace(key, replacement)
+
+    inject('  int before_ok;\n  size_t before;', '''  unsigned pool_epoch;
+  int before_ok;
+  size_t before;''')
+    before = '  c->before_ok = library_used_bytes(host_index, &c->before);'
+    inject(before, '  c->before_ok = pair_usage(host_index, &c->before, &c->pool_epoch);')
+    after = '    int after_ok = library_used_bytes(c->host_index, &after);'
+    inject(after, '''    unsigned epoch;
+    int after_ok = pair_usage(c->host_index, &after, &epoch) &&
+                   c->before_ok && epoch == c->pool_epoch;''')
+    record = '      library_cost_record(c->library, c->device, after - c->before);'
+    inject(record, record + '''
+      extern void probe_learned(size_t) __attribute__((weak));
+      if (probe_learned) probe_learned(after - c->before);''')
+    begin = 'static library_call_action_t library_call_begin('
+    inject(begin, '''static int pair_usage(int host, size_t *out, unsigned *epoch) {
+  extern int probe_pool_snapshot(size_t *, unsigned *) __attribute__((weak));
+  if (!probe_pool_snapshot) return 0;
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    size_t left[2], right[2], raw;
+    unsigned first, last;
+    if (!probe_pool_snapshot(left, &first) || !library_used_bytes(host, &raw) ||
+        !probe_pool_snapshot(right, &last)) continue;
+    if (first != last || left[0] != right[0] || left[1] != right[1]) continue;
+    if (left[0] > raw || left[1] > raw - left[0]) continue;
+    *out = raw - left[0] - left[1];
+    *epoch = first;
+    return 1;
+  }
+  return 0;
+}
+
+''' + begin)
 p.write_text(s)
 PY
 cmake -S "$work/library" -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DVGPU_RUN_HOOK_CHECKS=OFF
@@ -135,8 +176,12 @@ cmake --build "$work/build" --target vgpu-control -j6
 cc -O2 -Wall -Wextra -Werror -rdynamic -pthread -I/usr/local/cuda/include \
   "$root/probe_library_first_global.c" -o "$work/probe" -Wl,-l:libcuda.so.1
 status=0
-for scenario in learned fresh release trim partial pointer-only size-only multi eager \
-                multi-control multi-release multi-trim multi-partial; do
+scenarios=(learned fresh release trim partial pointer-only size-only multi eager
+           multi-control multi-release multi-trim multi-partial)
+if (( experiment >= 8 )); then
+  scenarios=(dual-trim dual-retry dual-drift dual-lost dual-empty dual-destroy)
+fi
+for scenario in "${scenarios[@]}"; do
   export CUDA_MODULE_LOADING=LAZY
   if [[ $scenario == eager ]]; then export CUDA_MODULE_LOADING=EAGER; fi
   rc=0
