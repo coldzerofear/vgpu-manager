@@ -3034,6 +3034,14 @@ static void graph_stack_lock_failure(void) {
         ret, g_stack, g_used / MIB);
 }
 
+static nvmlReturn_t device_usage_stub(nvmlDevice_t dev, nvmlMemory_v2_t *info) {
+  CHECK(dev == (nvmlDevice_t)(uintptr_t)1 && info->version == (sizeof(*info) | (2U << 24)),
+        "invalid device witness");
+  info->total = 4096 * MIB;
+  info->used = g_used;
+  return NVML_SUCCESS;
+}
+
 static void library_delayed_nvml(void) {
   const char code[] = "driver fixture";
   CUlibrary library = NULL;
@@ -3044,6 +3052,7 @@ static void library_delayed_nvml(void) {
   state(64 * MIB, 0);
   g_lazy_takes = 128 * MIB;
   lazy_fixture(&library, &kernel, code);
+  NVML_FAKE(nvmlDeviceGetMemoryInfo_v2, device_usage_stub);
   g_nvml_delay = 1;
 
   /* A materializes through cuLibraryGetGlobal, but NVML has not reported the
@@ -3056,7 +3065,7 @@ static void library_delayed_nvml(void) {
   CUresult ret = cuLibraryGetGlobal(&dptr, &bytes, library, "big");
   CHECK(ret == CUDA_SUCCESS && dptr == 0x1234 && bytes == 128 * MIB &&
         g_used == 192 * MIB && g_nvml_pending == 128 * MIB &&
-        g_nvml_calls == 2 && g_lock_free_in_call == 0 && device_lock_free(),
+        g_nvml_calls == 3 && g_lock_free_in_call == 0 && device_lock_free(),
         "delayed NVML materializer: ret %d used %llu pending %llu nvml %d",
         ret, g_used / MIB, g_nvml_pending / MIB, g_nvml_calls);
 
@@ -3067,8 +3076,8 @@ static void library_delayed_nvml(void) {
         g_nvml_calls == 0 && g_lock_free_in_call == 1 && g_used == 192 * MIB,
         "tracked materializer did not mark A resident: ret %d nvml %d", ret, g_nvml_calls);
 
-  /* NVML catches up. Because missing evidence was not learned as zero, the
-   * next fresh context still takes the lock and learns its observed growth. */
+  /* The device grew while the process list stood still. Once the list
+   * catches up, B still needs a provisional budget before entering CUDA. */
   g_nvml_pending = 0;
   g_nvml_delay = 0;
   g_current_ctx = CTX_B;
@@ -3076,11 +3085,13 @@ static void library_delayed_nvml(void) {
   g_kernel_get_calls = g_nvml_calls = 0;
   fn = NULL;
   ret = cuKernelGetFunction(&fn, kernel);
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && !fn && !g_kernel_get_calls &&
+        g_used == LIMIT - 64 * MIB && device_lock_free(), "stale list admitted B");
+  g_used = 192 * MIB;
+  ret = cuKernelGetFunction(&fn, kernel);
   CHECK(ret == CUDA_SUCCESS && fn == FUNCTION && g_kernel_get_calls == 1 &&
-        g_nvml_calls == 2 && g_lock_free_in_call == 0 &&
-        g_used == LIMIT + 64 * MIB && device_lock_free(),
-        "unknown-cost fresh context did not sample and learn: ret %d nvml %d lock_free %d used %llu",
-        ret, g_nvml_calls, g_lock_free_in_call, g_used / MIB);
+        g_used == 320 * MIB && device_lock_free(), "provisional B retry");
+  NVML_FAKE(nvmlDeviceGetMemoryInfo_v2, NULL);
 
   g_current_ctx = CTX_C;
   g_used = LIMIT - 64 * MIB;
@@ -4311,6 +4322,22 @@ static CUresult event_wait_stub(CUevent event) {
   return query_result;
 }
 
+static int late_sync_case;
+static CUresult late_pool_release(CUmodule *mod, CUlibrary lib) {
+  CUresult ret = drv_library_get_module(mod, lib);
+  CUresult sync;
+  switch (late_sync_case) {
+    case 36: sync = cuCtxSynchronize(); break;
+    case 37: sync = cuCtxSynchronize_v2(CTX); break;
+    case 38: sync = cuStreamSynchronize(NULL); break;
+    case 39: sync = cuStreamSynchronize_ptsz(NULL); break;
+    default: sync = cuEventSynchronize((CUevent)0x456); break;
+  }
+  CHECK(sync == CUDA_SUCCESS, "late pool sync %d", late_sync_case);
+  g_used -= 32 * MIB;
+  return ret;
+}
+
 static void library_async_overlap(void) {
   CUDA_FAKE(cuIpcOpenEventHandle, event_import_stub);
   CUDA_FAKE(cuEventCreate, event_create_stub);
@@ -4332,7 +4359,7 @@ static void library_async_overlap(void) {
   CUDA_FAKE(cuCtxSynchronize, async_ctx_sync);
   CUDA_FAKE(cuCtxSynchronize_v2, async_ctx_sync_v2);
   CUDA_FAKE(cuStreamGetCtx, async_stream_ctx);
-  for (int i = 0; i < 36; ++i) {
+  for (int i = 0; i < 41; ++i) {
     state(96 * MIB, 0);
     g_lazy_takes = 64 * MIB;
     CUlibrary lib;
@@ -4341,7 +4368,7 @@ static void library_async_overlap(void) {
     CUstream stream = (i == 0 || i == 10 || i == 11 || i == 17 || i == 18) ? NULL : (CUstream)0x345;
     async_destroy_case = i;
     CUresult ret;
-    if (i >= 34) {
+    if (i == 34 || i == 35) {
       CUDA_FAKE(cuCtxDetach, async_detach_stub);
       CUDA_FAKE(cuCtxGetId, async_get_id_stub);
       ret = cuMemFreeAsync_ptsz(1234, NULL);
@@ -4419,6 +4446,11 @@ static void library_async_overlap(void) {
     CUmodule mod = NULL;
     int pending = i < 4 || i == 8 || (i >= 11 && i <= 14) || (i >= 19 && i != 29 && i != 34);
     if (pending) CUDA_FAKE(cuLibraryGetModule, overlapping_release);
+    if (i >= 36) {
+      CHECK(cuCtxSynchronize() == CUDA_SUCCESS, "pool release completed %d", i);
+      late_sync_case = i;
+      CUDA_FAKE(cuLibraryGetModule, late_pool_release);
+    }
     CHECK(cuLibraryGetModule(&mod, lib) == CUDA_SUCCESS && mod && device_lock_free(), "async first %d", i);
     CUDA_FAKE(cuLibraryGetModule, drv_library_get_module);
     if (i < 4) CHECK(cuStreamSynchronize_ptsz(stream) == CUDA_SUCCESS, "finish async %d", i);

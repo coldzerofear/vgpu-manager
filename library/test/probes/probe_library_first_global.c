@@ -22,6 +22,8 @@ static const char image[] =
 
 static CUcontext peer, first;
 static int delayed_async;
+static int late_pool;
+static CUevent late_event;
 static CUcontext retire_ctx, resume_ctx;
 static CUstream retire_stream;
 static int retire_window;
@@ -322,6 +324,23 @@ static void *release_peer(void *unused) {
     CHECK(cuStreamDestroy(held_stream));
     REQUIRE(!sem_destroy(&started) && !sem_destroy(&resume));
     held_stream = NULL;
+  } else if (late_pool) {
+    REQUIRE(reserved() == release_bytes);
+    if (late_pool > 1) {
+      CUresult ready;
+      do {
+        ready = late_event ? cuEventQuery(late_event) : cuStreamQuery(NULL);
+      } while (ready == CUDA_ERROR_NOT_READY);
+      REQUIRE(ready == CUDA_SUCCESS);
+      REQUIRE(reserved() == release_bytes);
+    }
+    printf("threshold before_sync=%zu\n", reserved());
+    if (late_pool == 2) CHECK(cuStreamSynchronize(NULL));
+    else if (late_pool == 3) CHECK(cuEventSynchronize(late_event));
+    else CHECK(cuCtxSynchronize());
+    printf("threshold after_sync=%zu\n", reserved());
+    REQUIRE(reserved() == 0);
+    if (late_event) CHECK(cuEventDestroy(late_event));
   } else if (pool) {
     REQUIRE(reserved() == (dual ? SIZE / 2 : release_bytes));
     if (dual) {
@@ -467,6 +486,17 @@ static void start_gate_peer(void) {
   ++hits;
 }
 
+static size_t lag_bytes;
+static int lag_reads, lag_once;
+
+void probe_lag(size_t *used) {
+  if (!lag_bytes) return;
+  ++lag_reads;
+  if (lag_once && lag_reads > 1) return;
+  REQUIRE(*used >= lag_bytes);
+  *used -= lag_bytes;
+}
+
 /* Called after the native lookup, before library_call_finish samples usage. */
 void probe_global_window(void) {
   if (tracking && armed) {
@@ -549,7 +579,10 @@ int main(int argc, char **argv) {
   int query_only = !strcmp(argv[1], "query-only") || event_query || event_sync ||
                    retire_named || retire_default;
   delayed_async = !strcmp(argv[1], "async") || !strcmp(argv[1], "multi-async");
-  int combined = dual || !strcmp(argv[1], "multi-async") ||
+  late_pool = !strcmp(argv[1], "late-pool") || !strcmp(argv[1], "multi-late-pool");
+  if (!strcmp(argv[1], "late-stream")) late_pool = 2;
+  if (!strcmp(argv[1], "late-event")) late_pool = 3;
+  int combined = dual || !strcmp(argv[1], "multi-async") || !strcmp(argv[1], "multi-late-pool") ||
                  !strcmp(argv[1], "multi-control") || !strcmp(argv[1], "multi-release") ||
                  !strcmp(argv[1], "multi-trim") || !strcmp(argv[1], "multi-partial");
   int multi = combined || !strcmp(argv[1], "multi");
@@ -557,10 +590,13 @@ int main(int argc, char **argv) {
   int pointer_only = !strcmp(argv[1], "pointer-only");
   int fresh = !strcmp(argv[1], "fresh") || size_only;
   int partial = !strcmp(argv[1], "partial") || !strcmp(argv[1], "multi-partial");
-  int trim = delayed_async || dual || !strcmp(argv[1], "trim") || !strcmp(argv[1], "multi-trim") || partial || pointer_only;
+  int trim = late_pool || delayed_async || dual || !strcmp(argv[1], "trim") || !strcmp(argv[1], "multi-trim") || partial || pointer_only;
   release_bytes = partial ? 96 * MIB : SIZE;
   int release = !strcmp(argv[1], "release") || !strcmp(argv[1], "multi-release");
-  REQUIRE(inspect || eager || multi || fresh || trim || release || query_only || !strcmp(argv[1], "learned"));
+  lag_once = !strcmp(argv[1], "lag-once");
+  int lag_partial = !strcmp(argv[1], "lag-partial");
+  int lag = lag_once || lag_partial || !strcmp(argv[1], "lag-zero");
+  REQUIRE(inspect || eager || multi || fresh || trim || release || query_only || lag || !strcmp(argv[1], "learned"));
   CUdevice dev;
   CUcontext second;
   CUmoduleLoadingMode mode;
@@ -632,6 +668,15 @@ int main(int argc, char **argv) {
         CHECK(cuCtxSynchronize());
       }
       REQUIRE(reserved() == (dual ? SIZE / 2 : release_bytes));
+      if (late_pool) {
+        threshold = 0;
+        CHECK(cuMemPoolSetAttribute(pool, CU_MEMPOOL_ATTR_RELEASE_THRESHOLD, &threshold));
+        if (late_pool == 3) {
+          CHECK(cuEventCreate(&late_event, CU_EVENT_DISABLE_TIMING));
+          CHECK(cuEventRecord(late_event, NULL));
+        }
+        REQUIRE(reserved() == release_bytes);
+      }
     } else CHECK(cuMemAlloc(&external, SIZE));
   }
   if (release && getenv("PROBE_RELEASE_FIRST")) {
@@ -696,7 +741,13 @@ int main(int argc, char **argv) {
     armed = trim || release;
     tracking = full_window;
     if (free_first) start_gate_peer();
+    if (lag) lag_bytes = lag_partial ? 96 * MIB : SIZE;
     CHECK(cuLibraryGetGlobal(&a, pointer_only ? NULL : &bytes, lib, "payload"));
+    if (lag) {
+      lag_bytes = 0;
+      REQUIRE(lag_reads > 0);
+      printf("lag case=%s reads=%d\n", argv[1], lag_reads);
+    }
     if (automatic && pending) {
       CUcontext current;
       CHECK(cuCtxGetCurrent(&current));

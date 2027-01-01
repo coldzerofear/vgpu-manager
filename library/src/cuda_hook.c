@@ -3994,7 +3994,7 @@ void get_used_gpu_memory_by_device(void *arg, nvmlDevice_t device) {
 /* The container's usage of the device NVML numbers nvml_index: 0, or -1 with
  * *used_memory 0 when NVML has no handle for it. */
 static int get_used_gpu_memory_by_nvml_index(int nvml_index, size_t *used_memory, size_t *self_used,
-                                           memory_sample_t *sample) {
+                                           memory_sample_t *sample, nvmlDevice_t *sample_device) {
   nvmlDevice_t dev;
   if (self_used != NULL) {
     *self_used = 0;
@@ -4008,6 +4008,7 @@ static int get_used_gpu_memory_by_nvml_index(int nvml_index, size_t *used_memory
   }
 
   memory_sample_t status = used_memory_of_device(dev, used_memory, self_used);
+  if (sample_device) *sample_device = dev;
   if (sample != NULL) *sample = status;
   return 0;
 }
@@ -4022,7 +4023,7 @@ static memory_sample_t get_used_gpu_memory(void *arg, CUdevice device) {
     return MEMORY_SAMPLE_INCOMPLETE;
   }
   memory_sample_t sample = MEMORY_SAMPLE_INCOMPLETE;
-  get_used_gpu_memory_by_nvml_index(nvml_index, used_memory, NULL, &sample);
+  get_used_gpu_memory_by_nvml_index(nvml_index, used_memory, NULL, &sample, NULL);
   return sample;
 }
 
@@ -4037,7 +4038,7 @@ int get_used_gpu_memory_and_self_by_host_index(int host_index, size_t *used, siz
     LOGGER(ERROR, "host device %d cannot find the corresponding nvml device", host_index);
     return -1;
   }
-  return get_used_gpu_memory_by_nvml_index(nvml_index, used, self_used, NULL);
+  return get_used_gpu_memory_by_nvml_index(nvml_index, used, self_used, NULL, NULL);
 }
 
 int get_used_gpu_memory_by_host_index(int host_index, size_t *used) {
@@ -8191,6 +8192,25 @@ static void pool_release_end(int index, CUresult ret) {
 static uint64_t g_free_completed;
 static unsigned int g_free_active;
 
+/* A completed async free can leave idle backing in a pool. Lowering its
+ * release threshold lets a later synchronization return that backing, even
+ * when there are no outstanding frees. Treat overlapping synchronizations
+ * as possible releases. Do not query another thread's pool or wait on it. */
+static int g_async_pool_seen;
+
+static int library_pool_sync_begin(void) {
+  if (!__atomic_load_n(&g_async_pool_seen, __ATOMIC_ACQUIRE)) return 0;
+  __atomic_add_fetch(&g_free_active, 1, __ATOMIC_SEQ_CST);
+  return 1;
+}
+
+static void library_pool_sync_end(int tracked) {
+  if (!tracked) return;
+  /* Even an asynchronous error can be reported after memory was returned. */
+  __atomic_add_fetch(&g_free_completed, 1, __ATOMIC_SEQ_CST);
+  __atomic_sub_fetch(&g_free_active, 1, __ATOMIC_SEQ_CST);
+}
+
 /* A native async free can retire after its wrapper returns. Track the last
  * submission per stream, without inserting events or waiting on the GPU.
  * A sync can only discharge submissions published before it started. */
@@ -8226,6 +8246,7 @@ static uintptr_t g_async_started;
 
 static uintptr_t library_async_begin(CUstream stream, int ptsz) {
   if (capture_maybe_open() && stream_captured_for_charge(stream, ptsz)) return 0;
+  __atomic_store_n(&g_async_pool_seen, 1, __ATOMIC_RELEASE);
   CUcontext ctx = library_stream_owner(stream, ptsz);
   graph_skey_t key;
   graph_stream_key(stream, ptsz, ctx, &key);
@@ -8539,7 +8560,9 @@ CUresult cuEventQuery(CUevent hEvent) {
 
 CUresult cuEventSynchronize(CUevent hEvent) {
   uint64_t record = library_event_snapshot(hEvent);
+  int tracked = library_pool_sync_begin();
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuEventSynchronize, hEvent);
+  library_pool_sync_end(tracked);
   return library_event_done(hEvent, record, ret);
 }
 
@@ -8587,6 +8610,7 @@ static void pool_dev_reset_after_fork(void) {
   g_async_submitted = 0;
   __atomic_store_n(&g_async_visible, 0, __ATOMIC_RELEASE);
   g_async_untracked = 0;
+  __atomic_store_n(&g_async_pool_seen, 0, __ATOMIC_RELEASE);
   memset(g_pool_release, 0, sizeof(g_pool_release));
   __atomic_store_n(&g_free_active, 0, __ATOMIC_SEQ_CST);
   __atomic_store_n(&g_free_completed, 0, __ATOMIC_SEQ_CST);
@@ -9172,7 +9196,9 @@ CUresult cuStreamQuery_ptsz(CUstream hStream) {
 CUresult cuStreamSynchronize(CUstream hStream) {
   uint64_t releases = library_async_snapshot();
   uint64_t snap = graph_sync_snapshot();
+  int tracked = library_pool_sync_begin();
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuStreamSynchronize), hStream);
+  library_pool_sync_end(tracked);
   if (ret == CUDA_SUCCESS) graph_running_synced(hStream, __CUDA_API_IS_PTSZ, 0, NULL, snap);
   if (ret == CUDA_SUCCESS) library_async_synced(hStream, __CUDA_API_IS_PTSZ, 0, NULL, releases);
   return ret;
@@ -9181,7 +9207,9 @@ CUresult cuStreamSynchronize(CUstream hStream) {
 CUresult cuStreamSynchronize_ptsz(CUstream hStream) {
   uint64_t releases = library_async_snapshot();
   uint64_t snap = graph_sync_snapshot();
+  int tracked = library_pool_sync_begin();
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamSynchronize_ptsz, hStream);
+  library_pool_sync_end(tracked);
   if (ret == CUDA_SUCCESS) graph_running_synced(hStream, 1, 0, NULL, snap);
   if (ret == CUDA_SUCCESS) library_async_synced(hStream, 1, 0, NULL, releases);
   return ret;
@@ -9190,7 +9218,9 @@ CUresult cuStreamSynchronize_ptsz(CUstream hStream) {
 CUresult cuCtxSynchronize(void) {
   uint64_t releases = library_async_snapshot();
   uint64_t snap = graph_sync_snapshot();
+  int tracked = library_pool_sync_begin();
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxSynchronize);
+  library_pool_sync_end(tracked);
   if (ret == CUDA_SUCCESS) graph_running_synced(NULL, 0, 1, NULL, snap);
   if (ret == CUDA_SUCCESS) library_async_synced(NULL, 0, 1, NULL, releases);
   return ret;
@@ -9199,7 +9229,9 @@ CUresult cuCtxSynchronize(void) {
 CUresult cuCtxSynchronize_v2(CUcontext ctx) {
   uint64_t releases = library_async_snapshot();
   uint64_t snap = graph_sync_snapshot();
+  int tracked = library_pool_sync_begin();
   CUresult ret = CUDA_ENTRY_CHECK_STRICT(cuda_library_entry, cuCtxSynchronize_v2, ctx);
+  library_pool_sync_end(tracked);
   if (ret == CUDA_SUCCESS) graph_running_synced(NULL, 0, 1, ctx, snap);
   if (ret == CUDA_SUCCESS) library_async_synced(NULL, 0, 1, ctx, releases);
   return ret;
@@ -9697,7 +9729,7 @@ static void library_unload_forget(CUlibrary library) {
   pthread_mutex_unlock(&g_library_cache_lock);
 }
 
-static int library_usage_snapshot(int host_index, size_t *used, size_t *self) {
+static int library_usage_snapshot(int host_index, size_t *used, size_t *self, nvmlDevice_t *device) {
   int index = get_nvml_device_index_by_host_index(host_index);
   if (index < 0) return 0;
   /* A partial baseline inflates the learned cost, a partial resample can
@@ -9705,7 +9737,7 @@ static int library_usage_snapshot(int host_index, size_t *used, size_t *self) {
   for (int attempt = 0; attempt < 2; ++attempt) {
     memory_sample_t status = MEMORY_SAMPLE_INCOMPLETE;
     size_t bytes = 0;
-    if (get_used_gpu_memory_by_nvml_index(index, &bytes, self, &status) == 0 &&
+    if (get_used_gpu_memory_by_nvml_index(index, &bytes, self, &status, device) == 0 &&
         status == MEMORY_SAMPLE_COMPLETE) {
       *used = bytes;
       return 1;
@@ -9715,7 +9747,19 @@ static int library_usage_snapshot(int host_index, size_t *used, size_t *self) {
 }
 
 static int library_used_bytes(int host_index, size_t *used) {
-  return library_usage_snapshot(host_index, used, NULL);
+  return library_usage_snapshot(host_index, used, NULL, NULL);
+}
+
+/* A device-wide delta is not a library charge. It can only contradict a
+ * smaller process delta. Keep both readings on the same handle and ABI:
+ * v1 and v2 account for driver-reserved bytes differently. */
+static int library_device_usage(nvmlDevice_t dev, uint64_t *used) {
+  nvmlMemory_v2_t info = {.version = VGPU_NVML_MEMORY_V2};
+  if (!dev || NVML_INTERNAL_CALL(nvml_library_entry, nvmlDeviceGetMemoryInfo_v2,
+                                 dev, &info) != NVML_SUCCESS ||
+      !info.total || info.used > info.total) return 0;
+  *used = info.used;
+  return 1;
 }
 
 typedef enum {
@@ -9738,6 +9782,8 @@ typedef struct {
   uint64_t release_version;
   int predicted;
   int module_ready;
+  nvmlDevice_t witness;
+  uint64_t device_before;
   uint64_t epoch;
   int before_ok;
   size_t before;
@@ -9771,6 +9817,7 @@ static library_call_action_t library_call_begin(library_call_t *c, CUlibrary lib
   c->provisional = 0;
   c->predicted = 0;
   c->module_ready = 0;
+  c->witness = NULL;
   c->before_ok = 0;
   c->before = 0;
 
@@ -9808,7 +9855,7 @@ static library_call_action_t library_call_begin(library_call_t *c, CUlibrary lib
     if (!cost) {
       c->provisional = 1;
       size_t total = 0, self = 0;
-      if (library_usage_snapshot(host_index, &total, &self) && self <= total)
+      if (library_usage_snapshot(host_index, &total, &self, NULL) && self <= total)
         cost = self ? self : total;
     }
     admission = cost ? prepare_allocation(device, NULL, cost, 0, 0, NULL, 0, &host_index,
@@ -9824,7 +9871,9 @@ static library_call_action_t library_call_begin(library_call_t *c, CUlibrary lib
   c->host_index = host_index;
   c->mark_resident = 1;
   c->release_quiet = library_release_snapshot(device, &c->release_version);
-  c->before_ok = library_used_bytes(host_index, &c->before);
+  c->before_ok = library_usage_snapshot(host_index, &c->before, NULL, &c->witness);
+  if (!c->before_ok || (known && !c->provisional) || !c->release_quiet ||
+      !library_device_usage(c->witness, &c->device_before)) c->witness = NULL;
   /* Without a prior budget, materializing after a lost baseline would
    * prevent learning this context's growth even once NVML recovers. A
    * known cost already passed verified admission under this same lock. */
@@ -9874,10 +9923,21 @@ static void library_cost_record(library_call_t *c, size_t growth) {
  * The already successful driver call cannot be undone. Consume its reserved
  * cost slot to guard fresh contexts until a subsequent measurement succeeds. */
 static int library_after_sample(library_call_t *c, size_t *after) {
+  uint64_t device_after = 0;
+  int comparable = !c->witness || library_device_usage(c->witness, &device_after);
   int sampled = library_used_bytes(c->host_index, after);
   if (!sampled && c->pending_cost) sampled = library_used_bytes(c->host_index, after);
+  if (sampled && comparable && c->witness && device_after > c->device_before) {
+    uint64_t delta = device_after - c->device_before;
+    if (*after <= c->before || *after - c->before < delta) {
+      /* Give a lagging process list one more chance under the original
+       * lock. Persistent disagreement requires a provisional budget. */
+      sampled = library_used_bytes(c->host_index, after) && *after > c->before &&
+                *after - c->before >= delta;
+    }
+  }
   uint64_t version;
-  if (sampled && c->release_quiet && library_release_snapshot(c->device, &version) &&
+  if (sampled && comparable && c->release_quiet && library_release_snapshot(c->device, &version) &&
       version == c->release_version) return 1;
   if (!c->pending_cost) return 0;
   pthread_mutex_lock(&g_library_cache_lock);

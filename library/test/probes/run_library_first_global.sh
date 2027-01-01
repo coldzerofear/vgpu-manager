@@ -162,7 +162,7 @@ if sys.argv[2] in ('9', '10', '11', '12', '13', '14', '15', '16', '17', '18'):
     inject('  int before_ok;\n  size_t before;', '''  unsigned pool_epoch;
   int before_ok;
   size_t before;''')
-    before = '  c->before_ok = library_used_bytes(host_index, &c->before);'
+    before = '  c->before_ok = library_usage_snapshot(host_index, &c->before, NULL, &c->witness);'
     inject(before, '  c->before_ok = pair_usage(host_index, &c->before, &c->pool_epoch);')
     # This experiment supplies its own paired samples and recovery logic.
     after = '    int after_ok = library_after_sample(c, &after);'
@@ -415,6 +415,18 @@ if sys.argv[2] == '18':
     library_unload_forget(library);
   }''')
 if sys.argv[2] == '-1':
+    start = s.index('static int library_after_sample(')
+    end = s.index('static void library_call_finish(', start)
+    read = 'library_used_bytes(c->host_index, after)'
+    if read not in s[start:end]:
+        raise SystemExit('Unexpected post-sample path')
+    s = s[:start] + '''extern void probe_lag(size_t *) __attribute__((weak));
+static int probe_post_read(int host, size_t *used) {
+  int ok = library_used_bytes(host, used);
+  if (ok && probe_lag) probe_lag(used);
+  return ok;
+}
+''' + s[start:end].replace(read, 'probe_post_read(c->host_index, after)') + s[end:]
     free = '  ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuMemFreeAsync), dptr, hStream);'
     if s.count(free) != 1:
         raise SystemExit('Unexpected async free dispatch')
@@ -442,7 +454,7 @@ if (( experiment >= 16 )); then scenarios+=(dual-equal-active); fi
 if (( experiment >= 17 )); then scenarios+=(dual-miss-room dual-destroy-room dual-persistent-room dual-held-room dual-held-tight dual-held-offline dual-tight-offline); fi
 if (( experiment >= 17 )); then scenarios+=(dual-usage-miss); fi
 if (( experiment == 18 )); then scenarios+=(dual-trim-miss); fi
-if (( experiment == -1 )); then scenarios=(learned release trim partial multi-control multi-release multi-trim multi-partial dual-trim dual-destroy async multi-async query-only event-query event-sync retire-stream retire-context); fi
+if (( experiment == -1 )); then scenarios=(learned release trim partial multi-control multi-release multi-trim multi-partial dual-trim dual-destroy async multi-async query-only event-query event-sync retire-stream retire-context lag-zero lag-partial lag-once late-pool multi-late-pool late-stream late-event); fi
 for scenario in "${scenarios[@]}"; do
   export CUDA_MODULE_LOADING=LAZY
   if [[ $scenario == eager ]]; then export CUDA_MODULE_LOADING=EAGER; fi
