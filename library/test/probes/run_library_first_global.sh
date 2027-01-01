@@ -40,6 +40,12 @@ from pathlib import Path
 import sys
 p = Path(sys.argv[1])
 s = p.read_text()
+# Keep the historical learning experiments independent of PTX prediction.
+if sys.argv[2] != '0':
+    anchor = '    library_predict_ptx(*library, code, growth);'
+    if s.count(anchor) != 1:
+        raise SystemExit('Unexpected PTX prediction anchor')
+    s = s.replace(anchor, '    (void)library_predict_ptx;')
 start = s.index('CUresult cuLibraryGetGlobal(CUdeviceptr *dptr, size_t *bytes, CUlibrary library, const char *name) {')
 end = s.index('\n}', start)
 part = s[start:end]

@@ -2863,9 +2863,9 @@ CUresult  cuGraphNodeGetEnabled(CUgraphExec hGraphExec, CUgraphNode hNode, unsig
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphNodeGetEnabled, hGraphExec, hNode, isEnabled);
 }
 
-//CUresult cuModuleGetLoadingMode(CUmoduleLoadingMode *mode){
-//  return CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleGetLoadingMode, mode);
-//}
+CUresult cuModuleGetLoadingMode(CUmoduleLoadingMode *mode) {
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleGetLoadingMode, mode);
+}
 
 CUresult cuMemGetHandleForAddressRange(void *handle, CUdeviceptr dptr, size_t size,
                                        CUmemRangeHandleType handleType, unsigned long long flags){

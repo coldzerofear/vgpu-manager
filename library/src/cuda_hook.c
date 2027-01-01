@@ -39,6 +39,7 @@
 #include "include/capture_charge.h"
 #include "include/sm_vk_charge.h"
 #include "include/array_size.h"
+#include "include/library_image.h"
 #include "include/cgroup_match.h"
 #include "include/slot_table.h"
 #include "include/graph_pool_sim.h"
@@ -8924,8 +8925,9 @@ CUresult cuDevicePrimaryCtxReset(CUdevice dev) {
  * to ask how much that will take, and a module owned by a library cannot be
  * unloaded on its own (cuFuncGetModule/cuLibraryGetModule return a module whose
  * unload is CUDA_ERROR_NOT_PERMITTED), while unloading the whole library would
- * take the data other contexts are using. So the first context to materialize
- * a library is deliberately left to driver growth, its observed positive NVML
+ * take the data other contexts are using. For supported lazy PTX inputs,
+ * library_predict_ptx seeds a budget before first use. Otherwise the first
+ * context is left to driver growth. Its observed positive NVML
  * growth is recorded per (library, device) even when the driver returns an
  * error after materializing, and later fresh contexts are
  * admitted against that cost before the driver is called. A zero or missing
@@ -9443,6 +9445,70 @@ static CUresult library_load_finish(const driver_growth_t growth[MAX_DEVICE_COUN
   return CUDA_ERROR_OUT_OF_MEMORY;
 }
 
+/* A prefix accepted by the driver as PTX distinguishes a terminated text
+ * image from ELF and fatbinary inputs. Only process the tested no-option
+ * path. Never retain the caller's pointer or substitute the linked image. */
+static void library_predict_ptx(CUlibrary library, const void *code,
+                                const driver_growth_t growth[MAX_DEVICE_COUNT]) {
+  if (capture_maybe_open()) return;
+  const char *text = code;
+  if (!text || *text != '.' || strncmp(text, ".version", 8) ||
+      (text[8] != ' ' && text[8] != '\t')) return;
+  const char *data_mode = getenv("CUDA_MODULE_DATA_LOADING");
+  if (data_mode && strcmp(data_mode, "LAZY")) return;
+  CUdevice device;
+  if (CUDA_INTERNAL_CALL(cuda_library_entry, cuCtxGetDevice, &device) != CUDA_SUCCESS) return;
+  int host = get_host_device_index_by_cuda_device(device);
+  if (host < 0 || host >= MAX_DEVICE_COUNT || !growth[host].limited ||
+      growth[host].device != device) return;
+
+  /* Module mode alone doesn't prove data laziness. Skip observed eager
+   * growth and restrict the empirical model to the validated driver API,
+   * compute capability and allocation granularity. */
+  CUmoduleLoadingMode mode;
+  int version, major, minor;
+  if (CUDA_INTERNAL_CALL(cuda_library_entry, cuModuleGetLoadingMode, &mode) != CUDA_SUCCESS ||
+      mode != CU_MODULE_LAZY_LOADING ||
+      CUDA_INTERNAL_CALL(cuda_library_entry, cuDriverGetVersion, &version) != CUDA_SUCCESS ||
+      version != 13000 ||
+      CUDA_INTERNAL_CALL(cuda_library_entry, cuDeviceGetAttribute, &major,
+                         CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device) != CUDA_SUCCESS ||
+      major != 6 ||
+      CUDA_INTERNAL_CALL(cuda_library_entry, cuDeviceGetAttribute, &minor,
+                         CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device) != CUDA_SUCCESS ||
+      minor != 1) return;
+  size_t n = strnlen(text, 16384);
+  if (n == 16384 || !strstr(text, ".global") || strstr(text, ".managed")) return;
+  size_t current;
+  if (!library_used_bytes(host, &current) || current != growth[host].used) return;
+  CUmemAllocationProp prop = {0};
+  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  prop.location.id = device;
+  size_t grain = 0;
+  if (CUDA_INTERNAL_CALL(cuda_library_entry, cuMemGetAllocationGranularity, &grain, &prop,
+                         CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS ||
+      grain != (2ULL << 20) || !CUDA_FIND_ENTRY(cuda_library_entry, cuLinkDestroy) ||
+      !CUDA_FIND_ENTRY(cuda_library_entry, cuLinkAddData_v2) ||
+      !CUDA_FIND_ENTRY(cuda_library_entry, cuLinkComplete)) return;
+
+  char *input = malloc(n + 1);
+  if (!input) return;
+  memcpy(input, text, n + 1);
+  CUlinkState state;
+  if (CUDA_INTERNAL_CALL(cuda_library_entry, cuLinkCreate_v2, 0, NULL, NULL, &state) == CUDA_SUCCESS) {
+    size_t length = 0, cost = 0;
+    void *binary = NULL;
+    if (CUDA_INTERNAL_CALL(cuda_library_entry, cuLinkAddData_v2, state, CU_JIT_INPUT_PTX,
+                           input, n + 1, "library.ptx", 0, NULL, NULL) == CUDA_SUCCESS &&
+        CUDA_INTERNAL_CALL(cuda_library_entry, cuLinkComplete, state, &binary, &length) == CUDA_SUCCESS)
+      cost = library_image_budget(binary, length, grain);
+    CUresult cleanup = CUDA_INTERNAL_CALL(cuda_library_entry, cuLinkDestroy, state);
+    if (cost && cleanup == CUDA_SUCCESS) library_cost_record(library, device, cost);
+  }
+  free(input);
+}
+
 CUresult cuLibraryLoadData(CUlibrary *library, const void *code,
                            CUjit_option *jitOptions, void **jitOptionsValues, unsigned int numJitOptions,
                            CUlibraryOption *libraryOptions, void **libraryOptionValues, unsigned int numLibraryOptions) {
@@ -9451,7 +9517,10 @@ CUresult cuLibraryLoadData(CUlibrary *library, const void *code,
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuLibraryLoadData, library, code,
                                  jitOptions, jitOptionsValues, numJitOptions, libraryOptions,
                                  libraryOptionValues, numLibraryOptions);
-  return library_load_finish(growth, library, ret);
+  ret = library_load_finish(growth, library, ret);
+  if (ret == CUDA_SUCCESS && library && *library && !numJitOptions && !numLibraryOptions)
+    library_predict_ptx(*library, code, growth);
+  return ret;
 }
 
 CUresult cuLibraryLoadFromFile(CUlibrary *library, const char *fileName,

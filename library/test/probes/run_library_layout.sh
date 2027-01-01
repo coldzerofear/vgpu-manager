@@ -63,6 +63,7 @@ part = part.replace(key, '''  ret = library_load_finish(growth, library, ret);
   }
   return ret;''')
 data = s[:start]
+key = '  ret = library_load_finish(growth, library, ret);'
 if data.count(key) != 1:
     raise SystemExit('Unexpected library data anchor')
 data = data.replace(key, '''  ret = library_load_finish(growth, library, ret);
@@ -73,7 +74,7 @@ data = data.replace(key, '''  ret = library_load_finish(growth, library, ret);
     if (cost && CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device) == CUDA_SUCCESS)
       library_cost_record(*library, device, cost);
   }
-  return ret;''')
+''')
 p.write_text(data + part + s[end:])
 PY
 cmake -S "$work/library" -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DVGPU_RUN_HOOK_CHECKS=OFF

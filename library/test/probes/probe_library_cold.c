@@ -508,28 +508,44 @@ int main(int argc, char **argv) {
     CHECK(cuLibraryGetKernel(&kernel, lib, "touch"));
     CHECK(cuKernelGetAttribute(&attr, CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES, kernel, dev));
   }
-#ifdef PROBE_PTX
-  if (limited && multi && getenv("PTX_GUARD")) {
-    check_ptx_refusal(lib, op, filler, start, room);
-    REQUIRE(available() + 8 * MIB >= free_bytes);
-    CHECK(cuCtxDestroy(ctx));
-    CHECK(cuCtxDestroy(peer));
-    REQUIRE(nvmlShutdown() == NVML_SUCCESS);
-    return 0;
-  }
-#endif
+  int tight_pair = limited && multi && !roomy;
   if (!strcmp(op, "module")) {
-    CUmodule module;
-    CHECK(cuLibraryGetModule(&module, lib));
-    REQUIRE(module);
+    CUmodule module = (CUmodule)1;
+    result = cuLibraryGetModule(&module, lib);
+    REQUIRE(result == CUDA_SUCCESS ? module != NULL : module == NULL);
   } else if (missing) {
     if (unrelated) noise_bytes = (multi ? 192 : 128) * MIB;
     result = cuLibraryGetGlobal(&ptr, &bytes, lib, "absent");
-    REQUIRE(result == CUDA_ERROR_NOT_FOUND);
   } else if (!strcmp(op, "size")) {
-    CHECK(cuLibraryGetGlobal(NULL, &bytes, lib, "payload"));
-    REQUIRE(bytes == 128 * MIB);
-  } else REQUIRE(!strcmp(op, "direct") || !strcmp(op, "metadata") || !strcmp(op, "constant"));
+    result = cuLibraryGetGlobal(NULL, &bytes, lib, "payload");
+    REQUIRE(bytes == (result == CUDA_SUCCESS ? 128 * MIB : 0));
+  } else {
+    REQUIRE(!strcmp(op, "direct") || !strcmp(op, "metadata") || !strcmp(op, "constant"));
+    if (tight_pair) {
+      result = cuLibraryGetGlobal(&ptr, &bytes, lib, "payload");
+      if (result == CUDA_SUCCESS) REQUIRE(ptr && bytes == 128 * MIB);
+    }
+  }
+  if (tight_pair && result == CUDA_ERROR_OUT_OF_MEMORY) {
+    REQUIRE(!ptr && !bytes && room > 128 * MIB && room < 192 * MIB);
+    REQUIRE(used() == start && available() == room);
+    CHECK(cuMemFree(filler));
+    uint64_t base = used();
+    if (missing) REQUIRE(cuLibraryGetGlobal(&ptr, &bytes, lib, "absent") == CUDA_ERROR_NOT_FOUND);
+    CHECK(cuLibraryGetGlobal(&ptr, &bytes, lib, "payload"));
+    REQUIRE(ptr && bytes == 128 * MIB && used() == base + 192 * MIB);
+    CHECK(cuLibraryGetGlobal(&ptr, &bytes, lib, "second_payload"));
+    REQUIRE(ptr && bytes == 64 * MIB && used() == base + 192 * MIB);
+    CHECK(cuLibraryUnload(lib));
+    CHECK(cuCtxSynchronize());
+    REQUIRE(used() == base && available() + 8 * MIB >= free_bytes);
+    CHECK(cuCtxDestroy(ctx));
+    CHECK(cuCtxDestroy(peer));
+    REQUIRE(nvmlShutdown() == NVML_SUCCESS);
+    printf("guard op=%s refusal=%d retry=0\n", op, result);
+    return 0;
+  }
+  REQUIRE(result == (missing ? CUDA_ERROR_NOT_FOUND : CUDA_SUCCESS));
   uint64_t after = used();
   size_t remaining = available();
   if (limited && missing) {
@@ -594,7 +610,7 @@ int main(int argc, char **argv) {
          op, argv[2], sizeof(code), count, attr, result, lookup, (unsigned long long)(after - start),
          (unsigned long long)(final - start), room, remaining, left);
   REQUIRE(final - start == (multi ? 192 : 128) * MIB);
-  int materializes = missing || !strcmp(op, "module") || !strcmp(op, "size");
+  int materializes = tight_pair || missing || !strcmp(op, "module") || !strcmp(op, "size");
   REQUIRE(after == (materializes ? final : start));
   if (!strcmp(op, "constant")) REQUIRE(attr == 0);
   int over = limited && final - start > room;

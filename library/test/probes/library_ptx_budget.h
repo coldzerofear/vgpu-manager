@@ -121,36 +121,3 @@ static void inspect_ptx(const char *layout, size_t payload, int multi, const cha
          (unsigned long long)growth, (unsigned long long)elapsed);
   REQUIRE(!budget || budget == growth);
 }
-
-/* Preserve the original cold probe's inputs and headroom. A refusal must
- * happen on the first materializing call, including an absent symbol. */
-static void check_ptx_refusal(CUlibrary lib, const char *op, CUdeviceptr filler,
-                              uint64_t base, size_t room) {
-  CUdeviceptr ptr = 1;
-  size_t bytes = 1;
-  CUresult result;
-  REQUIRE(room > 128 * MIB && room < 192 * MIB);
-  if (!strcmp(op, "module")) {
-    CUmodule mod = (CUmodule)1;
-    result = cuLibraryGetModule(&mod, lib);
-    REQUIRE(!mod);
-  } else {
-    int size_only = !strcmp(op, "size");
-    const char *name = !strcmp(op, "missing") ? "absent" : "payload";
-    result = cuLibraryGetGlobal(size_only ? NULL : &ptr, &bytes, lib, name);
-    REQUIRE(!bytes && (size_only || !ptr));
-  }
-  REQUIRE(result == CUDA_ERROR_OUT_OF_MEMORY && used() == base && available() == room);
-  CHECK(cuMemFree(filler));
-  base = used();
-  if (!strcmp(op, "missing"))
-    REQUIRE(cuLibraryGetGlobal(&ptr, &bytes, lib, "absent") == CUDA_ERROR_NOT_FOUND);
-  CHECK(cuLibraryGetGlobal(&ptr, &bytes, lib, "payload"));
-  REQUIRE(ptr && bytes == 128 * MIB && used() == base + 192 * MIB);
-  CHECK(cuLibraryGetGlobal(&ptr, &bytes, lib, "second_payload"));
-  REQUIRE(ptr && bytes == 64 * MIB && used() == base + 192 * MIB);
-  CHECK(cuLibraryUnload(lib));
-  CHECK(cuCtxSynchronize());
-  REQUIRE(used() == base);
-  printf("guard op=%s refusal=%d retry=0\n", op, result);
-}

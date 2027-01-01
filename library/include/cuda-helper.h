@@ -1275,7 +1275,7 @@ typedef enum {
   CUDA_ENTRY_ENUM(cuGraphExecBatchMemOpNodeSetParams),
   CUDA_ENTRY_ENUM(cuGraphNodeGetEnabled),
   CUDA_ENTRY_ENUM(cuGraphNodeSetEnabled),
-//  CUDA_ENTRY_ENUM(cuModuleGetLoadingMode),
+  CUDA_ENTRY_ENUM(cuModuleGetLoadingMode),
   CUDA_ENTRY_ENUM(cuMemGetHandleForAddressRange),
   CUDA_ENTRY_ENUM(cuGraphAddNode),
   CUDA_ENTRY_ENUM(cuGraphAddNode_v2),

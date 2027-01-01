@@ -4190,6 +4190,102 @@ static void library_cold_sample_recovery(void) {
   }
 }
 
+enum ptx_case {
+  PTX_BINARY, PTX_SHORT, PTX_OPTIONS, PTX_MANAGED, PTX_EAGER, PTX_WRONG_DEVICE,
+  PTX_NO_CONTEXT, PTX_NO_DESTROY, PTX_CREATE_ERROR, PTX_ADD_ERROR, PTX_COMPLETE_ERROR,
+  PTX_TRUNCATED, PTX_DESTROY_ERROR, PTX_CASES
+};
+static enum ptx_case ptx_case_id;
+static int ptx_creates, ptx_adds, ptx_completes, ptx_destroys;
+static const char ptx_source[] = ".version 7.0\n.target sm_60\n.visible .global .b8 data[32];\n";
+
+static CUresult ptx_mode(CUmoduleLoadingMode *mode) {
+  *mode = ptx_case_id == PTX_EAGER ? CU_MODULE_EAGER_LOADING : CU_MODULE_LAZY_LOADING;
+  return CUDA_SUCCESS;
+}
+static CUresult ptx_version(int *version) { *version = 13000; return CUDA_SUCCESS; }
+static CUresult ptx_device(CUdevice *device) {
+  *device = 0;
+  return ptx_case_id == PTX_NO_CONTEXT ? CUDA_ERROR_INVALID_CONTEXT : CUDA_SUCCESS;
+}
+static CUresult ptx_attr(int *value, CUdevice_attribute key, CUdevice device) {
+  (void)device;
+  *value = key == CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR ?
+           (ptx_case_id == PTX_WRONG_DEVICE ? 8 : 6) : 1;
+  return CUDA_SUCCESS;
+}
+static CUresult ptx_grain(size_t *size, const CUmemAllocationProp *prop,
+                          CUmemAllocationGranularity_flags flag) {
+  CHECK(prop->location.id == 0 && flag == CU_MEM_ALLOC_GRANULARITY_MINIMUM, "wrong granularity query");
+  *size = 2 * MIB;
+  return CUDA_SUCCESS;
+}
+static CUresult ptx_create(unsigned count, CUjit_option *opts, void **args, CUlinkState *link) {
+  CHECK(!count && !opts && !args && device_lock_free(), "link options or lock changed");
+  ++ptx_creates;
+  *link = (CUlinkState)0x345;
+  return ptx_case_id == PTX_CREATE_ERROR ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS;
+}
+static CUresult ptx_add(CUlinkState link, CUjitInputType type, void *data, size_t size,
+                        const char *name, unsigned count, CUjit_option *opts, void **args) {
+  CHECK(link == (CUlinkState)0x345 && type == CU_JIT_INPUT_PTX && data != ptx_source &&
+        size == sizeof(ptx_source) && !memcmp(data, ptx_source, size) &&
+        name && !count && !opts && !args, "PTX copy or link arguments changed");
+  ++ptx_adds;
+  return ptx_case_id == PTX_ADD_ERROR ? CUDA_ERROR_INVALID_PTX : CUDA_SUCCESS;
+}
+static CUresult ptx_complete(CUlinkState link, void **data, size_t *size) {
+  static char truncated[] = "ELF";
+  CHECK(link == (CUlinkState)0x345, "PTX completion state");
+  ++ptx_completes;
+  *data = truncated;
+  *size = sizeof(truncated);
+  return ptx_case_id == PTX_COMPLETE_ERROR ? CUDA_ERROR_INVALID_PTX : CUDA_SUCCESS;
+}
+static CUresult ptx_destroy(CUlinkState link) {
+  CHECK(link == (CUlinkState)0x345, "PTX destroy state");
+  ++ptx_destroys;
+  return ptx_case_id == PTX_DESTROY_ERROR ? CUDA_ERROR_UNKNOWN : CUDA_SUCCESS;
+}
+
+static void library_ptx_fallbacks(void) {
+  CUDA_FAKE(cuCtxGetDevice, ptx_device);
+  CUDA_FAKE(cuModuleGetLoadingMode, ptx_mode);
+  CUDA_FAKE(cuDriverGetVersion, ptx_version);
+  CUDA_FAKE(cuDeviceGetAttribute, ptx_attr);
+  CUDA_FAKE(cuMemGetAllocationGranularity, ptx_grain);
+  CUDA_FAKE(cuLinkCreate_v2, ptx_create);
+  CUDA_FAKE(cuLinkAddData_v2, ptx_add);
+  CUDA_FAKE(cuLinkComplete, ptx_complete);
+  unsetenv("CUDA_MODULE_DATA_LOADING");
+  for (ptx_case_id = PTX_BINARY; ptx_case_id < PTX_CASES; ++ptx_case_id) {
+    state(64 * MIB, 0);
+    g_lazy_takes = 128 * MIB;
+    ptx_creates = ptx_adds = ptx_completes = ptx_destroys = 0;
+    CUDA_FAKE(cuLinkDestroy, ptx_case_id == PTX_NO_DESTROY ? NULL : ptx_destroy);
+    const char *input = ptx_case_id == PTX_BINARY ? "\177ELF" :
+                        ptx_case_id == PTX_SHORT ? "." :
+                        ptx_case_id == PTX_MANAGED ? ".version 7.0\n.global .managed .u32 x;" : ptx_source;
+    CUlibrary lib = NULL;
+    CUjit_option option = CU_JIT_OPTIMIZATION_LEVEL;
+    void *level = (void *)3;
+    int opts = ptx_case_id == PTX_OPTIONS;
+    CUresult ret = cuLibraryLoadData(&lib, input, opts ? &option : NULL, opts ? &level : NULL,
+                                     opts, NULL, NULL, 0);
+    CHECK(ret == CUDA_SUCCESS && lib == LIBRARY && ptx_creates == (ptx_case_id >= PTX_CREATE_ERROR) &&
+          ptx_adds == (ptx_case_id >= PTX_ADD_ERROR) && ptx_destroys == ptx_adds &&
+          ptx_completes == (ptx_case_id >= PTX_COMPLETE_ERROR),
+          "PTX fallback %d: ret=%d create/add/complete/destroy=%d/%d/%d/%d", ptx_case_id,
+          ret, ptx_creates, ptx_adds, ptx_completes, ptx_destroys);
+    CUmodule mod = NULL;
+    if (ptx_case_id != PTX_NO_CONTEXT)
+      CHECK(cuLibraryGetModule(&mod, lib) == CUDA_SUCCESS && mod == MOD && g_used == 192 * MIB,
+            "PTX fallback %d made the library unusable", ptx_case_id);
+    CHECK(cuLibraryUnload(lib) == CUDA_SUCCESS && g_used == 64 * MIB && device_lock_free(),
+          "PTX fallback %d unload", ptx_case_id);
+  }
+}
+
 static void library_sample_recovery(void) {
   CUlibrary library = NULL;
   CUkernel kernel = NULL;
@@ -4288,5 +4384,6 @@ int main(void) {
   library_cold_sample_recovery();
   capture_trim_faults();
   async_reclaim_faults();
+  library_ptx_fallbacks();
   return test_report("test_driver_growth_limit");
 }
