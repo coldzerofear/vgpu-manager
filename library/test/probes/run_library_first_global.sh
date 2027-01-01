@@ -435,7 +435,7 @@ if (( experiment >= 16 )); then scenarios+=(dual-equal-active); fi
 if (( experiment >= 17 )); then scenarios+=(dual-miss-room dual-destroy-room dual-persistent-room dual-held-room dual-held-tight dual-held-offline dual-tight-offline); fi
 if (( experiment >= 17 )); then scenarios+=(dual-usage-miss); fi
 if (( experiment == 18 )); then scenarios+=(dual-trim-miss); fi
-if (( experiment == -1 )); then scenarios=(learned release trim partial multi-control multi-release multi-trim multi-partial dual-trim dual-destroy); fi
+if (( experiment == -1 )); then scenarios=(learned release trim partial multi-control multi-release multi-trim multi-partial dual-trim dual-destroy async multi-async); fi
 for scenario in "${scenarios[@]}"; do
   export CUDA_MODULE_LOADING=LAZY
   if [[ $scenario == eager ]]; then export CUDA_MODULE_LOADING=EAGER; fi

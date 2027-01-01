@@ -63,6 +63,11 @@ CUresult cuCtxCreate_v3(CUcontext *pctx, CUexecAffinityParam *params, int n, uns
 CUresult cuCtxCreate_v4(CUcontext *pctx, CUctxCreateParams *params, unsigned int flags, CUdevice dev);
 CUresult cuCtxGetDevice_v2(CUdevice *device, CUcontext ctx);
 CUresult cuCtxSynchronize_v2(CUcontext ctx);
+CUresult cuCtxSynchronize(void);
+CUresult cuStreamSynchronize(CUstream stream);
+CUresult cuStreamSynchronize_ptsz(CUstream stream);
+CUresult cuMemFreeAsync(CUdeviceptr ptr, CUstream stream);
+CUresult cuMemFreeAsync_ptsz(CUdeviceptr ptr, CUstream stream);
 CUresult cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
                      const CUmemAllocationProp *prop, unsigned long long flags);
 CUresult cuMemRelease(CUmemGenericAllocationHandle handle);
@@ -4193,6 +4198,90 @@ static void library_free_overlap(void) {
   CUDA_FAKE(cuMemFree_v2, wide);
 }
 
+static int async_sync_submit, async_sync_error;
+static CUresult async_free_stub(CUdeviceptr ptr, CUstream stream) {
+  (void)stream;
+  return ptr ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
+}
+
+static CUresult async_stream_sync(CUstream stream) {
+  if (async_sync_submit) {
+    async_sync_submit = 0;
+    CHECK(cuMemFreeAsync(1234, stream) == CUDA_SUCCESS, "submit during sync");
+  }
+  return async_sync_error ? CUDA_ERROR_INVALID_HANDLE : CUDA_SUCCESS;
+}
+
+static CUresult async_ctx_sync(void) { return CUDA_SUCCESS; }
+static CUresult async_ctx_sync_v2(CUcontext ctx) { return ctx ? CUDA_SUCCESS : CUDA_ERROR_INVALID_CONTEXT; }
+static CUresult async_stream_ctx(CUstream stream, CUcontext *ctx) {
+  (void)stream;
+  *ctx = CTX;
+  return CUDA_SUCCESS;
+}
+
+static CUresult async_stream_destroy(CUstream stream) {
+  return stream ? CUDA_SUCCESS : CUDA_ERROR_INVALID_HANDLE;
+}
+
+static void library_async_overlap(void) {
+  CUDA_FAKE(cuStreamDestroy_v2, async_stream_destroy);
+  CUDA_FAKE(cuMemFreeAsync, async_free_stub);
+  CUDA_FAKE(cuMemFreeAsync_ptsz, async_free_stub);
+  CUDA_FAKE(cuStreamSynchronize, async_stream_sync);
+  CUDA_FAKE(cuStreamSynchronize_ptsz, async_stream_sync);
+  CUDA_FAKE(cuCtxSynchronize, async_ctx_sync);
+  CUDA_FAKE(cuCtxSynchronize_v2, async_ctx_sync_v2);
+  CUDA_FAKE(cuStreamGetCtx, async_stream_ctx);
+  for (int i = 0; i < 9; ++i) {
+    state(96 * MIB, 0);
+    g_lazy_takes = 64 * MIB;
+    CUlibrary lib;
+    CUkernel kernel;
+    lazy_fixture(&lib, &kernel, "driver fixture");
+    CUstream stream = i == 0 ? NULL : (CUstream)0x345;
+    CUresult ret = i == 0 ? cuMemFreeAsync_ptsz(1234, NULL) : cuMemFreeAsync(i == 7 ? 0 : 1234, stream);
+    CHECK(ret == (i == 7 ? CUDA_ERROR_INVALID_VALUE : CUDA_SUCCESS), "async submit %d", i);
+    if (i == 0) CHECK(cuStreamSynchronize(NULL) == CUDA_SUCCESS, "legacy sync");
+    if (i == 1) CHECK(cuCtxSynchronize_v2(CTX_B) == CUDA_SUCCESS, "wrong context");
+    if (i == 2) {
+      async_sync_error = 1;
+      CHECK(cuStreamSynchronize(stream) == CUDA_ERROR_INVALID_HANDLE, "failed sync");
+      async_sync_error = 0;
+    }
+    if (i == 3) {
+      async_sync_submit = 1;
+      CHECK(cuStreamSynchronize(stream) == CUDA_SUCCESS, "sync snapshot");
+    }
+    if (i == 4) CHECK(cuCtxSynchronize() == CUDA_SUCCESS, "owner context sync");
+    if (i == 5) CHECK(cuCtxSynchronize_v2(CTX) == CUDA_SUCCESS, "explicit owner sync");
+    if (i == 6) CHECK(cuStreamSynchronize_ptsz(stream) == CUDA_SUCCESS, "named stream sync");
+    if (i == 8) {
+      CHECK(cuStreamDestroy_v2(stream) == CUDA_SUCCESS, "pending stream destruction");
+      CHECK(cuStreamSynchronize(stream) == CUDA_SUCCESS, "recycled stream sync");
+    }
+    CUmodule mod = NULL;
+    int pending = i < 4 || i == 8;
+    if (pending) CUDA_FAKE(cuLibraryGetModule, overlapping_release);
+    CHECK(cuLibraryGetModule(&mod, lib) == CUDA_SUCCESS && mod && device_lock_free(), "async first %d", i);
+    CUDA_FAKE(cuLibraryGetModule, drv_library_get_module);
+    if (i < 4) CHECK(cuStreamSynchronize_ptsz(stream) == CUDA_SUCCESS, "finish async %d", i);
+    if (i == 8) CHECK(cuCtxSynchronize() == CUDA_SUCCESS, "retired stream completion");
+    g_current_ctx = CTX_B;
+    g_used = LIMIT - 48 * MIB;
+    CHECK(cuLibraryGetModule(&mod, lib) == CUDA_ERROR_OUT_OF_MEMORY && !mod &&
+          g_library_get_module_calls == 1 && device_lock_free(), "delayed release %d hid cost", i);
+    g_used = pending ? 128 * MIB : LIMIT - 64 * MIB;
+    CHECK(cuLibraryGetModule(&mod, lib) == CUDA_SUCCESS && mod && device_lock_free(), "async retry %d", i);
+    g_current_ctx = CTX_C;
+    g_used = LIMIT - 64 * MIB;
+    CHECK(cuLibraryGetModule(&mod, lib) == CUDA_SUCCESS && g_used == LIMIT, "async relearn %d", i);
+    CHECK(cuLibraryUnload(lib) == CUDA_SUCCESS, "async cleanup");
+  }
+  CUDA_FAKE(cuStreamGetCtx, NULL);
+  CUDA_FAKE(cuCtxSynchronize_v2, NULL);
+}
+
 static void library_pool_overlap(void) {
   CUDA_FAKE(cuMemPoolTrimTo, overlap_trim);
   CUDA_FAKE(cuMemPoolCreate, drv_locality_pool);
@@ -4960,6 +5049,7 @@ int main(void) {
   async_reclaim_faults();
   library_pool_overlap();
   library_free_overlap();
+  library_async_overlap();
   library_ptx_fallbacks();
   library_file_prediction();
   library_module_proof();

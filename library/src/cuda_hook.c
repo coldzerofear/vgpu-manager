@@ -8161,19 +8161,121 @@ static void pool_release_end(int index, CUresult ret) {
 static uint64_t g_free_completed;
 static unsigned int g_free_active;
 
+/* A native async free can retire after its wrapper returns. Track the last
+ * submission per stream, without inserting events or waiting on the GPU.
+ * A sync can only discharge submissions published before it started. */
+typedef struct {
+  slot_header_t h;
+  CUcontext ctx;
+  uint64_t submitted;
+} library_async_free_t;
+static slot_table_t g_async_frees = SLOT_TABLE_INIT(library_async_free_t, 64, 1u << 16);
+static uint64_t g_async_submitted;
+static uint64_t g_async_visible;
+static int g_async_untracked;
+
+static CUcontext library_stream_owner(CUstream stream, int ptsz) {
+  if (stream && stream != CU_STREAM_LEGACY && stream != CU_STREAM_PER_THREAD)
+    return capture_maybe_open() ? NULL : stream_context(stream, ptsz);
+  CUcontext ctx = NULL;
+  return CUDA_INTERNAL_CALL(cuda_library_entry, cuCtxGetCurrent, &ctx) == CUDA_SUCCESS ? ctx : NULL;
+}
+
+static void library_async_submitted(CUstream stream, int ptsz) {
+  if (capture_maybe_open() && stream_captured_for_charge(stream, ptsz)) return;
+  CUcontext ctx = library_stream_owner(stream, ptsz);
+  graph_skey_t key;
+  graph_stream_key(stream, ptsz, ctx, &key);
+  pthread_mutex_lock(&g_pool_dev_lock);
+  int created;
+  library_async_free_t *e = slot_table_insert(&g_async_frees, key.key, key.key2, &created);
+  if (e) {
+    e->ctx = ctx;
+    e->submitted = ++g_async_submitted;
+    __atomic_store_n(&g_async_visible, e->submitted, __ATOMIC_RELEASE);
+  } else {
+    if (!g_async_untracked) LOGGER(WARNING, "cannot track async release, suspending library cost learning");
+    g_async_untracked = 1;
+  }
+  pthread_mutex_unlock(&g_pool_dev_lock);
+}
+
+static uint64_t library_async_snapshot(void) {
+  return __atomic_load_n(&g_async_visible, __ATOMIC_ACQUIRE);
+}
+
+/* Stream destruction need not wait for outstanding work. Before CUDA can
+ * reuse the handle, move its release to a context-only key. Even a failed
+ * destroy then needs a context sync to establish completion. */
+static void library_async_detach(CUstream stream) {
+  if (!stream || !library_async_snapshot()) return;
+  pthread_mutex_lock(&g_pool_dev_lock);
+  library_async_free_t *e = slot_table_find(&g_async_frees, (uintptr_t)stream, 0);
+  if (e) {
+    CUcontext ctx = e->ctx;
+    uint64_t submitted = e->submitted;
+    slot_table_remove(&g_async_frees, e);
+    int created;
+    e = slot_table_insert(&g_async_frees, (uintptr_t)ctx, UINTPTR_MAX, &created);
+    if (e) {
+      e->ctx = ctx;
+      if (created || e->submitted < submitted) e->submitted = submitted;
+    } else {
+      g_async_untracked = 1;
+    }
+  }
+  pthread_mutex_unlock(&g_pool_dev_lock);
+}
+
+typedef struct {
+  CUcontext ctx;
+  uint64_t through;
+} library_async_sync_t;
+
+static int library_async_of_ctx(void *cell, void *arg) {
+  library_async_free_t *e = cell;
+  library_async_sync_t *sync = arg;
+  return e->ctx == sync->ctx && e->submitted <= sync->through;
+}
+
+static void library_async_synced(CUstream stream, int ptsz, int whole_ctx, CUcontext ctx, uint64_t snap) {
+  if (!snap) return;
+  graph_skey_t key = {0};
+  if (!ctx && (whole_ctx || !stream || stream == CU_STREAM_LEGACY || stream == CU_STREAM_PER_THREAD))
+    ctx = library_stream_owner(NULL, 0);
+  if (whole_ctx && !ctx) return;
+  if (!whole_ctx) graph_stream_key(stream, ptsz, ctx, &key);
+  pthread_mutex_lock(&g_pool_dev_lock);
+  if (whole_ctx) {
+    library_async_sync_t sync = {ctx, snap};
+    slot_table_retire_if(&g_async_frees, library_async_of_ctx, &sync);
+  } else {
+    library_async_free_t *e = slot_table_find(&g_async_frees, key.key, key.key2);
+    if (e && e->submitted <= snap) slot_table_remove(&g_async_frees, e);
+  }
+  if (!g_async_frees.count) __atomic_store_n(&g_async_visible, 0, __ATOMIC_RELEASE);
+  pthread_mutex_unlock(&g_pool_dev_lock);
+}
+
 static int library_release_snapshot(CUdevice device, uint64_t *version) {
   if (device < 0 || device >= MAX_DEVICE_COUNT) return 0;
+  uint64_t before = __atomic_load_n(&g_free_completed, __ATOMIC_SEQ_CST);
   pthread_mutex_lock(&g_pool_dev_lock);
   pool_release_t local = g_pool_release[device], unknown = g_pool_release[MAX_DEVICE_COUNT];
+  int pending = g_async_untracked || g_async_frees.count != 0;
   pthread_mutex_unlock(&g_pool_dev_lock);
   unsigned int active = __atomic_load_n(&g_free_active, __ATOMIC_SEQ_CST);
-  *version = local.completed + unknown.completed +
-             __atomic_load_n(&g_free_completed, __ATOMIC_SEQ_CST);
-  return !local.active && !unknown.active && !active;
+  uint64_t after = __atomic_load_n(&g_free_completed, __ATOMIC_SEQ_CST);
+  *version = local.completed + unknown.completed + after;
+  return !local.active && !unknown.active && !active && !pending && before == after;
 }
 
 static void pool_dev_reset_after_fork(void) {
   slot_table_abandon(&g_pool_dev);
+  slot_table_abandon(&g_async_frees);
+  g_async_submitted = 0;
+  __atomic_store_n(&g_async_visible, 0, __ATOMIC_RELEASE);
+  g_async_untracked = 0;
   memset(g_pool_release, 0, sizeof(g_pool_release));
   __atomic_store_n(&g_free_active, 0, __ATOMIC_SEQ_CST);
   __atomic_store_n(&g_free_completed, 0, __ATOMIC_SEQ_CST);
@@ -8487,7 +8589,13 @@ CUresult cuMemFreeAsync(CUdeviceptr dptr, CUstream hStream) {
     // If the memory type is asynchronous UVA memory record, go this branch
     return free_virt_memory_uva_on_stream(dptr, hStream, __CUDA_API_IS_PTSZ, sequence);
   }
+  __atomic_add_fetch(&g_free_active, 1, __ATOMIC_SEQ_CST);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuMemFreeAsync), dptr, hStream);
+  if (ret == CUDA_SUCCESS) {
+    library_async_submitted(hStream, __CUDA_API_IS_PTSZ);
+    __atomic_add_fetch(&g_free_completed, 1, __ATOMIC_SEQ_CST);
+  }
+  __atomic_sub_fetch(&g_free_active, 1, __ATOMIC_SEQ_CST);
   if (likely(ret == CUDA_SUCCESS)) {
     if (type != 0) {
       free_gpu_virt_memory(dptr, sequence);
@@ -8509,7 +8617,13 @@ CUresult cuMemFreeAsync_ptsz(CUdeviceptr dptr, CUstream hStream) {
     // If the memory type is asynchronous UVA memory record, go this branch
     return free_virt_memory_uva_on_stream(dptr, hStream, 1, sequence);
   }
+  __atomic_add_fetch(&g_free_active, 1, __ATOMIC_SEQ_CST);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemFreeAsync_ptsz, dptr, hStream);
+  if (ret == CUDA_SUCCESS) {
+    library_async_submitted(hStream, 1);
+    __atomic_add_fetch(&g_free_completed, 1, __ATOMIC_SEQ_CST);
+  }
+  __atomic_sub_fetch(&g_free_active, 1, __ATOMIC_SEQ_CST);
   if (likely(ret == CUDA_SUCCESS)) {
     if (type != 0) {
       free_gpu_virt_memory(dptr, sequence);
@@ -8658,6 +8772,7 @@ static CUresult stream_destroy_and_discharge(CUstream hStream, cuda_entry_enum_t
   /* Before the handle is given up: once it is, another thread's new stream can get the
    * same address, and its record would be the one forgotten. */
   if (hStream != NULL) graph_use_forget_stream(hStream);
+  library_async_detach(hStream);
   CUresult ret = CUDA_ENTRY_CHECK_SELECTED(cuda_library_entry, entry, hStream);
   if (ret == CUDA_SUCCESS && capturing.graph != NULL) {
     capture_reg_forget(&capturing, NULL);
@@ -8721,30 +8836,38 @@ static void graph_running_synced(CUstream stream, int ptsz, int whole_ctx, CUcon
 }
 
 CUresult cuStreamSynchronize(CUstream hStream) {
+  uint64_t releases = library_async_snapshot();
   uint64_t snap = graph_sync_snapshot();
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuStreamSynchronize), hStream);
   if (ret == CUDA_SUCCESS) graph_running_synced(hStream, __CUDA_API_IS_PTSZ, 0, NULL, snap);
+  if (ret == CUDA_SUCCESS) library_async_synced(hStream, __CUDA_API_IS_PTSZ, 0, NULL, releases);
   return ret;
 }
 
 CUresult cuStreamSynchronize_ptsz(CUstream hStream) {
+  uint64_t releases = library_async_snapshot();
   uint64_t snap = graph_sync_snapshot();
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamSynchronize_ptsz, hStream);
   if (ret == CUDA_SUCCESS) graph_running_synced(hStream, 1, 0, NULL, snap);
+  if (ret == CUDA_SUCCESS) library_async_synced(hStream, 1, 0, NULL, releases);
   return ret;
 }
 
 CUresult cuCtxSynchronize(void) {
+  uint64_t releases = library_async_snapshot();
   uint64_t snap = graph_sync_snapshot();
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuCtxSynchronize);
   if (ret == CUDA_SUCCESS) graph_running_synced(NULL, 0, 1, NULL, snap);
+  if (ret == CUDA_SUCCESS) library_async_synced(NULL, 0, 1, NULL, releases);
   return ret;
 }
 
 CUresult cuCtxSynchronize_v2(CUcontext ctx) {
+  uint64_t releases = library_async_snapshot();
   uint64_t snap = graph_sync_snapshot();
   CUresult ret = CUDA_ENTRY_CHECK_STRICT(cuda_library_entry, cuCtxSynchronize_v2, ctx);
   if (ret == CUDA_SUCCESS) graph_running_synced(NULL, 0, 1, ctx, snap);
+  if (ret == CUDA_SUCCESS) library_async_synced(NULL, 0, 1, ctx, releases);
   return ret;
 }
 
@@ -9126,6 +9249,7 @@ static void library_cache_after_fork(void) {
 
 static void library_resident_forget_ctx(CUcontext ctx) {
   if (ctx == NULL) return;
+  library_async_synced(NULL, 0, 1, ctx, UINT64_MAX);
   pthread_mutex_lock(&g_library_cache_lock);
   library_retire_locked(NULL, ctx);
   slot_table_retire_if(&g_library_contexts, library_cache_of_ctx, ctx);

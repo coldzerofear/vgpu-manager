@@ -21,6 +21,7 @@ static const char image[] =
     "mov.u64 %rd, payload; mov.u32 %r, 42; st.global.u32 [%rd], %r; ret; }\n";
 
 static CUcontext peer, first;
+static int delayed_async;
 static CUdeviceptr external;
 static CUmemoryPool pool, other_pool;
 static int dual, destroy_peer, retire_empty, missing, unstable, reads, recorded;
@@ -288,7 +289,15 @@ void probe_learned(size_t bytes) {
 static void *release_peer(void *unused) {
   (void)unused;
   CHECK(cuCtxSetCurrent(peer));
-  if (pool) {
+  if (delayed_async) {
+    REQUIRE(cuStreamQuery(held_stream) == CUDA_ERROR_NOT_READY);
+    REQUIRE(!sem_post(&resume));
+    CHECK(cuStreamSynchronize(held_stream));
+    REQUIRE(reserved() == 0);
+    CHECK(cuStreamDestroy(held_stream));
+    REQUIRE(!sem_destroy(&started) && !sem_destroy(&resume));
+    held_stream = NULL;
+  } else if (pool) {
     REQUIRE(reserved() == (dual ? SIZE / 2 : release_bytes));
     if (dual) {
       uint64_t value;
@@ -508,14 +517,16 @@ int main(int argc, char **argv) {
   dual = usage_missing || persistent || race || retire_empty || destroy_peer || lost || retry_read || drift || !strcmp(argv[1], "dual-trim");
   missing = offline ? 100 : persistent ? 4 : lost ? 3 : retry_read;
   unstable = drift;
-  int combined = dual || !strcmp(argv[1], "multi-control") || !strcmp(argv[1], "multi-release") ||
+  delayed_async = !strcmp(argv[1], "async") || !strcmp(argv[1], "multi-async");
+  int combined = dual || !strcmp(argv[1], "multi-async") ||
+                 !strcmp(argv[1], "multi-control") || !strcmp(argv[1], "multi-release") ||
                  !strcmp(argv[1], "multi-trim") || !strcmp(argv[1], "multi-partial");
   int multi = combined || !strcmp(argv[1], "multi");
   int size_only = !strcmp(argv[1], "size-only");
   int pointer_only = !strcmp(argv[1], "pointer-only");
   int fresh = !strcmp(argv[1], "fresh") || size_only;
   int partial = !strcmp(argv[1], "partial") || !strcmp(argv[1], "multi-partial");
-  int trim = dual || !strcmp(argv[1], "trim") || !strcmp(argv[1], "multi-trim") || partial || pointer_only;
+  int trim = delayed_async || dual || !strcmp(argv[1], "trim") || !strcmp(argv[1], "multi-trim") || partial || pointer_only;
   release_bytes = partial ? 96 * MIB : SIZE;
   int release = !strcmp(argv[1], "release") || !strcmp(argv[1], "multi-release");
   REQUIRE(inspect || eager || multi || fresh || trim || release || !strcmp(argv[1], "learned"));
@@ -546,8 +557,18 @@ int main(int argc, char **argv) {
         else CHECK(cuMemFreeAsync(external, NULL));
       }
       CHECK(cuMemAllocFromPoolAsync(&external, dual ? SIZE / 2 : release_bytes, pool, NULL));
-      CHECK(cuMemFreeAsync(external, NULL));
-      CHECK(cuCtxSynchronize());
+      if (delayed_async) {
+        CHECK(cuCtxSynchronize());
+        threshold = 0;
+        CHECK(cuMemPoolSetAttribute(pool, CU_MEMPOOL_ATTR_RELEASE_THRESHOLD, &threshold));
+        CHECK(cuStreamCreate(&held_stream, CU_STREAM_NON_BLOCKING));
+        REQUIRE(!sem_init(&started, 0, 0) && !sem_init(&resume, 0, 0));
+        block_stream();
+        CHECK(cuMemFreeAsync(external, held_stream));
+      } else {
+        CHECK(cuMemFreeAsync(external, NULL));
+        CHECK(cuCtxSynchronize());
+      }
       REQUIRE(reserved() == (dual ? SIZE / 2 : release_bytes));
     } else CHECK(cuMemAlloc(&external, SIZE));
   }
