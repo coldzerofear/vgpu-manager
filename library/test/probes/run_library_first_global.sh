@@ -2,7 +2,7 @@
 # Run inside a single-device, 1024 MiB, non-oversold test environment.
 # Exit 2 means at least one over-budget global was usable. Exit 1 is a test error.
 set -euo pipefail
-unset LD_PRELOAD
+unset LD_PRELOAD PROBE_EVENTS
 root=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -25,7 +25,8 @@ case "${1-}" in
   --registry-pools) experiment=10; export PROBE_POOL_PAIR=1 PROBE_REGISTRY=1 ;;
   --registry-recovery) experiment=11; export PROBE_POOL_PAIR=1 PROBE_REGISTRY=1 PROBE_RECOVERY=1 ;;
   --registry-retired) experiment=12; export PROBE_POOL_PAIR=1 PROBE_REGISTRY=1 PROBE_RECOVERY=1 PROBE_RETIRED=1 ;;
-  *) echo "Usage: $0 [--lazy-symbol-floor|--pool-delta|--free-window|--free-and-pool|--release-first|--full-window|--full-reverse|--two-pools-base|--two-pools|--registry-pools|--registry-recovery|--registry-retired]" >&2; exit 1 ;;
+  --registry-events) experiment=13; export PROBE_POOL_PAIR=1 PROBE_REGISTRY=1 PROBE_RECOVERY=1 PROBE_RETIRED=1 PROBE_EVENTS=1 ;;
+  *) echo "Usage: $0 [--lazy-symbol-floor|--pool-delta|--free-window|--free-and-pool|--release-first|--full-window|--full-reverse|--two-pools-base|--two-pools|--registry-pools|--registry-recovery|--registry-retired|--registry-events]" >&2; exit 1 ;;
 esac
 if (( $# > 1 )); then exit 1; fi
 python3 - "$hook" "$experiment" <<'PY'
@@ -133,7 +134,7 @@ if sys.argv[2] in ('6', '7'):
     s = s[:pos] + replace_one(s[pos:end], unlock, '    probe_gate_leave(c->device, 1);\n' + unlock) + s[end:]
     entry = 'static CUresult mem_free_with_sequence('
     s = replace_one(s, entry, '#include "../test/probes/library_sample_gate.h"\n' + entry)
-if sys.argv[2] in ('9', '10', '11', '12'):
+if sys.argv[2] in ('9', '10', '11', '12', '13'):
     def inject(key, replacement):
         global s
         if s.count(key) != 1:
@@ -172,7 +173,7 @@ if sys.argv[2] in ('9', '10', '11', '12'):
 }
 
 ''' + begin)
-    if sys.argv[2] in ('10', '11', '12'):
+    if sys.argv[2] in ('10', '11', '12', '13'):
         # Only the experimental copy serializes destroy against attribute
         # reads. Any change of pool membership invalidates the interval.
         entry = 'static void pool_dev_reset_after_fork(void) {'
@@ -203,7 +204,7 @@ if sys.argv[2] in ('9', '10', '11', '12'):
         inject('    unsigned first, last;', '    unsigned first, last, cost_first, cost_last;')
         inject('dev, left, &first)', 'dev, left, &first, &cost_first)')
         inject('dev, right, &last)', 'dev, right, &last, &cost_last)')
-        if sys.argv[2] in ('11', '12'):
+        if sys.argv[2] in ('11', '12', '13'):
             inject('      ++probe_pool_revision;', '      ++probe_pool_revision;\n      ++probe_cost_revision;')
             inject('static void pool_dev_forget(CUmemoryPool pool, uint64_t generation)',
                    'static void pool_dev_forget(CUmemoryPool pool, uint64_t generation, int empty)')
@@ -221,7 +222,9 @@ if sys.argv[2] in ('9', '10', '11', '12'):
             pos = s.index('static int pair_usage(')
             end = s.index('\n}', pos)
             s = s[:pos] + s[pos:end].replace('attempt < 3', 'attempt < attempts') + s[end:]
-        if sys.argv[2] == '12':
+        if sys.argv[2] in ('12', '13'):
+            if sys.argv[2] == '13':
+                inject(entry, '#define PROBE_EVENTS 1\n' + entry)
             inject(entry, '#include "../test/probes/library_pool_retired.h"\n' + entry)
 
             def observe(signature, call):
@@ -237,7 +240,7 @@ if sys.argv[2] in ('9', '10', '11', '12'):
                     '                                 CUmemoryPool pool, CUstream hStream)',
                     'if (ret == CUDA_SUCCESS && dptr) probe_allocated(pool, *dptr, bytesize);')
             observe('CUresult cuMemFreeAsync(CUdeviceptr dptr, CUstream hStream)',
-                    'if (ret == CUDA_SUCCESS) probe_enqueued(dptr);')
+                    'if (ret == CUDA_SUCCESS) probe_enqueued(dptr, hStream);')
             observe('CUresult cuCtxSynchronize(void)', 'if (ret == CUDA_SUCCESS) probe_synced();')
             empty = '  int empty = generation && probe_pool_empty(pool);'
             inject(empty, empty + '\n  probe_block_t *block = generation && !empty ? probe_live_block(pool) : NULL;')
@@ -264,6 +267,8 @@ if (( experiment >= 8 )); then
   scenarios=(dual-trim dual-retry dual-drift dual-lost dual-empty dual-destroy)
 fi
 if (( experiment >= 10 )); then scenarios+=(dual-race dual-persistent dual-retire-miss dual-live dual-early dual-pending); fi
+if (( experiment == 13 )); then scenarios+=(dual-tail dual-error dual-capture dual-wrong dual-busy
+                                      dual-error-retry dual-capture-retry dual-wrong-retry dual-busy-retry); fi
 for scenario in "${scenarios[@]}"; do
   export CUDA_MODULE_LOADING=LAZY
   if [[ $scenario == eager ]]; then export CUDA_MODULE_LOADING=EAGER; fi

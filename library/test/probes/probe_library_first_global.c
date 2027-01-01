@@ -1,6 +1,7 @@
 /* One process per case. The callback is only present in the test build. */
 #include <cuda.h>
 #include <errno.h>
+#include <semaphore.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -19,7 +20,7 @@ static const char image[] =
     ".visible .entry touch() { .reg .b64 %rd; .reg .b32 %r; "
     "mov.u64 %rd, payload; mov.u32 %r, 42; st.global.u32 [%rd], %r; ret; }\n";
 
-static CUcontext peer;
+static CUcontext peer, first;
 static CUdeviceptr external;
 static CUmemoryPool pool, other_pool;
 static int dual, destroy_peer, retire_empty, missing, unstable, reads, recorded;
@@ -101,6 +102,67 @@ static CUdeviceptr outstanding;
 static int early, pending;
 static size_t retired_bytes;
 static int retire_events;
+static int tail, busy, fault, capture, wrong, resolved, retry_event;
+static CUstream held_stream;
+static sem_t started, resume;
+static CUresult (*recheck)(int);
+
+void probe_register_check(CUresult (*check)(int)) {
+  REQUIRE(!recheck);
+  recheck = check;
+}
+
+static void CUDA_CB hold(void *unused) {
+  (void)unused;
+  if (sem_post(&started) || sem_wait(&resume)) abort();
+}
+
+static void block_stream(void) {
+  CHECK(cuLaunchHostFunc(held_stream, hold, NULL));
+  REQUIRE(!sem_wait(&started));
+}
+
+static void check_release(void) {
+  REQUIRE(recheck && retire_events == 1 && retired_bytes == SIZE / 2);
+  CUstream stream = NULL;
+  if (capture) {
+    CHECK(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING));
+    CHECK(cuStreamBeginCapture(stream, CU_STREAM_CAPTURE_MODE_GLOBAL));
+  }
+  if (wrong) CHECK(cuCtxSetCurrent(first));
+  CUresult r = recheck(fault);
+  if (wrong) CHECK(cuCtxSetCurrent(peer));
+  if (capture) {
+    CUgraph graph;
+    CHECK(cuStreamEndCapture(stream, &graph));
+    CHECK(cuGraphDestroy(graph));
+    CHECK(cuStreamDestroy(stream));
+  }
+  if (tail || busy) {
+    REQUIRE(cuStreamQuery(held_stream) == CUDA_ERROR_NOT_READY);
+    REQUIRE(!sem_post(&resume));
+  }
+  printf("events result=%d tail=%d busy=%d fault=%d capture=%d wrong=%d\n",
+         r, tail, busy, fault, capture, wrong);
+  if (wrong) REQUIRE(r == CUDA_ERROR_INVALID_CONTEXT);
+  else if (capture) REQUIRE(r == CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+  else if (fault) REQUIRE(r == CUDA_ERROR_UNKNOWN);
+  else if (busy) REQUIRE(r == CUDA_ERROR_NOT_READY);
+  else if (tail) REQUIRE(r == CUDA_SUCCESS);
+  else REQUIRE(r == CUDA_SUCCESS || r == CUDA_ERROR_NOT_READY);
+  if (r != CUDA_SUCCESS) REQUIRE(retire_events == 1 && retired_bytes == SIZE / 2);
+  if (retry_event) {
+    /* Controlled recovery only. Poll readiness without synchronizing the stream. */
+    for (int i = 0; i < 1000; ++i) {
+      r = recheck(0);
+      if (r != CUDA_ERROR_NOT_READY) break;
+      usleep(100);
+    }
+    REQUIRE(r == CUDA_SUCCESS);
+  }
+  resolved = r == CUDA_SUCCESS;
+  if (resolved) REQUIRE(recheck(0) == CUDA_ERROR_NOT_FOUND);
+}
 
 void probe_retired_state(size_t bytes) {
   ++retire_events;
@@ -184,7 +246,14 @@ static void *release_peer(void *unused) {
         other_pool = NULL;
         if (early || pending) {
           CHECK(cuMemsetD8(outstanding, 9, SIZE / 2));
-          CHECK(cuMemFreeAsync(outstanding, NULL));
+          if (busy || tail) {
+            CHECK(cuCtxSynchronize());
+            CHECK(cuStreamCreate(&held_stream, CU_STREAM_NON_BLOCKING));
+            REQUIRE(!sem_init(&started, 0, 0) && !sem_init(&resume, 0, 0));
+            if (busy) block_stream();
+          }
+          CHECK(cuMemFreeAsync(outstanding, held_stream));
+          if (tail) block_stream();
           if (early) CHECK(cuCtxSynchronize());
         }
         /* Only the exclusive fixture can prove an empty pool stayed empty. */
@@ -193,6 +262,7 @@ static void *release_peer(void *unused) {
     }
     CHECK(cuMemPoolTrimTo(pool, 0));
     REQUIRE(reserved() == 0);
+    if (pending && getenv("PROBE_EVENTS")) check_release();
   } else {
     CHECK(cuMemFree(external));
   }
@@ -340,7 +410,13 @@ int main(int argc, char **argv) {
   int eager = !strcmp(argv[1], "eager");
   int inspect = !strcmp(argv[1], "inspect");
   early = !strcmp(argv[1], "dual-early");
-  pending = !strcmp(argv[1], "dual-pending");
+  retry_event = strstr(argv[1], "-retry") && strcmp(argv[1], "dual-retry");
+  tail = !strcmp(argv[1], "dual-tail");
+  busy = !strcmp(argv[1], "dual-busy") || !strcmp(argv[1], "dual-busy-retry");
+  fault = !strcmp(argv[1], "dual-error") || !strcmp(argv[1], "dual-error-retry");
+  capture = !strcmp(argv[1], "dual-capture") || !strcmp(argv[1], "dual-capture-retry");
+  wrong = !strcmp(argv[1], "dual-wrong") || !strcmp(argv[1], "dual-wrong-retry");
+  pending = tail || busy || fault || capture || wrong || !strcmp(argv[1], "dual-pending");
   live = early || pending || !strcmp(argv[1], "dual-live");
   destroy_peer = live || !strcmp(argv[1], "dual-destroy");
   retire_miss = !strcmp(argv[1], "dual-retire-miss");
@@ -365,7 +441,7 @@ int main(int argc, char **argv) {
   int release = !strcmp(argv[1], "release") || !strcmp(argv[1], "multi-release");
   REQUIRE(inspect || eager || multi || fresh || trim || release || !strcmp(argv[1], "learned"));
   CUdevice dev;
-  CUcontext first, second;
+  CUcontext second;
   CUmoduleLoadingMode mode;
   CHECK(cuInit(0));
   CHECK(cuDeviceGet(&dev, 0));
@@ -470,9 +546,9 @@ int main(int argc, char **argv) {
       int valid = !persistent && !retire_miss && !destroy_peer;
       if (!recovery && (race || lost || (retire_empty && getenv("PROBE_REGISTRY")))) valid = 0;
       if (live && retire) {
-        REQUIRE(retire_events == (early ? 2 : 1));
-        REQUIRE(retired_bytes == (early ? 0 : SIZE / 2));
-        valid = !pending;
+        REQUIRE(retire_events == (early || resolved ? 2 : 1));
+        REQUIRE(retired_bytes == (early || resolved ? 0 : SIZE / 2));
+        valid = !pending || resolved;
       }
       int expected_reads = (drift || race) ? 6 : (lost || retry_read || persistent) ? 5 : 4;
       if (recovery && lost) expected_reads = 7;
@@ -498,6 +574,7 @@ int main(int argc, char **argv) {
       CHECK(cuLibraryGetGlobal(&extra, &extra_bytes, lib, "second_payload"));
       REQUIRE(extra && extra_bytes == 64 * MIB);
       size_t released = (trim || release) ? release_bytes : 0;
+      if (resolved) REQUIRE(initial - observed == 64 * MIB);
       if (live && !early) released -= SIZE / 2;
       if (pending) {
         REQUIRE(initial >= observed);
@@ -513,8 +590,13 @@ int main(int argc, char **argv) {
   if (live && !early) {
     CHECK(cuCtxSetCurrent(peer));
     if (pending) {
-      if (getenv("PROBE_RETIRED")) REQUIRE(retire_events == 1 && retired_bytes == SIZE / 2);
+      if (!resolved && getenv("PROBE_RETIRED")) REQUIRE(retire_events == 1 && retired_bytes == SIZE / 2);
       CHECK(cuCtxSynchronize());
+      if (held_stream) {
+        CHECK(cuStreamDestroy(held_stream));
+        REQUIRE(!sem_destroy(&started) && !sem_destroy(&resume));
+      }
+      if (recheck) REQUIRE(recheck(0) == CUDA_ERROR_NOT_FOUND);
       REQUIRE(available() + SIZE / 2 == initial);
     } else {
       size_t before_free = available();
@@ -556,6 +638,7 @@ int main(int argc, char **argv) {
     CHECK(cuCtxSynchronize());
   } else REQUIRE(!b && !bytes);
   printf("case=%s room=%zu result=%d after=%zu\n", argv[1], room, result, available());
+  if (resolved) REQUIRE(result == CUDA_ERROR_OUT_OF_MEMORY && available() == room);
   CHECK(cuMemFree(filler));
   CUdeviceptr retry;
   CHECK(cuLibraryGetGlobal(&retry, &bytes, lib, "payload"));

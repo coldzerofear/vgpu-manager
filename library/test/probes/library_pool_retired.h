@@ -1,5 +1,5 @@
 /* One process per scenario. The peer owns two explicit pools and issues
- * default-stream frees. Thread creation/join orders all peer mutations
+ * legacy-family frees. Thread creation/join orders all peer mutations
  * against sampling, except the empty-pool race guarded by the lifetime lock. */
 typedef struct {
   CUmemoryPool pool;
@@ -7,6 +7,7 @@ typedef struct {
   size_t bytes;
   CUcontext ctx;
   int pending, retired;
+  CUevent event;
 } probe_block_t;
 
 static probe_block_t probe_blocks[2];
@@ -21,19 +22,62 @@ static CUcontext probe_current_ctx(void) {
 static void probe_allocated(CUmemoryPool pool, CUdeviceptr ptr, size_t bytes) {
   for (int i = 0; i < 2; ++i) {
     if (!probe_blocks[i].ptr) {
-      probe_blocks[i] = (probe_block_t){pool, ptr, bytes, probe_current_ctx(), 0, 0};
+      probe_blocks[i] = (probe_block_t){pool, ptr, bytes, probe_current_ctx(), 0, 0, NULL};
       return;
     }
   }
   abort();
 }
 
-static void probe_enqueued(CUdeviceptr ptr) {
+static void probe_clear_block(probe_block_t *b) {
+  if (b->event && CUDA_INTERNAL_CHECK(cuda_library_entry, cuEventDestroy_v2, b->event) != CUDA_SUCCESS)
+    abort();
+  if (b->retired && probe_retired_state) probe_retired_state(0);
+  *b = (probe_block_t){0};
+}
+
+#ifdef PROBE_EVENTS
+/* The fixture invokes this only while the peer owns the retired slot. */
+static CUresult probe_recheck(int fault) {
+  for (int i = 0; i < 2; ++i) {
+    probe_block_t *b = &probe_blocks[i];
+    if (!b->event) continue;
+    if (b->ctx != probe_current_ctx()) return CUDA_ERROR_INVALID_CONTEXT;
+    if (capture_reg_any()) return CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
+    CUresult r = fault ? CUDA_ERROR_UNKNOWN :
+        CUDA_INTERNAL_CHECK(cuda_library_entry, cuEventQuery, b->event);
+    if (r != CUDA_SUCCESS) return r;
+    r = CUDA_INTERNAL_CHECK(cuda_library_entry, cuEventSynchronize, b->event);
+    if (r == CUDA_SUCCESS) probe_clear_block(b);
+    return r;
+  }
+  return CUDA_ERROR_NOT_FOUND;
+}
+extern void probe_register_check(CUresult (*check)(int)) __attribute__((weak));
+#endif
+
+static void probe_enqueued(CUdeviceptr ptr, CUstream stream) {
+  (void)stream;
   for (int i = 0; i < 2; ++i) {
     probe_block_t *b = &probe_blocks[i];
     if (b->ptr == ptr && !b->pending) {
       b->ctx = probe_current_ctx();
       b->pending = 1;
+#ifdef PROBE_EVENTS
+      CUevent event = NULL;
+      if (b->retired && probe_register_check && !capture_reg_any() &&
+          !stream_is_capturing(stream, 0) &&
+          CUDA_INTERNAL_CHECK(cuda_library_entry, cuEventCreate, &event,
+                              CU_EVENT_DISABLE_TIMING) == CUDA_SUCCESS) {
+        if (gap_event_record(event, stream, 0) == CUDA_SUCCESS) {
+          b->event = event;
+          probe_register_check(probe_recheck);
+        } else {
+          if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuEventDestroy_v2, event) != CUDA_SUCCESS)
+            abort();
+        }
+      }
+#endif
       return;
     }
   }
@@ -43,8 +87,7 @@ static void probe_synced(void) {
   for (int i = 0; i < 2; ++i) {
     probe_block_t *b = &probe_blocks[i];
     if (b->pending && b->ctx == probe_current_ctx()) {
-      if (b->retired && probe_retired_state) probe_retired_state(0);
-      *b = (probe_block_t){0};
+      probe_clear_block(b);
     }
   }
 }
