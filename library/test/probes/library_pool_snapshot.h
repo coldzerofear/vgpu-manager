@@ -3,6 +3,20 @@
 #include <errno.h>
 static pthread_rwlock_t probe_pool_lifetime = PTHREAD_RWLOCK_INITIALIZER;
 static unsigned probe_pool_revision;
+/* Structural changes always invalidate an individual read pair. Only a
+ * verified zero retirement can preserve the interval across two pairs. */
+static unsigned probe_cost_revision;
+
+static int probe_pool_empty(CUmemoryPool pool) {
+  extern int probe_retire_fault(void) __attribute__((weak));
+  uint64_t held, used;
+  if (capture_reg_any() || (probe_retire_fault && probe_retire_fault())) return 0;
+  return CUDA_INTERNAL_CHECK(cuda_library_entry, cuMemPoolGetAttribute, pool,
+                             CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT, &held) == CUDA_SUCCESS &&
+         CUDA_INTERNAL_CHECK(cuda_library_entry, cuMemPoolGetAttribute, pool,
+                             CU_MEMPOOL_ATTR_USED_MEM_CURRENT, &used) == CUDA_SUCCESS &&
+         !held && !used;
+}
 extern void probe_pool_event(int) __attribute__((weak));
 
 static void probe_destroy_enter(void) {
@@ -14,7 +28,7 @@ static void probe_destroy_enter(void) {
   if (rc) abort();
 }
 
-static int probe_registry_snapshot(CUdevice dev, size_t values[2], unsigned *epoch) {
+static int probe_registry_snapshot(CUdevice dev, size_t values[2], unsigned *epoch, unsigned *cost_epoch) {
   extern int probe_pool_fault(size_t *) __attribute__((weak));
   CUmemoryPool handles[2];
   size_t count = 0;
@@ -23,6 +37,7 @@ static int probe_registry_snapshot(CUdevice dev, size_t values[2], unsigned *epo
   if (pthread_rwlock_rdlock(&probe_pool_lifetime)) abort();
   pthread_mutex_lock(&g_pool_dev_lock);
   *epoch = probe_pool_revision;
+  *cost_epoch = probe_cost_revision;
   for (size_t i = 0; i < g_pool_dev.capacity; ++i) {
     pool_dev_t *e = (pool_dev_t *)slot_table_cell(&g_pool_dev, i);
     if (!e->h.key || e->dev != dev) continue;

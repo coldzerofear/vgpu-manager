@@ -96,7 +96,12 @@ int probe_pool_snapshot(size_t values[2], unsigned *epoch) {
   return 1;
 }
 
-static int race, blocked, joined;
+static int race, blocked, joined, retire_miss, live;
+static CUdeviceptr outstanding;
+
+int probe_retire_fault(void) {
+  return retire_miss;
+}
 static pthread_t destroyer;
 
 static void *destroy_during_read(void *unused) {
@@ -157,6 +162,10 @@ static void *release_peer(void *unused) {
       uint64_t value;
       CHECK(cuMemPoolGetAttribute(other_pool, CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT, &value));
       REQUIRE(value == SIZE / 2);
+      if (live) {
+        CHECK(cuMemPoolGetAttribute(other_pool, CU_MEMPOOL_ATTR_USED_MEM_CURRENT, &value));
+        REQUIRE(value == SIZE / 2);
+      }
       if (!destroy_peer) {
         CHECK(cuMemPoolTrimTo(other_pool, 0));
         CHECK(cuMemPoolGetAttribute(other_pool, CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT, &value));
@@ -317,14 +326,17 @@ int main(int argc, char **argv) {
   alarm(45);
   int eager = !strcmp(argv[1], "eager");
   int inspect = !strcmp(argv[1], "inspect");
-  destroy_peer = !strcmp(argv[1], "dual-destroy");
-  retire_empty = !strcmp(argv[1], "dual-empty");
+  live = !strcmp(argv[1], "dual-live");
+  destroy_peer = live || !strcmp(argv[1], "dual-destroy");
+  retire_miss = !strcmp(argv[1], "dual-retire-miss");
+  retire_empty = retire_miss || !strcmp(argv[1], "dual-empty");
+  int persistent = !strcmp(argv[1], "dual-persistent");
   int lost = !strcmp(argv[1], "dual-lost");
   int retry_read = !strcmp(argv[1], "dual-retry");
   int drift = !strcmp(argv[1], "dual-drift");
   race = !strcmp(argv[1], "dual-race");
-  dual = race || retire_empty || destroy_peer || lost || retry_read || drift || !strcmp(argv[1], "dual-trim");
-  missing = lost ? 3 : retry_read;
+  dual = persistent || race || retire_empty || destroy_peer || lost || retry_read || drift || !strcmp(argv[1], "dual-trim");
+  missing = persistent ? 4 : lost ? 3 : retry_read;
   unstable = drift;
   int combined = dual || !strcmp(argv[1], "multi-control") || !strcmp(argv[1], "multi-release") ||
                  !strcmp(argv[1], "multi-trim") || !strcmp(argv[1], "multi-partial");
@@ -360,7 +372,8 @@ int main(int argc, char **argv) {
         CHECK(cuMemPoolCreate(&other_pool, &props));
         CHECK(cuMemPoolSetAttribute(other_pool, CU_MEMPOOL_ATTR_RELEASE_THRESHOLD, &threshold));
         CHECK(cuMemAllocFromPoolAsync(&external, SIZE / 2, other_pool, NULL));
-        CHECK(cuMemFreeAsync(external, NULL));
+        if (live) outstanding = external;
+        else CHECK(cuMemFreeAsync(external, NULL));
       }
       CHECK(cuMemAllocFromPoolAsync(&external, dual ? SIZE / 2 : release_bytes, pool, NULL));
       CHECK(cuMemFreeAsync(external, NULL));
@@ -436,10 +449,15 @@ int main(int argc, char **argv) {
       printf("gate free_first=%d sampled=1 freed=1 nested=%d\n", free_first, nested);
     }
     if (dual && getenv("PROBE_POOL_PAIR")) {
-      int valid = !race && !lost && !destroy_peer && !(retire_empty && getenv("PROBE_REGISTRY"));
+      int recovery = getenv("PROBE_RECOVERY") != NULL;
+      int valid = !persistent && !retire_miss && !destroy_peer;
+      if (!recovery && (race || lost || (retire_empty && getenv("PROBE_REGISTRY")))) valid = 0;
+      int expected_reads = (drift || race) ? 6 : (lost || retry_read || persistent) ? 5 : 4;
+      if (recovery && lost) expected_reads = 7;
+      if (recovery && persistent) expected_reads = 6;
       printf("pair reads=%d records=%d cost=%zu generation=%u\n", reads, recorded, learned, generation);
       if (race) REQUIRE(blocked && joined);
-      REQUIRE(reads == ((drift || race) ? 6 : (lost || retry_read) ? 5 : 4));
+      REQUIRE(reads == expected_reads);
       REQUIRE(generation == (unsigned)destroy_peer);
       REQUIRE(recorded == valid && learned == (valid ? 192 * MIB : 0));
     }
@@ -458,6 +476,7 @@ int main(int argc, char **argv) {
       CHECK(cuLibraryGetGlobal(&extra, &extra_bytes, lib, "second_payload"));
       REQUIRE(extra && extra_bytes == 64 * MIB);
       size_t released = (trim || release) ? release_bytes : 0;
+      if (live) released -= SIZE / 2;
       REQUIRE(initial >= observed && initial - observed == 192 * MIB - released);
       REQUIRE(available() == observed);
       printf("multi first_delta=%lld second_delta=%lld\n",
@@ -465,6 +484,14 @@ int main(int argc, char **argv) {
              (long long)observed - (long long)available());
     }
     printf("learn before=%zu after=%zu hits=%d\n", initial, observed, hits);
+  }
+  if (live) {
+    CHECK(cuCtxSetCurrent(peer));
+    size_t before_free = available();
+    CHECK(cuMemsetD8(outstanding, 9, SIZE / 2));
+    CHECK(cuMemFreeAsync(outstanding, NULL));
+    CHECK(cuCtxSynchronize());
+    REQUIRE(available() == before_free + SIZE / 2);
   }
   CHECK(cuCtxSetCurrent(second));
   size_t free_bytes = available();

@@ -477,3 +477,21 @@ bash run_library_first_global.sh --registry-pools
 GTX 1050 Ti，580.196.07 上 dual-trim、dual-retry、dual-drift 都只记录一次 192 MiB，正确拒绝后续超额。dual-lost、dual-empty、dual-destroy、dual-race 均未记录成本，下一次查询仍超额，整体返回 2。真实池表缺少夹具独占空池的保证，因此即使销毁前已经清空，仍然按成员变化处理。
 
 dual-race 在枚举完成且尚未读取属性时启动销毁线程，要求写锁尝试返回忙，读取结束并解锁后才能销毁并回收线程。该交错证明测试锁保护了这一段读取，不能保证驱动回调重入、取消、隐式 context 销毁或任意数量的池安全。生产库没有启用此读写锁或双池采样。
+
+### 空池销毁与有界重试
+
+在上述环境下分别运行 `bash run_library_first_global.sh --registry-pools` 和 `bash run_library_first_global.sh --registry-recovery`。两种模式都运行原七组和新增三组，均有已知超额场景，整体返回 2。
+
+候选分开检查单次采样的池表修订号和整个成本区间的修订号。一次读取前后若池表改变，重读该样本。成功销毁前只有在保留量和使用量均读到零时，才允许沿用此前的成本区间。实验只协调销毁与属性读取，未排除其他线程在检查后再次分配的可能，不能直接用于生产。
+
+| 1050 Ti，580.196.07 | 池表对照 | 恢复候选 |
+| --- | ---: | ---: |
+| dual-trim、dual-retry、dual-drift | 0 | 0 |
+| dual-empty、dual-race | 2 | 0 |
+| dual-lost，前三次缺样 | 2 | 0 |
+| dual-persistent，四次缺样 | 2 | 2 |
+| dual-retire-miss，销毁前注入属性缺样 | 2 | 2 |
+| dual-destroy，保留量非零 | 2 | 2 |
+| dual-live，销毁时仍有活跃分配 | 2 | 2 |
+
+候选仅将同一窗口的后采样上限从三次增加到四次，未跨调用补账。成功组要求只记录一次 192 MiB。其余组要求不记录不可信成本，但下一次仍可超额。缺样与漂移由夹具注入。dual-live 在销毁后仍可写入原有的 64 MiB 分配，异步释放并同步后才确认这部分额度恢复。不能将销毁成功等同于全部显存已回收。

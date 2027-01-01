@@ -10,7 +10,7 @@ cp -r "$root/../.." "$work/library"
 hook="$work/library/src/cuda_hook.c"
 # Inject experiments only into the disposable build.
 experiment=0
-unset PROBE_REGISTRY PROBE_POOL_PAIR PROBE_RELEASE_FIRST PROBE_FULL_WINDOW PROBE_FREE_FIRST
+unset PROBE_RECOVERY PROBE_REGISTRY PROBE_POOL_PAIR PROBE_RELEASE_FIRST PROBE_FULL_WINDOW PROBE_FREE_FIRST
 case "${1-}" in
   '') ;;
   --lazy-symbol-floor) experiment=1 ;;
@@ -23,7 +23,8 @@ case "${1-}" in
   --two-pools-base) experiment=8 ;;
   --two-pools) experiment=9; export PROBE_POOL_PAIR=1 ;;
   --registry-pools) experiment=10; export PROBE_POOL_PAIR=1 PROBE_REGISTRY=1 ;;
-  *) echo "Usage: $0 [--lazy-symbol-floor|--pool-delta|--free-window|--free-and-pool|--release-first|--full-window|--full-reverse|--two-pools-base|--two-pools|--registry-pools]" >&2; exit 1 ;;
+  --registry-recovery) experiment=11; export PROBE_POOL_PAIR=1 PROBE_REGISTRY=1 PROBE_RECOVERY=1 ;;
+  *) echo "Usage: $0 [--lazy-symbol-floor|--pool-delta|--free-window|--free-and-pool|--release-first|--full-window|--full-reverse|--two-pools-base|--two-pools|--registry-pools|--registry-recovery]" >&2; exit 1 ;;
 esac
 if (( $# > 1 )); then exit 1; fi
 python3 - "$hook" "$experiment" <<'PY'
@@ -131,7 +132,7 @@ if sys.argv[2] in ('6', '7'):
     s = s[:pos] + replace_one(s[pos:end], unlock, '    probe_gate_leave(c->device, 1);\n' + unlock) + s[end:]
     entry = 'static CUresult mem_free_with_sequence('
     s = replace_one(s, entry, '#include "../test/probes/library_sample_gate.h"\n' + entry)
-if sys.argv[2] in ('9', '10'):
+if sys.argv[2] in ('9', '10', '11'):
     def inject(key, replacement):
         global s
         if s.count(key) != 1:
@@ -170,7 +171,7 @@ if sys.argv[2] in ('9', '10'):
 }
 
 ''' + begin)
-    if sys.argv[2] == '10':
+    if sys.argv[2] in ('10', '11'):
         # Only the experimental copy serializes destroy against attribute
         # reads. Any change of pool membership invalidates the interval.
         entry = 'static void pool_dev_reset_after_fork(void) {'
@@ -196,6 +197,29 @@ if sys.argv[2] in ('9', '10'):
                '  if (!probe_pool_snapshot) return 0;\n', '')
         inject('probe_pool_snapshot(left,', 'probe_registry_snapshot(dev, left,')
         inject('probe_pool_snapshot(right,', 'probe_registry_snapshot(dev, right,')
+        # Distinguish the revision of an individual read from the cost
+        # interval. Keep mode 10's conservative invalidation as a control.
+        inject('    unsigned first, last;', '    unsigned first, last, cost_first, cost_last;')
+        inject('dev, left, &first)', 'dev, left, &first, &cost_first)')
+        inject('dev, right, &last)', 'dev, right, &last, &cost_last)')
+        if sys.argv[2] == '11':
+            inject('      ++probe_pool_revision;', '      ++probe_pool_revision;\n      ++probe_cost_revision;')
+            inject('static void pool_dev_forget(CUmemoryPool pool, uint64_t generation)',
+                   'static void pool_dev_forget(CUmemoryPool pool, uint64_t generation, int empty)')
+            inject('    ++probe_pool_revision;\n    slot_table_remove',
+                   '    ++probe_pool_revision;\n    if (!empty) ++probe_cost_revision;\n    slot_table_remove')
+            inject(start, start + '\n  int empty = generation && probe_pool_empty(pool);')
+            inject('pool_dev_forget(pool, generation);', 'pool_dev_forget(pool, generation, empty);')
+            inject('    *epoch = first;', '    *epoch = cost_first;')
+            inject('    if (first != last || left[0]', '    if (first != last || cost_first != cost_last || left[0]')
+            # One final post-sample inside the same admission window. Do not
+            # carry the initial reading over unrelated allocations or frees.
+            inject('static int pair_usage(CUdevice dev,', 'static int pair_usage(int attempts, CUdevice dev,')
+            inject('pair_usage(device, host_index,', 'pair_usage(3, device, host_index,')
+            inject('pair_usage(c->device, c->host_index,', 'pair_usage(4, c->device, c->host_index,')
+            pos = s.index('static int pair_usage(')
+            end = s.index('\n}', pos)
+            s = s[:pos] + s[pos:end].replace('attempt < 3', 'attempt < attempts') + s[end:]
 p.write_text(s)
 PY
 cmake -S "$work/library" -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DVGPU_RUN_HOOK_CHECKS=OFF
@@ -208,7 +232,7 @@ scenarios=(learned fresh release trim partial pointer-only size-only multi eager
 if (( experiment >= 8 )); then
   scenarios=(dual-trim dual-retry dual-drift dual-lost dual-empty dual-destroy)
 fi
-if (( experiment == 10 )); then scenarios+=(dual-race); fi
+if (( experiment >= 10 )); then scenarios+=(dual-race dual-persistent dual-retire-miss dual-live); fi
 for scenario in "${scenarios[@]}"; do
   export CUDA_MODULE_LOADING=LAZY
   if [[ $scenario == eager ]]; then export CUDA_MODULE_LOADING=EAGER; fi
