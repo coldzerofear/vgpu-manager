@@ -15,6 +15,7 @@ unset PROBE_RETIRED PROBE_RECOVERY PROBE_REGISTRY PROBE_POOL_PAIR PROBE_RELEASE_
 case "${1-}" in
   '') ;;
   --pool-overlap) experiment=-1 ;;
+  --load-overlap) experiment=-2 ;;
   --lazy-symbol-floor) experiment=1 ;;
   --pool-delta) experiment=2 ;;
   --free-window) experiment=3 ;;
@@ -33,7 +34,7 @@ case "${1-}" in
   --registry-epoch) experiment=16; export PROBE_POOL_PAIR=1 PROBE_REGISTRY=1 PROBE_RECOVERY=1 PROBE_RETIRED=1 PROBE_AUTO=1 PROBE_CALIBRATE=1 PROBE_FREE_EPOCH=1 ;;
   --registry-raw) experiment=17; export PROBE_POOL_PAIR=1 PROBE_REGISTRY=1 PROBE_RECOVERY=1 PROBE_RETIRED=1 PROBE_AUTO=1 PROBE_CALIBRATE=1 PROBE_FREE_EPOCH=1 PROBE_RAW=1 ;;
   --registry-recheck) experiment=18; export PROBE_POOL_PAIR=1 PROBE_REGISTRY=1 PROBE_RECOVERY=1 PROBE_RETIRED=1 PROBE_AUTO=1 PROBE_CALIBRATE=1 PROBE_FREE_EPOCH=1 PROBE_RAW=1 PROBE_RECHECK=1 ;;
-  *) echo "Usage: $0 [--pool-overlap|--lazy-symbol-floor|--pool-delta|--free-window|--free-and-pool|--release-first|--full-window|--full-reverse|--two-pools-base|--two-pools|--registry-pools|--registry-recovery|--registry-retired|--registry-events|--registry-auto|--registry-calibrate|--registry-epoch|--registry-raw|--registry-recheck]" >&2; exit 1 ;;
+  *) echo "Usage: $0 [--load-overlap|--pool-overlap|--lazy-symbol-floor|--pool-delta|--free-window|--free-and-pool|--release-first|--full-window|--full-reverse|--two-pools-base|--two-pools|--registry-pools|--registry-recovery|--registry-retired|--registry-events|--registry-auto|--registry-calibrate|--registry-epoch|--registry-raw|--registry-recheck]" >&2; exit 1 ;;
 esac
 if (( $# > 1 )); then exit 1; fi
 python3 - "$hook" "$experiment" <<'PY'
@@ -414,6 +415,15 @@ if sys.argv[2] == '18':
     if (unavailable.library == library) unavailable.library = NULL;
     library_unload_forget(library);
   }''')
+if sys.argv[2] == '-2':
+    start = 'static int load_growth_refused(const driver_growth_t *g) {'
+    if start not in s:
+        start = 'static int driver_growth_refused(const driver_growth_t *g) {'
+    if s.count(start) != 1:
+        raise SystemExit('Unexpected load quota check')
+    s = s.replace(start, start + '''
+  extern void probe_global_window(void) __attribute__((weak));
+  if (g->limited && probe_global_window) probe_global_window();''')
 if sys.argv[2] == '-1':
     start = s.index('static int library_after_sample(')
     end = s.index('static void library_call_finish(', start)
@@ -455,9 +465,10 @@ if (( experiment >= 17 )); then scenarios+=(dual-miss-room dual-destroy-room dua
 if (( experiment >= 17 )); then scenarios+=(dual-usage-miss); fi
 if (( experiment == 18 )); then scenarios+=(dual-trim-miss); fi
 if (( experiment == -1 )); then scenarios=(learned release trim partial multi-control multi-release multi-trim multi-partial dual-trim dual-destroy async multi-async query-only event-query event-sync retire-stream retire-context lag-zero lag-partial lag-once late-pool multi-late-pool late-stream late-event); fi
+if (( experiment == -2 )); then scenarios=(load-module-equal load-module-partial load-library-equal load-library-partial); fi
 for scenario in "${scenarios[@]}"; do
   export CUDA_MODULE_LOADING=LAZY
-  if [[ $scenario == eager ]]; then export CUDA_MODULE_LOADING=EAGER; fi
+  if [[ $scenario == eager || $scenario == load-* ]]; then export CUDA_MODULE_LOADING=EAGER; fi
   rc=0
   timeout 55 env LD_PRELOAD="$work/build/libvgpu-control.so" "$work/probe" "$scenario" || rc=$?
   echo "verdict $scenario $rc"

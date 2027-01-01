@@ -530,10 +530,72 @@ int probe_lazy_loading(void) {
          mode == CU_MODULE_LAZY_LOADING;
 }
 
+/* In EAGER mode the library backs both contexts, a module only its
+ * current one. Trim the peer pool after CUDA returns, before admission. */
+static int eager_overlap(int library, int partial) {
+  CUdevice dev;
+  CHECK(cuInit(0));
+  CHECK(cuDeviceGet(&dev, 0));
+  CHECK(cuCtxCreate_v2(&first, 0, dev));
+  CHECK(cuCtxCreate_v2(&peer, 0, dev));
+  CUmoduleLoadingMode mode;
+  CHECK(cuModuleGetLoadingMode(&mode));
+  REQUIRE(mode == CU_MODULE_EAGER_LOADING);
+  CUmemPoolProps props = {0};
+  props.allocType = CU_MEM_ALLOCATION_TYPE_PINNED;
+  props.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  props.location.id = dev;
+  CHECK(cuMemPoolCreate(&pool, &props));
+  uint64_t threshold = UINT64_MAX;
+  CHECK(cuMemPoolSetAttribute(pool, CU_MEMPOOL_ATTR_RELEASE_THRESHOLD, &threshold));
+  size_t growth = library ? 2 * SIZE : SIZE;
+  release_bytes = partial ? growth - 96 * MIB : growth;
+  CHECK(cuMemAllocFromPoolAsync(&external, release_bytes, pool, NULL));
+  CHECK(cuMemFreeAsync(external, NULL));
+  CHECK(cuCtxSynchronize());
+  REQUIRE(reserved() == release_bytes);
+  CHECK(cuCtxSetCurrent(first));
+  CUdeviceptr filler;
+  size_t initial = available();
+  REQUIRE(initial > 64 * MIB);
+  CHECK(cuMemAlloc(&filler, initial - 64 * MIB));
+  size_t room = available();
+  REQUIRE(room > 48 * MIB && room < 80 * MIB);
+  CUmodule mod = NULL;
+  CUlibrary lib = NULL;
+  armed = 1;
+  CUresult ret = library ? cuLibraryLoadData(&lib, image, NULL, NULL, 0, NULL, NULL, 0) :
+                           cuModuleLoadData(&mod, image);
+  CUcontext current;
+  CHECK(cuCtxGetCurrent(&current));
+  size_t after = available();
+  printf("eager library=%d partial=%d room=%zu after=%zu result=%d hits=%d\n",
+         library, partial, room, after, ret, hits);
+  REQUIRE(current == first && hits == 1 && !armed);
+  REQUIRE(ret == (partial ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS));
+  if (partial) {
+    REQUIRE(!lib && !mod && after == room + release_bytes);
+    CHECK(cuMemFree(filler));
+    if (library) CHECK(cuLibraryLoadData(&lib, image, NULL, NULL, 0, NULL, NULL, 0));
+    else CHECK(cuModuleLoadData(&mod, image));
+  } else REQUIRE(after == room);
+  if (library) CHECK(cuLibraryUnload(lib));
+  else CHECK(cuModuleUnload(mod));
+  if (!partial) CHECK(cuMemFree(filler));
+  REQUIRE(available() == initial + release_bytes);
+  CHECK(cuCtxSetCurrent(peer));
+  CHECK(cuMemPoolDestroy(pool));
+  CHECK(cuCtxDestroy(peer));
+  CHECK(cuCtxDestroy(first));
+  return 0;
+}
+
 int main(int argc, char **argv) {
   REQUIRE(argc == 2);
   setbuf(stdout, NULL);
   alarm(45);
+  if (!strncmp(argv[1], "load-", 5))
+    return eager_overlap(strstr(argv[1], "library") != NULL, strstr(argv[1], "partial") != NULL);
   int eager = !strcmp(argv[1], "eager");
   int inspect = !strcmp(argv[1], "inspect");
   early = !strcmp(argv[1], "dual-early");

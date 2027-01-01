@@ -1976,6 +1976,57 @@ static void launch_growth_with_open_capture(CUcontext capture_owner) {
   CUDA_FAKE(cuStreamEndCapture, NULL);
 }
 
+static CUresult load_library_data(void **h) {
+  return cuLibraryLoadData((CUlibrary *)h, "image", NULL, NULL, 0, NULL, NULL, 0);
+}
+
+static CUresult load_library_file(void **h) {
+  return cuLibraryLoadFromFile((CUlibrary *)h, "image", NULL, NULL, 0, NULL, NULL, 0);
+}
+
+static void load_sample_failures(void) {
+  const call_fn loads[] = {load, load_data, load_ex, load_fat, load_library_data, load_library_file};
+  void *saved = cuda_library_entry[CUDA_ENTRY_ENUM(cuLibraryLoadFromFile)].fn_ptr;
+  CUDA_FAKE(cuLibraryLoadFromFile, drv_library_load);
+  for (size_t i = 0; i < sizeof(loads) / sizeof(loads[0]); ++i) {
+    for (int fault = 0; fault < 10; ++fault) {
+      int fits = fault == 0 || fault == 6 || fault == 7;
+      state(fault == 0 ? LIMIT + MIB : LIMIT - 8 * MIB,
+            fault == 0 ? 0 : fits ? 8 * MIB : 16 * MIB);
+      g_library_undo_ret = CUDA_SUCCESS;
+      switch (fault) {
+        case 0: g_nvml_compute_fail_mask = 1; break; /* recovered, no growth */
+        case 1: g_nvml_handle_fail_mask = 3; break;
+        case 2: g_nvml_compute_fail_mask = 2; break;
+        case 3: g_nvml_graphics_fail_mask = 6; break;
+        case 4: g_nvml_compute_fail_mask = 4; break;
+        case 5: g_nvml_handle_fail_mask = 12; break;
+        case 6: g_nvml_compute_fail_mask = 3; break; /* missing baseline, fits */
+        case 7: g_nvml_graphics_fail_mask = 2; break;
+        case 8: g_nvml_compute_fail_mask = 6; g_driver_ret = CUDA_ERROR_INVALID_VALUE; break;
+        case 9:
+          g_nvml_compute_fail_mask = 6;
+          g_library_undo_ret = g_module_unload_ret = CUDA_ERROR_UNKNOWN;
+          break;
+      }
+      void *handle = NULL;
+      CUresult ret = loads[i](&handle);
+      CHECK(device_lock_free() && g_lock_free_in_call == 1, "load %zu fault %d lock", i, fault);
+      if (fault == 8) {
+        CHECK(ret == CUDA_ERROR_INVALID_VALUE && !g_undone, "load %zu driver error", i);
+      } else if (fits || fault == 9) {
+        CHECK(ret == CUDA_SUCCESS && handle == (i < 4 ? (void *)MOD : (void *)LIBRARY) && !g_undone,
+              "load %zu fault %d lost live handle, ret %d", i, fault, ret);
+      } else {
+        CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && !handle && g_undone == 1 && g_used == LIMIT - 8 * MIB,
+              "load %zu fault %d ret %d rollback %d", i, fault, ret, g_undone);
+      }
+    }
+  }
+  CUDA_FAKE(cuLibraryLoadFromFile, saved);
+  g_library_undo_ret = g_module_unload_ret = CUDA_SUCCESS;
+}
+
 static void library_residency(void) {
   const char code[] = "driver fixture";
   CUlibrary library = NULL;
@@ -2829,6 +2880,13 @@ static void lock_open_failure(void) {
         "growth with unusable lock file: ret %d ctx %p undone %d used %llu",
         ret, (void *)ctx, g_undone, g_used / MIB);
   CHECK(g_lock_free_in_call == -1, "driver call saw a free lock path: %d", g_lock_free_in_call);
+
+  state(LIMIT - 64 * MIB, 8 * MIB);
+  g_lock_probe_may_fail = 1;
+  CUmodule module = NULL;
+  ret = cuModuleLoadData(&module, "image");
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && !module && g_undone == 1 && g_used == LIMIT - 64 * MIB,
+        "unverified module load retained after lock failure: %d", ret);
 
   /* A budget refusal on the allocation path also proceeds without the lock. */
   state(LIMIT - 64 * MIB, 0);
@@ -5227,6 +5285,7 @@ int main(void) {
   pinned_host_memory();
   array_residency();
   mipmap_sample_failure();
+  load_sample_failures();
   library_residency();
   library_lazy_admission();
   library_mixed_entries();

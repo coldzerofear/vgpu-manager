@@ -10008,6 +10008,7 @@ typedef struct {
   CUdevice device;
   int host_index;
   int limited;
+  int load_baseline_ok;
   size_t used;   /* the container's, before the call */
 } driver_growth_t;
 
@@ -10143,9 +10144,45 @@ static void driver_growth_begin_current(driver_growth_t *g) {
   }
 }
 
+/* A missing baseline cannot establish no growth. It need not reject a
+ * load that fits in a complete post-load view. Keep the driver call and
+ * any rollback outside the device lock. */
+static void load_growth_begin(driver_growth_t *g, CUdevice device, int host) {
+  g->device = device;
+  g->host_index = host;
+  g->limited = 1;
+  g->load_baseline_ok = library_used_bytes(host, &g->used);
+}
+
+static void module_growth_begin(driver_growth_t *g) {
+  CUdevice device;
+  memset(g, 0, sizeof(*g));
+  if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, &device) != CUDA_SUCCESS) return;
+  int host = get_host_device_index_by_cuda_device(device);
+  if (host >= 0 && host < MAX_DEVICE_COUNT && get_device_flag(host, memory_limit))
+    load_growth_begin(g, device, host);
+}
+
+static int load_growth_refused(const driver_growth_t *g) {
+  if (!g->limited) return 0;
+  gpu_device_lock_t lock = GPU_DEVICE_LOCK_INITIALIZER;
+  int host = -1;
+  memory_path_t path = prepare_allocation(g->device, NULL, 0, 0, 0, NULL, 0,
+                                          &host, &lock, NULL, 1);
+  int refused = path != MEMORY_PATH_GPU || lock.fd < 0 || host != g->host_index;
+  if (path == MEMORY_PATH_OOM && lock.fd >= 0 && host == g->host_index) {
+    size_t used;
+    if (g->load_baseline_ok && library_used_bytes(host, &used) && used <= g->used)
+      refused = 0;
+    if (refused) metrics_record_oom(host, METRICS_OOM_TOTAL_LIMIT);
+  }
+  unlock_gpu_device(&lock);
+  return refused;
+}
+
 static CUresult module_loaded(const driver_growth_t *g, CUmodule *module, CUresult ret) {
-  if (ret != CUDA_SUCCESS || !driver_growth_refused(g)) return ret;
-  LOGGER(VERBOSE, "module refused: device %d is past its memory limit with it", g->device);
+  if (ret != CUDA_SUCCESS || !module || !*module || !load_growth_refused(g)) return ret;
+  LOGGER(VERBOSE, "module refused: cannot verify quota on device %d", g->device);
   CUresult undone = CUDA_INTERNAL_CHECK(cuda_library_entry, cuModuleUnload, *module);
   if (unlikely(undone != CUDA_SUCCESS)) {
     LOGGER(WARNING, "a refused module could not be unloaded, return: %d", undone);
@@ -10157,13 +10194,13 @@ static CUresult module_loaded(const driver_growth_t *g, CUmodule *module, CUresu
 
 CUresult cuModuleLoad(CUmodule *module, const char *fname) {
   driver_growth_t g;
-  driver_growth_begin_current(&g);
+  module_growth_begin(&g);
   return module_loaded(&g, module, CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleLoad, module, fname));
 }
 
 CUresult cuModuleLoadData(CUmodule *module, const void *image) {
   driver_growth_t g;
-  driver_growth_begin_current(&g);
+  module_growth_begin(&g);
   return module_loaded(&g, module, CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleLoadData, module, image));
 }
 
@@ -10171,14 +10208,14 @@ CUresult cuModuleLoadDataEx(CUmodule *module, const void *image,
                             unsigned int numOptions, CUjit_option *options,
                             void **optionValues) {
   driver_growth_t g;
-  driver_growth_begin_current(&g);
+  module_growth_begin(&g);
   return module_loaded(&g, module, CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleLoadDataEx, module,
                                                     image, numOptions, options, optionValues));
 }
 
 CUresult cuModuleLoadFatBinary(CUmodule *module, const void *fatCubin) {
   driver_growth_t g;
-  driver_growth_begin_current(&g);
+  module_growth_begin(&g);
   return module_loaded(&g, module, CUDA_ENTRY_CHECK(cuda_library_entry, cuModuleLoadFatBinary, module,
                                                     fatCubin));
 }
@@ -10196,12 +10233,7 @@ static void library_load_begin(driver_growth_t growth[MAX_DEVICE_COUNT], CUlibra
     int host_index = get_host_device_index_by_cuda_device(device);
     if (host_index < 0 || host_index >= MAX_DEVICE_COUNT || growth[host_index].limited ||
         !get_device_flag(host_index, memory_limit)) continue;
-    driver_growth_t *sample = &growth[host_index];
-    sample->device = device;
-    sample->host_index = host_index;
-    /* Preserve the load-time rollback baseline. Unlike a learned cost this
-     * value is local to this load and isn't reused by other contexts. */
-    sample->limited = get_used_gpu_memory_by_host_index(host_index, &sample->used) == 0;
+    load_growth_begin(&growth[host_index], device, host_index);
   }
 }
 
@@ -10223,7 +10255,7 @@ static CUresult library_load_finish(const driver_growth_t growth[MAX_DEVICE_COUN
    * device lock held. The new library owns the residency on every device. */
   int refused = 0;
   for (int i = 0; i < MAX_DEVICE_COUNT; i++) {
-    refused |= driver_growth_refused(&growth[i]);
+    refused |= load_growth_refused(&growth[i]);
   }
   return refused ? library_load_rollback(library) : ret;
 }
@@ -10267,7 +10299,8 @@ static int library_load_unchanged(const driver_growth_t growth[MAX_DEVICE_COUNT]
   int host = get_host_device_index_by_cuda_device(device);
   size_t current;
   return host >= 0 && host < MAX_DEVICE_COUNT && growth[host].limited &&
-         growth[host].device == device && library_used_bytes(host, &current) &&
+         growth[host].load_baseline_ok && growth[host].device == device &&
+         library_used_bytes(host, &current) &&
          current == growth[host].used;
 }
 

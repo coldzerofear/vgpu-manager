@@ -24,6 +24,23 @@
 
 在已隔离且仅暴露一张 GPU 的环境中设置显存限额、关闭超售，执行 `bash library/test/probes/run_library_growth.sh /绝对路径/libvgpu-control.so`。脚本复用 `probe_library_residency.c`，每组单独启动进程，覆盖 EAGER 和 LAZY、内存和文件入口、原生和受限环境。受限组分别传入 `quota` 与 `lazy-quota`。任何跳过、超时或失败均使脚本返回非零。脚本不修改系统配置，原生组不预加载控制库。
 
+### 加载回滚与异步池交错
+
+在单卡 1024 MiB、非超售的隔离环境执行 `bash library/test/probes/run_library_first_global.sh --load-overlap`。临时构建在原生加载成功后、按设备复核额度前插入同步点。两个 context 属于同一进程，另一个线程只回收已同步且仍保留 backing 的显式池。GTX 1050 Ti、580.196.07、EAGER 模式下，Module 在当前 context 驻留 128 MiB，Library 在两个 context 共驻留 256 MiB。
+
+| 场景 | 池回收 | 预期 |
+|---|---:|---|
+| load-module-equal | 128 MiB | 放行，余量不变 |
+| load-library-equal | 256 MiB | 放行，余量不变 |
+| load-module-partial | 32 MiB | 拒绝，回滚后余量增加 32 MiB |
+| load-library-partial | 160 MiB | 拒绝，回滚后余量增加 160 MiB |
+
+四组初始余量约 64 MiB，同时断言当前 context 未切换、回调只执行一次和卸载后回收。部分回收组还要求拒绝后句柄为空，移除填充后可立即重试。完整采样下旧版和新版均应通过。
+
+`test_driver_growth_limit` 的 `load_sample_failures` 对四个 Module 和两个 Library 加载入口分别注入十组状态。加载前失样不等于零用量。若加载后持锁且完整的额度视图确认能够容纳，保留成功结果。超额时只有完整的前后视图能证明未增长。持锁失败或复采仍无法确认时尝试卸载；原生卸载失败保留活句柄。该判断针对已映射且受限的设备，未改变其他驱动增长入口。
+
+加载后回滚不能消除驱动调用中的短时峰值，进程级视图也不能独立区分同时加载的各个 context。无可用卸载入口、捕获期间跳过的 Library 加载、驱动未报告的设备和未命中预算预测的 LAZY 首次驻留，均不具备严格的事前限额保证。
+
 `probe_library_context_windows.ps1` 先在 A 调用 `cuLibraryGetModule`，再通过 Library 与 Module 两种入口查询同一全局变量。检查每个 context 内的地址和长度一致，销毁并替换 B 后再次检查 A 的数据。
 
 `probe_library_context_windows.ps1` 默认在四个独立进程中运行 EAGER/LAZY 和第二个 context 预建/后建的组合。单独运行后建场景可指定 `-Mode LAZY -LateContext`。在共享 Library 仍有效时销毁并重建 context B，断言 A 的全局变量地址与标记保持不变，替代 context 可独立写入。创建 context 本身可能消耗显存，不能把创建阶段的全部变化归给 Library。
@@ -89,8 +106,10 @@ Run each case in a fresh process; unsupported SM resource queries exit 77.
 
 Run `probe_async_pool_quota{,_ptsz} default|explicit idle|live|same|wait|independent|capture|race|undo`.
 Without preload it checks the driver's reuse/growth behavior; with preload,
-use a 1024 MiB quota without overselling. The probe leaves 34 MiB of quota room
-with one 64 MiB pool block reserved. Its preload assertions describe the
+use a 1024 MiB quota without overselling. The probe targets 34 MiB of quota room
+after rounding the filler down to the device granularity. It verifies a 64 MiB
+increase in pool backing, an equal drop in headroom and less than one block
+remaining. Its preload assertions describe the
 current baseline, including false OOMs for `idle`, `same` and `wait`. `undo`
 runs natively only. Each invocation uses a fresh process and trims after
 synchronizing; a timeout around the process detects accidental synchronization

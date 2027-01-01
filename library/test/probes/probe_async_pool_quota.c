@@ -130,8 +130,18 @@ int main(int argc, char **argv) {
   CHECK_DRV_API(cuMemPoolSetAttribute(pool, CU_MEMPOOL_ATTR_REUSE_ALLOW_OPPORTUNISTIC, &off));
   CHECK_DRV_API(cuMemPoolSetAttribute(pool, CU_MEMPOOL_ATTR_REUSE_ALLOW_INTERNAL_DEPENDENCIES, &off));
   const sample_t initial = sample(pool, "initial");
-  const size_t fill = preload && initial.room > 98 * MIB ? initial.room - 98 * MIB : 880 * MIB;
+  size_t fill = 880 * MIB;
+  if (preload) {
+    CUmemAllocationProp prop = {.type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                                .location = {CU_MEM_LOCATION_TYPE_DEVICE, dev}};
+    size_t grain = 0;
+    CHECK_DRV_API(cuMemGetAllocationGranularity(&grain, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
+    if (!grain || initial.room <= 98 * MIB) return 1;
+    fill = (initial.room - 98 * MIB) / grain * grain;
+    if (!fill) return 1;
+  }
   CHECK_DRV_API(cuMemAlloc(&filler, fill));
+  const sample_t filled = sample(pool, "filled");
   if (!undo) CHECK_DRV_API(alloc(&seed, target, a));
   CHECK_DRV_API(cuStreamSynchronize(a));
 
@@ -150,7 +160,11 @@ int main(int argc, char **argv) {
   CUresult ret, peer = CUDA_ERROR_UNKNOWN;
   CUdeviceptr peer_ptr = SENTINEL;
   sample_t before = sample(pool, "before");
-  int ok = !preload || before.room == 34 * MIB;
+  /* The initial room need not be a multiple of the allocation grain.
+   * Check actual pool growth independently of filler rounding. */
+  int ok = !preload || (before.room > 0 && before.room < BLOCK &&
+                        filled.room >= before.room && filled.room - before.room == BLOCK &&
+                        before.reserved >= filled.reserved && before.reserved - filled.reserved == BLOCK);
   if (blocked) ok &= cuStreamQuery(a) == CUDA_ERROR_NOT_READY;
   if (capture) CHECK_DRV_API(cuStreamBeginCapture(stream, CU_STREAM_CAPTURE_MODE_GLOBAL));
   if (race) {
