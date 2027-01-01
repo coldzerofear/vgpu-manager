@@ -348,10 +348,18 @@ static void check_identity(char **args, CUcontext ctx, CUcontext peer) {
          budgets[0], actual, room, r, verdict);
 }
 
+#ifdef PROBE_LIFETIME
+#include "library_snapshot_lifetime.h"
+#endif
+
 int main(int argc, char **argv) {
+  int lifetime = 0;
+#ifdef PROBE_LIFETIME
+  lifetime = argc == 5 && !strcmp(argv[1], "lifetime");
+#endif
   int identity = argc == 5 && !strcmp(argv[1], "identity");
   int binding = argc == 6 && !strcmp(argv[1], "binding");
-  REQUIRE(identity || binding || argc == 3 || (argc == 5 && !strcmp(argv[1], "link")) ||
+  REQUIRE(lifetime || identity || binding || argc == 3 || (argc == 5 && !strcmp(argv[1], "link")) ||
           (argc == 6 && !strcmp(argv[1], "cubin")));
   const char *op = argv[1];
   int multi = !strcmp(argv[2], "pair");
@@ -362,7 +370,7 @@ int main(int argc, char **argv) {
     REQUIRE(seed_bytes && seed_bytes <= 8 * MIB);
   }
   mixed = seed_bytes || !strcmp(argv[2], "mixed") || !strcmp(argv[2], "mixed-many");
-  REQUIRE(identity || binding || multi || !strcmp(argv[2], "single") || (argc >= 5 && (initialized || mixed || many)));
+  REQUIRE(lifetime || identity || binding || multi || !strcmp(argv[2], "single") || (argc >= 5 && (initialized || mixed || many)));
   int inspect_state = !strncmp(op, "state-", 6);
   int unrelated = !strcmp(op, "unrelated");
   int roomy = unrelated || !strcmp(op, "missing-room");
@@ -383,9 +391,12 @@ int main(int argc, char **argv) {
   REQUIRE(nvmlInit_v2() == NVML_SUCCESS);
   REQUIRE(nvmlDeviceGetHandleByPciBusId_v2(bus, &gpu) == NVML_SUCCESS);
 
-  if (identity || binding) {
+  if (lifetime || identity || binding) {
+#ifdef PROBE_LIFETIME
+    if (lifetime) check_lifetime(argv + 2, ctx, peer);
+#endif
     if (identity) check_identity(argv + 2, ctx, peer);
-    else check_bindings(argv + 2, ctx, peer);
+    if (binding) check_bindings(argv + 2, ctx, peer);
     CHECK(cuCtxDestroy(ctx));
     CHECK(cuCtxDestroy(peer));
     REQUIRE(nvmlShutdown() == NVML_SUCCESS);

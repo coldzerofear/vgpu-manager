@@ -31,7 +31,7 @@ p.write_text(s[:start] + part + s[end:])
 PY
 cmake -S "$work/library" -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DVGPU_RUN_HOOK_CHECKS=OFF
 cmake --build "$work/build" --target vgpu-control -j6
-cc -std=gnu11 -O2 -Wall -Wextra -Werror -rdynamic -I/usr/local/cuda/include \
+cc -std=gnu11 -D_GNU_SOURCE -DPROBE_LIFETIME -O2 -Wall -Wextra -Werror -rdynamic -I/usr/local/cuda/include \
   "$root/probe_library_cold.c" -o "$work/probe" -Wl,-l:libcuda.so.1 -Wl,-l:libnvidia-ml.so.1
 bindings=()
 for image in init mixed many mixed-many kernel-65536 kernel-1048576 kernel-2097153 kernel-4194304; do
@@ -61,3 +61,7 @@ done
 timeout 30 env EXPECT_LIMIT=1 LD_PRELOAD="$work/build/libvgpu-control.so" \
   "$work/probe" binding "${bindings[@]}"
 python3 "$root/check_library_identity.py" "$work/probe" "$work/build/libvgpu-control.so" "${bindings[@]}"
+for i in 0 2; do
+  timeout 30 env EXPECT_LIMIT=1 LD_PRELOAD="$work/build/libvgpu-control.so" \
+    "$work/probe" lifetime "${bindings[i]}" "${bindings[i+1]}" "${bindings[2-i]}"
+done
