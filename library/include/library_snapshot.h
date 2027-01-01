@@ -93,7 +93,7 @@ static void library_snapshot_open(library_snapshot_t *s, const char *path, size_
     if (text) {
       memcpy(text, image, n);
       text[n] = 0;
-      if (strstr(text, ".global") && !strstr(text, ".managed")) s->ptx = text;
+      if (library_ptx_plain_global(text, strlen(text))) s->ptx = text;
       else free(text);
     }
   }

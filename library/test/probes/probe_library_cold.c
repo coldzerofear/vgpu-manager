@@ -468,7 +468,7 @@ int main(int argc, char **argv) {
     REQUIRE(nvmlShutdown() == NVML_SUCCESS);
     return 0;
   }
-  static const char header[] = " \t// compiler header\r\n/* module */\n";
+  static const char header[] = " \t// no .managed data\r\n/* .managed example */\n";
   char code[sizeof(image) + sizeof(header) - 1];
   size_t prefix = getenv("PROBE_PTX_HEADER") ? sizeof(header) - 1 : 0;
   memcpy(code, header, prefix);

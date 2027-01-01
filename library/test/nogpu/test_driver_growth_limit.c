@@ -4858,13 +4858,14 @@ static void library_lost_post_sample(void) {
 }
 
 enum ptx_case {
-  PTX_BINARY, PTX_SHORT, PTX_OPTIONS, PTX_MANAGED, PTX_EAGER, PTX_WRONG_DEVICE,
+  PTX_BINARY, PTX_SHORT, PTX_OPTIONS, PTX_MANAGED, PTX_COMMENT_ONLY, PTX_EAGER, PTX_WRONG_DEVICE,
   PTX_NO_CONTEXT, PTX_NO_DESTROY, PTX_CREATE_ERROR, PTX_ADD_ERROR, PTX_COMPLETE_ERROR,
   PTX_TRUNCATED, PTX_DESTROY_ERROR, PTX_CASES
 };
 static enum ptx_case ptx_case_id;
 static int ptx_creates, ptx_adds, ptx_completes, ptx_destroys;
-static const char ptx_source[] = ".version 7.0\n.target sm_60\n.visible .global .b8 data[32];\n";
+static const char ptx_source[] = ".version 7.0\n.target sm_60\n// .managed\n"
+                                 ".visible /* .managed */ .global .b8 data[32];\n";
 
 static CUresult ptx_mode(CUmoduleLoadingMode *mode) {
   *mode = ptx_case_id == PTX_EAGER ? CU_MODULE_EAGER_LOADING : CU_MODULE_LAZY_LOADING;
@@ -4937,7 +4938,8 @@ static void library_ptx_fallbacks(void) {
     CUDA_FAKE(cuLinkDestroy, ptx_case_id == PTX_NO_DESTROY ? NULL : ptx_destroy);
     const char *input = ptx_case_id == PTX_BINARY ? "\177ELF" :
                         ptx_case_id == PTX_SHORT ? "." :
-                        ptx_case_id == PTX_MANAGED ? ".version 7.0\n.global .managed .u32 x;" : ptx_source;
+                        ptx_case_id == PTX_COMMENT_ONLY ? ".version 7.0\n// .global\n" :
+                        ptx_case_id == PTX_MANAGED ? ".version 7.0\n.file 1 \"//\"\n.global /* x */ .managed .u32 x;" : ptx_source;
     CUlibrary lib = NULL;
     CUjit_option option = CU_JIT_OPTIMIZATION_LEVEL;
     void *level = (void *)3;

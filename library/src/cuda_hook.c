@@ -10335,7 +10335,7 @@ static void library_predict_ptx(CUlibrary library, const void *code, int *cache_
   size_t grain = library_prediction_grain(&device);
   if (!grain) return;
   size_t n = strnlen(text, LIBRARY_PTX_LIMIT);
-  if (n == LIBRARY_PTX_LIMIT || !strstr(text, ".global") || strstr(text, ".managed")) return;
+  if (n == LIBRARY_PTX_LIMIT || !library_ptx_plain_global(text, n)) return;
   if (!library_load_unchanged(growth, device) ||
       !CUDA_FIND_ENTRY(cuda_library_entry, cuLinkDestroy) ||
       !CUDA_FIND_ENTRY(cuda_library_entry, cuLinkAddData_v2) ||

@@ -8,11 +8,7 @@
 
 enum { LIBRARY_PTX_LIMIT = 16384 };
 
-/* Only inspect a driver-accepted input. Stop at the first non-trivia
- * token, before scanning for the terminator of a possible text image.
- * The limit includes the preamble. Never search binary data for PTX. */
-static inline int library_ptx_prefix(const char *s, size_t limit) {
-  if (!s) return 0;
+static inline const char *library_ptx_skip_trivia(const char *s, size_t limit) {
   while (limit) {
     if (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r' || *s == '\f' || *s == '\v') {
       ++s;
@@ -33,11 +29,42 @@ static inline int library_ptx_prefix(const char *s, size_t limit) {
       s += 2;
       limit -= 2;
     } else {
-      return limit >= 9 && *s == '.' && !strncmp(s, ".version", 8) &&
-             (s[8] == ' ' || s[8] == '\t');
+      return s;
     }
   }
   return 0;
+}
+
+/* Only inspect driver-accepted inputs. Never search binary data for PTX. */
+static inline int library_ptx_prefix(const char *s, size_t limit) {
+  if (!s) return 0;
+  const char *p = library_ptx_skip_trivia(s, limit);
+  return p && limit - (size_t)(p - s) >= 9 && !strncmp(p, ".version", 8) &&
+         (p[8] == ' ' || p[8] == '\t');
+}
+
+/* Comments and quoted filenames are not storage qualifiers. Keep the
+ * conservative managed exclusion anywhere else in the accepted text. */
+static inline int library_ptx_plain_global(const char *s, size_t n) {
+  const char *end = s + n;
+  int global = 0;
+  while (s < end) {
+    s = library_ptx_skip_trivia(s, (size_t)(end - s));
+    if (!s) return global;
+    if (*s == '"') {
+      ++s;
+      while (s < end && *s != '"') {
+        if (*s == '\\' && ++s == end) return 0;
+        ++s;
+      }
+      if (s == end) return 0;
+    } else if (*s == '.') {
+      if (end - s >= 8 && !memcmp(s, ".managed", 8)) return 0;
+      if (end - s >= 7 && !memcmp(s, ".global", 7)) global = 1;
+    }
+    ++s;
+  }
+  return global;
 }
 
 /* For driver-linked or sealed ELF64 images with an explicit length.
