@@ -106,6 +106,34 @@ static int tail, busy, fault, capture, wrong, resolved, retry_event;
 static CUstream held_stream;
 static int queries, calibrated, already, shift, sample_miss;
 static size_t confirmed;
+static int equal_free, released_equal, equal_active;
+static pthread_t equal_worker;
+static sem_t native_done, publish_free;
+static CUdeviceptr unrelated;
+
+void probe_free_returned(CUdeviceptr ptr) {
+  if (!equal_active || ptr != unrelated) return;
+  REQUIRE(!sem_post(&native_done));
+  REQUIRE(!sem_wait(&publish_free));
+}
+
+static void *free_unrelated(void *unused) {
+  (void)unused;
+  CHECK(cuCtxSetCurrent(first));
+  CHECK(cuMemFree(unrelated));
+  CHECK(cuCtxSetCurrent(NULL));
+  return NULL;
+}
+
+void probe_sync_window(void) {
+  if (!equal_free) return;
+  REQUIRE(!released_equal && unrelated);
+  if (equal_active) REQUIRE(!sem_init(&native_done, 0, 0) && !sem_init(&publish_free, 0, 0));
+  REQUIRE(!pthread_create(&equal_worker, NULL, free_unrelated, NULL));
+  if (equal_active) REQUIRE(!sem_wait(&native_done));
+  else REQUIRE(!pthread_join(equal_worker, NULL));
+  released_equal = 1;
+}
 
 void probe_calibrated(size_t bytes) {
   REQUIRE(++calibrated == 1);
@@ -428,7 +456,9 @@ int main(int argc, char **argv) {
   int automatic = getenv("PROBE_AUTO") != NULL;
   int transition = !strcmp(argv[1], "dual-transition");
   int roomy = transition || !strcmp(argv[1], "dual-headroom") || !strcmp(argv[1], "dual-busy-room");
-  already = !strcmp(argv[1], "dual-already");
+  equal_active = !strcmp(argv[1], "dual-equal-active");
+  equal_free = equal_active || !strcmp(argv[1], "dual-equal-free");
+  already = equal_free || !strcmp(argv[1], "dual-already");
   shift = !strcmp(argv[1], "dual-shift");
   sample_miss = !strcmp(argv[1], "dual-sample-miss");
   busy = transition || shift || sample_miss || !strcmp(argv[1], "dual-busy-room") || !strcmp(argv[1], "dual-busy") || !strcmp(argv[1], "dual-busy-retry");
@@ -509,6 +539,7 @@ int main(int argc, char **argv) {
     CHECK(cuCtxSynchronize());
   }
   CHECK(cuCtxSetCurrent(first));
+  if (equal_free) CHECK(cuMemAlloc(&unrelated, SIZE / 2));
   CUlibrary lib;
   char multi_image[sizeof(image) + 96];
   int count = snprintf(multi_image, sizeof(multi_image),
@@ -645,12 +676,21 @@ int main(int argc, char **argv) {
       if (sample_miss) missing = 4;
       REQUIRE(!calibrated);
       CHECK(cuCtxSynchronize());
+      if (equal_active) {
+        REQUIRE(!sem_post(&publish_free));
+        REQUIRE(!pthread_join(equal_worker, NULL));
+        REQUIRE(!sem_destroy(&native_done) && !sem_destroy(&publish_free));
+        equal_active = 0;
+      }
       if (noise) CHECK(cuMemFree(noise));
       if (getenv("PROBE_CALIBRATE") && !resolved) {
         REQUIRE(calibrated == 1);
-        if (already) REQUIRE(learned == 192 * MIB && !confirmed);
+        if (equal_free) {
+          REQUIRE(released_equal && learned == 192 * MIB);
+          REQUIRE(confirmed == (getenv("PROBE_FREE_EPOCH") ? 0 : 128 * MIB));
+        } else if (already) REQUIRE(learned == 192 * MIB && !confirmed);
         if (shift || sample_miss) REQUIRE(!confirmed);
-        if (confirmed) REQUIRE(confirmed == 192 * MIB && learned == 256 * MIB);
+        if (confirmed && !equal_free) REQUIRE(confirmed == 192 * MIB && learned == 256 * MIB);
         if (busy && roomy) REQUIRE(confirmed == 192 * MIB);
       }
       if (held_stream) {
@@ -658,7 +698,7 @@ int main(int argc, char **argv) {
         REQUIRE(!sem_destroy(&started) && !sem_destroy(&resume));
       }
       if (recheck) REQUIRE(recheck(0) == CUDA_ERROR_NOT_FOUND);
-      REQUIRE(available() + SIZE / 2 == initial);
+      REQUIRE(available() + (equal_free ? 0 : SIZE / 2) == initial);
     } else {
       size_t before_free = available();
       CHECK(cuMemsetD8(outstanding, 9, SIZE / 2));
@@ -702,7 +742,8 @@ int main(int argc, char **argv) {
   } else REQUIRE(!b && !bytes);
   printf("case=%s room=%zu result=%d after=%zu\n", argv[1], room, result, available());
   if (roomy) REQUIRE(result == ((confirmed ? confirmed : learned) > room ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS));
-  if (!roomy && ((automatic && pending) || resolved)) REQUIRE(result == CUDA_ERROR_OUT_OF_MEMORY);
+  if (equal_free) REQUIRE(result == (getenv("PROBE_FREE_EPOCH") ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS));
+  else if (!roomy && ((automatic && pending) || resolved)) REQUIRE(result == CUDA_ERROR_OUT_OF_MEMORY);
   if (result == CUDA_ERROR_OUT_OF_MEMORY) REQUIRE(available() == room);
   CHECK(cuMemFree(filler));
   CUdeviceptr retry;

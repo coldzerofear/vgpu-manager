@@ -113,6 +113,12 @@ static struct {
   size_t growth, post, bytes;
 } tentative;
 static void probe_sync_sample(int after);
+#ifdef PROBE_FREE_EPOCH
+/* Detect overlapping ordinary frees without blocking a CUDA synchronization. */
+static unsigned probe_active_frees;
+static uint64_t probe_free_epoch, probe_sync_epoch;
+static int probe_quiet_start;
+#endif
 #endif
 
 static void probe_synced(void) {
