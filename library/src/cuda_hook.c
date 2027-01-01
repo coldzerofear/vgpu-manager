@@ -8119,7 +8119,9 @@ enum { POOL_UNKNOWN_DEVICE = -1, POOL_HOST_NUMA = -2 };
 typedef struct {
   slot_header_t h;     /* the pool */
   int dev;
+  uint64_t generation;
 } pool_dev_t;
+static uint64_t g_pool_generation;  /* protected by g_pool_dev_lock */
 static slot_table_t g_pool_dev = SLOT_TABLE_INIT(pool_dev_t, 64, 1u << 16);
 static pthread_mutex_t g_pool_dev_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -8128,22 +8130,33 @@ static void pool_dev_reset_after_fork(void) {
   pthread_mutex_init(&g_pool_dev_lock, NULL);
 }
 
-static void pool_dev_remember(CUmemoryPool pool, int dev) {
+static void pool_dev_remember(CUmemoryPool pool, int dev, int new_pool) {
   int created;
   pthread_mutex_lock(&g_pool_dev_lock);
   pool_dev_t *e = (pool_dev_t *)slot_table_insert(&g_pool_dev, (uintptr_t)pool, 0, &created);
   if (e != NULL) {
     e->dev = dev;
+    /* A create may recycle a handle before an older destroy returns.
+     * Repeated lookups of a live pool do not change its identity. */
+    if (created || new_pool) e->generation = ++g_pool_generation;
   } else {
     LOGGER(VERBOSE, "memory pool table full, pool %p falls back to the current context", (void *)pool);
   }
   pthread_mutex_unlock(&g_pool_dev_lock);
 }
 
-static void pool_dev_forget(CUmemoryPool pool) {
+static uint64_t pool_dev_generation(CUmemoryPool pool) {
   pthread_mutex_lock(&g_pool_dev_lock);
-  void *e = slot_table_find(&g_pool_dev, (uintptr_t)pool, 0);
-  if (e != NULL) slot_table_remove(&g_pool_dev, e);
+  const pool_dev_t *e = slot_table_find(&g_pool_dev, (uintptr_t)pool, 0);
+  uint64_t generation = e ? e->generation : 0;
+  pthread_mutex_unlock(&g_pool_dev_lock);
+  return generation;
+}
+
+static void pool_dev_forget(CUmemoryPool pool, uint64_t generation) {
+  pthread_mutex_lock(&g_pool_dev_lock);
+  pool_dev_t *e = slot_table_find(&g_pool_dev, (uintptr_t)pool, 0);
+  if (e && e->generation == generation) slot_table_remove(&g_pool_dev, e);
   pthread_mutex_unlock(&g_pool_dev_lock);
 }
 
@@ -8161,49 +8174,50 @@ static CUresult pool_alloc_device(CUmemoryPool pool, CUdevice *device) {
   return CUDA_INTERNAL_CHECK(cuda_library_entry, cuCtxGetDevice, device);
 }
 
-static void pool_dev_remember_location(CUmemoryPool *pool, const CUmemLocation *location) {
+static void pool_dev_remember_location(CUmemoryPool *pool, const CUmemLocation *location, int new_pool) {
   if (pool == NULL || location == NULL) return;
   CUdevice device;
   if (memory_location_device(location, &device)) {
-    pool_dev_remember(*pool, device);
+    pool_dev_remember(*pool, device, new_pool);
   } else if (location->type == CU_MEM_LOCATION_TYPE_HOST_NUMA) {
-    pool_dev_remember(*pool, POOL_HOST_NUMA);
+    pool_dev_remember(*pool, POOL_HOST_NUMA, new_pool);
   }
 }
 
 CUresult cuMemPoolCreate(CUmemoryPool *pool, const CUmemPoolProps *poolProps) {
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemPoolCreate, pool, poolProps);
-  if (ret == CUDA_SUCCESS && poolProps != NULL) pool_dev_remember_location(pool, &poolProps->location);
+  if (ret == CUDA_SUCCESS && poolProps != NULL) pool_dev_remember_location(pool, &poolProps->location, 1);
   return ret;
 }
 
 CUresult cuMemGetDefaultMemPool(CUmemoryPool *pool_out, CUmemLocation *location, CUmemAllocationType type) {
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemGetDefaultMemPool, pool_out, location, type);
-  if (ret == CUDA_SUCCESS) pool_dev_remember_location(pool_out, location);
+  if (ret == CUDA_SUCCESS) pool_dev_remember_location(pool_out, location, 0);
   return ret;
 }
 
 CUresult cuMemGetMemPool(CUmemoryPool *pool, CUmemLocation *location, CUmemAllocationType type) {
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemGetMemPool, pool, location, type);
-  if (ret == CUDA_SUCCESS) pool_dev_remember_location(pool, location);
+  if (ret == CUDA_SUCCESS) pool_dev_remember_location(pool, location, 0);
   return ret;
 }
 
 CUresult cuMemPoolDestroy(CUmemoryPool pool) {
+  uint64_t generation = pool_dev_generation(pool);
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemPoolDestroy, pool);
-  if (ret == CUDA_SUCCESS) pool_dev_forget(pool);
+  if (ret == CUDA_SUCCESS && generation) pool_dev_forget(pool, generation);
   return ret;
 }
 
 CUresult cuDeviceGetDefaultMemPool(CUmemoryPool *pool_out, CUdevice dev) {
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuDeviceGetDefaultMemPool, pool_out, dev);
-  if (ret == CUDA_SUCCESS && pool_out != NULL) pool_dev_remember(*pool_out, (int)dev);
+  if (ret == CUDA_SUCCESS && pool_out != NULL) pool_dev_remember(*pool_out, (int)dev, 0);
   return ret;
 }
 
 CUresult cuDeviceGetMemPool(CUmemoryPool *pool, CUdevice dev) {
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuDeviceGetMemPool, pool, dev);
-  if (ret == CUDA_SUCCESS && pool != NULL) pool_dev_remember(*pool, (int)dev);
+  if (ret == CUDA_SUCCESS && pool != NULL) pool_dev_remember(*pool, (int)dev, 0);
   return ret;
 }
 

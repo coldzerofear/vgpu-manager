@@ -57,6 +57,7 @@ CUresult cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
                      const CUmemAllocationProp *prop, unsigned long long flags);
 CUresult cuMemRelease(CUmemGenericAllocationHandle handle);
 CUresult cuMemPoolCreate(CUmemoryPool *pool, const CUmemPoolProps *props);
+CUresult cuMemPoolDestroy(CUmemoryPool pool);
 CUresult cuMemGetDefaultMemPool(CUmemoryPool *pool, CUmemLocation *location, CUmemAllocationType type);
 CUresult cuMemGetMemPool(CUmemoryPool *pool, CUmemLocation *location, CUmemAllocationType type);
 CUresult cuMemAllocFromPoolAsync(CUdeviceptr *ptr, size_t bytes, CUmemoryPool pool, CUstream stream);
@@ -3605,6 +3606,20 @@ static CUresult drv_locality_pool(CUmemoryPool *pool, const CUmemPoolProps *prop
   return CUDA_SUCCESS;
 }
 
+static const CUmemPoolProps *replacement_props;
+
+static CUresult drv_locality_destroy(CUmemoryPool pool) {
+  if (pool != locality_pool) return CUDA_ERROR_INVALID_HANDLE;
+  if (replacement_props) {
+    /* Model a create completing after native retirement but before the
+     * destroy wrapper resumes. The driver recycles the same handle. */
+    CUmemoryPool replacement = NULL;
+    CUresult ret = cuMemPoolCreate(&replacement, replacement_props);
+    if (ret != CUDA_SUCCESS || replacement != pool) return CUDA_ERROR_UNKNOWN;
+  }
+  return g_driver_ret;
+}
+
 static CUresult drv_locality_pool_alloc(CUdeviceptr *ptr, size_t bytes, CUmemoryPool pool, CUstream stream) {
   (void)bytes;
   (void)stream;
@@ -3739,6 +3754,32 @@ static void locality_admission(void) {
   CHECK(cuMemAllocFromPoolAsync(&ptr, request, pool, NULL) == CUDA_SUCCESS && ptr == 73 &&
         g_locality_calls == 1 && device_lock_free(), "localized explicit pool retry failed");
   g_used = tight;
+
+  CUDA_FAKE(cuMemPoolDestroy, drv_locality_destroy);
+  g_driver_ret = CUDA_ERROR_INVALID_HANDLE;
+  CHECK(cuMemPoolDestroy(pool) == CUDA_ERROR_INVALID_HANDLE, "pool destroy error lost");
+  g_driver_ret = CUDA_SUCCESS;
+  g_locality_calls = 0;
+  ptr = 99;
+  ret = cuMemAllocFromPoolAsync(&ptr, request, pool, NULL);
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && ptr == 99 && !g_locality_calls,
+        "failed destroy lost the original device mapping: %d", ret);
+  replacement_props = &pool_props;
+  REQUIRE(cuMemPoolDestroy(pool) == CUDA_SUCCESS, "overlapping pool replacement failed");
+  replacement_props = NULL;
+  ret = cuMemAllocFromPoolAsync_ptsz(&ptr, request, pool, NULL);
+  CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && ptr == 99 && !g_locality_calls,
+        "late destroy removed the replacement pool mapping: %d", ret);
+  REQUIRE(cuMemPoolDestroy(pool) == CUDA_SUCCESS, "replacement destroy failed");
+  /* An untracked handle falls back to the current (unlimited) device.
+   * The fake driver rejects this retired handle; stale admission must not. */
+  g_driver_ret = CUDA_ERROR_INVALID_HANDLE;
+  g_locality_calls = 0;
+  ret = cuMemAllocFromPoolAsync(&ptr, request, pool, NULL);
+  CHECK(ret == CUDA_ERROR_INVALID_HANDLE && g_locality_calls == 1,
+        "successful destroy retained a stale device mapping: %d", ret);
+  g_driver_ret = CUDA_SUCCESS;
+  g_locality_calls = 0;
 
   CUDA_FAKE(cuMemGetDefaultMemPool, drv_locality_default_pool);
   CUDA_FAKE(cuMemGetMemPool, drv_locality_current_pool);
