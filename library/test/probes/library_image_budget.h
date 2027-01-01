@@ -43,6 +43,7 @@ static size_t image_budget(const unsigned char *image, size_t n, size_t grain) {
   return ((sizes[0] + grain - 1) / grain + (sizes[1] + grain - 1) / grain) * grain;
 }
 
+#ifndef PROBE_SNAPSHOT_HOOK
 static size_t private_cost;
 
 static void bind_copy(const unsigned char *image, size_t n) {
@@ -74,3 +75,4 @@ static unsigned char *load_copy(const char *path, size_t expected) {
   REQUIRE(private_cost == expected);
   return image;
 }
+#endif

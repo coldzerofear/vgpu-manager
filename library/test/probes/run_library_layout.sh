@@ -12,6 +12,41 @@ from pathlib import Path
 import sys
 p = Path(sys.argv[1])
 s = p.read_text()
+start = s.index('CUresult cuLibraryLoadFromFile(', s.index('static CUresult library_load_finish('))
+end = s.index('\n}', start)
+part = s[start:end]
+begin = '  library_load_begin(growth, library);'
+finish = '  return library_load_finish(growth, library, ret);'
+if part.count(begin) != 1 or part.count(finish) != 1:
+    raise SystemExit('Unexpected snapshot load anchor')
+part = part.replace(begin, '''  CUdevice device = 0;
+  size_t cost = 0;
+  int fd = -1;
+  char path[64];
+  if (library && fileName && !numJitOptions && !numLibraryOptions) {
+    fd = layout_snapshot(fileName, &device, &cost);
+    if (fd >= 0) {
+      snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+      fileName = path;
+    }
+  }
+  library_load_begin(growth, library);''')
+part = part.replace(finish, '''  if (fd >= 0) close(fd);
+  ret = library_load_finish(growth, library, ret);
+  if (fd >= 0 && ret == CUDA_SUCCESS && library && *library)
+    library_cost_record(*library, device, cost);
+  return ret;''')
+p.write_text(s[:start] + '#include "../test/probes/library_layout_snapshot.h"\n' + part + s[end:])
+PY
+cmake -S "$work/library" -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DVGPU_RUN_HOOK_CHECKS=OFF
+cmake --build "$work/build" --target vgpu-control -j6
+cp "$work/build/libvgpu-control.so" "$work/snapshot.so"
+cp "$root/../../src/cuda_hook.c" "$work/library/src/cuda_hook.c"
+python3 - "$work/library/src/cuda_hook.c" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+s = p.read_text()
 start = s.index('CUresult cuLibraryLoadFromFile(CUlibrary *library, const char *fileName,', s.index('static CUresult library_load_finish('))
 end = s.index('\n}', start)
 key = '  return library_load_finish(growth, library, ret);'
@@ -66,8 +101,10 @@ for image in init mixed many mixed-many kernel-65536 kernel-1048576 kernel-20971
     fi
     echo "layout image=$image payload=$payload estimate=$estimate"
     timeout 30 "$work/probe" cubin "$image" "$payload" "$file" "$estimate"
-    for side in baseline tight fit copy; do
-      timeout 30 env EXPECT_LIMIT=1 PROBE_ADMISSION="$side" LD_PRELOAD="$work/build/libvgpu-control.so" \
+    for side in baseline tight fit copy sealed sealed-fit; do
+      lib="$work/build/libvgpu-control.so"
+      if [[ $side == sealed* ]]; then lib="$work/snapshot.so"; fi
+      timeout 30 env EXPECT_LIMIT=1 PROBE_ADMISSION="$side" LD_PRELOAD="$lib" \
         "$work/probe" cubin "$image" "$payload" "$file" "$estimate"
     done
   done

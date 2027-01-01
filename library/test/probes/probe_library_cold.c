@@ -169,16 +169,17 @@ static void inspect_cubin(const char *path, size_t requested, int multi, size_t 
 #ifdef PROBE_LIFETIME
   if (side && !strcmp(side, "copy")) copy = load_copy(path, estimate);
 #endif
-  int tight = copy || (side && !strcmp(side, "tight"));
+  int sealed = side && (!strcmp(side, "sealed") || !strcmp(side, "sealed-fit"));
+  int tight = copy || (side && (!strcmp(side, "tight") || !strcmp(side, "sealed")));
   int baseline = side && !strcmp(side, "baseline");
   size_t initial = available();
   CUdeviceptr filler = 0;
   if (side) {
-    REQUIRE(getenv("EXPECT_LIMIT") && (tight || baseline || !strcmp(side, "fit")));
+    REQUIRE(getenv("EXPECT_LIMIT") && (tight || baseline || sealed || !strcmp(side, "fit")));
     size_t target = estimate + (tight || baseline ? 0 : 2 * MIB);
     REQUIRE(initial > target);
     CHECK(cuMemAlloc(&filler, initial - target));
-    if (!baseline && !copy) {
+    if (!baseline && !copy && !sealed) {
       paths[0] = path;
       budgets[0] = estimate;
     }
@@ -203,7 +204,7 @@ static void inspect_cubin(const char *path, size_t requested, int multi, size_t 
   CUresult result = cuLibraryGetGlobal(&ptr, &bytes, lib, "payload");
   if (side) {
     printf("admission side=%s estimate=%zu room=%zu result=%d\n", side, estimate, room, result);
-    REQUIRE(bindings == (baseline ? 0U : 1U));
+    REQUIRE(bindings == (baseline || sealed ? 0U : 1U));
   }
   if (tight) {
     REQUIRE(result == CUDA_ERROR_OUT_OF_MEMORY && !ptr && !bytes);
@@ -213,7 +214,7 @@ static void inspect_cubin(const char *path, size_t requested, int multi, size_t 
     room = available();
     start = used();
     CHECK(cuLibraryGetGlobal(&ptr, &bytes, lib, "payload"));
-    REQUIRE(bindings == 1);
+    REQUIRE(bindings == (sealed ? 0U : 1U));
   } else REQUIRE(result == CUDA_SUCCESS);
   REQUIRE(ptr && bytes == requested);
   uint64_t first = used();
