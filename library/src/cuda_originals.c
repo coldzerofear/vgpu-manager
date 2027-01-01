@@ -2688,10 +2688,7 @@ CUresult cuMemPoolSetAttribute(CUmemoryPool pool, CUmemPool_attribute attr,
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemPoolSetAttribute, pool, attr,
                          value);
 }
-CUresult cuMemPoolTrimTo(CUmemoryPool pool, size_t minBytesToKeep) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemPoolTrimTo, pool,
-                         minBytesToKeep);
-}
+/* cuMemPoolTrimTo is tracked by cuda_hook.c alongside cuMemPoolDestroy. */
 
 CUresult cuMipmappedArrayGetSparseProperties(
     CUDA_ARRAY_SPARSE_PROPERTIES *sparseProperties, CUmipmappedArray mipmap) {

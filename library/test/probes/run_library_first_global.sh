@@ -14,6 +14,7 @@ experiment=0
 unset PROBE_RETIRED PROBE_RECOVERY PROBE_REGISTRY PROBE_POOL_PAIR PROBE_RELEASE_FIRST PROBE_FULL_WINDOW PROBE_FREE_FIRST
 case "${1-}" in
   '') ;;
+  --pool-overlap) experiment=-1 ;;
   --lazy-symbol-floor) experiment=1 ;;
   --pool-delta) experiment=2 ;;
   --free-window) experiment=3 ;;
@@ -32,7 +33,7 @@ case "${1-}" in
   --registry-epoch) experiment=16; export PROBE_POOL_PAIR=1 PROBE_REGISTRY=1 PROBE_RECOVERY=1 PROBE_RETIRED=1 PROBE_AUTO=1 PROBE_CALIBRATE=1 PROBE_FREE_EPOCH=1 ;;
   --registry-raw) experiment=17; export PROBE_POOL_PAIR=1 PROBE_REGISTRY=1 PROBE_RECOVERY=1 PROBE_RETIRED=1 PROBE_AUTO=1 PROBE_CALIBRATE=1 PROBE_FREE_EPOCH=1 PROBE_RAW=1 ;;
   --registry-recheck) experiment=18; export PROBE_POOL_PAIR=1 PROBE_REGISTRY=1 PROBE_RECOVERY=1 PROBE_RETIRED=1 PROBE_AUTO=1 PROBE_CALIBRATE=1 PROBE_FREE_EPOCH=1 PROBE_RAW=1 PROBE_RECHECK=1 ;;
-  *) echo "Usage: $0 [--lazy-symbol-floor|--pool-delta|--free-window|--free-and-pool|--release-first|--full-window|--full-reverse|--two-pools-base|--two-pools|--registry-pools|--registry-recovery|--registry-retired|--registry-events|--registry-auto|--registry-calibrate|--registry-epoch|--registry-raw|--registry-recheck]" >&2; exit 1 ;;
+  *) echo "Usage: $0 [--pool-overlap|--lazy-symbol-floor|--pool-delta|--free-window|--free-and-pool|--release-first|--full-window|--full-reverse|--two-pools-base|--two-pools|--registry-pools|--registry-recovery|--registry-retired|--registry-events|--registry-auto|--registry-calibrate|--registry-epoch|--registry-raw|--registry-recheck]" >&2; exit 1 ;;
 esac
 if (( $# > 1 )); then exit 1; fi
 python3 - "$hook" "$experiment" <<'PY'
@@ -381,10 +382,9 @@ if sys.argv[2] in ('17', '18'):
   extern int probe_usage_missing(void) __attribute__((weak));
   if (probe_usage_missing && probe_usage_missing()) return 0;''')
 if sys.argv[2] == '18':
-    originals = p.with_name('cuda_originals.c')
-    originals.write_text(replace_one(originals.read_text(), '''  return CUDA_ENTRY_CHECK(cuda_library_entry, cuMemPoolTrimTo, pool,
-                         minBytesToKeep);''', '''  extern CUresult probe_trim(CUmemoryPool, size_t);
-  return probe_trim(pool, minBytesToKeep);'''))
+    inject('  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemPoolTrimTo, pool, minBytesToKeep);',
+           '''  extern CUresult probe_trim(CUmemoryPool, size_t);
+  CUresult ret = probe_trim(pool, minBytesToKeep);''')
     sample = 'static void probe_sync_sample(int after) {'
     inject(sample, '#include "../test/probes/library_pool_recheck.h"\n' + sample +
            '\n  if (after) probe_retry_usage();')
@@ -435,6 +435,7 @@ if (( experiment >= 16 )); then scenarios+=(dual-equal-active); fi
 if (( experiment >= 17 )); then scenarios+=(dual-miss-room dual-destroy-room dual-persistent-room dual-held-room dual-held-tight dual-held-offline dual-tight-offline); fi
 if (( experiment >= 17 )); then scenarios+=(dual-usage-miss); fi
 if (( experiment == 18 )); then scenarios+=(dual-trim-miss); fi
+if (( experiment == -1 )); then scenarios=(learned trim partial multi-control multi-trim multi-partial dual-trim dual-destroy); fi
 for scenario in "${scenarios[@]}"; do
   export CUDA_MODULE_LOADING=LAZY
   if [[ $scenario == eager ]]; then export CUDA_MODULE_LOADING=EAGER; fi

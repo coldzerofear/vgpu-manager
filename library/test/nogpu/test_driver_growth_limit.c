@@ -68,6 +68,7 @@ CUresult cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
 CUresult cuMemRelease(CUmemGenericAllocationHandle handle);
 CUresult cuMemPoolCreate(CUmemoryPool *pool, const CUmemPoolProps *props);
 CUresult cuMemPoolDestroy(CUmemoryPool pool);
+CUresult cuMemPoolTrimTo(CUmemoryPool pool, size_t keep);
 CUresult cuMemGetDefaultMemPool(CUmemoryPool *pool, CUmemLocation *location, CUmemAllocationType type);
 CUresult cuMemGetMemPool(CUmemoryPool *pool, CUmemLocation *location, CUmemAllocationType type);
 CUresult cuMemAllocFromPoolAsync(CUdeviceptr *ptr, size_t bytes, CUmemoryPool pool, CUstream stream);
@@ -4086,6 +4087,84 @@ static void async_reclaim_faults(void) {
   }
 }
 
+enum pool_overlap { TRIM_FULL, TRIM_PART, DESTROY_POOL, TRIM_UNKNOWN, TRIM_ACTIVE, TRIM_FAILED, TRIM_PEER };
+static enum pool_overlap overlap;
+static CUresult overlapping_release(CUmodule *mod, CUlibrary lib) {
+  CUresult ret = drv_library_get_module(mod, lib);
+  g_used -= 64 * MIB;
+  return ret;
+}
+
+static CUresult overlap_trim(CUmemoryPool pool, size_t keep) {
+  CHECK(keep == 17 && pool == locality_pool, "trim dispatch");
+  if (overlap == TRIM_ACTIVE) {
+    /* Both sample boundaries fall inside this native trim. The completion
+     * counter alone is unchanged for the entire learning interval. */
+    CUmodule mod = NULL;
+    CUDA_FAKE(cuLibraryGetModule, overlapping_release);
+    CHECK(cuLibraryGetModule(&mod, LIBRARY) == CUDA_SUCCESS && mod && device_lock_free(),
+          "materialization inside active trim");
+    return CUDA_SUCCESS;
+  }
+  if (overlap == TRIM_FAILED) return CUDA_ERROR_INVALID_VALUE;
+  if (overlap != TRIM_PEER) g_used -= (overlap == TRIM_PART ? 32 : 64) * MIB;
+  return CUDA_SUCCESS;
+}
+
+static CUresult overlap_module(CUmodule *mod, CUlibrary lib) {
+  CUresult ret = drv_library_get_module(mod, lib);
+  if (overlap == DESTROY_POOL) {
+    CHECK(cuMemPoolDestroy(locality_pool) == CUDA_SUCCESS, "destroy during first use");
+    g_used -= 64 * MIB;
+  } else {
+    CHECK(cuMemPoolTrimTo(locality_pool, 17) ==
+          (overlap == TRIM_FAILED ? CUDA_ERROR_INVALID_VALUE : CUDA_SUCCESS), "trim status");
+  }
+  return ret;
+}
+
+static void library_pool_overlap(void) {
+  CUDA_FAKE(cuMemPoolTrimTo, overlap_trim);
+  CUDA_FAKE(cuMemPoolCreate, drv_locality_pool);
+  CUDA_FAKE(cuMemPoolDestroy, drv_locality_destroy);
+  for (overlap = TRIM_FULL; overlap <= TRIM_PEER; ++overlap) {
+    state(96 * MIB, 0);
+    g_lazy_takes = 64 * MIB;
+    CUlibrary lib;
+    CUkernel kernel;
+    lazy_fixture(&lib, &kernel, "driver fixture");
+    CUmemPoolProps props = {.allocType = CU_MEM_ALLOCATION_TYPE_PINNED};
+    props.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    props.location.id = overlap == TRIM_PEER;
+    CUmemoryPool pool = NULL;
+    if (overlap != TRIM_UNKNOWN)
+      CHECK(cuMemPoolCreate(&pool, &props) == CUDA_SUCCESS && pool == locality_pool, "pool setup");
+    CUDA_FAKE(cuLibraryGetModule, overlap_module);
+    CUmodule mod = NULL;
+    if (overlap == TRIM_ACTIVE) {
+      CHECK(cuMemPoolTrimTo(pool, 17) == CUDA_SUCCESS, "active trim status");
+    } else {
+      CHECK(cuLibraryGetModule(&mod, lib) == CUDA_SUCCESS && mod && device_lock_free(),
+            "overlap first use %d", overlap);
+    }
+    CUDA_FAKE(cuLibraryGetModule, drv_library_get_module);
+    g_current_ctx = CTX_B;
+    g_used = LIMIT - 48 * MIB;
+    CUresult ret = cuLibraryGetModule(&mod, lib);
+    CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && !mod && g_library_get_module_calls == 1 &&
+          g_lazy_contexts == 1 && device_lock_free(), "overlap %d underestimated: %d", overlap, ret);
+    g_used = overlap >= TRIM_FAILED ? LIMIT - 64 * MIB : 128 * MIB;
+    CHECK(cuLibraryGetModule(&mod, lib) == CUDA_SUCCESS && mod && g_lazy_contexts == 2 &&
+          device_lock_free(), "overlap %d retry", overlap);
+    g_current_ctx = CTX_C;
+    g_used = LIMIT - 64 * MIB;
+    CHECK(cuLibraryGetModule(&mod, lib) == CUDA_SUCCESS && g_used == LIMIT,
+          "overlap %d relearn", overlap);
+    CHECK(cuLibraryUnload(lib) == CUDA_SUCCESS, "overlap unload");
+    if (pool && overlap != DESTROY_POOL) CHECK(cuMemPoolDestroy(pool) == CUDA_SUCCESS, "pool cleanup");
+  }
+}
+
 static void library_lock_recovery(void) {
   char path[PATH_MAX];
   snprintf(path, sizeof(path), LOCK_FILE_FORMAT, session_path(SESSION_LOCK_DIR), 0);
@@ -4809,6 +4888,7 @@ int main(void) {
   library_lost_post_sample();
   capture_trim_faults();
   async_reclaim_faults();
+  library_pool_overlap();
   library_ptx_fallbacks();
   library_file_prediction();
   library_module_proof();

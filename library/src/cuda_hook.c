@@ -889,6 +889,7 @@ CUresult cuMemExportToShareableHandle(void *shareableHandle, CUmemGenericAllocat
 CUresult cuMemRelease(CUmemGenericAllocationHandle handle);
 CUresult cuMemPoolCreate(CUmemoryPool *pool, const CUmemPoolProps *poolProps);
 CUresult cuMemPoolDestroy(CUmemoryPool pool);
+CUresult cuMemPoolTrimTo(CUmemoryPool pool, size_t minBytesToKeep);
 CUresult cuDeviceGetDefaultMemPool(CUmemoryPool *pool_out, CUdevice dev);
 CUresult cuDeviceGetMemPool(CUmemoryPool *pool, CUdevice dev);
 CUresult cuMemGetDefaultMemPool(CUmemoryPool *pool_out, CUmemLocation *location, CUmemAllocationType type);
@@ -1023,6 +1024,7 @@ entry_t cuda_hooks_entry[] = {
     {.name = "cuMemRelease", .fn_ptr = cuMemRelease},
     {.name = "cuMemPoolCreate", .fn_ptr = cuMemPoolCreate},
     {.name = "cuMemPoolDestroy", .fn_ptr = cuMemPoolDestroy},
+    {.name = "cuMemPoolTrimTo", .fn_ptr = cuMemPoolTrimTo},
     {.name = "cuDeviceGetDefaultMemPool", .fn_ptr = cuDeviceGetDefaultMemPool},
     {.name = "cuDeviceGetMemPool", .fn_ptr = cuDeviceGetMemPool},
     {.name = "cuMemGetDefaultMemPool", .fn_ptr = cuMemGetDefaultMemPool},
@@ -8127,8 +8129,43 @@ static uint64_t g_pool_generation;  /* protected by g_pool_dev_lock */
 static slot_table_t g_pool_dev = SLOT_TABLE_INIT(pool_dev_t, 64, 1u << 16);
 static pthread_mutex_t g_pool_dev_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* A pool can release backing while a library is materializing. Never
+ * subtract a trim request or query a handle borrowed from another thread.
+ * The last bucket covers pools whose device is unknown. */
+typedef struct {
+  uint64_t completed;
+  size_t active;
+} pool_release_t;
+static pool_release_t g_pool_release[MAX_DEVICE_COUNT + 1];
+
+static int pool_release_begin(CUmemoryPool pool) {
+  pthread_mutex_lock(&g_pool_dev_lock);
+  const pool_dev_t *e = slot_table_find(&g_pool_dev, (uintptr_t)pool, 0);
+  int index = e && e->dev >= 0 && e->dev < MAX_DEVICE_COUNT ? e->dev : MAX_DEVICE_COUNT;
+  g_pool_release[index].active++;
+  pthread_mutex_unlock(&g_pool_dev_lock);
+  return index;
+}
+
+static void pool_release_end(int index, CUresult ret) {
+  pthread_mutex_lock(&g_pool_dev_lock);
+  if (g_pool_release[index].active) g_pool_release[index].active--;
+  if (ret == CUDA_SUCCESS) g_pool_release[index].completed++;
+  pthread_mutex_unlock(&g_pool_dev_lock);
+}
+
+static int pool_release_snapshot(CUdevice device, uint64_t *version) {
+  if (device < 0 || device >= MAX_DEVICE_COUNT) return 0;
+  pthread_mutex_lock(&g_pool_dev_lock);
+  pool_release_t local = g_pool_release[device], unknown = g_pool_release[MAX_DEVICE_COUNT];
+  pthread_mutex_unlock(&g_pool_dev_lock);
+  *version = local.completed + unknown.completed;
+  return !local.active && !unknown.active;
+}
+
 static void pool_dev_reset_after_fork(void) {
   slot_table_abandon(&g_pool_dev);
+  memset(g_pool_release, 0, sizeof(g_pool_release));
   pthread_mutex_init(&g_pool_dev_lock, NULL);
 }
 
@@ -8204,10 +8241,19 @@ CUresult cuMemGetMemPool(CUmemoryPool *pool, CUmemLocation *location, CUmemAlloc
   return ret;
 }
 
+CUresult cuMemPoolTrimTo(CUmemoryPool pool, size_t minBytesToKeep) {
+  int index = pool_release_begin(pool);
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemPoolTrimTo, pool, minBytesToKeep);
+  pool_release_end(index, ret);
+  return ret;
+}
+
 CUresult cuMemPoolDestroy(CUmemoryPool pool) {
+  int index = pool_release_begin(pool);
   uint64_t generation = pool_dev_generation(pool);
   CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuMemPoolDestroy, pool);
   if (ret == CUDA_SUCCESS && generation) pool_dev_forget(pool, generation);
+  pool_release_end(index, ret);
   return ret;
 }
 
@@ -9206,6 +9252,8 @@ typedef struct {
   int mark_resident;
   int pending_cost;
   int provisional;
+  int pool_quiet;
+  uint64_t release_version;
   int predicted;
   int module_ready;
   uint64_t epoch;
@@ -9293,6 +9341,7 @@ static library_call_action_t library_call_begin(library_call_t *c, CUlibrary lib
   }
   c->host_index = host_index;
   c->mark_resident = 1;
+  c->pool_quiet = pool_release_snapshot(device, &c->release_version);
   c->before_ok = library_used_bytes(host_index, &c->before);
   /* Without a prior budget, materializing after a lost baseline would
    * prevent learning this context's growth even once NVML recovers. A
@@ -9343,9 +9392,12 @@ static void library_cost_record(library_call_t *c, size_t growth) {
  * The already successful driver call cannot be undone. Consume its reserved
  * cost slot to guard fresh contexts until a subsequent measurement succeeds. */
 static int library_after_sample(library_call_t *c, size_t *after) {
-  if (library_used_bytes(c->host_index, after)) return 1;
+  int sampled = library_used_bytes(c->host_index, after);
+  if (!sampled && c->pending_cost) sampled = library_used_bytes(c->host_index, after);
+  uint64_t version;
+  if (sampled && c->pool_quiet && pool_release_snapshot(c->device, &version) &&
+      version == c->release_version) return 1;
   if (!c->pending_cost) return 0;
-  if (library_used_bytes(c->host_index, after)) return 1;
   pthread_mutex_lock(&g_library_cache_lock);
   g_library_pending_costs--;
   c->pending_cost = 0;
