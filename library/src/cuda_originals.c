@@ -730,35 +730,6 @@ CUresult cuSurfObjectGetResourceDesc(CUDA_RESOURCE_DESC *pResDesc,
                          pResDesc, surfObject);
 }
 
-CUresult cuEventCreate(CUevent *phEvent, unsigned int Flags) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuEventCreate, phEvent, Flags);
-}
-
-CUresult cuEventRecord(CUevent hEvent, CUstream hStream) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuEventRecord), hEvent, hStream);
-}
-
-CUresult cuEventRecord_ptsz(CUevent hEvent, CUstream hStream) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuEventRecord_ptsz, hEvent,
-                         hStream);
-}
-
-CUresult cuEventQuery(CUevent hEvent) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuEventQuery, hEvent);
-}
-
-CUresult cuEventSynchronize(CUevent hEvent) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuEventSynchronize, hEvent);
-}
-
-CUresult cuEventDestroy_v2(CUevent hEvent) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuEventDestroy_v2, hEvent);
-}
-
-CUresult cuEventDestroy(CUevent hEvent) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuEventDestroy, hEvent);
-}
-
 CUresult cuEventElapsedTime(float *pMilliseconds, CUevent hStart,
                             CUevent hEnd) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuEventElapsedTime, pMilliseconds,
@@ -925,11 +896,6 @@ CUresult cuDeviceCanAccessPeer(int *canAccessPeer, CUdevice dev,
 CUresult cuIpcGetEventHandle(CUipcEventHandle *pHandle, CUevent event) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuIpcGetEventHandle, pHandle,
                          event);
-}
-
-CUresult cuIpcOpenEventHandle(CUevent *phEvent, CUipcEventHandle handle) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuIpcOpenEventHandle, phEvent,
-                         handle);
 }
 
 CUresult cuIpcGetMemHandle(CUipcMemHandle *pHandle, CUdeviceptr dptr) {
@@ -2506,14 +2472,6 @@ CUresult cuDeviceGetTexture1DLinearMaxWidth(size_t *maxWidthInElements, CUarray_
 
 CUresult cuDeviceSetMemPool(CUdevice dev, CUmemoryPool pool) {
   return CUDA_ENTRY_CHECK(cuda_library_entry, cuDeviceSetMemPool, dev, pool);
-}
-
-CUresult cuEventRecordWithFlags(CUevent hEvent, CUstream hStream, unsigned int flags) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuEventRecordWithFlags), hEvent, hStream, flags);
-}
-
-CUresult cuEventRecordWithFlags_ptsz(CUevent hEvent, CUstream hStream, unsigned int flags) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuEventRecordWithFlags_ptsz, hEvent, hStream, flags);
 }
 
 CUresult cuGraphAddEventRecordNode(CUgraphNode *phGraphNode, CUgraph hGraph,

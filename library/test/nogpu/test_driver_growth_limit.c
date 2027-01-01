@@ -64,6 +64,16 @@ CUresult cuCtxCreate_v4(CUcontext *pctx, CUctxCreateParams *params, unsigned int
 CUresult cuCtxGetDevice_v2(CUdevice *device, CUcontext ctx);
 CUresult cuCtxSynchronize_v2(CUcontext ctx);
 CUresult cuCtxSynchronize(void);
+CUresult cuIpcOpenEventHandle(CUevent *phEvent, CUipcEventHandle handle);
+CUresult cuEventCreate(CUevent *phEvent, unsigned int Flags);
+CUresult cuEventRecord(CUevent hEvent, CUstream hStream);
+CUresult cuEventRecord_ptsz(CUevent hEvent, CUstream hStream);
+CUresult cuEventQuery(CUevent hEvent);
+CUresult cuEventSynchronize(CUevent hEvent);
+CUresult cuEventDestroy_v2(CUevent hEvent);
+CUresult cuEventDestroy(CUevent hEvent);
+CUresult cuEventRecordWithFlags(CUevent hEvent, CUstream hStream, unsigned int flags);
+CUresult cuEventRecordWithFlags_ptsz(CUevent hEvent, CUstream hStream, unsigned int flags);
 CUresult cuStreamQuery(CUstream stream);
 CUresult cuStreamQuery_ptsz(CUstream stream);
 CUresult cuStreamSynchronize(CUstream stream);
@@ -4237,7 +4247,51 @@ static CUresult async_query_ptsz(CUstream stream) {
   return CUDA_SUCCESS;
 }
 
+static int event_race;
+static CUresult event_create_stub(CUevent *out, unsigned flags) {
+  (void)flags;
+  *out = (CUevent)0x456;
+  return CUDA_SUCCESS;
+}
+
+static CUresult event_import_stub(CUevent *out, CUipcEventHandle handle) {
+  (void)handle;
+  return event_create_stub(out, 0);
+}
+
+static CUresult event_record_stub(CUevent event, CUstream stream) {
+  (void)stream;
+  if (event_race == 1) {
+    event_race = 0;
+    CHECK(cuEventRecord(event, (CUstream)0x678) == CUDA_SUCCESS, "overlapping record");
+  }
+  return query_result;
+}
+
+static CUresult event_flags_stub(CUevent event, CUstream stream, unsigned flags) {
+  CHECK(!flags, "event record flags");
+  return event_record_stub(event, stream);
+}
+
+static CUresult event_wait_stub(CUevent event) {
+  if (event_race == 2) {
+    event_race = 0;
+    CHECK(cuEventRecord(event, (CUstream)0x678) == CUDA_SUCCESS, "record during query");
+  }
+  return query_result;
+}
+
 static void library_async_overlap(void) {
+  CUDA_FAKE(cuIpcOpenEventHandle, event_import_stub);
+  CUDA_FAKE(cuEventCreate, event_create_stub);
+  CUDA_FAKE(cuEventRecord, event_record_stub);
+  CUDA_FAKE(cuEventRecord_ptsz, event_record_stub);
+  CUDA_FAKE(cuEventRecordWithFlags, event_flags_stub);
+  CUDA_FAKE(cuEventRecordWithFlags_ptsz, event_flags_stub);
+  CUDA_FAKE(cuEventDestroy_v2, event_wait_stub);
+  CUDA_FAKE(cuEventDestroy, event_wait_stub);
+  CUDA_FAKE(cuEventQuery, event_wait_stub);
+  CUDA_FAKE(cuEventSynchronize, event_wait_stub);
   CUDA_FAKE(cuStreamQuery, async_query);
   CUDA_FAKE(cuStreamQuery_ptsz, async_query_ptsz);
   CUDA_FAKE(cuStreamDestroy_v2, async_stream_destroy);
@@ -4248,13 +4302,13 @@ static void library_async_overlap(void) {
   CUDA_FAKE(cuCtxSynchronize, async_ctx_sync);
   CUDA_FAKE(cuCtxSynchronize_v2, async_ctx_sync_v2);
   CUDA_FAKE(cuStreamGetCtx, async_stream_ctx);
-  for (int i = 0; i < 15; ++i) {
+  for (int i = 0; i < 28; ++i) {
     state(96 * MIB, 0);
     g_lazy_takes = 64 * MIB;
     CUlibrary lib;
     CUkernel kernel;
     lazy_fixture(&lib, &kernel, "driver fixture");
-    CUstream stream = (i == 0 || i == 10 || i == 11) ? NULL : (CUstream)0x345;
+    CUstream stream = (i == 0 || i == 10 || i == 11 || i == 17 || i == 18) ? NULL : (CUstream)0x345;
     CUresult ret = !stream ? cuMemFreeAsync_ptsz(1234, NULL) : cuMemFreeAsync(i == 7 ? 0 : 1234, stream);
     CHECK(ret == (i == 7 ? CUDA_ERROR_INVALID_VALUE : CUDA_SUCCESS), "async submit %d", i);
     if (i == 0) CHECK(cuStreamSynchronize(NULL) == CUDA_SUCCESS, "legacy sync");
@@ -4287,8 +4341,37 @@ static void library_async_overlap(void) {
       async_sync_submit = 1;
       CHECK(cuStreamQuery(stream) == CUDA_SUCCESS && !async_sync_submit, "query snapshot");
     }
+    if (i >= 15) {
+      CUevent event = NULL;
+      CHECK(cuEventCreate(&event, i == 26 ? CU_EVENT_INTERPROCESS | CU_EVENT_DISABLE_TIMING : 0)
+            == CUDA_SUCCESS, "event create %d", i);
+      if (i == 27) {
+        CUipcEventHandle handle = {0};
+        CHECK(cuIpcOpenEventHandle(&event, handle) == CUDA_SUCCESS, "import reused event");
+      }
+      if (i == 19) event_race = 1;
+      if (i == 24) query_result = CUDA_ERROR_INVALID_HANDLE;
+      CUresult recorded = i == 16 ? cuEventRecordWithFlags(event, stream, 0) :
+                          i == 17 ? cuEventRecord_ptsz(event, stream) :
+                          i == 18 ? cuEventRecordWithFlags_ptsz(event, stream, 0) :
+                                    cuEventRecord(event, stream);
+      CHECK(recorded == query_result, "event record %d", i);
+      query_result = CUDA_SUCCESS;
+      if (i == 20) event_race = 2;
+      if (i == 21) CHECK(cuMemFreeAsync(1234, stream) == CUDA_SUCCESS, "later free");
+      if (i == 22) query_result = CUDA_ERROR_NOT_READY;
+      if (i == 23) {
+        CHECK(cuEventDestroy(event) == CUDA_SUCCESS, "destroy old event");
+        CHECK(cuEventCreate(&event, 0) == CUDA_SUCCESS, "reuse event");
+      }
+      if (i == 25) CHECK(cuEventRecord(event, (CUstream)0x678) == CUDA_SUCCESS, "re-record");
+      CUresult waited = i == 16 ? cuEventSynchronize(event) : cuEventQuery(event);
+      CHECK(waited == query_result && !event_race, "event completion %d", i);
+      query_result = CUDA_SUCCESS;
+      CHECK(cuEventDestroy_v2(event) == CUDA_SUCCESS, "event destroy %d", i);
+    }
     CUmodule mod = NULL;
-    int pending = i < 4 || i == 8 || i >= 11;
+    int pending = i < 4 || i == 8 || (i >= 11 && i <= 14) || i >= 19;
     if (pending) CUDA_FAKE(cuLibraryGetModule, overlapping_release);
     CHECK(cuLibraryGetModule(&mod, lib) == CUDA_SUCCESS && mod && device_lock_free(), "async first %d", i);
     CUDA_FAKE(cuLibraryGetModule, drv_library_get_module);

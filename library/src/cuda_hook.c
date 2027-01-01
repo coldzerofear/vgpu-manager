@@ -896,6 +896,16 @@ CUresult cuMemGetDefaultMemPool(CUmemoryPool *pool_out, CUmemLocation *location,
 CUresult cuMemGetMemPool(CUmemoryPool *pool, CUmemLocation *location, CUmemAllocationType type);
 CUresult cuStreamDestroy_v2(CUstream hStream);
 CUresult cuStreamDestroy(CUstream hStream);
+CUresult cuIpcOpenEventHandle(CUevent *phEvent, CUipcEventHandle handle);
+CUresult cuEventCreate(CUevent *phEvent, unsigned int Flags);
+CUresult cuEventRecord(CUevent hEvent, CUstream hStream);
+CUresult cuEventRecord_ptsz(CUevent hEvent, CUstream hStream);
+CUresult cuEventQuery(CUevent hEvent);
+CUresult cuEventSynchronize(CUevent hEvent);
+CUresult cuEventDestroy_v2(CUevent hEvent);
+CUresult cuEventDestroy(CUevent hEvent);
+CUresult cuEventRecordWithFlags(CUevent hEvent, CUstream hStream, unsigned int flags);
+CUresult cuEventRecordWithFlags_ptsz(CUevent hEvent, CUstream hStream, unsigned int flags);
 CUresult cuStreamQuery(CUstream hStream);
 CUresult cuStreamQuery_ptsz(CUstream hStream);
 CUresult cuStreamSynchronize(CUstream hStream);
@@ -1033,6 +1043,16 @@ entry_t cuda_hooks_entry[] = {
     {.name = "cuMemGetMemPool", .fn_ptr = cuMemGetMemPool},
     {.name = "cuStreamDestroy_v2", .fn_ptr = cuStreamDestroy_v2},
     {.name = "cuStreamDestroy", .fn_ptr = cuStreamDestroy},
+    {.name = "cuIpcOpenEventHandle", .fn_ptr = cuIpcOpenEventHandle},
+    {.name = "cuEventCreate", .fn_ptr = cuEventCreate},
+    {.name = "cuEventRecord", .fn_ptr = cuEventRecord},
+    {.name = "cuEventRecord_ptsz", .fn_ptr = cuEventRecord_ptsz},
+    {.name = "cuEventQuery", .fn_ptr = cuEventQuery},
+    {.name = "cuEventSynchronize", .fn_ptr = cuEventSynchronize},
+    {.name = "cuEventDestroy_v2", .fn_ptr = cuEventDestroy_v2},
+    {.name = "cuEventDestroy", .fn_ptr = cuEventDestroy},
+    {.name = "cuEventRecordWithFlags", .fn_ptr = cuEventRecordWithFlags},
+    {.name = "cuEventRecordWithFlags_ptsz", .fn_ptr = cuEventRecordWithFlags_ptsz},
     {.name = "cuStreamQuery", .fn_ptr = cuStreamQuery},
     {.name = "cuStreamQuery_ptsz", .fn_ptr = cuStreamQuery_ptsz},
     {.name = "cuStreamSynchronize", .fn_ptr = cuStreamSynchronize},
@@ -7914,6 +7934,8 @@ CUresult cuGraphInstantiateWithParams_ptsz(CUgraphExec *phGraphExec, CUgraph hGr
   return instantiate_with_params(phGraphExec, hGraph, instantiateParams, 1);
 }
 
+static void library_graph_boundary(int begin);
+
 CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
   CUresult ret;
   int64_t tokens = 1;
@@ -7949,8 +7971,10 @@ CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
     goto DONE;
   }
   int gap = tokens > 0 && graph_gap_begin(host_index, hStream, __CUDA_API_IS_PTSZ, current == device);
+  library_graph_boundary(1);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuGraphLaunch),
                          hGraphExec, hStream);
+  library_graph_boundary(0);
   /* The mapping is done once the call returns; gap_end may synchronize and
    * sleep, which must not happen under the device lock. */
   unlock_gpu_device(&lock);
@@ -8000,8 +8024,10 @@ CUresult cuGraphLaunch_ptsz(CUgraphExec hGraphExec, CUstream hStream) {
     goto DONE;
   }
   int gap = tokens > 0 && graph_gap_begin(host_index, hStream, 1, current == device);
+  library_graph_boundary(1);
   ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuGraphLaunch_ptsz,
                          hGraphExec, hStream);
+  library_graph_boundary(0);
   /* The mapping is done once the call returns; gap_end may synchronize and
    * sleep, which must not happen under the device lock. */
   unlock_gpu_device(&lock);
@@ -8261,6 +8287,192 @@ static void library_async_synced(CUstream stream, int ptsz, int whole_ctx, CUcon
   pthread_mutex_unlock(&g_pool_dev_lock);
 }
 
+/* A graph may itself record an event. Discard completion evidence
+ * across launches, including a launch concurrent with the record. */
+static uint64_t g_event_graph_epoch;
+static unsigned g_event_graph_active;
+static void library_graph_boundary(int begin) {
+  pthread_mutex_lock(&g_pool_dev_lock);
+  if (begin) {
+    ++g_event_graph_epoch;
+    ++g_event_graph_active;
+  } else {
+    --g_event_graph_active;
+  }
+  pthread_mutex_unlock(&g_pool_dev_lock);
+}
+
+/* Only locally created, non-IPC events can certify an observed record.
+ * The event can be re-recorded even while another thread waits on it.
+ * Never retain a table pointer or hold the lock across driver calls. */
+typedef struct {
+  slot_header_t h;
+  graph_skey_t stream;
+  CUcontext owner;
+  uint64_t id, record, submitted, graph;
+  unsigned writers;
+  int overlap;
+} library_event_t;
+static slot_table_t g_library_events = SLOT_TABLE_INIT(library_event_t, 64, 1u << 16);
+static uint64_t g_event_serial;
+
+static library_event_t *library_event_find(CUevent event) {
+  return slot_table_find(&g_library_events, (uintptr_t)event, 0);
+}
+
+static void library_event_forget(CUevent event) {
+  pthread_mutex_lock(&g_pool_dev_lock);
+  library_event_t *e = library_event_find(event);
+  if (e) slot_table_remove(&g_library_events, e);
+  pthread_mutex_unlock(&g_pool_dev_lock);
+}
+
+typedef struct {
+  graph_skey_t stream;
+  uint64_t id, submitted, graph;
+} library_record_t;
+
+static library_record_t library_record_begin(CUevent event, CUstream stream, int ptsz) {
+  library_record_t r = {0};
+  uint64_t snap = library_async_snapshot();
+  if (snap && !capture_maybe_open()) {
+    CUcontext ctx = NULL;
+    if (!stream || stream == CU_STREAM_LEGACY || stream == CU_STREAM_PER_THREAD)
+      ctx = library_stream_owner(NULL, 0);
+    graph_stream_key(stream, ptsz, ctx, &r.stream);
+  }
+  pthread_mutex_lock(&g_pool_dev_lock);
+  library_event_t *e = library_event_find(event);
+  if (e) {
+    e->record = 0;
+    r.id = e->id;
+    e->overlap = e->writers != 0;
+    if (++e->writers == 1 && graph_skey_valid(&r.stream) && !g_event_graph_active) {
+      library_async_free_t *f = slot_table_find(&g_async_frees, r.stream.key, r.stream.key2);
+      if (f && f->submitted <= snap) {
+        r.submitted = f->submitted;
+        r.graph = g_event_graph_epoch;
+      }
+    }
+  }
+  pthread_mutex_unlock(&g_pool_dev_lock);
+  return r;
+}
+
+static CUresult library_record_end(CUevent event, library_record_t r, CUresult ret) {
+  if (!r.id) return ret;
+  pthread_mutex_lock(&g_pool_dev_lock);
+  library_event_t *e = library_event_find(event);
+  if (e && e->id == r.id) {
+    if (--e->writers == 0 && !e->overlap && ret == CUDA_SUCCESS && r.submitted && !capture_maybe_open()) {
+      e->record = ++g_event_serial;
+      e->stream = r.stream;
+      e->submitted = r.submitted;
+      e->graph = r.graph;
+    }
+  }
+  pthread_mutex_unlock(&g_pool_dev_lock);
+  return ret;
+}
+
+static uint64_t library_event_snapshot(CUevent event) {
+  if (!library_async_snapshot()) return 0;
+  pthread_mutex_lock(&g_pool_dev_lock);
+  library_event_t *e = library_event_find(event);
+  uint64_t record = e ? e->record : 0;
+  pthread_mutex_unlock(&g_pool_dev_lock);
+  return record;
+}
+
+static CUresult library_event_done(CUevent event, uint64_t record, CUresult ret) {
+  if (!record || ret != CUDA_SUCCESS) return ret;
+  pthread_mutex_lock(&g_pool_dev_lock);
+  library_event_t *e = library_event_find(event);
+  if (e && e->record == record && e->graph == g_event_graph_epoch) {
+    library_async_free_t *f = slot_table_find(&g_async_frees, e->stream.key, e->stream.key2);
+    if (f && f->submitted == e->submitted) {
+      slot_table_remove(&g_async_frees, f);
+      if (!g_async_frees.count) __atomic_store_n(&g_async_visible, 0, __ATOMIC_RELEASE);
+    }
+    e->record = 0;
+  }
+  pthread_mutex_unlock(&g_pool_dev_lock);
+  return ret;
+}
+
+static int library_event_of_ctx(void *cell, void *ctx) {
+  return ((library_event_t *)cell)->owner == ctx;
+}
+
+CUresult cuIpcOpenEventHandle(CUevent *phEvent, CUipcEventHandle handle) {
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuIpcOpenEventHandle, phEvent, handle);
+  if (ret == CUDA_SUCCESS && phEvent) library_event_forget(*phEvent);
+  return ret;
+}
+
+CUresult cuEventCreate(CUevent *phEvent, unsigned int Flags) {
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuEventCreate, phEvent, Flags);
+  if (ret == CUDA_SUCCESS && phEvent && *phEvent) {
+    CUcontext owner = (Flags & CU_EVENT_INTERPROCESS) ? NULL : library_stream_owner(NULL, 0);
+    if (!owner) {
+      library_event_forget(*phEvent);
+      return ret;
+    }
+    pthread_mutex_lock(&g_pool_dev_lock);
+    int created;
+    library_event_t *e = slot_table_insert(&g_library_events, (uintptr_t)*phEvent, 0, &created);
+    if (e) *e = (library_event_t){.h = e->h, .owner = owner, .id = ++g_event_serial};
+    pthread_mutex_unlock(&g_pool_dev_lock);
+  }
+  return ret;
+}
+
+CUresult cuEventRecord(CUevent hEvent, CUstream hStream) {
+  library_record_t r = library_record_begin(hEvent, hStream, __CUDA_API_IS_PTSZ);
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuEventRecord), hEvent, hStream);
+  return library_record_end(hEvent, r, ret);
+}
+
+CUresult cuEventRecord_ptsz(CUevent hEvent, CUstream hStream) {
+  library_record_t r = library_record_begin(hEvent, hStream, 1);
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuEventRecord_ptsz, hEvent, hStream);
+  return library_record_end(hEvent, r, ret);
+}
+
+CUresult cuEventQuery(CUevent hEvent) {
+  uint64_t record = library_event_snapshot(hEvent);
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuEventQuery, hEvent);
+  return library_event_done(hEvent, record, ret);
+}
+
+CUresult cuEventSynchronize(CUevent hEvent) {
+  uint64_t record = library_event_snapshot(hEvent);
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuEventSynchronize, hEvent);
+  return library_event_done(hEvent, record, ret);
+}
+
+CUresult cuEventDestroy_v2(CUevent hEvent) {
+  library_event_forget(hEvent);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuEventDestroy_v2, hEvent);
+}
+
+CUresult cuEventDestroy(CUevent hEvent) {
+  library_event_forget(hEvent);
+  return CUDA_ENTRY_CHECK(cuda_library_entry, cuEventDestroy, hEvent);
+}
+
+CUresult cuEventRecordWithFlags(CUevent hEvent, CUstream hStream, unsigned int flags) {
+  library_record_t r = library_record_begin(hEvent, hStream, __CUDA_API_IS_PTSZ);
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuEventRecordWithFlags), hEvent, hStream, flags);
+  return library_record_end(hEvent, r, ret);
+}
+
+CUresult cuEventRecordWithFlags_ptsz(CUevent hEvent, CUstream hStream, unsigned int flags) {
+  library_record_t r = library_record_begin(hEvent, hStream, 1);
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuEventRecordWithFlags_ptsz, hEvent, hStream, flags);
+  return library_record_end(hEvent, r, ret);
+}
+
 static int library_release_snapshot(CUdevice device, uint64_t *version) {
   if (device < 0 || device >= MAX_DEVICE_COUNT) return 0;
   uint64_t before = __atomic_load_n(&g_free_completed, __ATOMIC_SEQ_CST);
@@ -8276,6 +8488,8 @@ static int library_release_snapshot(CUdevice device, uint64_t *version) {
 
 static void pool_dev_reset_after_fork(void) {
   slot_table_abandon(&g_pool_dev);
+  slot_table_abandon(&g_library_events);
+  g_event_graph_active = 0;
   slot_table_abandon(&g_async_frees);
   g_async_submitted = 0;
   __atomic_store_n(&g_async_visible, 0, __ATOMIC_RELEASE);
@@ -9270,6 +9484,9 @@ static void library_cache_after_fork(void) {
 static void library_resident_forget_ctx(CUcontext ctx) {
   if (ctx == NULL) return;
   library_async_synced(NULL, 0, 1, ctx, UINT64_MAX);
+  pthread_mutex_lock(&g_pool_dev_lock);
+  slot_table_retire_if(&g_library_events, library_event_of_ctx, ctx);
+  pthread_mutex_unlock(&g_pool_dev_lock);
   pthread_mutex_lock(&g_library_cache_lock);
   library_retire_locked(NULL, ctx);
   slot_table_retire_if(&g_library_contexts, library_cache_of_ctx, ctx);

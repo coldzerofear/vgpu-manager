@@ -517,7 +517,9 @@ int main(int argc, char **argv) {
   dual = usage_missing || persistent || race || retire_empty || destroy_peer || lost || retry_read || drift || !strcmp(argv[1], "dual-trim");
   missing = offline ? 100 : persistent ? 4 : lost ? 3 : retry_read;
   unstable = drift;
-  int query_only = !strcmp(argv[1], "query-only");
+  int event_query = !strcmp(argv[1], "event-query");
+  int event_sync = !strcmp(argv[1], "event-sync");
+  int query_only = !strcmp(argv[1], "query-only") || event_query || event_sync;
   delayed_async = !strcmp(argv[1], "async") || !strcmp(argv[1], "multi-async");
   int combined = dual || !strcmp(argv[1], "multi-async") ||
                  !strcmp(argv[1], "multi-control") || !strcmp(argv[1], "multi-release") ||
@@ -545,12 +547,19 @@ int main(int argc, char **argv) {
     CHECK(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING));
     CHECK(cuMemAllocAsync(&external, SIZE / 2, stream));
     CHECK(cuMemFreeAsync(external, stream));
+    CUevent event = NULL;
+    if (event_query || event_sync) {
+      CHECK(cuEventCreate(&event, CU_EVENT_DISABLE_TIMING));
+      CHECK(cuEventRecord(event, stream));
+    }
     CUresult status;
     do {
-      status = cuStreamQuery(stream);
+      status = event_sync ? cuEventSynchronize(event) :
+               event_query ? cuEventQuery(event) : cuStreamQuery(stream);
       if (status == CUDA_ERROR_NOT_READY) usleep(100);
     } while (status == CUDA_ERROR_NOT_READY);
     REQUIRE(status == CUDA_SUCCESS);
+    if (event) CHECK(cuEventDestroy(event));
     CHECK(cuStreamDestroy(stream));
     roomy = 1;
   }
