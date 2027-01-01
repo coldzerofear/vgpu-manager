@@ -517,6 +517,7 @@ int main(int argc, char **argv) {
   dual = usage_missing || persistent || race || retire_empty || destroy_peer || lost || retry_read || drift || !strcmp(argv[1], "dual-trim");
   missing = offline ? 100 : persistent ? 4 : lost ? 3 : retry_read;
   unstable = drift;
+  int query_only = !strcmp(argv[1], "query-only");
   delayed_async = !strcmp(argv[1], "async") || !strcmp(argv[1], "multi-async");
   int combined = dual || !strcmp(argv[1], "multi-async") ||
                  !strcmp(argv[1], "multi-control") || !strcmp(argv[1], "multi-release") ||
@@ -529,7 +530,7 @@ int main(int argc, char **argv) {
   int trim = delayed_async || dual || !strcmp(argv[1], "trim") || !strcmp(argv[1], "multi-trim") || partial || pointer_only;
   release_bytes = partial ? 96 * MIB : SIZE;
   int release = !strcmp(argv[1], "release") || !strcmp(argv[1], "multi-release");
-  REQUIRE(inspect || eager || multi || fresh || trim || release || !strcmp(argv[1], "learned"));
+  REQUIRE(inspect || eager || multi || fresh || trim || release || query_only || !strcmp(argv[1], "learned"));
   CUdevice dev;
   CUcontext second;
   CUmoduleLoadingMode mode;
@@ -539,6 +540,20 @@ int main(int argc, char **argv) {
   CHECK(cuCtxCreate_v2(&second, 0, dev));
   CHECK(cuModuleGetLoadingMode(&mode));
   if (!inspect) REQUIRE(mode == (eager ? CU_MODULE_EAGER_LOADING : CU_MODULE_LAZY_LOADING));
+  if (query_only) {
+    CUstream stream;
+    CHECK(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING));
+    CHECK(cuMemAllocAsync(&external, SIZE / 2, stream));
+    CHECK(cuMemFreeAsync(external, stream));
+    CUresult status;
+    do {
+      status = cuStreamQuery(stream);
+      if (status == CUDA_ERROR_NOT_READY) usleep(100);
+    } while (status == CUDA_ERROR_NOT_READY);
+    REQUIRE(status == CUDA_SUCCESS);
+    CHECK(cuStreamDestroy(stream));
+    roomy = 1;
+  }
   if (trim || release) {
     CHECK(cuCtxCreate_v2(&peer, 0, dev));
     if (trim) {
@@ -816,9 +831,10 @@ int main(int argc, char **argv) {
     CHECK(cuCtxSynchronize());
   } else REQUIRE(!b && !bytes);
   printf("case=%s room=%zu result=%d after=%zu\n", argv[1], room, result, available());
+  if (query_only && result == CUDA_SUCCESS) REQUIRE(available() + SIZE == room);
   if (usage_missing) REQUIRE(result == (rechecking ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS));
   size_t budget = trimmed ? trimmed : raw_budget ? raw_budget : (confirmed ? confirmed : learned);
-  if (roomy || raw_budget) REQUIRE(result == (budget > room ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS));
+  if (!query_only && (roomy || raw_budget)) REQUIRE(result == (budget > room ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS));
   if (equal_free) REQUIRE(result == (getenv("PROBE_FREE_EPOCH") ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS));
   else if (!roomy && ((automatic && pending) || resolved)) REQUIRE(result == CUDA_ERROR_OUT_OF_MEMORY);
   if (result == CUDA_ERROR_OUT_OF_MEMORY) REQUIRE(available() == room);

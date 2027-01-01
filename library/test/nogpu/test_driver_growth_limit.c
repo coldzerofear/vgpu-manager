@@ -64,6 +64,8 @@ CUresult cuCtxCreate_v4(CUcontext *pctx, CUctxCreateParams *params, unsigned int
 CUresult cuCtxGetDevice_v2(CUdevice *device, CUcontext ctx);
 CUresult cuCtxSynchronize_v2(CUcontext ctx);
 CUresult cuCtxSynchronize(void);
+CUresult cuStreamQuery(CUstream stream);
+CUresult cuStreamQuery_ptsz(CUstream stream);
 CUresult cuStreamSynchronize(CUstream stream);
 CUresult cuStreamSynchronize_ptsz(CUstream stream);
 CUresult cuMemFreeAsync(CUdeviceptr ptr, CUstream stream);
@@ -4224,7 +4226,20 @@ static CUresult async_stream_destroy(CUstream stream) {
   return stream ? CUDA_SUCCESS : CUDA_ERROR_INVALID_HANDLE;
 }
 
+static CUresult query_result;
+static CUresult async_query(CUstream stream) {
+  if (query_result != CUDA_SUCCESS) return query_result;
+  return async_stream_sync(stream);
+}
+
+static CUresult async_query_ptsz(CUstream stream) {
+  CHECK(!stream, "unexpected per-thread query stream");
+  return CUDA_SUCCESS;
+}
+
 static void library_async_overlap(void) {
+  CUDA_FAKE(cuStreamQuery, async_query);
+  CUDA_FAKE(cuStreamQuery_ptsz, async_query_ptsz);
   CUDA_FAKE(cuStreamDestroy_v2, async_stream_destroy);
   CUDA_FAKE(cuMemFreeAsync, async_free_stub);
   CUDA_FAKE(cuMemFreeAsync_ptsz, async_free_stub);
@@ -4233,14 +4248,14 @@ static void library_async_overlap(void) {
   CUDA_FAKE(cuCtxSynchronize, async_ctx_sync);
   CUDA_FAKE(cuCtxSynchronize_v2, async_ctx_sync_v2);
   CUDA_FAKE(cuStreamGetCtx, async_stream_ctx);
-  for (int i = 0; i < 9; ++i) {
+  for (int i = 0; i < 15; ++i) {
     state(96 * MIB, 0);
     g_lazy_takes = 64 * MIB;
     CUlibrary lib;
     CUkernel kernel;
     lazy_fixture(&lib, &kernel, "driver fixture");
-    CUstream stream = i == 0 ? NULL : (CUstream)0x345;
-    CUresult ret = i == 0 ? cuMemFreeAsync_ptsz(1234, NULL) : cuMemFreeAsync(i == 7 ? 0 : 1234, stream);
+    CUstream stream = (i == 0 || i == 10 || i == 11) ? NULL : (CUstream)0x345;
+    CUresult ret = !stream ? cuMemFreeAsync_ptsz(1234, NULL) : cuMemFreeAsync(i == 7 ? 0 : 1234, stream);
     CHECK(ret == (i == 7 ? CUDA_ERROR_INVALID_VALUE : CUDA_SUCCESS), "async submit %d", i);
     if (i == 0) CHECK(cuStreamSynchronize(NULL) == CUDA_SUCCESS, "legacy sync");
     if (i == 1) CHECK(cuCtxSynchronize_v2(CTX_B) == CUDA_SUCCESS, "wrong context");
@@ -4260,13 +4275,26 @@ static void library_async_overlap(void) {
       CHECK(cuStreamDestroy_v2(stream) == CUDA_SUCCESS, "pending stream destruction");
       CHECK(cuStreamSynchronize(stream) == CUDA_SUCCESS, "recycled stream sync");
     }
+    if (i == 9) CHECK(cuStreamQuery(stream) == CUDA_SUCCESS, "named stream query");
+    if (i == 10) CHECK(cuStreamQuery_ptsz(NULL) == CUDA_SUCCESS, "per-thread query");
+    if (i == 11) CHECK(cuStreamQuery(NULL) == CUDA_SUCCESS, "legacy query");
+    if (i == 12 || i == 13) {
+      query_result = i == 12 ? CUDA_ERROR_NOT_READY : CUDA_ERROR_INVALID_HANDLE;
+      CHECK(cuStreamQuery(stream) == query_result, "query status %d", i);
+      query_result = CUDA_SUCCESS;
+    }
+    if (i == 14) {
+      async_sync_submit = 1;
+      CHECK(cuStreamQuery(stream) == CUDA_SUCCESS && !async_sync_submit, "query snapshot");
+    }
     CUmodule mod = NULL;
-    int pending = i < 4 || i == 8;
+    int pending = i < 4 || i == 8 || i >= 11;
     if (pending) CUDA_FAKE(cuLibraryGetModule, overlapping_release);
     CHECK(cuLibraryGetModule(&mod, lib) == CUDA_SUCCESS && mod && device_lock_free(), "async first %d", i);
     CUDA_FAKE(cuLibraryGetModule, drv_library_get_module);
     if (i < 4) CHECK(cuStreamSynchronize_ptsz(stream) == CUDA_SUCCESS, "finish async %d", i);
     if (i == 8) CHECK(cuCtxSynchronize() == CUDA_SUCCESS, "retired stream completion");
+    if (i >= 9) CHECK(cuCtxSynchronize() == CUDA_SUCCESS, "query cleanup %d", i);
     g_current_ctx = CTX_B;
     g_used = LIMIT - 48 * MIB;
     CHECK(cuLibraryGetModule(&mod, lib) == CUDA_ERROR_OUT_OF_MEMORY && !mod &&

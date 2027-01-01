@@ -896,6 +896,8 @@ CUresult cuMemGetDefaultMemPool(CUmemoryPool *pool_out, CUmemLocation *location,
 CUresult cuMemGetMemPool(CUmemoryPool *pool, CUmemLocation *location, CUmemAllocationType type);
 CUresult cuStreamDestroy_v2(CUstream hStream);
 CUresult cuStreamDestroy(CUstream hStream);
+CUresult cuStreamQuery(CUstream hStream);
+CUresult cuStreamQuery_ptsz(CUstream hStream);
 CUresult cuStreamSynchronize(CUstream hStream);
 CUresult cuStreamSynchronize_ptsz(CUstream hStream);
 CUresult cuCtxSynchronize(void);
@@ -1031,6 +1033,8 @@ entry_t cuda_hooks_entry[] = {
     {.name = "cuMemGetMemPool", .fn_ptr = cuMemGetMemPool},
     {.name = "cuStreamDestroy_v2", .fn_ptr = cuStreamDestroy_v2},
     {.name = "cuStreamDestroy", .fn_ptr = cuStreamDestroy},
+    {.name = "cuStreamQuery", .fn_ptr = cuStreamQuery},
+    {.name = "cuStreamQuery_ptsz", .fn_ptr = cuStreamQuery_ptsz},
     {.name = "cuStreamSynchronize", .fn_ptr = cuStreamSynchronize},
     {.name = "cuStreamSynchronize_ptsz", .fn_ptr = cuStreamSynchronize_ptsz},
     {.name = "cuCtxSynchronize", .fn_ptr = cuCtxSynchronize},
@@ -8833,6 +8837,22 @@ static void graph_running_synced(CUstream stream, int ptsz, int whole_ctx, CUcon
     }
   }
   pthread_mutex_unlock(&g_graph_use_lock);
+}
+
+/* Only a successful query establishes stream completion. Snapshot before
+ * entering CUDA so a concurrent submission cannot be discharged by it. */
+CUresult cuStreamQuery(CUstream hStream) {
+  uint64_t releases = library_async_snapshot();
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuStreamQuery), hStream);
+  if (ret == CUDA_SUCCESS) library_async_synced(hStream, __CUDA_API_IS_PTSZ, 0, NULL, releases);
+  return ret;
+}
+
+CUresult cuStreamQuery_ptsz(CUstream hStream) {
+  uint64_t releases = library_async_snapshot();
+  CUresult ret = CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamQuery_ptsz, hStream);
+  if (ret == CUDA_SUCCESS) library_async_synced(hStream, 1, 0, NULL, releases);
+  return ret;
 }
 
 CUresult cuStreamSynchronize(CUstream hStream) {

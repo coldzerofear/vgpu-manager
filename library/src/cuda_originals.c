@@ -892,13 +892,7 @@ CUresult cuStreamAddCallback_ptsz(CUstream hStream, CUstreamCallback callback,
 /* cuStreamSynchronize, cuStreamSynchronize_ptsz: public symbols now provided by the hook
  * in cuda_hook.c, which settles the record of graphs running on the stream. */
 
-CUresult cuStreamQuery(CUstream hStream) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, __CUDA_API_PTSZ(cuStreamQuery), hStream);
-}
-
-CUresult cuStreamQuery_ptsz(CUstream hStream) {
-  return CUDA_ENTRY_CHECK(cuda_library_entry, cuStreamQuery_ptsz, hStream);
-}
+/* cuStreamQuery and cuStreamQuery_ptsz observe async releases in cuda_hook.c. */
 
 CUresult cuStreamAttachMemAsync(CUstream hStream, CUdeviceptr dptr,
                                 size_t length, unsigned int flags) {
