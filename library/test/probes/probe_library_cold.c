@@ -90,15 +90,32 @@ static void function_state(CUlibrary lib, const char *op, size_t growth, uint64_
   REQUIRE(used() == start);
 }
 
+static int initialized, mixed, many;
+static size_t predicted;
+static unsigned preflights;
+
+size_t probe_cubin_budget(void) {
+  if (predicted) ++preflights;
+  return predicted;
+}
+
 /* The runner computes its estimate from the file before starting a new process. */
+
 static void link_cubin(const char *path, size_t requested, int multi) {
-  char code[512];
+  char code[16384];
   int len = snprintf(code, sizeof(code),
       ".version 7.0\n.target sm_60\n.address_size 64\n"
-      ".visible .global .align 16 .b8 payload[%zu];\n"
-      ".visible .entry touch() { ret; }\n%s", requested,
+      ".visible .global .align 16 .b8 payload[%zu]%s;\n"
+      ".visible .entry touch() { ret; }\n%s%s", requested, initialized ? " = {37}" : "",
+      mixed ? ".visible .global .align 16 .b8 seed[4096] = {53};\n" : "",
       multi ? ".visible .global .align 16 .b8 second_payload[67108864];\n" : "");
   REQUIRE(len > 0 && (size_t)len < sizeof(code));
+  for (int i = 1; many && i < 128; ++i) {
+    size_t room = sizeof(code) - (size_t)len;
+    int n = snprintf(code + len, room, ".visible .entry extra%d() { ret; }\n", i);
+    REQUIRE(n > 0 && (size_t)n < room);
+    len += n;
+  }
   uint64_t start = used();
   CUlinkState link;
   CHECK(cuLinkCreate(0, NULL, NULL, &link));
@@ -122,18 +139,60 @@ static void link_cubin(const char *path, size_t requested, int multi) {
 }
 
 static void inspect_cubin(const char *path, size_t requested, int multi, size_t estimate) {
+  const char *side = getenv("PROBE_ADMISSION");
+  int tight = side && !strcmp(side, "tight");
+  int baseline = side && !strcmp(side, "baseline");
+  size_t initial = available();
+  CUdeviceptr filler = 0;
+  if (side) {
+    REQUIRE(getenv("EXPECT_LIMIT") && (tight || baseline || !strcmp(side, "fit")));
+    size_t target = estimate + (tight || baseline ? 0 : 2 * MIB);
+    REQUIRE(initial > target);
+    CHECK(cuMemAlloc(&filler, initial - target));
+    if (!baseline) predicted = estimate;
+  }
   size_t room = available();
-  REQUIRE(room >= estimate);
+  if (tight || baseline) REQUIRE(room < estimate && room + 2 * MIB >= estimate);
+  else if (side) REQUIRE(room >= estimate && room <= estimate + 2 * MIB);
+  else REQUIRE(room >= estimate);
   uint64_t start = used();
   CUlibrary lib;
   CHECK(cuLibraryLoadFromFile(&lib, path, NULL, NULL, 0, NULL, NULL, 0));
   REQUIRE(used() == start);
-  CUdeviceptr ptr;
-  size_t bytes;
-  CHECK(cuLibraryGetGlobal(&ptr, &bytes, lib, "payload"));
+  unsigned kernels;
+  CHECK(cuLibraryGetKernelCount(&kernels, lib));
+  REQUIRE(kernels == (many ? 128U : 1U) && used() == start);
+  CUdeviceptr ptr = 1;
+  size_t bytes = 1;
+  CUresult result = cuLibraryGetGlobal(&ptr, &bytes, lib, "payload");
+  if (side) {
+    printf("admission side=%s estimate=%zu room=%zu result=%d\n", side, estimate, room, result);
+    REQUIRE(preflights == (baseline ? 0U : 1U));
+  }
+  if (tight) {
+    REQUIRE(result == CUDA_ERROR_OUT_OF_MEMORY && !ptr && !bytes);
+    REQUIRE(used() == start && available() == room);
+    CHECK(cuMemFree(filler));
+    filler = 0;
+    room = available();
+    start = used();
+    CHECK(cuLibraryGetGlobal(&ptr, &bytes, lib, "payload"));
+    REQUIRE(preflights == 2);
+  } else REQUIRE(result == CUDA_SUCCESS);
   REQUIRE(ptr && bytes == requested);
   uint64_t first = used();
+  unsigned char value;
+  if (initialized) {
+    CHECK(cuMemcpyDtoH(&value, ptr, 1));
+    REQUIRE(value == 37);
+  }
   CHECK(cuMemsetD8(ptr, 19, bytes));
+  if (mixed) {
+    CHECK(cuLibraryGetGlobal(&ptr, &bytes, lib, "seed"));
+    REQUIRE(ptr && bytes == 4096);
+    CHECK(cuMemcpyDtoH(&value, ptr, 1));
+    REQUIRE(value == 53);
+  }
   if (multi) {
     CHECK(cuLibraryGetGlobal(&ptr, &bytes, lib, "second_payload"));
     REQUIRE(ptr && bytes == 64 * MIB);
@@ -145,12 +204,13 @@ static void inspect_cubin(const char *path, size_t requested, int multi, size_t 
          requested, multi, estimate, (unsigned long long)(first - start));
   size_t left = available();
   REQUIRE(first - start == estimate);
-  if (left > room || room - left != estimate)
-    fprintf(stderr, "quota view changed: before=%zu after=%zu estimate=%zu\n", room, left, estimate);
-  REQUIRE(left <= room && room - left == estimate);
+  if (baseline) REQUIRE(!left);
+  else REQUIRE(left <= room && room - left == estimate);
   CHECK(cuLibraryUnload(lib));
   CHECK(cuCtxSynchronize());
   REQUIRE(used() == start);
+  if (filler) CHECK(cuMemFree(filler));
+  REQUIRE(available() + 8 * MIB >= initial);
 }
 
 int main(int argc, char **argv) {
@@ -158,7 +218,10 @@ int main(int argc, char **argv) {
           (argc == 6 && !strcmp(argv[1], "cubin")));
   const char *op = argv[1];
   int multi = !strcmp(argv[2], "pair");
-  REQUIRE(multi || !strcmp(argv[2], "single"));
+  initialized = !strcmp(argv[2], "init");
+  many = !strcmp(argv[2], "many") || !strcmp(argv[2], "mixed-many");
+  mixed = !strcmp(argv[2], "mixed") || !strcmp(argv[2], "mixed-many");
+  REQUIRE(multi || !strcmp(argv[2], "single") || (argc >= 5 && (initialized || mixed || many)));
   int inspect_state = !strncmp(op, "state-", 6);
   int unrelated = !strcmp(op, "unrelated");
   int roomy = unrelated || !strcmp(op, "missing-room");

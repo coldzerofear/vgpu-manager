@@ -5,7 +5,7 @@ root=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 lib=${1-}
-unset LD_PRELOAD EXPECT_LIMIT CUDA_MODULE_DATA_LOADING
+unset LD_PRELOAD EXPECT_LIMIT CUDA_MODULE_DATA_LOADING PROBE_ADMISSION
 cc -std=gnu11 -O2 -Wall -Wextra -Werror -I/usr/local/cuda/include \
   "$root/probe_library_cold.c" -o "$work/probe" -Wl,-l:libcuda.so.1 -Wl,-l:libnvidia-ml.so.1
 if [[ -n $lib ]]; then
