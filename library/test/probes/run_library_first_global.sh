@@ -135,6 +135,8 @@ if sys.argv[2] in ('6', '7'):
     s = s[:first] + body + s[last:]
     before = '  c->before_ok = library_used_bytes(host_index, &c->before);'
     s = replace_one(s, before, '  probe_gate_enter(c->device, 1);\n' + before)
+    refused = '  if (!known && !c->before_ok) {'
+    s = replace_one(s, refused, refused + '\n    probe_gate_leave(c->device, 1);')
     unlock = '    unlock_gpu_device(&c->lock);\n    c->lock_held = 0;'
     pos = s.index('static void library_call_finish(')
     end = s.index('\n}', pos)

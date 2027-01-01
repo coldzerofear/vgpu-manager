@@ -9179,6 +9179,15 @@ static library_call_action_t library_call_begin(library_call_t *c, CUlibrary lib
   c->host_index = host_index;
   c->mark_resident = 1;
   c->before_ok = library_used_bytes(host_index, &c->before);
+  /* Without a prior budget, materializing after a lost baseline would
+   * prevent learning this context's growth even once NVML recovers. A
+   * known cost already passed verified admission under this same lock. */
+  if (!known && !c->before_ok) {
+    LOGGER(VERBOSE, "%s refused: no complete first-use baseline on device %d", what, device);
+    unlock_gpu_device(&c->lock);
+    c->lock_held = 0;
+    return LIBRARY_CALL_REFUSED;
+  }
   return LIBRARY_CALL_LOCKED;
 }
 

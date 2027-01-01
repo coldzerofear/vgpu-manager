@@ -4149,6 +4149,47 @@ static void library_partial_samples(void) {
   }
 }
 
+/* There is no prior cost to check. A failed baseline must not turn a
+ * successful driver call into a permanently unmeasured first use. */
+static void library_cold_sample_recovery(void) {
+  for (int fault = 0; fault < 4; ++fault) {
+    state(64 * MIB, 0);
+    g_lazy_takes = 128 * MIB;
+    CUlibrary library;
+    CUkernel kernel;
+    lazy_fixture(&library, &kernel, "driver fixture");
+    g_current_ctx = CTX;
+    g_nvml_compute_seq = g_nvml_graphics_seq = g_nvml_handle_seq = 0;
+    if (fault == 0) g_nvml_compute_fail_mask = 3;
+    if (fault == 1) g_nvml_graphics_fail_mask = 3;
+    if (fault == 2) g_nvml_handle_fail_mask = 3;
+    if (fault == 3) {
+      g_nvml_compute_fail_mask = 1;
+      g_nvml_graphics_fail_mask = 2;
+    }
+    CUdeviceptr ptr = 1;
+    size_t bytes = 1;
+    CUresult ret = cuLibraryGetGlobal(&ptr, &bytes, library, "big");
+    CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && !ptr && !bytes && !g_library_get_global_calls &&
+          g_nvml_failures == 2 && !g_lazy_loaded_mask && g_used == 64 * MIB && device_lock_free(),
+          "cold sample fault=%d ret=%d calls=%d failures=%d", fault, ret,
+          g_library_get_global_calls, g_nvml_failures);
+    g_nvml_compute_fail_mask = g_nvml_graphics_fail_mask = g_nvml_handle_fail_mask = 0;
+    ret = cuLibraryGetGlobal(&ptr, &bytes, library, "big");
+    CHECK(ret == CUDA_SUCCESS && ptr == 0x1234 && bytes == 128 * MIB &&
+          g_library_get_global_calls == 1 && g_used == 192 * MIB && device_lock_free(),
+          "cold sample retry fault=%d ret=%d", fault, ret);
+    g_current_ctx = CTX_B;
+    g_used = LIMIT - 64 * MIB;
+    ret = cuLibraryGetGlobal(&ptr, &bytes, library, "big");
+    CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && !ptr && !bytes && g_lazy_contexts == 1 &&
+          g_library_get_global_calls == 1 && g_used == LIMIT - 64 * MIB && device_lock_free(),
+          "cold sample peer fault=%d ret=%d", fault, ret);
+    CHECK(cuLibraryUnload(library) == CUDA_SUCCESS && !g_lazy_loaded_mask,
+          "cold sample cleanup fault=%d", fault);
+  }
+}
+
 static void library_sample_recovery(void) {
   CUlibrary library = NULL;
   CUkernel kernel = NULL;
@@ -4244,6 +4285,7 @@ int main(void) {
   library_sample_recovery();
   library_lock_recovery();
   library_partial_samples();
+  library_cold_sample_recovery();
   capture_trim_faults();
   async_reclaim_faults();
   return test_report("test_driver_growth_limit");
