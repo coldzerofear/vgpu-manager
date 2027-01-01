@@ -10,7 +10,7 @@ cp -r "$root/../.." "$work/library"
 hook="$work/library/src/cuda_hook.c"
 # Inject experiments only into the disposable build.
 experiment=0
-unset PROBE_POOL_PAIR PROBE_RELEASE_FIRST PROBE_FULL_WINDOW PROBE_FREE_FIRST
+unset PROBE_REGISTRY PROBE_POOL_PAIR PROBE_RELEASE_FIRST PROBE_FULL_WINDOW PROBE_FREE_FIRST
 case "${1-}" in
   '') ;;
   --lazy-symbol-floor) experiment=1 ;;
@@ -22,7 +22,8 @@ case "${1-}" in
   --full-reverse) experiment=7; export PROBE_FULL_WINDOW=1 PROBE_FREE_FIRST=1 ;;
   --two-pools-base) experiment=8 ;;
   --two-pools) experiment=9; export PROBE_POOL_PAIR=1 ;;
-  *) echo "Usage: $0 [--lazy-symbol-floor|--pool-delta|--free-window|--free-and-pool|--release-first|--full-window|--full-reverse|--two-pools-base|--two-pools]" >&2; exit 1 ;;
+  --registry-pools) experiment=10; export PROBE_POOL_PAIR=1 PROBE_REGISTRY=1 ;;
+  *) echo "Usage: $0 [--lazy-symbol-floor|--pool-delta|--free-window|--free-and-pool|--release-first|--full-window|--full-reverse|--two-pools-base|--two-pools|--registry-pools]" >&2; exit 1 ;;
 esac
 if (( $# > 1 )); then exit 1; fi
 python3 - "$hook" "$experiment" <<'PY'
@@ -130,7 +131,7 @@ if sys.argv[2] in ('6', '7'):
     s = s[:pos] + replace_one(s[pos:end], unlock, '    probe_gate_leave(c->device, 1);\n' + unlock) + s[end:]
     entry = 'static CUresult mem_free_with_sequence('
     s = replace_one(s, entry, '#include "../test/probes/library_sample_gate.h"\n' + entry)
-if sys.argv[2] == '9':
+if sys.argv[2] in ('9', '10'):
     def inject(key, replacement):
         global s
         if s.count(key) != 1:
@@ -169,6 +170,32 @@ if sys.argv[2] == '9':
 }
 
 ''' + begin)
+    if sys.argv[2] == '10':
+        # Only the experimental copy serializes destroy against attribute
+        # reads. Any change of pool membership invalidates the interval.
+        entry = 'static void pool_dev_reset_after_fork(void) {'
+        inject(entry, '#include "../test/probes/library_pool_snapshot.h"\n' + entry)
+        mark = 'if (created || new_pool) e->generation = ++g_pool_generation;'
+        inject(mark, '''if (created || new_pool) {
+      e->generation = ++g_pool_generation;
+      ++probe_pool_revision;
+    }''')
+        remove = 'if (e && e->generation == generation) slot_table_remove(&g_pool_dev, e);'
+        inject(remove, '''if (e && e->generation == generation) {
+    ++probe_pool_revision;
+    slot_table_remove(&g_pool_dev, e);
+  }''')
+        start = '  uint64_t generation = pool_dev_generation(pool);'
+        inject(start, '  probe_destroy_enter();\n' + start)
+        finish = '  if (ret == CUDA_SUCCESS && generation) pool_dev_forget(pool, generation);'
+        inject(finish, finish + '\n  if (pthread_rwlock_unlock(&probe_pool_lifetime)) abort();')
+        inject('pair_usage(int host,', 'pair_usage(CUdevice dev, int host,')
+        inject('pair_usage(host_index,', 'pair_usage(device, host_index,')
+        inject('pair_usage(c->host_index,', 'pair_usage(c->device, c->host_index,')
+        inject('  extern int probe_pool_snapshot(size_t *, unsigned *) __attribute__((weak));\n'
+               '  if (!probe_pool_snapshot) return 0;\n', '')
+        inject('probe_pool_snapshot(left,', 'probe_registry_snapshot(dev, left,')
+        inject('probe_pool_snapshot(right,', 'probe_registry_snapshot(dev, right,')
 p.write_text(s)
 PY
 cmake -S "$work/library" -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DVGPU_RUN_HOOK_CHECKS=OFF
@@ -181,6 +208,7 @@ scenarios=(learned fresh release trim partial pointer-only size-only multi eager
 if (( experiment >= 8 )); then
   scenarios=(dual-trim dual-retry dual-drift dual-lost dual-empty dual-destroy)
 fi
+if (( experiment == 10 )); then scenarios+=(dual-race); fi
 for scenario in "${scenarios[@]}"; do
   export CUDA_MODULE_LOADING=LAZY
   if [[ $scenario == eager ]]; then export CUDA_MODULE_LOADING=EAGER; fi

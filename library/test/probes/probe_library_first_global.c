@@ -96,6 +96,53 @@ int probe_pool_snapshot(size_t values[2], unsigned *epoch) {
   return 1;
 }
 
+static int race, blocked, joined;
+static pthread_t destroyer;
+
+static void *destroy_during_read(void *unused) {
+  (void)unused;
+  CHECK(cuCtxSetCurrent(peer));
+  CHECK(cuMemPoolDestroy(other_pool));
+  CHECK(cuCtxSetCurrent(NULL));
+  return NULL;
+}
+
+/* Start after handle enumeration, before the first attribute query. */
+void probe_pool_event(int event) {
+  if (!race || !hits || joined) return;
+  if (event == 0) {
+    REQUIRE(pthread_create(&destroyer, NULL, destroy_during_read, NULL) == 0);
+    REQUIRE(pthread_mutex_lock(&state) == 0);
+    while (!blocked) REQUIRE(pthread_cond_wait(&entered, &state) == 0);
+    REQUIRE(pthread_mutex_unlock(&state) == 0);
+  } else if (event == 1) {
+    REQUIRE(pthread_mutex_lock(&state) == 0);
+    blocked = 1;
+    REQUIRE(pthread_cond_signal(&entered) == 0);
+    REQUIRE(pthread_mutex_unlock(&state) == 0);
+  } else {
+    REQUIRE(pthread_join(destroyer, NULL) == 0);
+    other_pool = NULL;
+    joined = 1;
+  }
+}
+
+/* Observe the hook's own enumeration. No handles are supplied here. */
+int probe_pool_fault(size_t values[2]) {
+  ++reads;
+  if (!hits) REQUIRE(values[0] == SIZE / 2 && values[1] == SIZE / 2);
+  else REQUIRE(!values[0] && !values[1]);
+  if (hits && missing) {
+    --missing;
+    return 0;
+  }
+  if (hits && unstable) {
+    --unstable;
+    values[1] += MIB;
+  }
+  return 1;
+}
+
 void probe_learned(size_t bytes) {
   ++recorded;
   learned = bytes;
@@ -275,7 +322,8 @@ int main(int argc, char **argv) {
   int lost = !strcmp(argv[1], "dual-lost");
   int retry_read = !strcmp(argv[1], "dual-retry");
   int drift = !strcmp(argv[1], "dual-drift");
-  dual = retire_empty || destroy_peer || lost || retry_read || drift || !strcmp(argv[1], "dual-trim");
+  race = !strcmp(argv[1], "dual-race");
+  dual = race || retire_empty || destroy_peer || lost || retry_read || drift || !strcmp(argv[1], "dual-trim");
   missing = lost ? 3 : retry_read;
   unstable = drift;
   int combined = dual || !strcmp(argv[1], "multi-control") || !strcmp(argv[1], "multi-release") ||
@@ -388,9 +436,10 @@ int main(int argc, char **argv) {
       printf("gate free_first=%d sampled=1 freed=1 nested=%d\n", free_first, nested);
     }
     if (dual && getenv("PROBE_POOL_PAIR")) {
-      int valid = !lost && !destroy_peer;
+      int valid = !race && !lost && !destroy_peer && !(retire_empty && getenv("PROBE_REGISTRY"));
       printf("pair reads=%d records=%d cost=%zu generation=%u\n", reads, recorded, learned, generation);
-      REQUIRE(reads == (drift ? 6 : (lost || retry_read) ? 5 : 4));
+      if (race) REQUIRE(blocked && joined);
+      REQUIRE(reads == ((drift || race) ? 6 : (lost || retry_read) ? 5 : 4));
       REQUIRE(generation == (unsigned)destroy_peer);
       REQUIRE(recorded == valid && learned == (valid ? 192 * MIB : 0));
     }
