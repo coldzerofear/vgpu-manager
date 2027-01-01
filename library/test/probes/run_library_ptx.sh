@@ -53,7 +53,7 @@ else
   lib="$work/build/libvgpu-control.so"
 fi
 count=0
-while read -r tag layout payload mode link load lookup budget growth timing; do
+while read -r tag layout payload mode _ _ _ _ growth _; do
   [[ $tag == ptx && $mode == mode=predict ]] || continue
   for side in tight fit; do
     timeout 30 env EXPECT_LIMIT=1 PTX_COST="${growth#growth=}" LD_PRELOAD="$lib" \
