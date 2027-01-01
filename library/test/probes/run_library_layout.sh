@@ -66,7 +66,7 @@ for image in init mixed many mixed-many kernel-65536 kernel-1048576 kernel-20971
     fi
     echo "layout image=$image payload=$payload estimate=$estimate"
     timeout 30 "$work/probe" cubin "$image" "$payload" "$file" "$estimate"
-    for side in baseline tight fit; do
+    for side in baseline tight fit copy; do
       timeout 30 env EXPECT_LIMIT=1 PROBE_ADMISSION="$side" LD_PRELOAD="$work/build/libvgpu-control.so" \
         "$work/probe" cubin "$image" "$payload" "$file" "$estimate"
     done

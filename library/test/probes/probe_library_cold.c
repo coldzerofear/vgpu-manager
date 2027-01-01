@@ -158,9 +158,18 @@ static void link_cubin(const char *path, size_t requested, int multi) {
   REQUIRE(used() == start);
 }
 
+static const void *private_image;
+#ifdef PROBE_LIFETIME
+#include "library_image_budget.h"
+#endif
+
 static void inspect_cubin(const char *path, size_t requested, int multi, size_t estimate) {
   const char *side = getenv("PROBE_ADMISSION");
-  int tight = side && !strcmp(side, "tight");
+  unsigned char *copy = NULL;
+#ifdef PROBE_LIFETIME
+  if (side && !strcmp(side, "copy")) copy = load_copy(path, estimate);
+#endif
+  int tight = copy || (side && !strcmp(side, "tight"));
   int baseline = side && !strcmp(side, "baseline");
   size_t initial = available();
   CUdeviceptr filler = 0;
@@ -169,7 +178,7 @@ static void inspect_cubin(const char *path, size_t requested, int multi, size_t 
     size_t target = estimate + (tight || baseline ? 0 : 2 * MIB);
     REQUIRE(initial > target);
     CHECK(cuMemAlloc(&filler, initial - target));
-    if (!baseline) {
+    if (!baseline && !copy) {
       paths[0] = path;
       budgets[0] = estimate;
     }
@@ -180,7 +189,11 @@ static void inspect_cubin(const char *path, size_t requested, int multi, size_t 
   else REQUIRE(room >= estimate);
   uint64_t start = used();
   CUlibrary lib;
-  CHECK(cuLibraryLoadFromFile(&lib, path, NULL, NULL, 0, NULL, NULL, 0));
+  if (copy) {
+    CHECK(cuLibraryLoadData(&lib, copy, NULL, NULL, 0, NULL, NULL, 0));
+  } else {
+    CHECK(cuLibraryLoadFromFile(&lib, path, NULL, NULL, 0, NULL, NULL, 0));
+  }
   REQUIRE(used() == start);
   unsigned kernels;
   CHECK(cuLibraryGetKernelCount(&kernels, lib));
@@ -242,6 +255,8 @@ static void inspect_cubin(const char *path, size_t requested, int multi, size_t 
   if (baseline) REQUIRE(!left);
   else REQUIRE(left <= room && room - left == estimate);
   CHECK(cuLibraryUnload(lib));
+  private_image = NULL;
+  free(copy);
   CHECK(cuCtxSynchronize());
   REQUIRE(used() == start);
   if (filler) CHECK(cuMemFree(filler));
@@ -296,13 +311,13 @@ static void check_bindings(char **args, CUcontext ctx, CUcontext peer) {
 
 /* The runner predicts before a controlled file update. Verify the loaded
  * image independently from its seed symbol and actual residency. */
-static const void *private_image;
-
+#ifdef PROBE_LIFETIME
 size_t probe_data_budget(const void *code) {
   if (!code || code != private_image) return 0;
   ++bindings;
-  return budgets[0];
+  return private_cost;
 }
+#endif
 
 static int check_identity(char **args, CUcontext ctx, CUcontext peer, int fallback, int same_length) {
   REQUIRE(getenv("EXPECT_LIMIT"));

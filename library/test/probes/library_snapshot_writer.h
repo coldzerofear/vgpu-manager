@@ -92,7 +92,10 @@ static void writer_case(const writer_image_t *original, const writer_image_t *ne
   REQUIRE(n > 0 && (size_t)n < sizeof(path));
   char *args[] = {path, next->cost, next->cost};
   /* check_identity closes the selected descriptor immediately after load. */
-  private_image = owned;
+  if (owned) {
+    bind_copy(owned, next->length);
+    REQUIRE(private_cost == strtoull(next->cost, NULL, 10));
+  }
   int verdict = check_identity(args, ctx, peer, mode == UNBUDGETED, 0);
   private_image = NULL;
   free(owned);
@@ -194,7 +197,8 @@ static void rewrite_case(writer_image_t files[2], int start, int continuous,
   REQUIRE(accepted == (continuous ? -1 : 1 - start));
   if (accepted >= 0) {
     char *args[] = {"private", files[accepted].cost, files[accepted].cost};
-    private_image = copy;
+    bind_copy(copy, n);
+    REQUIRE(private_cost == strtoull(files[accepted].cost, NULL, 10));
     REQUIRE(!check_identity(args, ctx, peer, 0, 1));
     private_image = NULL;
   }
