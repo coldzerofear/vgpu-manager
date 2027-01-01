@@ -104,6 +104,11 @@ static size_t retired_bytes;
 static int retire_events;
 static int tail, busy, fault, capture, wrong, resolved, retry_event;
 static CUstream held_stream;
+static int queries;
+int probe_query_fault(void) {
+  ++queries;
+  return fault;
+}
 static sem_t started, resume;
 static CUresult (*recheck)(int);
 
@@ -412,11 +417,13 @@ int main(int argc, char **argv) {
   early = !strcmp(argv[1], "dual-early");
   retry_event = strstr(argv[1], "-retry") && strcmp(argv[1], "dual-retry");
   tail = !strcmp(argv[1], "dual-tail");
-  busy = !strcmp(argv[1], "dual-busy") || !strcmp(argv[1], "dual-busy-retry");
+  int automatic = getenv("PROBE_AUTO") != NULL;
+  int roomy = !strcmp(argv[1], "dual-headroom") || !strcmp(argv[1], "dual-busy-room");
+  busy = !strcmp(argv[1], "dual-busy-room") || !strcmp(argv[1], "dual-busy") || !strcmp(argv[1], "dual-busy-retry");
   fault = !strcmp(argv[1], "dual-error") || !strcmp(argv[1], "dual-error-retry");
   capture = !strcmp(argv[1], "dual-capture") || !strcmp(argv[1], "dual-capture-retry");
   wrong = !strcmp(argv[1], "dual-wrong") || !strcmp(argv[1], "dual-wrong-retry");
-  pending = tail || busy || fault || capture || wrong || !strcmp(argv[1], "dual-pending");
+  pending = roomy || tail || busy || fault || capture || wrong || !strcmp(argv[1], "dual-pending");
   live = early || pending || !strcmp(argv[1], "dual-live");
   destroy_peer = live || !strcmp(argv[1], "dual-destroy");
   retire_miss = !strcmp(argv[1], "dual-retire-miss");
@@ -534,6 +541,18 @@ int main(int argc, char **argv) {
     tracking = full_window;
     if (free_first) start_gate_peer();
     CHECK(cuLibraryGetGlobal(&a, pointer_only ? NULL : &bytes, lib, "payload"));
+    if (automatic && pending) {
+      CUcontext current;
+      CHECK(cuCtxGetCurrent(&current));
+      REQUIRE(current == first && queries == 1 && !recheck);
+      resolved = retire_events == 2;
+      if (busy || fault) REQUIRE(!resolved);
+      if (tail) REQUIRE(resolved);
+      if (held_stream) {
+        REQUIRE(cuStreamQuery(held_stream) == CUDA_ERROR_NOT_READY);
+        REQUIRE(!sem_post(&resume));
+      }
+    }
     if (tracking) {
       REQUIRE(pthread_join(worker, NULL) == 0);
       REQUIRE(waiting && sampled && freed && nested == free_first);
@@ -548,7 +567,7 @@ int main(int argc, char **argv) {
       if (live && retire) {
         REQUIRE(retire_events == (early || resolved ? 2 : 1));
         REQUIRE(retired_bytes == (early || resolved ? 0 : SIZE / 2));
-        valid = !pending || resolved;
+        valid = !pending || resolved || automatic;
       }
       int expected_reads = (drift || race) ? 6 : (lost || retry_read || persistent) ? 5 : 4;
       if (recovery && lost) expected_reads = 7;
@@ -557,7 +576,10 @@ int main(int argc, char **argv) {
       if (race) REQUIRE(blocked && joined);
       REQUIRE(reads == expected_reads);
       REQUIRE(generation == (unsigned)destroy_peer);
-      REQUIRE(recorded == valid && learned == (valid ? 192 * MIB : 0));
+      if (automatic && pending && !resolved) {
+        REQUIRE(recorded == 1 && (learned == 192 * MIB || learned == 256 * MIB));
+        if (busy) REQUIRE(learned == 256 * MIB);
+      } else REQUIRE(recorded == valid && learned == (valid ? 192 * MIB : 0));
     }
     REQUIRE(a && (pointer_only || bytes == SIZE) && hits == (trim || release));
     CHECK(cuMemsetD8(a, 17, SIZE));
@@ -609,11 +631,12 @@ int main(int argc, char **argv) {
   }
   CHECK(cuCtxSetCurrent(second));
   size_t free_bytes = available();
-  size_t target = (combined ? 160 : 64) * MIB;
+  size_t target = (roomy ? 224 : combined ? 160 : 64) * MIB;
   REQUIRE(free_bytes > target);
   CHECK(cuMemAlloc(&filler, free_bytes - target));
   size_t room = available();
-  REQUIRE(combined ? (room > SIZE && room < 192 * MIB) : (room > 0 && room < SIZE));
+  if (roomy) REQUIRE(room > 192 * MIB && room < 256 * MIB);
+  else REQUIRE(combined ? (room > SIZE && room < 192 * MIB) : (room > 0 && room < SIZE));
   b = 1;
   bytes = 1;
   CUresult result = cuLibraryGetGlobal(size_only ? NULL : &b, &bytes, lib, "payload");
@@ -638,7 +661,9 @@ int main(int argc, char **argv) {
     CHECK(cuCtxSynchronize());
   } else REQUIRE(!b && !bytes);
   printf("case=%s room=%zu result=%d after=%zu\n", argv[1], room, result, available());
-  if (resolved) REQUIRE(result == CUDA_ERROR_OUT_OF_MEMORY && available() == room);
+  if (roomy) REQUIRE(result == (learned > room ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS));
+  if (!roomy && ((automatic && pending) || resolved)) REQUIRE(result == CUDA_ERROR_OUT_OF_MEMORY);
+  if (result == CUDA_ERROR_OUT_OF_MEMORY) REQUIRE(available() == room);
   CHECK(cuMemFree(filler));
   CUdeviceptr retry;
   CHECK(cuLibraryGetGlobal(&retry, &bytes, lib, "payload"));
@@ -659,6 +684,7 @@ int main(int argc, char **argv) {
   if (peer) CHECK(cuCtxDestroy(peer));
   CHECK(cuCtxDestroy(second));
   CHECK(cuCtxDestroy(first));
+  if (roomy) return result == CUDA_SUCCESS ? 0 : 3;
   if (eager) return 0;
   return result == CUDA_ERROR_OUT_OF_MEMORY ? 0 : 2;
 }

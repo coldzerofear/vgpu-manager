@@ -37,7 +37,7 @@ static void probe_clear_block(probe_block_t *b) {
 }
 
 #ifdef PROBE_EVENTS
-/* The fixture invokes this only while the peer owns the retired slot. */
+/* Thread join guarantees exclusive slot access during the post-sample. */
 static CUresult probe_recheck(int fault) {
   for (int i = 0; i < 2; ++i) {
     probe_block_t *b = &probe_blocks[i];
@@ -53,6 +53,22 @@ static CUresult probe_recheck(int fault) {
   }
   return CUDA_ERROR_NOT_FOUND;
 }
+#ifdef PROBE_AUTO
+extern int probe_query_fault(void) __attribute__((weak));
+static void probe_finish_events(void) {
+  if (capture_reg_any()) return;
+  for (int i = 0; i < 2; ++i) {
+    probe_block_t *b = &probe_blocks[i];
+    if (!b->event) continue;
+    CUcontext owner = b->ctx, current = probe_current_ctx(), popped = NULL;
+    if (owner != current && _cuCtxPushCurrent(owner) != CUDA_SUCCESS) return;
+    (void)probe_recheck(probe_query_fault && probe_query_fault());
+    if (owner != current && (_cuCtxPopCurrent(&popped) != CUDA_SUCCESS ||
+        popped != owner || probe_current_ctx() != current)) abort();
+    return; /* Only one retired allocation in this experiment. */
+  }
+}
+#endif
 extern void probe_register_check(CUresult (*check)(int)) __attribute__((weak));
 #endif
 
@@ -65,13 +81,15 @@ static void probe_enqueued(CUdeviceptr ptr, CUstream stream) {
       b->pending = 1;
 #ifdef PROBE_EVENTS
       CUevent event = NULL;
-      if (b->retired && probe_register_check && !capture_reg_any() &&
+      if (b->retired && !capture_reg_any() &&
           !stream_is_capturing(stream, 0) &&
           CUDA_INTERNAL_CHECK(cuda_library_entry, cuEventCreate, &event,
                               CU_EVENT_DISABLE_TIMING) == CUDA_SUCCESS) {
         if (gap_event_record(event, stream, 0) == CUDA_SUCCESS) {
           b->event = event;
-          probe_register_check(probe_recheck);
+#ifndef PROBE_AUTO
+          if (probe_register_check) probe_register_check(probe_recheck);
+#endif
         } else {
           if (CUDA_INTERNAL_CHECK(cuda_library_entry, cuEventDestroy_v2, event) != CUDA_SUCCESS)
             abort();
@@ -112,10 +130,15 @@ static probe_block_t *probe_live_block(CUmemoryPool pool) {
   return match;
 }
 
-static int probe_retired_offset(size_t *value) {
+static int probe_retired_offset(size_t *value, int post) {
+  (void)post;
   for (int i = 0; i < 2; ++i) {
     probe_block_t *b = &probe_blocks[i];
     if (!b->retired) continue;
+#ifdef PROBE_AUTO
+    /* Only the post-sample may retain uncertain bytes in the upper estimate. */
+    if (post && b->pending) continue;
+#endif
     if (b->pending || b->bytes > SIZE_MAX - *value) return 0;
     *value += b->bytes;
   }

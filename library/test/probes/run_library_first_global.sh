@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Run inside a single-device, 1024 MiB, non-oversold test environment.
+# Verdict 3 means a fitting request was refused.
 # Exit 2 means at least one over-budget global was usable. Exit 1 is a test error.
 set -euo pipefail
-unset LD_PRELOAD PROBE_EVENTS
+unset LD_PRELOAD PROBE_EVENTS PROBE_AUTO
 root=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -26,7 +27,8 @@ case "${1-}" in
   --registry-recovery) experiment=11; export PROBE_POOL_PAIR=1 PROBE_REGISTRY=1 PROBE_RECOVERY=1 ;;
   --registry-retired) experiment=12; export PROBE_POOL_PAIR=1 PROBE_REGISTRY=1 PROBE_RECOVERY=1 PROBE_RETIRED=1 ;;
   --registry-events) experiment=13; export PROBE_POOL_PAIR=1 PROBE_REGISTRY=1 PROBE_RECOVERY=1 PROBE_RETIRED=1 PROBE_EVENTS=1 ;;
-  *) echo "Usage: $0 [--lazy-symbol-floor|--pool-delta|--free-window|--free-and-pool|--release-first|--full-window|--full-reverse|--two-pools-base|--two-pools|--registry-pools|--registry-recovery|--registry-retired|--registry-events]" >&2; exit 1 ;;
+  --registry-auto) experiment=14; export PROBE_POOL_PAIR=1 PROBE_REGISTRY=1 PROBE_RECOVERY=1 PROBE_RETIRED=1 PROBE_AUTO=1 ;;
+  *) echo "Usage: $0 [--lazy-symbol-floor|--pool-delta|--free-window|--free-and-pool|--release-first|--full-window|--full-reverse|--two-pools-base|--two-pools|--registry-pools|--registry-recovery|--registry-retired|--registry-events|--registry-auto]" >&2; exit 1 ;;
 esac
 if (( $# > 1 )); then exit 1; fi
 python3 - "$hook" "$experiment" <<'PY'
@@ -134,7 +136,7 @@ if sys.argv[2] in ('6', '7'):
     s = s[:pos] + replace_one(s[pos:end], unlock, '    probe_gate_leave(c->device, 1);\n' + unlock) + s[end:]
     entry = 'static CUresult mem_free_with_sequence('
     s = replace_one(s, entry, '#include "../test/probes/library_sample_gate.h"\n' + entry)
-if sys.argv[2] in ('9', '10', '11', '12', '13'):
+if sys.argv[2] in ('9', '10', '11', '12', '13', '14'):
     def inject(key, replacement):
         global s
         if s.count(key) != 1:
@@ -173,7 +175,7 @@ if sys.argv[2] in ('9', '10', '11', '12', '13'):
 }
 
 ''' + begin)
-    if sys.argv[2] in ('10', '11', '12', '13'):
+    if sys.argv[2] in ('10', '11', '12', '13', '14'):
         # Only the experimental copy serializes destroy against attribute
         # reads. Any change of pool membership invalidates the interval.
         entry = 'static void pool_dev_reset_after_fork(void) {'
@@ -204,7 +206,7 @@ if sys.argv[2] in ('9', '10', '11', '12', '13'):
         inject('    unsigned first, last;', '    unsigned first, last, cost_first, cost_last;')
         inject('dev, left, &first)', 'dev, left, &first, &cost_first)')
         inject('dev, right, &last)', 'dev, right, &last, &cost_last)')
-        if sys.argv[2] in ('11', '12', '13'):
+        if sys.argv[2] in ('11', '12', '13', '14'):
             inject('      ++probe_pool_revision;', '      ++probe_pool_revision;\n      ++probe_cost_revision;')
             inject('static void pool_dev_forget(CUmemoryPool pool, uint64_t generation)',
                    'static void pool_dev_forget(CUmemoryPool pool, uint64_t generation, int empty)')
@@ -216,14 +218,18 @@ if sys.argv[2] in ('9', '10', '11', '12', '13'):
             inject('    if (first != last || left[0]', '    if (first != last || cost_first != cost_last || left[0]')
             # One final post-sample inside the same admission window. Do not
             # carry the initial reading over unrelated allocations or frees.
-            inject('static int pair_usage(CUdevice dev,', 'static int pair_usage(int attempts, CUdevice dev,')
-            inject('pair_usage(device, host_index,', 'pair_usage(3, device, host_index,')
-            inject('pair_usage(c->device, c->host_index,', 'pair_usage(4, c->device, c->host_index,')
+            inject('static int pair_usage(CUdevice dev,', 'static int pair_usage(int post, CUdevice dev,')
+            inject('pair_usage(device, host_index,', 'pair_usage(0, device, host_index,')
+            inject('pair_usage(c->device, c->host_index,', 'pair_usage(1, c->device, c->host_index,')
             pos = s.index('static int pair_usage(')
             end = s.index('\n}', pos)
-            s = s[:pos] + s[pos:end].replace('attempt < 3', 'attempt < attempts') + s[end:]
-        if sys.argv[2] in ('12', '13'):
-            if sys.argv[2] == '13':
+            s = s[:pos] + s[pos:end].replace('attempt < 3', 'attempt < (post ? 4 : 3)') + s[end:]
+        if sys.argv[2] in ('12', '13', '14'):
+            if sys.argv[2] == '14':
+                inject(entry, '#define PROBE_AUTO 1\n' + entry)
+                inject('    unsigned epoch;\n    int after_ok = pair_usage(',
+                       '    probe_finish_events();\n    unsigned epoch;\n    int after_ok = pair_usage(')
+            if sys.argv[2] in ('13', '14'):
                 inject(entry, '#define PROBE_EVENTS 1\n' + entry)
             inject(entry, '#include "../test/probes/library_pool_retired.h"\n' + entry)
 
@@ -253,7 +259,7 @@ if sys.argv[2] in ('9', '10', '11', '12', '13'):
     pool_dev_forget(pool, generation, empty || block);
   }''')
             adjust = '    if (left[0] > raw || left[1] > raw - left[0]) continue;'
-            inject(adjust, '    if (!probe_retired_offset(&left[0])) return 0;\n' + adjust)
+            inject(adjust, '    if (!probe_retired_offset(&left[0], post)) return 0;\n' + adjust)
 p.write_text(s)
 PY
 cmake -S "$work/library" -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DVGPU_RUN_HOOK_CHECKS=OFF
@@ -269,6 +275,7 @@ fi
 if (( experiment >= 10 )); then scenarios+=(dual-race dual-persistent dual-retire-miss dual-live dual-early dual-pending); fi
 if (( experiment == 13 )); then scenarios+=(dual-tail dual-error dual-capture dual-wrong dual-busy
                                       dual-error-retry dual-capture-retry dual-wrong-retry dual-busy-retry); fi
+if (( experiment == 14 )); then scenarios+=(dual-tail dual-error dual-busy dual-headroom dual-busy-room); fi
 for scenario in "${scenarios[@]}"; do
   export CUDA_MODULE_LOADING=LAZY
   if [[ $scenario == eager ]]; then export CUDA_MODULE_LOADING=EAGER; fi
@@ -277,7 +284,8 @@ for scenario in "${scenarios[@]}"; do
   echo "verdict $scenario $rc"
   case $rc in
     0) ;;
-    2) if [[ $status == 0 ]]; then status=2; fi ;;
+    3) if [[ $status == 0 ]]; then status=3; fi ;;
+    2) if [[ $status != 1 ]]; then status=2; fi ;;
     *) status=1 ;;
   esac
 done
