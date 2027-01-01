@@ -11,6 +11,15 @@
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "FAIL %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 #define CHECK(x) do { CUresult r = (x); if (r) { fprintf(stderr, "%s: %d\n", #x, r); exit(1); } } while (0)
 
+static CUdeviceptr noise;
+static size_t noise_bytes;
+
+CUdeviceptr *probe_noise(size_t *bytes) {
+  if (!noise_bytes || noise) return NULL;
+  *bytes = noise_bytes;
+  return &noise;
+}
+
 static nvmlDevice_t gpu;
 static uint64_t used(void) {
   nvmlProcessInfo_t procs[64];
@@ -45,7 +54,8 @@ int main(int argc, char **argv) {
   const char *op = argv[1];
   int multi = !strcmp(argv[2], "pair");
   REQUIRE(multi || !strcmp(argv[2], "single"));
-  int roomy = !strcmp(op, "missing-room");
+  int unrelated = !strcmp(op, "unrelated");
+  int roomy = unrelated || !strcmp(op, "missing-room");
   int missing = roomy || !strcmp(op, "missing");
   size_t target = (roomy ? 224 : 160) * MIB;
   int limited = getenv("EXPECT_LIMIT") != NULL;
@@ -98,6 +108,7 @@ int main(int argc, char **argv) {
     CHECK(cuLibraryGetModule(&module, lib));
     REQUIRE(module);
   } else if (missing) {
+    if (unrelated) noise_bytes = (multi ? 192 : 128) * MIB;
     result = cuLibraryGetGlobal(&ptr, &bytes, lib, "absent");
     REQUIRE(result == CUDA_ERROR_NOT_FOUND);
   } else if (!strcmp(op, "size")) {
@@ -119,6 +130,30 @@ int main(int argc, char **argv) {
   bytes = 1;
   CUresult lookup = cuLibraryGetGlobal(&ptr, &bytes, lib, "payload");
   int refused = lookup == CUDA_ERROR_OUT_OF_MEMORY;
+  if (unrelated) {
+    printf("noise bytes=%zu room=%zu remaining=%zu lookup=%d\n", noise_bytes, room, remaining, lookup);
+    REQUIRE(limited && noise && after == start + noise_bytes && room > noise_bytes);
+    REQUIRE(remaining == room - noise_bytes && remaining < noise_bytes);
+    if (refused) {
+      REQUIRE(!ptr && !bytes && used() == after && available() == remaining);
+      CHECK(cuMemFree(filler));
+      CHECK(cuLibraryGetGlobal(&ptr, &bytes, lib, "payload"));
+    } else REQUIRE(lookup == CUDA_SUCCESS && available() == 0);
+    REQUIRE(ptr && bytes == 128 * MIB);
+    CHECK(cuMemsetD8(ptr, 17, bytes));
+    CHECK(cuCtxSynchronize());
+    uint64_t loaded = used();
+    CHECK(cuLibraryUnload(lib));
+    CHECK(cuCtxSynchronize());
+    REQUIRE(loaded == used() + noise_bytes);
+    if (!refused) CHECK(cuMemFree(filler));
+    CHECK(cuMemFree(noise));
+    REQUIRE(available() + 8 * MIB >= free_bytes);
+    CHECK(cuCtxDestroy(ctx));
+    CHECK(cuCtxDestroy(peer));
+    REQUIRE(nvmlShutdown() == NVML_SUCCESS);
+    return refused ? 0 : 2;
+  }
   uint64_t released = 0;
   if (refused) {
     REQUIRE(limited && missing && !ptr && !bytes);
