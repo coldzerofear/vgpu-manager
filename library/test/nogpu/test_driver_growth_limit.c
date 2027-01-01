@@ -21,6 +21,7 @@
  * out of memory, anything else is left alone. No GPU. */
 #include <errno.h>
 #include <elf.h>
+#include "include/library_image.h"
 #include <stddef.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -3042,6 +3043,23 @@ static nvmlReturn_t device_usage_stub(nvmlDevice_t dev, nvmlMemory_v2_t *info) {
   return NVML_SUCCESS;
 }
 
+static void library_ptx_headers(void) {
+  const char mixed[] = " \t// .version 1.0\r\n/* **/ /**/.version\t7.0";
+  CHECK(library_ptx_prefix(mixed, sizeof(mixed)), "mixed PTX preamble");
+  CHECK(library_ptx_prefix(".version 7.0", 9), "plain PTX");
+  CHECK(!library_ptx_prefix(".version 7.0", 8), "missing directive delimiter");
+  CHECK(!library_ptx_prefix("// .version 7.0", 16384), "line comment only");
+  CHECK(!library_ptx_prefix("/* .version 7.0", 16384), "unterminated block");
+  CHECK(!library_ptx_prefix("/* */.versionX 7.0", 16384), "wrong directive");
+  CHECK(!library_ptx_prefix("x\n.version 7.0", 16384), "unexpected leading token");
+  CHECK(!library_ptx_prefix("\177ELF", 16384), "binary input");
+  CHECK(!library_ptx_prefix(NULL, 16384), "null input");
+  const char short_input[] = {'/', '*', '*'};
+  CHECK(!library_ptx_prefix(short_input, sizeof(short_input)), "bounded block");
+  CHECK(!library_image_budget((const unsigned char *)mixed, sizeof(mixed), 2 * MIB),
+        "PTX must not be interpreted as ELF");
+}
+
 static void library_delayed_nvml(void) {
   const char code[] = "driver fixture";
   CUlibrary library = NULL;
@@ -5215,6 +5233,7 @@ int main(void) {
   library_materializer_failure();
   library_materializer_failure_growth();
   library_materializer_nullable();
+  library_ptx_headers();
   library_delayed_nvml();
   driver_delayed_nvml();
   lock_open_failure();

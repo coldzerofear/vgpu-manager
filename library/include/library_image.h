@@ -6,6 +6,38 @@
 #include <stdint.h>
 #include <string.h>
 
+/* Only inspect a driver-accepted input. Stop at the first non-trivia
+ * token, before scanning for the terminator of a possible text image.
+ * The limit includes the preamble. Never search binary data for PTX. */
+static inline int library_ptx_prefix(const char *s, size_t limit) {
+  if (!s) return 0;
+  while (limit) {
+    if (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r' || *s == '\f' || *s == '\v') {
+      ++s;
+      --limit;
+    } else if (*s == '/' && limit >= 2 && s[1] == '/') {
+      while (limit && *s && *s != '\n' && *s != '\r') {
+        ++s;
+        --limit;
+      }
+    } else if (*s == '/' && limit >= 2 && s[1] == '*') {
+      s += 2;
+      limit -= 2;
+      while (limit >= 2 && *s && !(*s == '*' && s[1] == '/')) {
+        ++s;
+        --limit;
+      }
+      if (limit < 2 || !*s) return 0;
+      s += 2;
+      limit -= 2;
+    } else {
+      return limit >= 9 && *s == '.' && !strncmp(s, ".version", 8) &&
+             (s[8] == ' ' || s[8] == '\t');
+    }
+  }
+  return 0;
+}
+
 /* For driver-linked or sealed ELF64 images with an explicit length.
  * Never infer a size from a raw CUDA input pointer. Zero denotes an
  * unsupported layout, not a free allocation. */

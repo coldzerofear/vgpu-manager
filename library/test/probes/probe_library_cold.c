@@ -468,9 +468,12 @@ int main(int argc, char **argv) {
     REQUIRE(nvmlShutdown() == NVML_SUCCESS);
     return 0;
   }
-  char code[sizeof(image)];
-  memcpy(code, image, sizeof(code));
-  char *marker = strstr(code, "//");
+  static const char header[] = " \t// compiler header\r\n/* module */\n";
+  char code[sizeof(image) + sizeof(header) - 1];
+  size_t prefix = getenv("PROBE_PTX_HEADER") ? sizeof(header) - 1 : 0;
+  memcpy(code, header, prefix);
+  memcpy(code + prefix, image, sizeof(image));
+  char *marker = strstr(code + prefix, "//");
   REQUIRE(marker);
   if (multi) memset(marker, ' ', 2);
   CUdeviceptr filler = 0, ptr = 0;
@@ -607,7 +610,7 @@ int main(int argc, char **argv) {
   uint64_t final = used() + released;
   size_t left = available();
   printf("cold op=%s image=%s len=%zu count=%u const=%d result=%d lookup=%d first=%llu total=%llu room=%zu remaining=%zu left=%zu\n",
-         op, argv[2], sizeof(code), count, attr, result, lookup, (unsigned long long)(after - start),
+         op, argv[2], prefix + sizeof(image), count, attr, result, lookup, (unsigned long long)(after - start),
          (unsigned long long)(final - start), room, remaining, left);
   REQUIRE(final - start == (multi ? 192 : 128) * MIB);
   int materializes = tight_pair || missing || !strcmp(op, "module") || !strcmp(op, "size");

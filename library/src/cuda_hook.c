@@ -10278,13 +10278,13 @@ static void library_predict_ptx(CUlibrary library, const void *code, int *cache_
                                 const driver_growth_t growth[MAX_DEVICE_COUNT]) {
   if (capture_maybe_open()) return;
   const char *text = code;
-  if (!text || *text != '.' || strncmp(text, ".version", 8) ||
-      (text[8] != ' ' && text[8] != '\t')) return;
+  enum { PTX_LIMIT = 16384 };
+  if (!library_ptx_prefix(text, PTX_LIMIT)) return;
   CUdevice device;
   size_t grain = library_prediction_grain(&device);
   if (!grain) return;
-  size_t n = strnlen(text, 16384);
-  if (n == 16384 || !strstr(text, ".global") || strstr(text, ".managed")) return;
+  size_t n = strnlen(text, PTX_LIMIT);
+  if (n == PTX_LIMIT || !strstr(text, ".global") || strstr(text, ".managed")) return;
   if (!library_load_unchanged(growth, device) ||
       !CUDA_FIND_ENTRY(cuda_library_entry, cuLinkDestroy) ||
       !CUDA_FIND_ENTRY(cuda_library_entry, cuLinkAddData_v2) ||
