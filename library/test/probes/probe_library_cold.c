@@ -1,4 +1,4 @@
-/* Each process makes exactly one cold lookup before the payload control. */
+/* Run each cold lookup, state observation or CUBIN measurement in its own process. */
 #include <cuda.h>
 #include <nvml.h>
 #include <stdint.h>
@@ -49,11 +49,117 @@ static const char image[] =
     "mov.u64 %rd, payload; mov.u32 %r, 42; st.global.u32 [%rd], %r; ret; }\n"
     "//.visible .global .align 16 .b8 second_payload[67108864];\n";
 
+/* Compare a real failed lookup with the same amount of unrelated memory.
+ * Keep ample space so the admission hook does not hide the driver's behavior. */
+static void function_state(CUlibrary lib, const char *op, size_t growth, uint64_t start) {
+  int absent = !strcmp(op, "state-missing");
+  int independent = !strcmp(op, "state-noise");
+  REQUIRE(absent || independent || !strcmp(op, "state-cold"));
+  CUdeviceptr ptr;
+  size_t bytes;
+  if (absent) REQUIRE(cuLibraryGetGlobal(&ptr, &bytes, lib, "absent") == CUDA_ERROR_NOT_FOUND);
+  if (independent) CHECK(cuMemAlloc(&noise, growth));
+  uint64_t before = used();
+  REQUIRE(before == start + ((absent || independent) ? growth : 0));
+  CUkernel kernel;
+  CHECK(cuLibraryGetKernel(&kernel, lib, "touch"));
+  uint64_t named = used();
+  CUfunction fn;
+  CHECK(cuKernelGetFunction(&fn, kernel));
+  uint64_t resolved = used();
+  CUfunctionLoadingState state = CU_FUNCTION_LOADING_STATE_MAX;
+  CHECK(cuFuncIsLoaded(&state, fn));
+  uint64_t queried = used();
+  CHECK(cuLibraryGetGlobal(&ptr, &bytes, lib, "payload"));
+  REQUIRE(ptr && bytes == 128 * MIB);
+  CHECK(cuMemsetD8(ptr, 7, bytes));
+  CHECK(cuCtxSynchronize());
+  CUfunctionLoadingState later = CU_FUNCTION_LOADING_STATE_MAX;
+  CHECK(cuFuncIsLoaded(&later, fn));
+  printf("state op=%s growth=%zu initial=%llu kernel=%llu function=%llu query=%llu state=%d later=%d\n",
+         op, growth, (unsigned long long)(before - start), (unsigned long long)(named - before),
+         (unsigned long long)(resolved - named), (unsigned long long)(queried - resolved), state, later);
+  REQUIRE(named == before && resolved == named + (absent ? 0 : growth));
+  REQUIRE(queried == resolved && used() == queried);
+  REQUIRE(state == later && (state == CU_FUNCTION_LOADING_STATE_LOADED ||
+                             state == CU_FUNCTION_LOADING_STATE_UNLOADED));
+  CHECK(cuLibraryUnload(lib));
+  CHECK(cuCtxSynchronize());
+  REQUIRE(used() == start + (independent ? growth : 0));
+  if (independent) CHECK(cuMemFree(noise));
+  REQUIRE(used() == start);
+}
+
+/* The runner computes its estimate from the file before starting a new process. */
+static void link_cubin(const char *path, size_t requested, int multi) {
+  char code[512];
+  int len = snprintf(code, sizeof(code),
+      ".version 7.0\n.target sm_60\n.address_size 64\n"
+      ".visible .global .align 16 .b8 payload[%zu];\n"
+      ".visible .entry touch() { ret; }\n%s", requested,
+      multi ? ".visible .global .align 16 .b8 second_payload[67108864];\n" : "");
+  REQUIRE(len > 0 && (size_t)len < sizeof(code));
+  uint64_t start = used();
+  CUlinkState link;
+  CHECK(cuLinkCreate(0, NULL, NULL, &link));
+  CHECK(cuLinkAddData(link, CU_JIT_INPUT_PTX, code, (size_t)len + 1, "probe.ptx", 0, NULL, NULL));
+  void *binary;
+  size_t length;
+  CHECK(cuLinkComplete(link, &binary, &length));
+  REQUIRE(binary && length && used() == start);
+  CUmemAllocationProp prop = {0};
+  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  CHECK(cuCtxGetDevice(&prop.location.id));
+  size_t minimum, recommended;
+  CHECK(cuMemGetAllocationGranularity(&minimum, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
+  CHECK(cuMemGetAllocationGranularity(&recommended, &prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED));
+  printf("granularity min=%zu recommended=%zu\n", minimum, recommended);
+  FILE *out = fopen(path, "wbx");
+  REQUIRE(out && fwrite(binary, 1, length, out) == length && !fclose(out));
+  CHECK(cuLinkDestroy(link));
+  REQUIRE(used() == start);
+}
+
+static void inspect_cubin(const char *path, size_t requested, int multi, size_t estimate) {
+  size_t room = available();
+  REQUIRE(room >= estimate);
+  uint64_t start = used();
+  CUlibrary lib;
+  CHECK(cuLibraryLoadFromFile(&lib, path, NULL, NULL, 0, NULL, NULL, 0));
+  REQUIRE(used() == start);
+  CUdeviceptr ptr;
+  size_t bytes;
+  CHECK(cuLibraryGetGlobal(&ptr, &bytes, lib, "payload"));
+  REQUIRE(ptr && bytes == requested);
+  uint64_t first = used();
+  CHECK(cuMemsetD8(ptr, 19, bytes));
+  if (multi) {
+    CHECK(cuLibraryGetGlobal(&ptr, &bytes, lib, "second_payload"));
+    REQUIRE(ptr && bytes == 64 * MIB);
+    CHECK(cuMemsetD8(ptr, 23, bytes));
+  }
+  CHECK(cuCtxSynchronize());
+  REQUIRE(used() == first && first >= start);
+  printf("cubin payload=%zu pair=%d estimate=%zu growth=%llu\n",
+         requested, multi, estimate, (unsigned long long)(first - start));
+  size_t left = available();
+  REQUIRE(first - start == estimate);
+  if (left > room || room - left != estimate)
+    fprintf(stderr, "quota view changed: before=%zu after=%zu estimate=%zu\n", room, left, estimate);
+  REQUIRE(left <= room && room - left == estimate);
+  CHECK(cuLibraryUnload(lib));
+  CHECK(cuCtxSynchronize());
+  REQUIRE(used() == start);
+}
+
 int main(int argc, char **argv) {
-  REQUIRE(argc == 3);
+  REQUIRE(argc == 3 || (argc == 5 && !strcmp(argv[1], "link")) ||
+          (argc == 6 && !strcmp(argv[1], "cubin")));
   const char *op = argv[1];
   int multi = !strcmp(argv[2], "pair");
   REQUIRE(multi || !strcmp(argv[2], "single"));
+  int inspect_state = !strncmp(op, "state-", 6);
   int unrelated = !strcmp(op, "unrelated");
   int roomy = unrelated || !strcmp(op, "missing-room");
   int missing = roomy || !strcmp(op, "missing");
@@ -73,6 +179,16 @@ int main(int argc, char **argv) {
   REQUIRE(nvmlInit_v2() == NVML_SUCCESS);
   REQUIRE(nvmlDeviceGetHandleByPciBusId_v2(bus, &gpu) == NVML_SUCCESS);
 
+  if (argc >= 5) {
+    size_t requested = strtoull(argv[3], NULL, 10);
+    REQUIRE(requested && requested <= 129 * MIB);
+    if (argc == 5) link_cubin(argv[4], requested, multi);
+    else inspect_cubin(argv[4], requested, multi, strtoull(argv[5], NULL, 10));
+    CHECK(cuCtxDestroy(ctx));
+    CHECK(cuCtxDestroy(peer));
+    REQUIRE(nvmlShutdown() == NVML_SUCCESS);
+    return 0;
+  }
   char code[sizeof(image)];
   memcpy(code, image, sizeof(code));
   char *marker = strstr(code, "//");
@@ -81,13 +197,22 @@ int main(int argc, char **argv) {
   CUdeviceptr filler = 0, ptr = 0;
   size_t free_bytes = available();
   REQUIRE(free_bytes > target);
-  if (limited) CHECK(cuMemAlloc(&filler, free_bytes - target));
+  if (limited && !inspect_state) CHECK(cuMemAlloc(&filler, free_bytes - target));
   size_t room = available();
-  if (limited) REQUIRE(room > target - 32 * MIB && room < target + 32 * MIB);
+  if (limited && !inspect_state) REQUIRE(room > target - 32 * MIB && room < target + 32 * MIB);
   uint64_t start = used();
   CUlibrary lib;
   CHECK(cuLibraryLoadData(&lib, code, NULL, NULL, 0, NULL, NULL, 0));
   REQUIRE(used() == start);
+  if (inspect_state) {
+    REQUIRE(room > 384 * MIB);
+    function_state(lib, op, (multi ? 192 : 128) * MIB, start);
+    REQUIRE(available() + 8 * MIB >= free_bytes);
+    CHECK(cuCtxDestroy(ctx));
+    CHECK(cuCtxDestroy(peer));
+    REQUIRE(nvmlShutdown() == NVML_SUCCESS);
+    return 0;
+  }
   size_t bytes = 0;
   int attr = -1;
   unsigned count = 0;

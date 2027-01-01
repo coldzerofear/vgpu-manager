@@ -12,8 +12,28 @@ if [[ -n $lib ]]; then
   [[ -f $lib ]] || exit 1
   export EXPECT_LIMIT=1
 fi
+# Only the generated one-section NOBITS fixtures are covered by this estimate.
+for payload in 1 2097151 2097152 2097153 134217728 134217729; do
+  for image in single pair; do
+    file="$work/$payload-$image.cubin"
+    info=$(timeout 30 env -u EXPECT_LIMIT CUDA_MODULE_LOADING=LAZY "$work/probe" link "$image" "$payload" "$file")
+    grain=$(sed -n 's/^granularity min=\([0-9]*\) .*/\1/p' <<<"$info")
+    [[ $grain =~ ^[1-9][0-9]*$ ]] || exit 1
+    hex=$(LC_ALL=C readelf -SW "$file" | awk '
+      { for (i=1; i<=NF; i++) if ($i==".nv.global" && $(i+1)=="NOBITS") {
+          print $(i+4)
+          ++n
+      }}
+      END { if (n!=1) exit 1 }')
+    [[ $hex =~ ^[[:xdigit:]]+$ ]] || exit 1
+    section=$((16#$hex))
+    estimate=$(((section + grain - 1) / grain * grain))
+    echo "predict payload=$payload image=$image section=$section grain=$grain estimate=$estimate"
+    timeout 30 env CUDA_MODULE_LOADING=LAZY LD_PRELOAD="$lib" "$work/probe" cubin "$image" "$payload" "$file" "$estimate" || exit 1
+  done
+done
 status=0
-for op in direct metadata constant module missing missing-room size; do
+for op in direct metadata constant module missing missing-room size state-cold state-missing state-noise; do
   for image in single pair; do
     rc=0
     timeout 30 env CUDA_MODULE_LOADING=LAZY LD_PRELOAD="$lib" "$work/probe" "$op" "$image" || rc=$?
