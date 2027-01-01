@@ -163,7 +163,8 @@ if sys.argv[2] in ('9', '10', '11', '12', '13', '14', '15', '16', '17', '18'):
   size_t before;''')
     before = '  c->before_ok = library_used_bytes(host_index, &c->before);'
     inject(before, '  c->before_ok = pair_usage(host_index, &c->before, &c->pool_epoch);')
-    after = '    int after_ok = library_used_bytes(c->host_index, &after);'
+    # This experiment supplies its own paired samples and recovery logic.
+    after = '    int after_ok = library_after_sample(c, &after);'
     inject(after, '''    unsigned epoch;
     int after_ok = pair_usage(c->host_index, &after, &epoch) &&
                    c->before_ok && epoch == c->pool_epoch;''')

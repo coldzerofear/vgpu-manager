@@ -8948,10 +8948,13 @@ typedef struct {
   slot_header_t h;
   size_t growth;   /* positive observed or predicted growth */
   int predicted;
+  CUcontext unmeasured; /* owner of a missed post-sample, never a zero budget */
+  CUcontext inflight;   /* one admitted first use under the device lock */
 } library_cost_entry_t;
 
 typedef struct {
   slot_header_t h;
+  CUdevice device;
 } library_resident_entry_t;
 
 static slot_table_t g_library_kernels =
@@ -9009,6 +9012,36 @@ static void library_cache_warn_full_locked(void) {
   LOGGER(WARNING, "CUDA library admission cache is full or could not grow");
 }
 
+static int library_unmeasured_of_ctx(void *cell, void *arg) {
+  return ((library_cost_entry_t *)cell)->unmeasured == (CUcontext)arg;
+}
+
+/* Scan surviving contexts at most once even if many libraries lost their
+ * samples. Only a resident copy on the same device can keep the guard. */
+static void library_reassign_unmeasured_locked(CUcontext ctx) {
+  size_t pending = 0;
+  for (size_t i = 0; i < g_library_costs.capacity; ++i) {
+    library_cost_entry_t *cost = (void *)slot_table_cell(&g_library_costs, i);
+    if (!cost->h.key) continue;
+    if (cost->inflight == ctx) cost->inflight = NULL;
+    if (cost->unmeasured == ctx) {
+      if (cost->inflight) cost->unmeasured = cost->inflight;
+      else pending++;
+    }
+  }
+  if (!pending) return;
+  for (size_t i = 0; i < g_library_contexts.capacity; ++i) {
+    library_resident_entry_t *r = (void *)slot_table_cell(&g_library_contexts, i);
+    if (!r->h.key) continue;
+    library_cost_entry_t *cost = slot_table_find(&g_library_costs, r->h.key, (uintptr_t)r->device);
+    if (cost && cost->unmeasured == ctx) {
+      cost->unmeasured = (CUcontext)r->h.key2;
+      if (--pending == 0) return;
+    }
+  }
+  slot_table_retire_if(&g_library_costs, library_unmeasured_of_ctx, ctx);
+}
+
 static int library_cache_of_ctx(void *cell, void *arg) {
   return ((slot_header_t *)cell)->key2 == (uintptr_t)arg;
 }
@@ -9036,6 +9069,7 @@ static void library_resident_forget_ctx(CUcontext ctx) {
   pthread_mutex_lock(&g_library_cache_lock);
   library_retire_locked(NULL, ctx);
   slot_table_retire_if(&g_library_contexts, library_cache_of_ctx, ctx);
+  library_reassign_unmeasured_locked(ctx);
   pthread_mutex_unlock(&g_library_cache_lock);
 }
 
@@ -9094,7 +9128,7 @@ static void library_cache_state(CUlibrary library, CUdevice device, CUcontext ct
   *resident = slot_table_find(&g_library_contexts, (uintptr_t)library, (uintptr_t)ctx) != NULL;
   library_cost_entry_t *e =
       (library_cost_entry_t *)slot_table_find(&g_library_costs, (uintptr_t)library, (uintptr_t)device);
-  *known = e != NULL;
+  *known = e != NULL; /* growth == 0 requires a fresh provisional bound */
   *cost = e != NULL ? e->growth : 0;
   *predicted = e != NULL && e->predicted;
   pthread_mutex_unlock(&g_library_cache_lock);
@@ -9113,6 +9147,8 @@ static int library_cost_update_locked(CUlibrary library, CUdevice device, size_t
     e->growth = growth;
   }
   if (predicted) e->predicted = 1;
+  e->unmeasured = NULL;
+  e->inflight = NULL;
   return 1;
 }
 
@@ -9133,7 +9169,7 @@ static void library_unload_forget(CUlibrary library) {
   pthread_mutex_unlock(&g_library_cache_lock);
 }
 
-static int library_used_bytes(int host_index, size_t *used) {
+static int library_usage_snapshot(int host_index, size_t *used, size_t *self) {
   int index = get_nvml_device_index_by_host_index(host_index);
   if (index < 0) return 0;
   /* A partial baseline inflates the learned cost, a partial resample can
@@ -9141,13 +9177,17 @@ static int library_used_bytes(int host_index, size_t *used) {
   for (int attempt = 0; attempt < 2; ++attempt) {
     memory_sample_t status = MEMORY_SAMPLE_INCOMPLETE;
     size_t bytes = 0;
-    if (get_used_gpu_memory_by_nvml_index(index, &bytes, NULL, &status) == 0 &&
+    if (get_used_gpu_memory_by_nvml_index(index, &bytes, self, &status) == 0 &&
         status == MEMORY_SAMPLE_COMPLETE) {
       *used = bytes;
       return 1;
     }
   }
   return 0;
+}
+
+static int library_used_bytes(int host_index, size_t *used) {
+  return library_usage_snapshot(host_index, used, NULL);
 }
 
 typedef enum {
@@ -9165,6 +9205,7 @@ typedef struct {
   int lock_held;
   int mark_resident;
   int pending_cost;
+  int provisional;
   int predicted;
   int module_ready;
   uint64_t epoch;
@@ -9197,6 +9238,7 @@ static library_call_action_t library_call_begin(library_call_t *c, CUlibrary lib
   c->lock_held = 0;
   c->mark_resident = 0;
   c->pending_cost = 0;
+  c->provisional = 0;
   c->predicted = 0;
   c->module_ready = 0;
   c->before_ok = 0;
@@ -9229,7 +9271,18 @@ static library_call_action_t library_call_begin(library_call_t *c, CUlibrary lib
 
   memory_path_t admission = MEMORY_PATH_GPU;
   if (known) {
-    admission = prepare_allocation(device, NULL, cost, 0, 0, NULL, 0, &host_index, &c->lock, NULL, 1);
+    /* A delayed delta cannot be attributed to this library. A live copy
+     * fits within its process footprint (or the quota view if PID mapping
+     * is unavailable), assuming equal per-context residency. Never store
+     * this conservative request as a measured cost. */
+    if (!cost) {
+      c->provisional = 1;
+      size_t total = 0, self = 0;
+      if (library_usage_snapshot(host_index, &total, &self) && self <= total)
+        cost = self ? self : total;
+    }
+    admission = cost ? prepare_allocation(device, NULL, cost, 0, 0, NULL, 0, &host_index,
+                                          &c->lock, NULL, 1) : MEMORY_PATH_UNVERIFIED;
   }
   if (admission != MEMORY_PATH_GPU) {
     if (admission == MEMORY_PATH_OOM) metrics_record_oom(host_index, METRICS_OOM_TOTAL_LIMIT);
@@ -9253,12 +9306,18 @@ static library_call_action_t library_call_begin(library_call_t *c, CUlibrary lib
   pthread_mutex_lock(&g_library_cache_lock);
   int room = library_room_locked(&g_library_contexts, g_library_pending_contexts) &&
              (known || library_room_locked(&g_library_costs, g_library_pending_costs));
+  if (!room) library_cache_warn_full_locked();
+  if (room && c->provisional) {
+    /* If the last witness vanished during admission the bound is stale.
+     * A retry must start with the new cache state. */
+    library_cost_entry_t *e = slot_table_find(&g_library_costs, (uintptr_t)library, (uintptr_t)device);
+    room = e && e->unmeasured && !e->inflight && library_current_locked(c->epoch, library, ctx);
+    if (room) e->inflight = ctx;
+  }
   if (room) {
     g_library_pending_contexts++;
     c->pending_cost = !known;
     g_library_pending_costs += c->pending_cost;
-  } else {
-    library_cache_warn_full_locked();
   }
   pthread_mutex_unlock(&g_library_cache_lock);
   if (!room) {
@@ -9280,6 +9339,27 @@ static void library_cost_record(library_call_t *c, size_t growth) {
   pthread_mutex_unlock(&g_library_cache_lock);
 }
 
+/* Only retry while the original device lock and baseline are still held.
+ * The already successful driver call cannot be undone. Consume its reserved
+ * cost slot to guard fresh contexts until a subsequent measurement succeeds. */
+static int library_after_sample(library_call_t *c, size_t *after) {
+  if (library_used_bytes(c->host_index, after)) return 1;
+  if (!c->pending_cost) return 0;
+  if (library_used_bytes(c->host_index, after)) return 1;
+  pthread_mutex_lock(&g_library_cache_lock);
+  g_library_pending_costs--;
+  c->pending_cost = 0;
+  if (library_current_locked(c->epoch, c->library, c->ctx)) {
+    int created = 0;
+    library_cost_entry_t *e = slot_table_insert(&g_library_costs, (uintptr_t)c->library,
+                                                (uintptr_t)c->device, &created);
+    if (!e) library_cache_warn_full_locked();
+    else if (created) e->unmeasured = c->ctx;
+  }
+  pthread_mutex_unlock(&g_library_cache_lock);
+  return 0;
+}
+
 static void library_call_finish(library_call_t *c, CUresult ret) {
   if (c->lock_held) {
     /* The driver can materialize before rejecting an invalid name or index.
@@ -9289,7 +9369,7 @@ static void library_call_finish(library_call_t *c, CUresult ret) {
      * successful call: a failed call gives no reliable proof that all of the
      * library's device state is usable. */
     size_t after = 0;
-    int after_ok = library_used_bytes(c->host_index, &after);
+    int after_ok = library_after_sample(c, &after);
     /* Zero growth is also what delayed NVML reporting looks like; do not
      * turn missing evidence into a cached zero cost. */
     if (c->before_ok && after_ok && after > c->before) {
@@ -9300,12 +9380,20 @@ static void library_call_finish(library_call_t *c, CUresult ret) {
     pthread_mutex_lock(&g_library_cache_lock);
     if (c->lock_held) g_library_pending_contexts--;
     g_library_pending_costs -= c->pending_cost;
+    if (c->provisional) {
+      library_cost_entry_t *e = slot_table_find(&g_library_costs, (uintptr_t)c->library,
+                                                (uintptr_t)c->device);
+      if (e && e->inflight == c->ctx) e->inflight = NULL;
+    }
     int created = 0;
     if ((ret == CUDA_SUCCESS || (ret == CUDA_ERROR_NOT_FOUND && c->module_ready)) &&
         library_current_locked(c->epoch, c->library, c->ctx) &&
-        (c->lock_held || library_room_locked(&g_library_contexts, g_library_pending_contexts)) &&
-        !slot_table_insert(&g_library_contexts, (uintptr_t)c->library, (uintptr_t)c->ctx, &created))
-      library_cache_warn_full_locked();
+        (c->lock_held || library_room_locked(&g_library_contexts, g_library_pending_contexts))) {
+      library_resident_entry_t *r = slot_table_insert(&g_library_contexts, (uintptr_t)c->library,
+                                                      (uintptr_t)c->ctx, &created);
+      if (r) r->device = c->device;
+      else library_cache_warn_full_locked();
+    }
     pthread_mutex_unlock(&g_library_cache_lock);
   }
   if (ret == CUDA_ERROR_OUT_OF_MEMORY && c->lock_held) {

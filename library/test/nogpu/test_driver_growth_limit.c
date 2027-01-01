@@ -217,6 +217,7 @@ static CUresult drv_ctx_get_current(CUcontext *ctx) {
   return CUDA_SUCCESS;
 }
 
+static int report_self;
 static nvmlReturn_t fake_compute(nvmlDevice_t d, unsigned int *n, nvmlProcessInfo_t *p) {
   (void)d;
   g_nvml_calls++;
@@ -238,7 +239,7 @@ static nvmlReturn_t fake_compute(nvmlDevice_t d, unsigned int *n, nvmlProcessInf
   unsigned long long visible = g_used > g_nvml_pending ? g_used - g_nvml_pending : 0;
   unsigned long long graphics = g_graphics_part < visible ? g_graphics_part : visible;
   memset(p, 0, sizeof(*p));
-  p[0].pid = 101;
+  p[0].pid = report_self ? (unsigned)getpid() : 101;
   p[0].usedGpuMemory = visible - graphics;
   *n = 1;
   return NVML_SUCCESS;
@@ -4202,6 +4203,91 @@ static void library_cold_sample_recovery(void) {
   }
 }
 
+static CUresult module_retire_first(CUmodule *mod, CUlibrary library) {
+  CUresult ret = drv_library_get_module(mod, library);
+  CHECK(ret == CUDA_SUCCESS && cuCtxDestroy_v2(CTX) == CUDA_SUCCESS && g_lazy_contexts == 1,
+        "owner retirement during second materialization");
+  return ret;
+}
+
+/* A missed post-sample must not let B call CUDA with only half a copy
+ * free. A recovered measurement in B must replace the provisional bound. */
+static void library_lost_post_sample(void) {
+  for (int fault = 0; fault < 8; ++fault) {
+    state(32 * MIB, 0);
+    g_lazy_takes = 64 * MIB;
+    CUlibrary lib;
+    CUkernel kernel;
+    lazy_fixture(&lib, &kernel, "driver fixture");
+    g_nvml_compute_seq = g_nvml_graphics_seq = g_nvml_handle_seq = 0;
+    if (fault == 0) g_nvml_compute_fail_mask = 6;
+    else if (fault == 1) g_nvml_graphics_fail_mask = 30;
+    else if (fault == 2) g_nvml_handle_fail_mask = 30;
+    else g_nvml_compute_fail_mask = 30;
+    CUmodule mod = NULL;
+    CUresult ret = cuLibraryGetModule(&mod, lib);
+    CHECK(ret == CUDA_SUCCESS && mod == MOD && g_lazy_contexts == 1 &&
+          g_nvml_failures == (fault ? 4 : 2) && device_lock_free(),
+          "post-sample fault=%d ret=%d failures=%d", fault, ret, g_nvml_failures);
+    g_nvml_compute_fail_mask = g_nvml_graphics_fail_mask = g_nvml_handle_fail_mask = 0;
+    g_nvml_compute_seq = 0;
+    g_nvml_compute_fail_mask = 3;
+    CUfunction fn = NULL;
+    CHECK(cuKernelGetFunction(&fn, kernel) == CUDA_SUCCESS && fn == FUNCTION &&
+          !g_nvml_compute_seq, "resident context was recharged fault=%d", fault);
+    g_current_ctx = CTX_B;
+    CUdeviceptr ptr = 1;
+    size_t bytes = 1;
+    ret = cuLibraryGetGlobal(&ptr, &bytes, lib, "big");
+    CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && !ptr && !bytes && !g_library_get_global_calls &&
+          g_lazy_contexts == 1 && device_lock_free(), "offline admission fault=%d", fault);
+    g_nvml_compute_fail_mask = 0;
+    g_used = LIMIT - 32 * MIB;
+    if (fault == 4) {
+      CHECK(cuCtxDestroy_v2(CTX) == CUDA_SUCCESS && !g_lazy_contexts, "unmeasured owner cleanup");
+    } else if (fault == 5) {
+      CHECK(cuLibraryUnload(lib) == CUDA_SUCCESS, "unmeasured unload");
+      lazy_fixture(&lib, &kernel, "driver fixture");
+    } else if (fault >= 6) {
+      g_used = 96 * MIB;
+      g_nvml_compute_seq = 0;
+      g_nvml_compute_fail_mask = 24; /* bound, admission and baseline succeed */
+      if (fault == 7) CUDA_FAKE(cuLibraryGetModule, module_retire_first);
+      CHECK(cuLibraryGetModule(&mod, lib) == CUDA_SUCCESS && g_lazy_contexts == (fault == 6 ? 2 : 1) &&
+            g_nvml_compute_seq == 5, "second lost measurement");
+      CUDA_FAKE(cuLibraryGetModule, drv_library_get_module);
+      g_nvml_compute_fail_mask = 0;
+      if (fault == 6)
+        CHECK(cuCtxDestroy_v2(CTX) == CUDA_SUCCESS && g_lazy_contexts == 1, "first owner cleanup");
+      g_current_ctx = CTX_D;
+      g_used = LIMIT - 32 * MIB;
+      CHECK(cuLibraryGetGlobal(&ptr, &bytes, lib, "big") == CUDA_ERROR_OUT_OF_MEMORY &&
+            !ptr && !bytes && !g_library_get_global_calls, "surviving owner lost guard");
+      CHECK(cuCtxDestroy_v2(CTX_B) == CUDA_SUCCESS && !g_lazy_contexts, "last owner cleanup");
+    } else {
+      ret = cuLibraryGetGlobal(&ptr, &bytes, lib, "big");
+      CHECK(ret == CUDA_ERROR_OUT_OF_MEMORY && !ptr && !bytes && !g_library_get_global_calls &&
+            g_lazy_contexts == 1 && device_lock_free(), "post-loss tight fault=%d ret=%d", fault, ret);
+      g_used = fault == 0 ? LIMIT - 64 * MIB : 96 * MIB;
+      if (fault == 3) {
+        report_self = 1;
+        g_graphics_part = LIMIT - 192 * MIB;
+        g_used += g_graphics_part;
+      }
+    }
+    ret = cuLibraryGetGlobal(&ptr, &bytes, lib, "big");
+    CHECK(ret == CUDA_SUCCESS && bytes == 64 * MIB && g_library_get_global_calls == 1 &&
+          device_lock_free(), "post-loss recovery fault=%d ret=%d", fault, ret);
+    report_self = 0;
+    g_graphics_part = 0;
+    g_current_ctx = CTX_C;
+    g_used = LIMIT - 64 * MIB;
+    CHECK(cuKernelGetFunction(&fn, kernel) == CUDA_SUCCESS && fn == FUNCTION &&
+          g_used == LIMIT && device_lock_free(), "provisional cost persisted fault=%d", fault);
+    CHECK(cuLibraryUnload(lib) == CUDA_SUCCESS && !g_lazy_contexts, "post-loss cleanup");
+  }
+}
+
 enum ptx_case {
   PTX_BINARY, PTX_SHORT, PTX_OPTIONS, PTX_MANAGED, PTX_EAGER, PTX_WRONG_DEVICE,
   PTX_NO_CONTEXT, PTX_NO_DESTROY, PTX_CREATE_ERROR, PTX_ADD_ERROR, PTX_COMPLETE_ERROR,
@@ -4720,6 +4806,7 @@ int main(void) {
   library_lock_recovery();
   library_partial_samples();
   library_cold_sample_recovery();
+  library_lost_post_sample();
   capture_trim_faults();
   async_reclaim_faults();
   library_ptx_fallbacks();
