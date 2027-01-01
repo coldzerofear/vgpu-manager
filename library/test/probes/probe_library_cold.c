@@ -116,30 +116,36 @@ size_t probe_cubin_budget(const char *path) {
 
 /* The runner computes its estimate from the file before starting a new process. */
 
-static void link_cubin(const char *path, size_t requested, int multi) {
-  char code[16384], seed[128] = {0};
+static size_t generate_ptx(char *code, size_t capacity, size_t requested, int multi) {
+  char seed[128] = {0};
   if (mixed) {
     int n = snprintf(seed, sizeof(seed), ".visible .global .align 16 .b8 seed[%zu] = {53};\n",
                      seed_bytes ? seed_bytes : 4096UL);
     REQUIRE(n > 0 && (size_t)n < sizeof(seed));
   }
-  int len = snprintf(code, sizeof(code),
+  int len = snprintf(code, capacity,
       ".version 7.0\n.target sm_60\n.address_size 64\n"
       ".visible .global .align 16 .b8 payload[%zu]%s;\n"
       "%s%s%s", requested, initialized ? " = {37}" : "", seed,
       seed_bytes ? transform : ".visible .entry touch() { ret; }\n",
       multi ? ".visible .global .align 16 .b8 second_payload[67108864];\n" : "");
-  REQUIRE(len > 0 && (size_t)len < sizeof(code));
+  REQUIRE(len > 0 && (size_t)len < capacity);
   for (int i = 1; many && i < 128; ++i) {
-    size_t room = sizeof(code) - (size_t)len;
+    size_t room = capacity - (size_t)len;
     int n = snprintf(code + len, room, ".visible .entry extra%d() { ret; }\n", i);
     REQUIRE(n > 0 && (size_t)n < room);
     len += n;
   }
+  return (size_t)len + 1;
+}
+
+static void link_cubin(const char *path, size_t requested, int multi) {
+  char code[16384];
+  size_t length_ptx = generate_ptx(code, sizeof(code), requested, multi);
   uint64_t start = used();
   CUlinkState link;
   CHECK(cuLinkCreate(0, NULL, NULL, &link));
-  CHECK(cuLinkAddData(link, CU_JIT_INPUT_PTX, code, (size_t)len + 1, "probe.ptx", 0, NULL, NULL));
+  CHECK(cuLinkAddData(link, CU_JIT_INPUT_PTX, code, length_ptx, "probe.ptx", 0, NULL, NULL));
   void *binary;
   size_t length;
   CHECK(cuLinkComplete(link, &binary, &length));
@@ -385,6 +391,9 @@ static int check_identity(char **args, CUcontext ctx, CUcontext peer, int fallba
 #include "library_snapshot_lifetime.h"
 #include "library_snapshot_writer.h"
 #endif
+#ifdef PROBE_PTX
+#include "library_ptx_budget.h"
+#endif
 
 int main(int argc, char **argv) {
   int lifetime = 0;
@@ -396,7 +405,11 @@ int main(int argc, char **argv) {
 #endif
   int identity = argc == 5 && !strcmp(argv[1], "identity");
   int binding = argc == 6 && !strcmp(argv[1], "binding");
-  REQUIRE(writer || lifetime || identity || binding || argc == 3 || (argc == 5 && !strcmp(argv[1], "link")) ||
+  int ptx = 0;
+#ifdef PROBE_PTX
+  ptx = argc == 5 && !strcmp(argv[1], "ptx");
+#endif
+  REQUIRE(ptx || writer || lifetime || identity || binding || argc == 3 || (argc == 5 && !strcmp(argv[1], "link")) ||
           (argc == 6 && !strcmp(argv[1], "cubin")));
   const char *op = argv[1];
   int multi = !strcmp(argv[2], "pair");
@@ -444,6 +457,10 @@ int main(int argc, char **argv) {
   if (argc >= 5) {
     size_t requested = strtoull(argv[3], NULL, 10);
     REQUIRE(requested && requested <= 129 * MIB);
+#ifdef PROBE_PTX
+    if (ptx) inspect_ptx(argv[2], requested, multi, argv[4], ctx, peer);
+    else
+#endif
     if (argc == 5) link_cubin(argv[4], requested, multi);
     else inspect_cubin(argv[4], requested, multi, strtoull(argv[5], NULL, 10));
     CHECK(cuCtxDestroy(ctx));
@@ -490,7 +507,18 @@ int main(int argc, char **argv) {
   } else if (!strcmp(op, "constant")) {
     CHECK(cuLibraryGetKernel(&kernel, lib, "touch"));
     CHECK(cuKernelGetAttribute(&attr, CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES, kernel, dev));
-  } else if (!strcmp(op, "module")) {
+  }
+#ifdef PROBE_PTX
+  if (limited && multi && getenv("PTX_GUARD")) {
+    check_ptx_refusal(lib, op, filler, start, room);
+    REQUIRE(available() + 8 * MIB >= free_bytes);
+    CHECK(cuCtxDestroy(ctx));
+    CHECK(cuCtxDestroy(peer));
+    REQUIRE(nvmlShutdown() == NVML_SUCCESS);
+    return 0;
+  }
+#endif
+  if (!strcmp(op, "module")) {
     CUmodule module;
     CHECK(cuLibraryGetModule(&module, lib));
     REQUIRE(module);
@@ -501,7 +529,7 @@ int main(int argc, char **argv) {
   } else if (!strcmp(op, "size")) {
     CHECK(cuLibraryGetGlobal(NULL, &bytes, lib, "payload"));
     REQUIRE(bytes == 128 * MIB);
-  } else REQUIRE(!strcmp(op, "direct"));
+  } else REQUIRE(!strcmp(op, "direct") || !strcmp(op, "metadata") || !strcmp(op, "constant"));
   uint64_t after = used();
   size_t remaining = available();
   if (limited && missing) {
